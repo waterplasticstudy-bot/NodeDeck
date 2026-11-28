@@ -22,6 +22,7 @@ import {
   fmtSyncedTime,
   getExpiryMeta,
 } from '../utils/format.js';
+import { trafficSourceLabel } from '../utils/traffic-view.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -58,11 +59,7 @@ function renderTrafficProgressBlock(snap) {
   const pct = Math.min(100, Number(snap.percent || 0));
   const usedLabel = snap.usedText || fmtBytes(snap.usedBytes);
   const totalLabel = snap.totalText || fmtBytes(snap.totalBytes);
-  const srcLabel = snap.source === 'host-billing'
-    ? '宿主机计费'
-    : snap.source === 'subscription'
-      ? '订阅查流'
-      : '仪表盘识别';
+  const srcLabel = trafficSourceLabel(snap.source);
   const timeLabel = fmtSyncedTime(snap.syncedAt);
   return `
     <div class="sub-progress-wrap">

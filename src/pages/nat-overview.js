@@ -20,11 +20,11 @@ import {
   esc,
   fmtBytes,
   fmtPingMs,
-  fmtSyncedTime,
   fmtUptime,
   getExpiryMeta,
   nowTimeStr,
 } from '../utils/format.js';
+import { resolveNatTrafficView } from '../utils/traffic-view.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -79,57 +79,6 @@ export function renderNatPingChart(appState, nodeId) {
     fmtY: (v) => `${v >= 10 ? Math.round(v) : v.toFixed(1)}ms`,
     fmtTip: (v) => fmtPingMs(v),
   });
-}
-
-function resolveNatTrafficView(node, exitInfo, alpine) {
-  if (exitInfo?.kind === 'global' && exitInfo.totalBytes > 0) {
-    return {
-      hasOfficial: true,
-      usedText: exitInfo.billedText || fmtBytes(exitInfo.usedBytes),
-      totalText: exitInfo.totalText || fmtBytes(exitInfo.totalBytes),
-      remainText: exitInfo.remainText || '',
-      percent: Math.min(100, Number(exitInfo.percent || 0)),
-      sourceLabel: '宿主机原生计费',
-      subNote: exitInfo.cycle ? `周期 ${exitInfo.cycle}` : `剩余 ${exitInfo.remainText || '--'}`,
-    };
-  }
-  const snap = node.trafficSnapshot;
-  if (snap && snap.totalBytes > 0) {
-    const t = fmtSyncedTime(snap.syncedAt);
-    return {
-      hasOfficial: true,
-      usedText: snap.usedText || fmtBytes(snap.usedBytes),
-      totalText: snap.totalText || fmtBytes(snap.totalBytes),
-      remainText: '',
-      percent: Math.min(100, Number(snap.percent || 0)),
-      sourceLabel: snap.source === 'host-billing' ? '宿主机计费' : '仪表盘识别',
-      subNote: `${snap.cycleText || `${node.monthlyQuotaGB || '--'} GB 配额`}${t ? ` · ${t}` : ''}`,
-    };
-  }
-  const net = alpine?.data?.network;
-  if (net && (net.rxBytes > 0 || net.txBytes > 0)) {
-    const totalBi = (net.rxBytes || 0) + (net.txBytes || 0);
-    const quotaBytes = (node.monthlyQuotaGB || 100) * (1024 ** 3);
-    const pct = Math.min(100, (totalBi / quotaBytes) * 100);
-    return {
-      hasOfficial: false,
-      usedText: fmtBytes(totalBi),
-      totalText: `${node.monthlyQuotaGB || 100} GB`,
-      remainText: '',
-      percent: Number(pct.toFixed(1)),
-      sourceLabel: '容器网卡累计',
-      subNote: '点下方「🪞 一键同步官方流量」可静默同步官方账单',
-    };
-  }
-  return {
-    hasOfficial: false,
-    usedText: '--',
-    totalText: `${node.monthlyQuotaGB || '--'} GB`,
-    remainText: '',
-    percent: 0,
-    sourceLabel: '待同步',
-    subNote: '点「🪞 一键同步官方流量」静默同步面板官方已用流量',
-  };
 }
 
 function renderNatHeaderAndCards(appState, node) {

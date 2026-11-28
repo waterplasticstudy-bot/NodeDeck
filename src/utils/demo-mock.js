@@ -5,6 +5,7 @@
 
 import { RESIDENTIAL_GLOBAL_EXITS } from '../constants/ui-constants.js';
 import { randomHex, randomSs2022Key, randomUuidV4 } from './format.js';
+import { officialTrafficFields } from './traffic-view.js';
 
 function futureDate(offsetDays) {
   const d = new Date(Date.now() + offsetDays * 86400000);
@@ -26,7 +27,8 @@ function createInitialDemoState() {
       user: 'root',
       keyPath: '%USERPROFILE%\\.ssh\\id_ed25519',
       realityPublicKey: 'DemoPublicKeyX25519Placeholder1234567890ABCD',
-      monthlyQuotaGB: 2000,
+      monthlyQuotaGB: 3000,
+      officialTrafficAccountId: 'acc_demo_vps',
       clashApiPort: 19090,
       mihomoApiUrl: 'http://127.0.0.1:9090',
       mihomoSecret: '',
@@ -107,6 +109,34 @@ function createInitialDemoState() {
         },
       ],
       providerAccounts: [
+        {
+          id: 'acc_demo_vps',
+          profileId: 'vps_panel_demo',
+          name: 'Demo VPS 官网面板',
+          category: 'vps',
+          accentColor: 'green',
+          accountLabel: 'demo-vps',
+          portalUrl: 'https://panel.example.com/vps/dashboard',
+          renewUrl: 'https://panel.example.com/vps/renew',
+          subscriptionUrl: '',
+          planName: '3TB 月流量',
+          billingCycle: 'monthly',
+          priceCny: 40,
+          expiresAt: futureDate(20),
+          autoRenew: false,
+          trafficSnapshot: {
+            usedBytes: Math.round(78.66 * (1024 ** 3)),
+            totalBytes: 3000 * (1024 ** 3),
+            usedText: '78.66 GB',
+            totalText: '3000 GB',
+            percent: 2.6,
+            cycleText: '2026-11-01 → 2026-12-01',
+            expiresAt: futureDate(20),
+            syncedAt: synced,
+            source: 'dashboard',
+          },
+          notes: '主 VPS 官方流量示例：总览正面读这份仪表盘快照，开机网卡在卡片背面',
+        },
         {
           id: 'acc_demo_1',
           profileId: 'cloudnet_main',
@@ -559,6 +589,7 @@ export async function demoInvoke(cmd, args = {}) {
               'root     pts/0        198.51.100.200   Wed Nov 25 21:04 - 22:18  (01:14)',
             ],
           },
+          ...officialTrafficFields(state.config),
         },
       };
     }
@@ -962,7 +993,11 @@ export async function demoInvoke(cmd, args = {}) {
         syncedAt: nowUnixStr(),
         source: 'dashboard',
       };
-      return { ok: true, needsWindowReady: false, snapshot: snap, config: structuredClone(state.config) };
+      if (args.targetKind === 'account') {
+        const acc = state.config.providerAccounts.find((item) => item.id === args.targetId);
+        if (acc) acc.trafficSnapshot = structuredClone(snap);
+      }
+      return { ok: true, needsWindowReady: false, snapshot: structuredClone(snap), config: structuredClone(state.config) };
     }
 
     case 'sync_subscription_traffic': {

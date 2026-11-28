@@ -71,6 +71,11 @@ pub const SS2022_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
 pub const SSH_KEY_COMMENT: &str = "nodedeck-desktop";
 pub const SSHD_PUBKEY_CONF_NAME: &str = "00-nodedeck-pubkey.conf";
 
+/// 服务商账号分类：独享 VPS。主 VPS 官方流量未手选时只自动关联这一类。
+pub const PROVIDER_CATEGORY_VPS: &str = "vps";
+/// 计费周期缺省值（与前端 BILLING_CYCLE_LABELS.monthly 一致）
+pub const DEFAULT_BILLING_CYCLE: &str = "monthly";
+
 /// 多账号隔离 WebView2 沙箱窗口、仪表盘识别与可选单次订阅查询参数
 pub const PROFILES_SUBDIR: &str = "profiles";
 pub const ACCOUNT_WINDOW_PREFIX: &str = "account-";

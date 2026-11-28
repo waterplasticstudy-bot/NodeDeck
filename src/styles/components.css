@@ -189,6 +189,7 @@
 }
 
 .card.interactive:hover { box-shadow: var(--shadow-hover); }
+.card.interactive[tabindex] { cursor: pointer; }
 .card-flush { padding: 0; overflow: hidden; }
 .card-narrow { max-width: min(1160px, 100%); margin-inline: auto; }
 .card-head {

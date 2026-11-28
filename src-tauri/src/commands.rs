@@ -12,8 +12,9 @@ use crate::alpine::{
     InboundMutateInput,
 };
 use crate::config::{
-    build_vless_link, load_config, resolve_key_path, resolve_panel_dir, update_config, AppConfig,
-    ExportPresetConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
+    build_vless_link, load_config, official_traffic_for_overview, resolve_key_path,
+    resolve_panel_dir, update_config, AppConfig, ExportPresetConfig, NatNodeConfig,
+    ProviderAccountConfig, TerminalSnippet,
 };
 use crate::constants::{
     DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SNI, INBOUND_TAG_PATTERN, MAIN_WINDOW_LABEL,
@@ -79,6 +80,7 @@ pub struct PartialConfigInput {
     pub reality_public_key: Option<String>,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: Option<u64>,
+    pub official_traffic_account_id: Option<String>,
     pub clash_api_port: Option<u16>,
     pub mihomo_api_url: Option<String>,
     pub mihomo_secret: Option<String>,
@@ -137,6 +139,9 @@ pub async fn save_config_cmd(
         }
         if let Some(q) = input.monthly_quota_gb.filter(|&q| q > 0) {
             current.monthly_quota_gb = q;
+        }
+        if let Some(v) = input.official_traffic_account_id {
+            current.official_traffic_account_id = v.trim().to_string();
         }
         if let Some(p) = input.clash_api_port.filter(|&p| p >= 1024) {
             current.clash_api_port = p;
@@ -315,6 +320,17 @@ pub async fn get_overview(
         root.insert("monthlyQuotaGB".to_string(), json!(cfg.monthly_quota_gb));
         root.insert("serverName".to_string(), json!(cfg.name));
         root.insert("host".to_string(), json!(cfg.host));
+        let official = official_traffic_for_overview(&cfg);
+        let snap_json = official
+            .snapshot
+            .as_ref()
+            .and_then(|snap| serde_json::to_value(snap).ok())
+            .unwrap_or(Value::Null);
+        root.insert("trafficSnapshot".to_string(), snap_json);
+        root.insert("officialTrafficAccountId".to_string(), json!(official.account_id));
+        root.insert("officialTrafficBillingCycle".to_string(), json!(official.billing_cycle));
+        root.insert("officialTrafficPortalReady".to_string(), json!(official.portal_ready));
+        root.insert("officialTrafficAmbiguous".to_string(), json!(official.ambiguous));
     }
     Ok(json!({ "ok": true, "data": data }))
 }

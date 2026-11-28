@@ -163,6 +163,220 @@ console.log('\n=== [2/4] 导出引擎、倍率过滤与 Demo Mock 回归 ===');
 const clientExport = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'client-export.js')).href);
 const formatMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'format.js')).href);
 const demoMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'demo-mock.js')).href);
+const trafficView = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'traffic-view.js')).href);
+
+const OFFICIAL_SNAP = {
+  usedBytes: Math.round(78.66 * (1024 ** 3)),
+  totalBytes: 3000 * (1024 ** 3),
+  usedText: '78.66 GB',
+  totalText: '3000 GB',
+  percent: 2.6,
+  cycleText: '2026-11-01 → 2026-12-01',
+  syncedAt: String(Math.floor(new Date(2026, 10, 29, 7, 0, 0).getTime() / 1000)),
+  source: 'dashboard',
+};
+
+check('主 VPS 正面用官方快照，背面才是开机网卡，短开机不算日均', () => {
+  const now = new Date(2026, 10, 29, 12, 0, 0).getTime();
+  const faces = trafficView.buildVpsTrafficFaces({
+    snapshot: OFFICIAL_SNAP,
+    billingCycle: 'monthly',
+    monthlyQuotaGB: 3000,
+    rxBytes: Math.round(0.01 * (1024 ** 3)),
+    txBytes: Math.round(0.01 * (1024 ** 3)),
+    uptimeSec: 3 * 60,
+    nowMs: now,
+    accountId: 'vps',
+    portalReady: true,
+  });
+  assert.equal(faces.official.pending, false);
+  assert.equal(faces.official.label, '本月双向总计 · 3TB配额');
+  assert.equal(faces.official.valueText, '78.66');
+  assert.equal(faces.official.percentText, '已用 2.6%');
+  assert.equal(faces.official.meta, `仪表盘识别 · ${formatMod.fmtSyncedTime(OFFICIAL_SNAP.syncedAt)}`);
+  assert.match(faces.official.sub, /折算单向约 39\.3 GB/);
+  const elapsed = (now - new Date(2026, 10, 1).getTime()) / 1000;
+  const daily = (78.66 / 2) / (elapsed / 86400);
+  assert.match(faces.official.sub, new RegExp(`日均 ${daily.toFixed(1)}`));
+  assert.equal(faces.boot.label, '本次开机累计 · 3TB配额');
+  assert.equal(faces.boot.valueText, '0.0');
+  assert.equal(faces.boot.percentText, '已用 0.0%');
+  assert.equal(faces.boot.meta, '已运行 0小时 3分');
+  assert.equal(faces.boot.sub, '折算单向约 0.0 GB');
+  assert.equal(faces.boot.dailyGb, null);
+  assert.equal(faces.official.ringColor, 'var(--green)');
+  assert.equal(faces.boot.ringColor, 'transparent');
+});
+
+check('计费周期刚开始时不使用 0.1 天保底硬估日均', () => {
+  const faces = trafficView.buildVpsTrafficFaces({
+    snapshot: OFFICIAL_SNAP,
+    billingCycle: 'monthly',
+    monthlyQuotaGB: 3000,
+    rxBytes: 0,
+    txBytes: 0,
+    uptimeSec: 180,
+    nowMs: new Date(2026, 10, 1, 0, 3, 0).getTime(),
+  });
+  assert.match(faces.official.sub, /折算单向约 39\.3 GB/);
+  assert.doesNotMatch(faces.official.sub, /日均/);
+  assert.equal(faces.official.dailyGb, null);
+});
+
+check('没有官方快照时正面待同步，开机计数只留在背面', () => {
+  const faces = trafficView.buildVpsTrafficFaces({
+    snapshot: null,
+    monthlyQuotaGB: 3000,
+    rxBytes: 5 * (1024 ** 3),
+    txBytes: 5 * (1024 ** 3),
+    uptimeSec: 180,
+    accountId: 'vps',
+    portalReady: true,
+  });
+  assert.equal(faces.official.pending, true);
+  assert.equal(faces.official.valueText, '待同步');
+  assert.equal(faces.official.percentText, '待同步');
+  assert.equal(faces.official.pillTone, 'gray');
+  assert.equal(faces.official.action, 'sync');
+  assert.equal(faces.boot.valueText, '10.0');
+  assert.notEqual(faces.boot.percentText, '待同步');
+});
+
+check('官方 0 字节仍是本月 0%，不会被开机流量改写', () => {
+  const faces = trafficView.buildVpsTrafficFaces({
+    snapshot: {
+      ...OFFICIAL_SNAP,
+      usedBytes: 0,
+      usedText: '0 GB',
+      percent: 0,
+    },
+    monthlyQuotaGB: 3000,
+    rxBytes: 8 * (1024 ** 3),
+    txBytes: 0,
+    uptimeSec: 86400 * 2,
+    nowMs: new Date(2026, 10, 29, 12, 0, 0).getTime(),
+  });
+  assert.equal(faces.official.pending, false);
+  assert.equal(faces.official.valueText, '0.0');
+  assert.equal(faces.official.percentText, '已用 0.0%');
+  assert.equal(faces.boot.valueText, '8.0');
+});
+
+check('未手选时 VPS 快照优先于机场，两台 VPS 快照则不猜测', () => {
+  const airport = {
+    id: 'air',
+    category: 'airport',
+    portalUrl: 'https://portal.example.com',
+    billingCycle: 'monthly',
+    trafficSnapshot: { totalBytes: 100, usedBytes: 10, percent: 10, source: 'subscription' },
+  };
+  const vps = {
+    id: 'vps',
+    category: 'vps',
+    portalUrl: 'https://panel.example.com',
+    billingCycle: 'monthly',
+    trafficSnapshot: OFFICIAL_SNAP,
+  };
+  const picked = trafficView.officialTrafficFields({
+    officialTrafficAccountId: '',
+    providerAccounts: [airport, vps],
+  });
+  assert.equal(picked.officialTrafficAccountId, 'vps');
+  assert.equal(picked.trafficSnapshot.usedText, '78.66 GB');
+  assert.equal(picked.officialTrafficAmbiguous, false);
+
+  const bareVps = { ...vps, trafficSnapshot: null };
+  const notAirport = trafficView.officialTrafficFields({
+    providerAccounts: [airport, bareVps],
+  });
+  assert.equal(notAirport.officialTrafficAccountId, 'vps');
+  assert.equal(notAirport.trafficSnapshot, null);
+  assert.equal(notAirport.officialTrafficPortalReady, true);
+
+  const ambiguous = trafficView.resolveOfficialTrafficLink({
+    providerAccounts: [vps, { ...vps, id: 'vps2' }],
+  });
+  assert.equal(ambiguous.status, 'ambiguous');
+  assert.equal(ambiguous.account, null);
+});
+
+await checkAsync('演示模式两面数据不同：正面是 78.66GB 官方快照，背面是开机网卡', async () => {
+  demoMod.resetDemoState();
+  const overview = await demoMod.demoInvoke('get_overview');
+  const data = overview.data;
+  assert.equal(data.trafficSnapshot.usedText, '78.66 GB');
+  assert.equal(data.trafficSnapshot.percent, 2.6);
+  assert.equal(data.officialTrafficAccountId, 'acc_demo_vps');
+  const bootBytes = data.network.rxBytes + data.network.txBytes;
+  assert.notEqual(bootBytes, data.trafficSnapshot.usedBytes);
+  const faces = trafficView.buildVpsTrafficFaces({
+    snapshot: data.trafficSnapshot,
+    billingCycle: data.officialTrafficBillingCycle,
+    monthlyQuotaGB: data.monthlyQuotaGB,
+    rxBytes: data.network.rxBytes,
+    txBytes: data.network.txBytes,
+    uptimeSec: data.uptimeSec,
+    nowMs: Date.now(),
+  });
+  assert.equal(faces.official.valueText, '78.66');
+  assert.notEqual(faces.boot.valueText, faces.official.valueText);
+});
+
+check('NAT 流量条仍是官方快照优先，订阅来源文案保持原样', () => {
+  const official = trafficView.resolveNatTrafficView(
+    {
+      monthlyQuotaGB: 100,
+      trafficSnapshot: {
+        totalBytes: 1000,
+        usedBytes: 100,
+        usedText: '1 GB',
+        totalText: '10 GB',
+        percent: 10,
+        source: 'subscription',
+        syncedAt: '0',
+        cycleText: '',
+      },
+    },
+    null,
+    { data: { network: { rxBytes: 5, txBytes: 5 } } },
+  );
+  assert.equal(official.hasOfficial, true);
+  assert.equal(official.sourceLabel, '仪表盘识别');
+  assert.equal(official.usedText, '1 GB');
+
+  const host = trafficView.resolveNatTrafficView(
+    { trafficSnapshot: { totalBytes: 1000, percent: 10, source: 'dashboard' } },
+    {
+      kind: 'global',
+      totalBytes: 50,
+      usedBytes: 10,
+      billedText: '10 B',
+      totalText: '50 B',
+      percent: 20,
+      remainText: '40 B',
+      cycle: '2026-11',
+    },
+    null,
+  );
+  assert.equal(host.sourceLabel, '宿主机原生计费');
+  assert.equal(host.usedText, '10 B');
+
+  const nic = trafficView.resolveNatTrafficView(
+    { monthlyQuotaGB: 100, trafficSnapshot: null },
+    null,
+    { data: { network: { rxBytes: 1024 ** 3, txBytes: 0 } } },
+  );
+  assert.equal(nic.hasOfficial, false);
+  assert.equal(nic.sourceLabel, '容器网卡累计');
+
+  const pending = trafficView.resolveNatTrafficView(
+    { monthlyQuotaGB: 100, trafficSnapshot: null },
+    { kind: 'none' },
+    { data: { network: { rxBytes: 0, txBytes: 0 } } },
+  );
+  assert.equal(pending.sourceLabel, '待同步');
+  assert.equal(pending.usedText, '--');
+});
 
 const sampleLandingJp = {
   nodeName: 'JP-Demo-NAT',

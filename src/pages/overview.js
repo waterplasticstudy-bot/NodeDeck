@@ -7,13 +7,15 @@ import { closeModal, openModal } from '../components/modal.js';
 import { setHealthPill, setRing } from '../components/ring-card.js';
 import { showToast } from '../components/toast.js';
 import {
-  DEFAULT_MONTHLY_QUOTA_GB,
   DEFAULT_PORT_BANDWIDTH_MBPS,
   EXTERNAL_IP_CHECKERS,
   HEALTH_THRESHOLDS,
   MAX_HISTORY_POINTS,
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
+  TRAFFIC_CARD_ACTION,
+  TRAFFIC_CARD_COPY,
+  TRAFFIC_FACE,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, isDemoMode, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -27,8 +29,12 @@ import {
   fmtUptime,
   nowTimeStr,
 } from '../utils/format.js';
+import { buildVpsTrafficFaces } from '../utils/traffic-view.js';
 
 const $ = (id) => document.getElementById(id);
+
+/** 轮询刷新时保持用户点开的那一面，首次进入默认正面。 */
+let shownTrafficFace = TRAFFIC_FACE.official;
 
 function showBanner(html, isErr = false) {
   const banner = $('setupBanner');
@@ -165,18 +171,19 @@ export async function loadOverview(appState, forceSecurity = false) {
     setRing($('diskRing'), dsk, dskDanger ? 'var(--red)' : 'var(--teal)');
     setHealthPill($('diskHealth'), dskDanger ? '空间紧张' : '空间充裕', dskDanger ? 'red' : 'green');
 
-    const biGB = (data.network.rxBytes + data.network.txBytes) / (1024 ** 3);
-    const uniGB = biGB / 2;
-    const days = Math.max(0.1, data.uptimeSec / 86400);
-    const dailyUni = uniGB / days;
-    const quota = data.monthlyQuotaGB || DEFAULT_MONTHLY_QUOTA_GB;
-    const tPct = Math.min(100, (biGB / quota) * 100);
-    $('trafficCardLabel').textContent = `开机双向流量 · ${quota >= 1000 ? `${(quota / 1000).toFixed(quota % 1000 === 0 ? 0 : 1)}TB` : `${quota}GB`}配额`;
-    $('trafficVal').textContent = biGB.toFixed(1);
-    $('trafficSub').innerHTML = `折算单向约 <strong>${uniGB.toFixed(1)} GB</strong> · 日均 ${dailyUni.toFixed(1)} GB`;
-    const trafficWarn = tPct >= HEALTH_THRESHOLDS.trafficWarnPct;
-    setRing($('trafficRing'), Math.max(2, tPct), trafficWarn ? 'var(--orange)' : 'var(--green)');
-    setHealthPill($('trafficHealth'), `已用 ${tPct.toFixed(1)}%`, trafficWarn ? 'orange' : 'green');
+    const faces = buildVpsTrafficFaces({
+      snapshot: data.trafficSnapshot,
+      billingCycle: data.officialTrafficBillingCycle,
+      monthlyQuotaGB: data.monthlyQuotaGB,
+      rxBytes: data.network?.rxBytes,
+      txBytes: data.network?.txBytes,
+      uptimeSec: data.uptimeSec,
+      portalReady: data.officialTrafficPortalReady,
+      ambiguous: data.officialTrafficAmbiguous,
+      accountId: data.officialTrafficAccountId,
+    });
+    appState.trafficFaces = faces;
+    renderTrafficCard(faces);
 
     const rxM = fmtMbpsNum(data.network.rxBps);
     const txM = fmtMbpsNum(data.network.txBps);
@@ -299,7 +306,88 @@ export async function openIpCheckSheet() {
   }
 }
 
+function renderTrafficCard(faces) {
+  const face = shownTrafficFace === TRAFFIC_FACE.boot ? faces.boot : faces.official;
+  $('trafficCardLabel').textContent = face.label;
+  $('trafficVal').textContent = face.valueText;
+  $('trafficUnit').classList.toggle('hidden', !face.showUnit);
+  $('trafficMeta').textContent = face.meta || '';
+  $('trafficMeta').classList.toggle('hidden', !face.meta);
+  $('trafficSub').textContent = face.sub || '';
+  $('trafficSub').classList.toggle('hidden', !face.sub);
+  setHealthPill($('trafficHealth'), face.percentText, face.pillTone);
+  $('trafficHealth').classList.add('num');
+  if (face.ringPct > 0) setRing($('trafficRing'), face.ringPct, face.ringColor);
+  else setRing($('trafficRing'), 0, 'transparent');
+  const actionBtn = $('trafficActionBtn');
+  if (face.action) {
+    actionBtn.classList.remove('hidden');
+    actionBtn.textContent = face.actionLabel;
+    actionBtn.dataset.action = face.action;
+  } else {
+    actionBtn.classList.add('hidden');
+    actionBtn.dataset.action = '';
+  }
+  const card = $('trafficCard');
+  card.dataset.face = shownTrafficFace;
+  card.title = TRAFFIC_CARD_COPY.cardHint;
+  card.setAttribute('aria-label', `${face.label}。${TRAFFIC_CARD_COPY.cardHint}`);
+}
+
+function toggleTrafficFace(appState) {
+  if (!appState.trafficFaces) return;
+  shownTrafficFace = shownTrafficFace === TRAFFIC_FACE.boot ? TRAFFIC_FACE.official : TRAFFIC_FACE.boot;
+  renderTrafficCard(appState.trafficFaces);
+}
+
 export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb }) {
+  $('trafficCard')?.addEventListener('click', (ev) => {
+    if (ev.target.closest('button, a, input, select')) return;
+    toggleTrafficFace(appState);
+  });
+  $('trafficCard')?.addEventListener('keydown', (ev) => {
+    if (ev.key !== 'Enter' && ev.key !== ' ') return;
+    if (ev.target !== $('trafficCard')) return;
+    ev.preventDefault();
+    toggleTrafficFace(appState);
+  });
+  $('trafficActionBtn')?.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const action = ev.currentTarget.dataset.action;
+    if (action === TRAFFIC_CARD_ACTION.choose) {
+      switchTab('settings');
+      return;
+    }
+    if (action === TRAFFIC_CARD_ACTION.add || action === TRAFFIC_CARD_ACTION.portal) {
+      switchTab('assets');
+      return;
+    }
+    if (action !== TRAFFIC_CARD_ACTION.sync) return;
+    const accountId = appState.lastOverview?.officialTrafficAccountId;
+    if (!accountId) return;
+    withButtonLoading(ev.currentTarget, async () => {
+      try {
+        const res = await invokeCmd('sync_dashboard_traffic', {
+          targetKind: 'account',
+          targetId: accountId,
+          silentOnly: false,
+        });
+        if (res.needsWindowReady) {
+          showToast(res.message || TRAFFIC_CARD_COPY.pendingMeta);
+          return;
+        }
+        if (res.config) appState.localConfig = res.config;
+        const used = res.snapshot?.usedText;
+        const total = res.snapshot?.totalText;
+        showToast(used && total ? `${TRAFFIC_CARD_COPY.syncOk}：${used} / ${total}` : TRAFFIC_CARD_COPY.syncOk);
+        shownTrafficFace = TRAFFIC_FACE.official;
+        await loadOverview(appState);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  });
+
   $('goAuditBtn').addEventListener('click', () => switchTab('audit'));
   $('ovOpenSbBtn')?.addEventListener('click', () => openTerminalSb());
   $('forceSecBtn').addEventListener('click', (ev) => {

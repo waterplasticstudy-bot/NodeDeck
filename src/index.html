@@ -171,15 +171,17 @@
             </div>
           </div>
 
-          <div class="card interactive">
+          <div class="card interactive" id="trafficCard" tabindex="0">
             <div class="card-head">
-              <span class="card-label" id="trafficCardLabel">开机双向流量 · 配额</span>
+              <span class="card-label" id="trafficCardLabel">本月双向总计 · 配额</span>
               <span class="pill green" id="trafficHealth">检测中</span>
             </div>
             <div class="ring-card-body">
               <div class="ring-info">
-                <div class="hero-num num"><span id="trafficVal">--</span><span class="hero-unit">GB</span></div>
-                <div class="sub-note num" id="trafficSub">单向约 -- GB · 日均 -- GB</div>
+                <div class="hero-num num"><span id="trafficVal">--</span><span class="hero-unit" id="trafficUnit">GB</span></div>
+                <div class="sub-note" id="trafficMeta"></div>
+                <div class="sub-note num" id="trafficSub">折算单向约 -- GB</div>
+                <button class="btn sm mt-xs hidden" type="button" id="trafficActionBtn"></button>
               </div>
               <svg class="ring-svg" viewBox="0 0 72 72">
                 <circle class="ring-track" cx="36" cy="36" r="29" />
@@ -977,6 +979,11 @@
           <div class="field"><label>SSH 端口</label><input class="input mono" id="cfgSshPort" type="number" /></div>
           <div class="field"><label>SSH 用户名</label><input class="input mono" id="cfgUser" /></div>
           <div class="field"><label>月流量参考配额 (GB)</label><input class="input mono" id="cfgQuota" type="number" /></div>
+          <div class="field col-span-full">
+            <label for="cfgTrafficAccount">主 VPS 官方流量账号</label>
+            <select id="cfgTrafficAccount"></select>
+            <div class="sub-note mt-xs" id="cfgTrafficAccountHint"></div>
+          </div>
           <div class="field col-span-full"><label>SSH 私钥路径</label><input class="input mono" id="cfgKeyPath" /></div>
           <div class="field col-span-full"><label>Reality PublicKey（用于自动拼接 VLESS 分享链接）</label><input class="input mono" id="cfgPbk" /></div>
           <div class="field"><label>VPS 本地统计端口 (仅 127.0.0.1)</label><input class="input mono" id="cfgClashPort" type="number" /></div>
