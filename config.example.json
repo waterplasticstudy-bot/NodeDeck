@@ -56,7 +56,7 @@
       "expiresAt": "2027-01-01",
       "autoRenew": false,
       "trafficSnapshot": null,
-      "notes": "Isolated WebView2 cookie sandbox; never stores passwords"
+      "notes": "Isolated WebView2 cookie sandbox; never stores passwords. trafficSnapshot.cycleAnchorBytes is the VPS cycle total captured at the last official sync"
     }
   ]
 }

@@ -134,6 +134,8 @@ function createInitialDemoState() {
             expiresAt: futureDate(20),
             syncedAt: synced,
             source: 'dashboard',
+            cycleAnchorBytes: Math.round(78.66 * (1024 ** 3)),
+            cycleAnchorSource: 'vnstat',
           },
           notes: '主 VPS 官方流量示例：总览正面读这份仪表盘快照，开机网卡在卡片背面',
         },
@@ -217,6 +219,9 @@ function createInitialDemoState() {
     clashApiEnabled: true,
     auditLogLevel: 'warn',
     natAuditEnabled: { nat_demo_global: true, nat_demo_jp: false },
+    machineCycleBytes: Math.round(78.66 * (1024 ** 3)),
+    machineCycleSource: 'vnstat',
+    machineCycleMonth: '2026-11',
     ledgerActive: { vps_main: true, nat_demo_global: true, nat_demo_jp: false },
     ledgerUsers: {
       vps_main: {
@@ -536,6 +541,7 @@ export async function demoInvoke(cmd, args = {}) {
 
     case 'get_overview': {
       const audit = buildVpsAuditPayload();
+      const official = officialTrafficFields(state.config);
       return {
         ok: true,
         data: {
@@ -589,7 +595,12 @@ export async function demoInvoke(cmd, args = {}) {
               'root     pts/0        198.51.100.200   Wed Nov 25 21:04 - 22:18  (01:14)',
             ],
           },
-          ...officialTrafficFields(state.config),
+          ...official,
+          machineCycleBytes: state.machineCycleBytes,
+          machineCycleSource: state.machineCycleSource,
+          machineCycleMonth: state.machineCycleMonth,
+          trafficCycleAnchorBytes: official.trafficSnapshot?.cycleAnchorBytes ?? null,
+          trafficCycleAnchorSource: official.trafficSnapshot?.cycleAnchorSource || '',
         },
       };
     }
@@ -992,6 +1003,8 @@ export async function demoInvoke(cmd, args = {}) {
         expiresAt: futureDate(180),
         syncedAt: nowUnixStr(),
         source: 'dashboard',
+        cycleAnchorBytes: state.machineCycleBytes,
+        cycleAnchorSource: state.machineCycleSource,
       };
       if (args.targetKind === 'account') {
         const acc = state.config.providerAccounts.find((item) => item.id === args.targetId);

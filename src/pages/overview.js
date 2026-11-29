@@ -15,7 +15,6 @@ import {
   POST_MUTATION_REFRESH_MS,
   TRAFFIC_CARD_ACTION,
   TRAFFIC_CARD_COPY,
-  TRAFFIC_FACE,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, isDemoMode, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -29,12 +28,9 @@ import {
   fmtUptime,
   nowTimeStr,
 } from '../utils/format.js';
-import { buildVpsTrafficFaces } from '../utils/traffic-view.js';
+import { buildVpsTrafficCard } from '../utils/traffic-view.js';
 
 const $ = (id) => document.getElementById(id);
-
-/** 轮询刷新时保持用户点开的那一面，首次进入默认正面。 */
-let shownTrafficFace = TRAFFIC_FACE.official;
 
 function showBanner(html, isErr = false) {
   const banner = $('setupBanner');
@@ -171,19 +167,19 @@ export async function loadOverview(appState, forceSecurity = false) {
     setRing($('diskRing'), dsk, dskDanger ? 'var(--red)' : 'var(--teal)');
     setHealthPill($('diskHealth'), dskDanger ? '空间紧张' : '空间充裕', dskDanger ? 'red' : 'green');
 
-    const faces = buildVpsTrafficFaces({
+    const card = buildVpsTrafficCard({
       snapshot: data.trafficSnapshot,
       billingCycle: data.officialTrafficBillingCycle,
       monthlyQuotaGB: data.monthlyQuotaGB,
-      rxBytes: data.network?.rxBytes,
-      txBytes: data.network?.txBytes,
-      uptimeSec: data.uptimeSec,
+      machineCycleBytes: data.machineCycleBytes,
+      machineCycleSource: data.machineCycleSource,
+      machineCycle: data.machineCycle,
       portalReady: data.officialTrafficPortalReady,
       ambiguous: data.officialTrafficAmbiguous,
       accountId: data.officialTrafficAccountId,
     });
-    appState.trafficFaces = faces;
-    renderTrafficCard(faces);
+    appState.trafficCard = card;
+    renderTrafficCard(card);
 
     const rxM = fmtMbpsNum(data.network.rxBps);
     const txM = fmtMbpsNum(data.network.txBps);
@@ -306,51 +302,31 @@ export async function openIpCheckSheet() {
   }
 }
 
-function renderTrafficCard(faces) {
-  const face = shownTrafficFace === TRAFFIC_FACE.boot ? faces.boot : faces.official;
-  $('trafficCardLabel').textContent = face.label;
-  $('trafficVal').textContent = face.valueText;
-  $('trafficUnit').classList.toggle('hidden', !face.showUnit);
-  $('trafficMeta').textContent = face.meta || '';
-  $('trafficMeta').classList.toggle('hidden', !face.meta);
-  $('trafficSub').textContent = face.sub || '';
-  $('trafficSub').classList.toggle('hidden', !face.sub);
-  setHealthPill($('trafficHealth'), face.percentText, face.pillTone);
+function renderTrafficCard(card) {
+  $('trafficCardLabel').textContent = card.label;
+  $('trafficVal').textContent = card.valueText;
+  $('trafficUnit').classList.toggle('hidden', !card.showUnit);
+  $('trafficMeta').textContent = card.meta || '';
+  $('trafficMeta').classList.toggle('hidden', !card.meta);
+  $('trafficSub').textContent = card.sub || '';
+  $('trafficSub').classList.toggle('hidden', !card.sub);
+  setHealthPill($('trafficHealth'), card.percentText, card.pillTone);
   $('trafficHealth').classList.add('num');
-  if (face.ringPct > 0) setRing($('trafficRing'), face.ringPct, face.ringColor);
+  if (card.ringPct > 0) setRing($('trafficRing'), card.ringPct, card.ringColor);
   else setRing($('trafficRing'), 0, 'transparent');
   const actionBtn = $('trafficActionBtn');
-  if (face.action) {
+  if (card.action) {
     actionBtn.classList.remove('hidden');
-    actionBtn.textContent = face.actionLabel;
-    actionBtn.dataset.action = face.action;
+    actionBtn.textContent = card.actionLabel;
+    actionBtn.dataset.action = card.action;
   } else {
     actionBtn.classList.add('hidden');
     actionBtn.dataset.action = '';
   }
-  const card = $('trafficCard');
-  card.dataset.face = shownTrafficFace;
-  card.title = TRAFFIC_CARD_COPY.cardHint;
-  card.setAttribute('aria-label', `${face.label}。${TRAFFIC_CARD_COPY.cardHint}`);
-}
-
-function toggleTrafficFace(appState) {
-  if (!appState.trafficFaces) return;
-  shownTrafficFace = shownTrafficFace === TRAFFIC_FACE.boot ? TRAFFIC_FACE.official : TRAFFIC_FACE.boot;
-  renderTrafficCard(appState.trafficFaces);
+  $('trafficCard').setAttribute('aria-label', card.label);
 }
 
 export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb }) {
-  $('trafficCard')?.addEventListener('click', (ev) => {
-    if (ev.target.closest('button, a, input, select')) return;
-    toggleTrafficFace(appState);
-  });
-  $('trafficCard')?.addEventListener('keydown', (ev) => {
-    if (ev.key !== 'Enter' && ev.key !== ' ') return;
-    if (ev.target !== $('trafficCard')) return;
-    ev.preventDefault();
-    toggleTrafficFace(appState);
-  });
   $('trafficActionBtn')?.addEventListener('click', (ev) => {
     ev.stopPropagation();
     const action = ev.currentTarget.dataset.action;
@@ -380,7 +356,6 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
         const used = res.snapshot?.usedText;
         const total = res.snapshot?.totalText;
         showToast(used && total ? `${TRAFFIC_CARD_COPY.syncOk}：${used} / ${total}` : TRAFFIC_CARD_COPY.syncOk);
-        shownTrafficFace = TRAFFIC_FACE.official;
         await loadOverview(appState);
       } catch (err) {
         showToast(err.message, true);

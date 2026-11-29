@@ -31,6 +31,8 @@ DEFAULT_VLESS_FLOW = "xtls-rprx-vision"          # 默认 VLESS 流控
 SS2022_METHOD = "2022-blake3-aes-128-gcm"        # 新增 Shadowsocks-2022 加密套件
 LEDGER_DIR = "/var/lib/nodedeck"                 # 持久化成员流量账本目录
 LEDGER_JSON_PATH = "/var/lib/nodedeck/traffic_ledger.json"  # 持久化流量账本文件
+CYCLE_STATE_PATH = "/var/lib/nodedeck/traffic_cycle.json"  # 无 vnstat 时的本月周期账本
+VNSTAT_QUERY_TIMEOUT_SEC = 3                     # 只查询已安装的 vnstat，绝不安装或启动它
 LEDGER_BIN_PATH = "/usr/local/bin/nodedeck-ledger.py"       # 账本后台守护脚本
 LEDGER_SERVICE_PATH = "/etc/systemd/system/nodedeck-ledger.service"  # systemd 服务单元
 IPINFO_URL = "https://ipinfo.io/json"            # 出口 IP 主查询接口
@@ -120,6 +122,164 @@ def get_iface():
     if match:
         STATE["iface"] = match.group(1)
     return STATE["iface"] or ""
+
+
+def read_uptime_sec():
+    with open("/proc/uptime", "r", encoding="utf-8") as f:
+        return int(float(f.read().split()[0]))
+
+
+def read_iface_counters(iface):
+    """返回 (iface, rx, tx)。只读 /proc/net/dev，供实时速率和周期账本共用。"""
+    rx_bytes, tx_bytes = 0, 0
+    chosen = iface or ""
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            name = name.strip()
+            if not chosen and name != "lo":
+                chosen = name
+            if name == chosen:
+                cols = rest.split()
+                rx_bytes = int(cols[0])
+                tx_bytes = int(cols[8])
+                break
+    return chosen, rx_bytes, tx_bytes
+
+
+def apply_cycle_sample(prev, rx_bytes, tx_bytes, uptime_sec, month_key):
+    """本月周期账本一步。只累加正增量；重启导致计数回绕时跳过，不把周期清零，也不回填历史。"""
+    rx_now = int(rx_bytes or 0)
+    tx_now = int(tx_bytes or 0)
+    up_now = int(uptime_sec or 0)
+    base = {
+        "rxBytes": rx_now,
+        "txBytes": tx_now,
+        "uptimeSec": up_now,
+        "month": month_key,
+    }
+    if not isinstance(prev, dict) or prev.get("month") != month_key:
+        base["cycleTotalBytes"] = 0
+        return base
+    prev_total = int(prev.get("rxBytes") or 0) + int(prev.get("txBytes") or 0)
+    prev_up = int(prev.get("uptimeSec") or 0)
+    cycle = int(prev.get("cycleTotalBytes") or 0)
+    delta = (rx_now + tx_now) - prev_total
+    if delta > 0 and up_now >= prev_up:
+        cycle += delta
+    base["cycleTotalBytes"] = cycle
+    return base
+
+
+def _vnstat_month_matches(entry, year, month):
+    date = entry.get("date") or {}
+    if date.get("year") and date.get("month"):
+        return int(date["year"]) == int(year) and int(date["month"]) == int(month)
+    ident = entry.get("id")
+    if ident is None:
+        return False
+    try:
+        ident = int(ident)
+    except (TypeError, ValueError):
+        return False
+    return ident == int(year) * 100 + int(month)
+
+
+def parse_vnstat_month_total(payload, iface, year, month):
+    """解析 vnstat --json。v2 的 rx/tx 是字节；更早的 JSON 按 KiB。月份对不上则本月为 0。无法解析返回 None。"""
+    if not isinstance(payload, dict):
+        return None
+    interfaces = payload.get("interfaces")
+    if not isinstance(interfaces, list):
+        return None
+    version = str(payload.get("jsonversion") or "")
+    unit = 1 if version.startswith("2") else 1024
+    preferred = None
+    largest = None
+    for item in interfaces:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "")
+        if name == "lo":
+            continue
+        traffic = item.get("traffic") if isinstance(item.get("traffic"), dict) else {}
+        months = traffic.get("month") or item.get("months") or []
+        total = 0
+        matched = False
+        for entry in months:
+            if isinstance(entry, dict) and _vnstat_month_matches(entry, year, month):
+                total = (int(entry.get("rx") or 0) + int(entry.get("tx") or 0)) * unit
+                matched = True
+                break
+        if not matched:
+            total = 0
+        if iface and name == iface:
+            preferred = total
+        if largest is None or total > largest:
+            largest = total
+    if preferred is not None:
+        return int(preferred)
+    if largest is None:
+        return 0
+    return int(largest)
+
+
+def read_vnstat_month_bytes(iface, year, month):
+    """已安装才查询。找不到命令或输出无效时返回 None，调用方改走本地账本。"""
+    if shutil.which("vnstat") is None:
+        return None
+    out, _, rc = run_cmd(["vnstat", "--json", "m"], timeout=VNSTAT_QUERY_TIMEOUT_SEC)
+    if rc != 0 or not out:
+        return None
+    start = out.find("{")
+    if start < 0:
+        return None
+    try:
+        payload = json.loads(out[start:])
+    except (ValueError, TypeError):
+        return None
+    return parse_vnstat_month_total(payload, iface, year, month)
+
+
+def load_cycle_state():
+    try:
+        with open(CYCLE_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def save_cycle_state(state):
+    try:
+        os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+        tmp = CYCLE_STATE_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, separators=(",", ":"))
+            f.write("\n")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, CYCLE_STATE_PATH)
+    except OSError:
+        return
+
+
+def collect_machine_cycle(iface, rx_bytes, tx_bytes, uptime_sec, today=None):
+    today = today or datetime.date.today()
+    month_key = f"{today.year:04d}-{today.month:02d}"
+    vn_total = read_vnstat_month_bytes(iface, today.year, today.month)
+    if vn_total is not None:
+        return {"totalBytes": int(vn_total), "source": "vnstat", "month": month_key}
+    nxt = apply_cycle_sample(load_cycle_state(), rx_bytes, tx_bytes, uptime_sec, month_key)
+    save_cycle_state(nxt)
+    return {"totalBytes": int(nxt["cycleTotalBytes"]), "source": "ledger", "month": month_key}
+
+
+def handle_traffic_cycle(_params):
+    iface = get_iface()
+    iface, rx_bytes, tx_bytes = read_iface_counters(iface)
+    return collect_machine_cycle(iface, rx_bytes, tx_bytes, read_uptime_sec())
 
 
 def is_antichina_enabled(sc):
@@ -272,25 +432,11 @@ def handle_overview(params):
     swap_used = max(0, swap_total - mem.get("SwapFree", 0))
 
     du = shutil.disk_usage("/")
-    with open("/proc/uptime", "r", encoding="utf-8") as f:
-        uptime_sec = int(float(f.read().split()[0]))
+    uptime_sec = read_uptime_sec()
     load1, load5, load15 = os.getloadavg()
 
-    iface = get_iface()
-    rx_bytes, tx_bytes = 0, 0
-    with open("/proc/net/dev", "r", encoding="utf-8") as f:
-        for line in f.readlines()[2:]:
-            if ":" not in line:
-                continue
-            name, rest = line.split(":", 1)
-            name = name.strip()
-            if not iface and name != "lo":
-                iface = name
-            if name == iface:
-                cols = rest.split()
-                rx_bytes = int(cols[0])
-                tx_bytes = int(cols[8])
-                break
+    iface, rx_bytes, tx_bytes = read_iface_counters(get_iface())
+    machine_cycle = collect_machine_cycle(iface, rx_bytes, tx_bytes, uptime_sec)
 
     sb_show, _, _ = run_cmd(
         [
@@ -383,6 +529,7 @@ def handle_overview(params):
             "txBytes": tx_bytes,
             "timestamp": time.time(),
         },
+        "machineCycle": machine_cycle,
         "singbox": {
             "active": sb_active == "active",
             "status": sb_active,
@@ -1515,6 +1662,7 @@ def handle_ledger_manage(params):
 HANDLERS = {
     "ping": lambda _: {"pong": True},
     "overview": handle_overview,
+    "traffic_cycle": handle_traffic_cycle,
     "users": handle_users,
     "mutate": handle_mutate,
     "audit": handle_audit,
@@ -1528,29 +1676,33 @@ HANDLERS = {
     "ledger_manage": handle_ledger_manage,
 }
 
-sys.stdout.write(json.dumps({"ready": True}) + "\n")
-sys.stdout.flush()
-
-for raw in sys.stdin:
-    raw = raw.strip()
-    if not raw:
-        continue
-    req_id = None
-    try:
-        msg = json.loads(raw)
-        req_id = msg.get("id")
-        op = msg.get("op")
-        params = msg.get("params") or {}
-        if op not in HANDLERS:
-            raise ValueError(f"Unknown op: {op}")
-        res = HANDLERS[op](params)
-        sys.stdout.write(
-            json.dumps({"id": req_id, "ok": True, "result": res}, ensure_ascii=False)
-            + "\n"
-        )
-    except Exception as exc:
-        sys.stdout.write(
-            json.dumps({"id": req_id, "ok": False, "error": str(exc)}, ensure_ascii=False)
-            + "\n"
-        )
+def serve():
+    sys.stdout.write(json.dumps({"ready": True}) + "\n")
     sys.stdout.flush()
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        req_id = None
+        try:
+            msg = json.loads(raw)
+            req_id = msg.get("id")
+            op = msg.get("op")
+            params = msg.get("params") or {}
+            if op not in HANDLERS:
+                raise ValueError(f"Unknown op: {op}")
+            res = HANDLERS[op](params)
+            sys.stdout.write(
+                json.dumps({"id": req_id, "ok": True, "result": res}, ensure_ascii=False)
+                + "\n"
+            )
+        except Exception as exc:
+            sys.stdout.write(
+                json.dumps({"id": req_id, "ok": False, "error": str(exc)}, ensure_ascii=False)
+                + "\n"
+            )
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    serve()

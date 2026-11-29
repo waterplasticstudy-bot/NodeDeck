@@ -1,7 +1,7 @@
 /**
  * 官方流量快照优先的共享视图。
  * NAT 总览的 resolveNatTrafficView 从页面模块原样抽出，输出保持不变。
- * 主 VPS 总览在此之上拆成两面：正面是计费周期官方快照，背面才是本次开机网卡。
+ * 主 VPS 总览只有一面：官方已用 + 自上次官方锚点以来的本机计费周期增量。
  */
 
 import {
@@ -12,10 +12,9 @@ import {
   PROVIDER_CATEGORY_VPS,
   TRAFFIC_CARD_ACTION,
   TRAFFIC_CARD_COPY,
-  TRAFFIC_FACE,
   TRAFFIC_SOURCE_LABELS,
 } from '../constants/ui-constants.js';
-import { fmtBytes, fmtSyncedTime, fmtUptime } from './format.js';
+import { fmtBytes, fmtSyncedTime } from './format.js';
 
 export function hasBillableSnapshot(snap) {
   return Boolean(snap) && Number(snap.totalBytes) > 0;
@@ -41,11 +40,57 @@ export function formatQuotaCompact(quotaGb) {
   return `${q}GB`;
 }
 
-export function formatTrafficCardTitle(face, quotaGb) {
-  const name = face === TRAFFIC_FACE.boot
-    ? TRAFFIC_CARD_COPY.bootTitle
-    : TRAFFIC_CARD_COPY.officialTitle;
-  return `${name} · ${formatQuotaCompact(quotaGb)}${TRAFFIC_CARD_COPY.quotaSuffix}`;
+export function formatTrafficCardTitle(quotaGb) {
+  return `${TRAFFIC_CARD_COPY.officialTitle} · ${formatQuotaCompact(quotaGb)}${TRAFFIC_CARD_COPY.quotaSuffix}`;
+}
+
+/**
+ * 本机周期账本一步，与 remote_agent.apply_cycle_sample 同一规则。
+ * 只累加正增量；计数回绕或 uptime 变小视为重启，跳过这次跳跃，不把周期清零。
+ */
+export function applyCycleSample(prev, sample) {
+  const rxNow = Math.max(0, Math.round(Number(sample?.rxBytes) || 0));
+  const txNow = Math.max(0, Math.round(Number(sample?.txBytes) || 0));
+  const upNow = Math.max(0, Math.round(Number(sample?.uptimeSec) || 0));
+  const month = String(sample?.month || '');
+  const base = { rxBytes: rxNow, txBytes: txNow, uptimeSec: upNow, month };
+  if (!prev || prev.month !== month) {
+    return { ...base, cycleTotalBytes: 0 };
+  }
+  const prevTotal = Math.max(0, Number(prev.rxBytes) || 0) + Math.max(0, Number(prev.txBytes) || 0);
+  const prevUp = Math.max(0, Number(prev.uptimeSec) || 0);
+  let cycle = Math.max(0, Number(prev.cycleTotalBytes) || 0);
+  const delta = (rxNow + txNow) - prevTotal;
+  if (delta > 0 && upNow >= prevUp) cycle += delta;
+  return { ...base, cycleTotalBytes: cycle };
+}
+
+/** 官方已用 +（当前本机周期 − 上次同步时的本机周期）。来源不一致或尚未锚定时不加算，避免重复计算。 */
+export function shownBillingBytes({
+  hasOfficial,
+  officialUsedBytes = 0,
+  machineCycleBytes = 0,
+  anchorBytes = null,
+  anchorSource = '',
+  machineSource = '',
+} = {}) {
+  const machine = Math.max(0, Number(machineCycleBytes) || 0);
+  if (!hasOfficial) return machine;
+  const official = Math.max(0, Number(officialUsedBytes) || 0);
+  if (anchorBytes == null || anchorBytes === '') return official;
+  const sourcesDiffer = anchorSource && machineSource && anchorSource !== machineSource;
+  if (sourcesDiffer) return official;
+  const anchor = Math.max(0, Number(anchorBytes) || 0);
+  return official + Math.max(0, machine - anchor);
+}
+
+/** 一次成功的官方同步：换成新的官方数字，并把当前本机周期记成新锚点。 */
+export function anchorOfficialSnapshot(snap, machineCycleBytes, source = '') {
+  return {
+    ...(snap || {}),
+    cycleAnchorBytes: Math.max(0, Math.round(Number(machineCycleBytes) || 0)),
+    cycleAnchorSource: String(source || ''),
+  };
 }
 
 /**
@@ -150,22 +195,10 @@ function formatMeasuredGb(bytes) {
   return gb.toFixed(1);
 }
 
-function formatOfficialGb(snap) {
-  return gbNumberFromText(snap.usedText) || formatMeasuredGb(snap.usedBytes);
-}
-
 function clampPercent(value) {
   const num = Number(value);
   if (!Number.isFinite(num)) return 0;
   return Math.min(100, Math.max(0, num));
-}
-
-function officialPercent(snap) {
-  if (Number.isFinite(Number(snap.percent))) return clampPercent(snap.percent);
-  if (Number(snap.totalBytes) > 0) {
-    return clampPercent((Number(snap.usedBytes) || 0) / Number(snap.totalBytes) * 100);
-  }
-  return 0;
 }
 
 function usedPill(pct) {
@@ -209,102 +242,120 @@ function usageSubline(shownGbText, elapsedSec) {
   return { sub, dailyGb };
 }
 
-function pendingFace(planGb, input) {
+function pendingAction(input) {
   const accountId = String(input.accountId || '').trim();
   const portalReady = Boolean(input.portalReady);
   const ambiguous = Boolean(input.ambiguous);
-  let meta = TRAFFIC_CARD_COPY.pendingNoAccount;
-  let action = TRAFFIC_CARD_ACTION.add;
-  let actionLabel = TRAFFIC_CARD_COPY.addButton;
   if (accountId && !portalReady) {
-    meta = TRAFFIC_CARD_COPY.pendingNoPortal;
-    action = TRAFFIC_CARD_ACTION.portal;
-    actionLabel = TRAFFIC_CARD_COPY.portalButton;
-  } else if (accountId) {
-    meta = TRAFFIC_CARD_COPY.pendingMeta;
-    action = TRAFFIC_CARD_ACTION.sync;
-    actionLabel = TRAFFIC_CARD_COPY.syncButton;
-  } else if (ambiguous) {
-    meta = TRAFFIC_CARD_COPY.pendingChoose;
-    action = TRAFFIC_CARD_ACTION.choose;
-    actionLabel = TRAFFIC_CARD_COPY.chooseButton;
+    return {
+      meta: TRAFFIC_CARD_COPY.pendingNoPortal,
+      action: TRAFFIC_CARD_ACTION.portal,
+      actionLabel: TRAFFIC_CARD_COPY.portalButton,
+    };
+  }
+  if (accountId) {
+    return {
+      meta: TRAFFIC_CARD_COPY.pendingMeta,
+      action: TRAFFIC_CARD_ACTION.sync,
+      actionLabel: TRAFFIC_CARD_COPY.syncButton,
+    };
+  }
+  if (ambiguous) {
+    return {
+      meta: TRAFFIC_CARD_COPY.pendingChoose,
+      action: TRAFFIC_CARD_ACTION.choose,
+      actionLabel: TRAFFIC_CARD_COPY.chooseButton,
+    };
   }
   return {
-    pending: true,
-    label: formatTrafficCardTitle(TRAFFIC_FACE.official, planGb),
-    valueText: TRAFFIC_CARD_COPY.pending,
-    showUnit: false,
-    percentText: TRAFFIC_CARD_COPY.pending,
-    pillTone: 'gray',
-    ringPct: 0,
-    ringColor: 'transparent',
-    meta,
-    sub: '',
-    dailyGb: null,
-    action,
-    actionLabel,
+    meta: TRAFFIC_CARD_COPY.pendingNoAccount,
+    action: TRAFFIC_CARD_ACTION.add,
+    actionLabel: TRAFFIC_CARD_COPY.addButton,
   };
 }
 
-function officialFace(snap, planGb, billingCycle, nowMs) {
-  const valueText = formatOfficialGb(snap);
-  const pct = officialPercent(snap);
-  const elapsed = billingCycleElapsedSec(nowMs, snap.cycleText, billingCycle);
+function readMachineCycle(input) {
+  if (input.machineCycleBytes != null && input.machineCycleBytes !== '' && Number.isFinite(Number(input.machineCycleBytes))) {
+    return {
+      bytes: Math.max(0, Number(input.machineCycleBytes)),
+      source: String(input.machineCycleSource || ''),
+    };
+  }
+  const nested = input.machineCycle;
+  if (nested && Number.isFinite(Number(nested.totalBytes))) {
+    return {
+      bytes: Math.max(0, Number(nested.totalBytes)),
+      source: String(nested.source || ''),
+    };
+  }
+  return { bytes: 0, source: '' };
+}
+
+/**
+ * 主 VPS 流量卡只有计费周期这一面。
+ * 有官方快照时显示「官方已用 + 自锚点以来的本机周期增量」。
+ * 没有快照时显示本机周期累计，并标「待同步」；不读取开机网卡。
+ */
+export function buildVpsTrafficCard(input = {}) {
+  const snapshot = hasBillableSnapshot(input.snapshot) ? input.snapshot : null;
+  const monthlyQuotaGB = Number(input.monthlyQuotaGB) || DEFAULT_MONTHLY_QUOTA_GB;
+  const planBytes = snapshot ? Number(snapshot.totalBytes) : monthlyQuotaGB * BYTES_PER_GB;
+  const planGb = planBytes > 0 ? planBytes / BYTES_PER_GB : monthlyQuotaGB;
+  const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();
+  const billingCycle = input.billingCycle || 'monthly';
+  const machine = readMachineCycle(input);
+  const hasAnchor = snapshot && snapshot.cycleAnchorBytes != null && snapshot.cycleAnchorBytes !== '';
+  const shownBytes = shownBillingBytes({
+    hasOfficial: Boolean(snapshot),
+    officialUsedBytes: snapshot ? snapshot.usedBytes : 0,
+    machineCycleBytes: machine.bytes,
+    anchorBytes: hasAnchor ? snapshot.cycleAnchorBytes : null,
+    anchorSource: snapshot?.cycleAnchorSource || '',
+    machineSource: machine.source,
+  });
+  const increment = snapshot ? Math.max(0, shownBytes - Math.max(0, Number(snapshot.usedBytes) || 0)) : shownBytes;
+  const valueText = snapshot && increment === 0
+    ? (gbNumberFromText(snapshot.usedText) || formatMeasuredGb(shownBytes))
+    : formatMeasuredGb(shownBytes);
+  const elapsed = billingCycleElapsedSec(nowMs, snapshot?.cycleText || '', billingCycle);
   const sub = usageSubline(valueText, elapsed);
+  const label = formatTrafficCardTitle(planGb);
+
+  if (!snapshot) {
+    const pending = pendingAction(input);
+    return {
+      pending: true,
+      label,
+      valueText,
+      showUnit: true,
+      percentText: TRAFFIC_CARD_COPY.pending,
+      pillTone: 'gray',
+      ringPct: 0,
+      ringColor: 'transparent',
+      meta: pending.meta,
+      sub: sub.sub,
+      dailyGb: sub.dailyGb,
+      shownBytes,
+      action: pending.action,
+      actionLabel: pending.actionLabel,
+    };
+  }
+
+  const pct = planBytes > 0 ? clampPercent((shownBytes / planBytes) * 100) : 0;
   return {
     pending: false,
-    label: formatTrafficCardTitle(TRAFFIC_FACE.official, planGb),
+    label,
     valueText,
     showUnit: true,
     percentText: usedPill(pct),
     pillTone: pillTone(pct),
     ...ringFor(pct),
-    meta: officialMeta(snap),
+    meta: officialMeta(snapshot),
     sub: sub.sub,
     dailyGb: sub.dailyGb,
+    shownBytes,
     action: null,
     actionLabel: '',
-  };
-}
-
-/**
- * 主 VPS 流量卡两面。正面只认官方快照；背面只认本次开机 rx+tx。
- * 没有快照时正面是「待同步」，不会把开机计数画成月度 0%。
- */
-export function buildVpsTrafficFaces(input = {}) {
-  const snapshot = hasBillableSnapshot(input.snapshot) ? input.snapshot : null;
-  const monthlyQuotaGB = Number(input.monthlyQuotaGB) || DEFAULT_MONTHLY_QUOTA_GB;
-  const planGb = snapshot ? Number(snapshot.totalBytes) / BYTES_PER_GB : monthlyQuotaGB;
-  const rx = Math.max(0, Number(input.rxBytes) || 0);
-  const tx = Math.max(0, Number(input.txBytes) || 0);
-  const uptimeSec = Math.max(0, Number(input.uptimeSec) || 0);
-  const nowMs = Number.isFinite(Number(input.nowMs)) ? Number(input.nowMs) : Date.now();
-  const billingCycle = input.billingCycle || 'monthly';
-  const planBytes = snapshot ? Number(snapshot.totalBytes) : monthlyQuotaGB * BYTES_PER_GB;
-
-  const official = snapshot
-    ? officialFace(snapshot, planGb, billingCycle, nowMs)
-    : pendingFace(planGb, input);
-
-  const bootShown = formatMeasuredGb(rx + tx);
-  const bootPct = planBytes > 0 ? clampPercent((rx + tx) / planBytes * 100) : 0;
-  const bootSub = usageSubline(bootShown, uptimeSec);
-  return {
-    official,
-    boot: {
-      pending: false,
-      label: formatTrafficCardTitle(TRAFFIC_FACE.boot, planGb),
-      valueText: bootShown,
-      showUnit: true,
-      percentText: usedPill(bootPct),
-      pillTone: pillTone(bootPct),
-      ...ringFor(bootPct),
-      meta: `${TRAFFIC_CARD_COPY.uptimePrefix} ${fmtUptime(uptimeSec)}`,
-      sub: bootSub.sub,
-      dailyGb: bootSub.dailyGb,
-      action: null,
-      actionLabel: '',
-    },
   };
 }
 

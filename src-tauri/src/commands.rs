@@ -315,6 +315,20 @@ pub async fn get_overview(
         net_obj.insert("rxBps".to_string(), json!(rx_bps));
         net_obj.insert("txBps".to_string(), json!(tx_bps));
     }
+    let cycle_bytes = data
+        .get("machineCycle")
+        .and_then(|cycle| cycle.get("totalBytes"))
+        .and_then(Value::as_u64);
+    let cycle_source = data
+        .get("machineCycle")
+        .and_then(|cycle| cycle.get("source"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let cycle_month = data
+        .get("machineCycle")
+        .and_then(|cycle| cycle.get("month"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if let Some(root) = data.as_object_mut() {
         root.insert("sshLatencyMs".to_string(), json!(elapsed_ms));
         root.insert("monthlyQuotaGB".to_string(), json!(cfg.monthly_quota_gb));
@@ -331,6 +345,34 @@ pub async fn get_overview(
         root.insert("officialTrafficBillingCycle".to_string(), json!(official.billing_cycle));
         root.insert("officialTrafficPortalReady".to_string(), json!(official.portal_ready));
         root.insert("officialTrafficAmbiguous".to_string(), json!(official.ambiguous));
+        if let Some(bytes) = cycle_bytes {
+            root.insert("machineCycleBytes".to_string(), json!(bytes));
+        }
+        if let Some(source) = cycle_source {
+            root.insert("machineCycleSource".to_string(), json!(source));
+        }
+        if let Some(month) = cycle_month {
+            root.insert("machineCycleMonth".to_string(), json!(month));
+        }
+        let anchor_bytes = official
+            .snapshot
+            .as_ref()
+            .and_then(|snap| snap.cycle_anchor_bytes);
+        root.insert(
+            "trafficCycleAnchorBytes".to_string(),
+            match anchor_bytes {
+                Some(bytes) => json!(bytes),
+                None => Value::Null,
+            },
+        );
+        root.insert(
+            "trafficCycleAnchorSource".to_string(),
+            json!(official
+                .snapshot
+                .as_ref()
+                .map(|snap| snap.cycle_anchor_source.clone())
+                .unwrap_or_default()),
+        );
     }
     Ok(json!({ "ok": true, "data": data }))
 }
@@ -1077,12 +1119,28 @@ pub fn get_account_sessions_status(profile_ids: Vec<String>, app: AppHandle) -> 
     json!({ "ok": true, "sessions": map })
 }
 
+async fn read_vps_machine_cycle(state: &AppState) -> Option<(u64, String)> {
+    let (data, _) = state
+        .ssh
+        .call("traffic_cycle", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
+        .await
+        .ok()?;
+    let bytes = data.get("totalBytes")?.as_u64()?;
+    let source = data
+        .get("source")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    Some((bytes, source))
+}
+
 #[tauri::command]
 pub async fn sync_dashboard_traffic(
     target_kind: String,
     target_id: String,
     silent_only: Option<bool>,
     app: AppHandle,
+    state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
     let cfg = load_config();
     let (profile_id, title, url) = match target_kind.as_str() {
@@ -1115,7 +1173,13 @@ pub async fn sync_dashboard_traffic(
             "needsWindowReady": true,
             "message": msg
         })),
-        ScrapeOutcome::Captured(snap) => {
+        ScrapeOutcome::Captured(mut snap) => {
+            if target_kind == "account" {
+                if let Some((bytes, source)) = read_vps_machine_cycle(&state).await {
+                    snap.cycle_anchor_bytes = Some(bytes);
+                    snap.cycle_anchor_source = source;
+                }
+            }
             let snap_clone = snap.clone();
             let saved = update_config(|c| {
                 if target_kind == "account" {

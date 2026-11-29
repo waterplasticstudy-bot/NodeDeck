@@ -106,12 +106,6 @@ export const ACCOUNT_CATEGORY_LABELS = {
   nat: '家宽 NAT',
 };
 
-/** 主 VPS 总览流量卡当前展示的一面 */
-export const TRAFFIC_FACE = Object.freeze({
-  official: 'official',
-  boot: 'boot',
-});
-
 /** 流量卡在「待同步」时的下一步动作 */
 export const TRAFFIC_CARD_ACTION = Object.freeze({
   sync: 'sync',
@@ -127,13 +121,12 @@ export const TRAFFIC_SOURCE_LABELS = Object.freeze({
   'host-billing': '宿主机计费',
 });
 
-/** 主 VPS 总览流量卡文案（两面切换、待同步、设置项） */
+/** 主 VPS 总览流量卡文案（计费周期单面、待同步、设置项） */
 export const TRAFFIC_CARD_COPY = Object.freeze({
   officialTitle: '本月双向总计',
-  bootTitle: '本次开机累计',
   quotaSuffix: '配额',
   pending: '待同步',
-  pendingMeta: '尚无官方快照，开机流量不会当成月度用量',
+  pendingMeta: '尚无官方快照。数字是本机本月累计，不是开机网卡，也不会标成月度 0%',
   pendingChoose: '有多个服务商账号，请在本机配置里指定官方流量来源',
   pendingNoPortal: '该账号还没有官网控制台地址，填好后才能识别流量',
   pendingNoAccount: '还没有服务商账号。添加并识别后，这里显示本月官方用量',
@@ -143,13 +136,11 @@ export const TRAFFIC_CARD_COPY = Object.freeze({
   portalButton: '去填写官网',
   uniAbout: '折算单向约',
   dailyAvg: '日均',
-  uptimePrefix: '已运行',
   usedPrefix: '已用',
   accountAuto: '自动（唯一 VPS 账号或唯一快照时）',
   accountMissing: '（已保存的账号不存在）',
-  accountHint: '总览正面读取这张服务商卡片的仪表盘识别结果。留空时，只有一个 VPS 类账号会自动关联。',
+  accountHint: '总览显示这张服务商卡片的仪表盘已用，再加上识别之后的本机周期增量。留空时，只有一个 VPS 类账号会自动关联。',
   syncOk: '已同步官方流量',
-  cardHint: '点击卡片，在本月官方用量和本次开机累计之间切换',
 });
 
 /** 卡片主题强调色映射 */

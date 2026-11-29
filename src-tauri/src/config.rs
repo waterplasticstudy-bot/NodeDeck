@@ -94,6 +94,12 @@ pub struct TrafficSnapshot {
     pub expires_at: String,
     pub synced_at: String,
     pub source: String,
+    /// 上次官方同步时的本机计费周期总量。None 表示还没锚过，展示时不加增量。
+    #[serde(default)]
+    pub cycle_anchor_bytes: Option<u64>,
+    /// 锚点来源：vnstat 或 ledger。与当前来源不一致时不把两套数字相减。
+    #[serde(default)]
+    pub cycle_anchor_source: String,
 }
 
 /// 轻量 LXC / Alpine NAT 实例配置（同时服务节点控制面板与续费台账）
@@ -588,6 +594,13 @@ mod tests {
             provider_accounts: accounts,
             ..AppConfig::default()
         }
+    }
+
+    #[test]
+    fn traffic_snapshot_without_anchor_stays_unanchored() {
+        let snap: TrafficSnapshot = serde_json::from_str(r#"{"totalBytes":10,"usedBytes":1}"#).unwrap();
+        assert!(snap.cycle_anchor_bytes.is_none());
+        assert!(snap.cycle_anchor_source.is_empty());
     }
 
     #[test]

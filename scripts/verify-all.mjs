@@ -176,12 +176,15 @@ const OFFICIAL_SNAP = {
   source: 'dashboard',
 };
 
-check('主 VPS 正面用官方快照，背面才是开机网卡，短开机不算日均', () => {
+check('官方 78.66GB 加上短开机网卡仍显示官方用量，不是 0.0', () => {
   const now = new Date(2026, 10, 29, 12, 0, 0).getTime();
-  const faces = trafficView.buildVpsTrafficFaces({
-    snapshot: OFFICIAL_SNAP,
+  const anchor = OFFICIAL_SNAP.usedBytes;
+  const card = trafficView.buildVpsTrafficCard({
+    snapshot: { ...OFFICIAL_SNAP, cycleAnchorBytes: anchor, cycleAnchorSource: 'vnstat' },
     billingCycle: 'monthly',
     monthlyQuotaGB: 3000,
+    machineCycleBytes: anchor,
+    machineCycleSource: 'vnstat',
     rxBytes: Math.round(0.01 * (1024 ** 3)),
     txBytes: Math.round(0.01 * (1024 ** 3)),
     uptimeSec: 3 * 60,
@@ -189,77 +192,141 @@ check('主 VPS 正面用官方快照，背面才是开机网卡，短开机不�
     accountId: 'vps',
     portalReady: true,
   });
-  assert.equal(faces.official.pending, false);
-  assert.equal(faces.official.label, '本月双向总计 · 3TB配额');
-  assert.equal(faces.official.valueText, '78.66');
-  assert.equal(faces.official.percentText, '已用 2.6%');
-  assert.equal(faces.official.meta, `仪表盘识别 · ${formatMod.fmtSyncedTime(OFFICIAL_SNAP.syncedAt)}`);
-  assert.match(faces.official.sub, /折算单向约 39\.3 GB/);
+  assert.equal(card.pending, false);
+  assert.equal(card.label, '本月双向总计 · 3TB配额');
+  assert.equal(card.valueText, '78.66');
+  assert.notEqual(card.valueText, '0.0');
+  assert.equal(card.percentText, '已用 2.6%');
+  assert.equal(card.meta, `仪表盘识别 · ${formatMod.fmtSyncedTime(OFFICIAL_SNAP.syncedAt)}`);
+  assert.match(card.sub, /折算单向约 39\.3 GB/);
   const elapsed = (now - new Date(2026, 10, 1).getTime()) / 1000;
   const daily = (78.66 / 2) / (elapsed / 86400);
-  assert.match(faces.official.sub, new RegExp(`日均 ${daily.toFixed(1)}`));
-  assert.equal(faces.boot.label, '本次开机累计 · 3TB配额');
-  assert.equal(faces.boot.valueText, '0.0');
-  assert.equal(faces.boot.percentText, '已用 0.0%');
-  assert.equal(faces.boot.meta, '已运行 0小时 3分');
-  assert.equal(faces.boot.sub, '折算单向约 0.0 GB');
-  assert.equal(faces.boot.dailyGb, null);
-  assert.equal(faces.official.ringColor, 'var(--green)');
-  assert.equal(faces.boot.ringColor, 'transparent');
+  assert.match(card.sub, new RegExp(`日均 ${daily.toFixed(1)}`));
+  assert.equal(card.action, null);
+  assert.equal(card.ringColor, 'var(--green)');
 });
 
 check('计费周期刚开始时不使用 0.1 天保底硬估日均', () => {
-  const faces = trafficView.buildVpsTrafficFaces({
-    snapshot: OFFICIAL_SNAP,
+  const card = trafficView.buildVpsTrafficCard({
+    snapshot: { ...OFFICIAL_SNAP, cycleAnchorBytes: OFFICIAL_SNAP.usedBytes, cycleAnchorSource: 'vnstat' },
     billingCycle: 'monthly',
     monthlyQuotaGB: 3000,
-    rxBytes: 0,
-    txBytes: 0,
-    uptimeSec: 180,
+    machineCycleBytes: OFFICIAL_SNAP.usedBytes,
+    machineCycleSource: 'vnstat',
     nowMs: new Date(2026, 10, 1, 0, 3, 0).getTime(),
   });
-  assert.match(faces.official.sub, /折算单向约 39\.3 GB/);
-  assert.doesNotMatch(faces.official.sub, /日均/);
-  assert.equal(faces.official.dailyGb, null);
+  assert.match(card.sub, /折算单向约 39\.3 GB/);
+  assert.doesNotMatch(card.sub, /日均/);
+  assert.equal(card.dailyGb, null);
 });
 
-check('没有官方快照时正面待同步，开机计数只留在背面', () => {
-  const faces = trafficView.buildVpsTrafficFaces({
+check('没有官方快照时显示本机周期累计和待同步，不用开机网卡冒充月度 0%', () => {
+  const card = trafficView.buildVpsTrafficCard({
     snapshot: null,
     monthlyQuotaGB: 3000,
+    machineCycleBytes: 0,
+    machineCycleSource: 'ledger',
     rxBytes: 5 * (1024 ** 3),
     txBytes: 5 * (1024 ** 3),
     uptimeSec: 180,
     accountId: 'vps',
     portalReady: true,
-  });
-  assert.equal(faces.official.pending, true);
-  assert.equal(faces.official.valueText, '待同步');
-  assert.equal(faces.official.percentText, '待同步');
-  assert.equal(faces.official.pillTone, 'gray');
-  assert.equal(faces.official.action, 'sync');
-  assert.equal(faces.boot.valueText, '10.0');
-  assert.notEqual(faces.boot.percentText, '待同步');
-});
-
-check('官方 0 字节仍是本月 0%，不会被开机流量改写', () => {
-  const faces = trafficView.buildVpsTrafficFaces({
-    snapshot: {
-      ...OFFICIAL_SNAP,
-      usedBytes: 0,
-      usedText: '0 GB',
-      percent: 0,
-    },
-    monthlyQuotaGB: 3000,
-    rxBytes: 8 * (1024 ** 3),
-    txBytes: 0,
-    uptimeSec: 86400 * 2,
     nowMs: new Date(2026, 10, 29, 12, 0, 0).getTime(),
   });
-  assert.equal(faces.official.pending, false);
-  assert.equal(faces.official.valueText, '0.0');
-  assert.equal(faces.official.percentText, '已用 0.0%');
-  assert.equal(faces.boot.valueText, '8.0');
+  assert.equal(card.pending, true);
+  assert.equal(card.valueText, '0.0');
+  assert.notEqual(card.valueText, '10.0');
+  assert.equal(card.percentText, '待同步');
+  assert.notEqual(card.percentText, '已用 0.0%');
+  assert.equal(card.pillTone, 'gray');
+  assert.equal(card.action, 'sync');
+  assert.equal(card.ringColor, 'transparent');
+});
+
+check('重启不把本机周期累计清零', () => {
+  const prev = {
+    rxBytes: 8_000_000_000,
+    txBytes: 2_000_000_000,
+    uptimeSec: 400_000,
+    cycleTotalBytes: 50 * (1024 ** 3),
+    month: '2026-11',
+  };
+  const rebooted = trafficView.applyCycleSample(prev, {
+    rxBytes: 20_000_000,
+    txBytes: 5_000_000,
+    uptimeSec: 180,
+    month: '2026-11',
+  });
+  assert.equal(rebooted.cycleTotalBytes, prev.cycleTotalBytes);
+  const grown = trafficView.applyCycleSample(prev, {
+    rxBytes: prev.rxBytes + 600,
+    txBytes: prev.txBytes,
+    uptimeSec: prev.uptimeSec + 30,
+    month: '2026-11',
+  });
+  assert.equal(grown.cycleTotalBytes, prev.cycleTotalBytes + 600);
+  const fresh = trafficView.applyCycleSample(null, {
+    rxBytes: 9_000_000_000,
+    txBytes: 1,
+    uptimeSec: 180,
+    month: '2026-11',
+  });
+  assert.equal(fresh.cycleTotalBytes, 0);
+  const card = trafficView.buildVpsTrafficCard({
+    snapshot: null,
+    monthlyQuotaGB: 3000,
+    machineCycleBytes: rebooted.cycleTotalBytes,
+    machineCycleSource: 'ledger',
+    rxBytes: 20_000_000,
+    txBytes: 5_000_000,
+    accountId: 'vps',
+    portalReady: true,
+  });
+  assert.equal(card.valueText, '50.0');
+  assert.equal(card.percentText, '待同步');
+});
+
+check('新的官方同步会重锚，不再叠加上一次的增量或开机流量', () => {
+  const gb = 1024 ** 3;
+  const officialBefore = Math.round(78.66 * gb);
+  const anchorBefore = 100 * gb;
+  const machineNow = 110 * gb;
+  const before = trafficView.shownBillingBytes({
+    hasOfficial: true,
+    officialUsedBytes: officialBefore,
+    machineCycleBytes: machineNow,
+    anchorBytes: anchorBefore,
+    anchorSource: 'ledger',
+    machineSource: 'ledger',
+  });
+  assert.equal(before, officialBefore + (machineNow - anchorBefore));
+  const synced = trafficView.anchorOfficialSnapshot({
+    usedBytes: Math.round(90 * gb),
+    totalBytes: 3000 * gb,
+    usedText: '90.00 GB',
+    totalText: '3000 GB',
+    source: 'dashboard',
+  }, machineNow, 'ledger');
+  const after = trafficView.shownBillingBytes({
+    hasOfficial: true,
+    officialUsedBytes: synced.usedBytes,
+    machineCycleBytes: machineNow,
+    anchorBytes: synced.cycleAnchorBytes,
+    anchorSource: synced.cycleAnchorSource,
+    machineSource: 'ledger',
+  });
+  assert.equal(after, synced.usedBytes);
+  assert.notEqual(after, synced.usedBytes + machineNow);
+  assert.notEqual(after, synced.usedBytes + (machineNow - anchorBefore));
+  const mismatched = trafficView.shownBillingBytes({
+    hasOfficial: true,
+    officialUsedBytes: synced.usedBytes,
+    machineCycleBytes: 5 * gb,
+    anchorBytes: machineNow,
+    anchorSource: 'vnstat',
+    machineSource: 'ledger',
+  });
+  assert.equal(mismatched, synced.usedBytes);
 });
 
 check('未手选时 VPS 快照优先于机场，两台 VPS 快照则不猜测', () => {
@@ -300,26 +367,59 @@ check('未手选时 VPS 快照优先于机场，两台 VPS 快照则不猜测', 
   assert.equal(ambiguous.account, null);
 });
 
-await checkAsync('演示模式两面数据不同：正面是 78.66GB 官方快照，背面是开机网卡', async () => {
+await checkAsync('演示模式总览是计费周期单面，78.66GB 不跟开机网卡走', async () => {
   demoMod.resetDemoState();
   const overview = await demoMod.demoInvoke('get_overview');
   const data = overview.data;
   assert.equal(data.trafficSnapshot.usedText, '78.66 GB');
-  assert.equal(data.trafficSnapshot.percent, 2.6);
+  assert.equal(data.trafficSnapshot.cycleAnchorBytes, data.machineCycleBytes);
   assert.equal(data.officialTrafficAccountId, 'acc_demo_vps');
   const bootBytes = data.network.rxBytes + data.network.txBytes;
-  assert.notEqual(bootBytes, data.trafficSnapshot.usedBytes);
-  const faces = trafficView.buildVpsTrafficFaces({
+  assert.notEqual(bootBytes, data.machineCycleBytes);
+  const card = trafficView.buildVpsTrafficCard({
     snapshot: data.trafficSnapshot,
     billingCycle: data.officialTrafficBillingCycle,
     monthlyQuotaGB: data.monthlyQuotaGB,
+    machineCycleBytes: data.machineCycleBytes,
+    machineCycleSource: data.machineCycleSource,
     rxBytes: data.network.rxBytes,
     txBytes: data.network.txBytes,
     uptimeSec: data.uptimeSec,
     nowMs: Date.now(),
   });
-  assert.equal(faces.official.valueText, '78.66');
-  assert.notEqual(faces.boot.valueText, faces.official.valueText);
+  assert.equal(card.valueText, '78.66');
+  assert.equal(card.percentText, '已用 2.6%');
+  assert.equal(card.pending, false);
+});
+
+check('远端周期账本与 vnstat 月解析：重启不清零、首样本不回填、跨月归零', () => {
+  const agentPath = JSON.stringify(path.join(ROOT, 'src-tauri', 'assets', 'remote_agent.py'));
+  const script = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("remote_agent", ${agentPath})
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+prev = {"rxBytes": 5000, "txBytes": 5000, "uptimeSec": 100000, "cycleTotalBytes": 50, "month": "2026-11"}
+reboot = mod.apply_cycle_sample(prev, 10, 10, 180, "2026-11")
+assert reboot["cycleTotalBytes"] == 50, reboot
+grown = mod.apply_cycle_sample(prev, 5600, 5000, 100050, "2026-11")
+assert grown["cycleTotalBytes"] == 650, grown
+fresh = mod.apply_cycle_sample(None, 999999, 1, 180, "2026-11")
+assert fresh["cycleTotalBytes"] == 0, fresh
+rolled = mod.apply_cycle_sample(prev, 6000, 5000, 100100, "2026-12")
+assert rolled["cycleTotalBytes"] == 0, rolled
+payload = {"jsonversion": "2", "interfaces": [{"name": "eth0", "traffic": {"month": [{"date": {"year": 2026, "month": 11}, "rx": 70, "tx": 8}]}}]}
+assert mod.parse_vnstat_month_total(payload, "eth0", 2026, 11) == 78
+assert mod.parse_vnstat_month_total(payload, "eth0", 2026, 12) == 0
+old = {"jsonversion": "1", "interfaces": [{"name": "eth0", "traffic": {"month": [{"id": 202611, "rx": 2, "tx": 2}]}}]}
+assert mod.parse_vnstat_month_total(old, "eth0", 2026, 11) == 4 * 1024
+print("ok")
+`;
+  const res = spawnSync('python3', ['-c', script], {
+    encoding: 'utf8',
+    env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' },
+  });
+  assert.equal(res.status, 0, `${res.stderr || ''}\n${res.stdout || ''}`);
 });
 
 check('NAT 流量条仍是官方快照优先，订阅来源文案保持原样', () => {
