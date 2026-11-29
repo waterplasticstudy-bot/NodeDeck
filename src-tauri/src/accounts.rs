@@ -615,7 +615,6 @@ pub async fn scrape_window_traffic(
                             expires_at: parsed.get("expiresAt").and_then(Value::as_str).unwrap_or("").to_string(),
                             synced_at: now_label,
                             source: "dashboard".to_string(),
-                            ..TrafficSnapshot::default()
                         }));
                     }
                     "need_login" => {
@@ -799,7 +798,6 @@ pub async fn fetch_subscription_snapshot(
             expires_at: expire.map(unix_to_ymd).unwrap_or_default(),
             synced_at: now_ts,
             source: "subscription".to_string(),
-            ..TrafficSnapshot::default()
         },
         proxy_url.is_some(),
     ))

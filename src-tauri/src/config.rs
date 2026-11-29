@@ -5,10 +5,9 @@ use crate::constants::MAC_APP_DATA_DIR_NAME;
 #[cfg(target_os = "windows")]
 use crate::constants::{WIN_OPENSSH_BIN, WIN_OPENSSH_KEYGEN_BIN};
 use crate::constants::{
-    CONFIG_FILE_NAME, DEFAULT_BILLING_CYCLE, DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY,
-    DEFAULT_HOST, DEFAULT_KEY_PATH, DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB,
-    DEFAULT_NAT_SINGBOX_CONFIG, DEFAULT_SERVER_NAME, DEFAULT_SNI, DEFAULT_SSH_PORT,
-    DEFAULT_SSH_USER, DEFAULT_VLESS_FLOW, DEFAULT_VLESS_FP, PROVIDER_CATEGORY_VPS,
+    CONFIG_FILE_NAME, DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY, DEFAULT_HOST, DEFAULT_KEY_PATH,
+    DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB, DEFAULT_NAT_SINGBOX_CONFIG, DEFAULT_SERVER_NAME,
+    DEFAULT_SNI, DEFAULT_SSH_PORT, DEFAULT_SSH_USER, DEFAULT_VLESS_FLOW, DEFAULT_VLESS_FP,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -94,12 +93,6 @@ pub struct TrafficSnapshot {
     pub expires_at: String,
     pub synced_at: String,
     pub source: String,
-    /// 上次官方同步时的本机计费周期总量。None 表示还没锚过，展示时不加增量。
-    #[serde(default)]
-    pub cycle_anchor_bytes: Option<u64>,
-    /// 锚点来源：vnstat 或 ledger。与当前来源不一致时不把两套数字相减。
-    #[serde(default)]
-    pub cycle_anchor_source: String,
 }
 
 /// 轻量 LXC / Alpine NAT 实例配置（同时服务节点控制面板与续费台账）
@@ -215,9 +208,6 @@ pub struct AppConfig {
     pub reality_public_key: String,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: u64,
-    /// 主 VPS 官方流量来源。空字符串表示按「唯一 VPS 账号 / 唯一快照」自动关联。
-    #[serde(default)]
-    pub official_traffic_account_id: String,
     pub clash_api_port: u16,
     #[serde(alias = "bettboxApiUrl")]
     pub mihomo_api_url: String,
@@ -248,7 +238,6 @@ impl Default for AppConfig {
             key_path: DEFAULT_KEY_PATH.to_string(),
             reality_public_key: String::new(),
             monthly_quota_gb: DEFAULT_MONTHLY_QUOTA_GB,
-            official_traffic_account_id: String::new(),
             clash_api_port: DEFAULT_CLASH_API_PORT,
             mihomo_api_url: DEFAULT_MIHOMO_API_URL.to_string(),
             mihomo_secret: String::new(),
@@ -395,117 +384,6 @@ pub fn get_ssh_keygen_bin() -> String {
     "ssh-keygen".to_string()
 }
 
-/// 主 VPS 总览应挂上的官方流量。规则与前端 resolveOfficialTrafficLink 一致。
-pub enum OfficialTrafficLink<'a> {
-    Resolved(&'a ProviderAccountConfig),
-    Ambiguous,
-    Missing,
-}
-
-fn snapshot_billable(account: &ProviderAccountConfig) -> bool {
-    account
-        .traffic_snapshot
-        .as_ref()
-        .is_some_and(|snap| snap.total_bytes > 0)
-}
-
-pub fn resolve_official_traffic_link(cfg: &AppConfig) -> OfficialTrafficLink<'_> {
-    let accounts = &cfg.provider_accounts;
-    let explicit = cfg.official_traffic_account_id.trim();
-    if !explicit.is_empty() {
-        return match accounts.iter().find(|account| account.id == explicit) {
-            Some(account) => OfficialTrafficLink::Resolved(account),
-            None if accounts.is_empty() => OfficialTrafficLink::Missing,
-            None => OfficialTrafficLink::Ambiguous,
-        };
-    }
-
-    let vps_with_snap: Vec<_> = accounts
-        .iter()
-        .filter(|account| account.category == PROVIDER_CATEGORY_VPS && snapshot_billable(account))
-        .collect();
-    if vps_with_snap.len() == 1 {
-        return OfficialTrafficLink::Resolved(vps_with_snap[0]);
-    }
-
-    let vps_count = accounts
-        .iter()
-        .filter(|account| account.category == PROVIDER_CATEGORY_VPS)
-        .count();
-    if vps_count == 0 {
-        let with_snap: Vec<_> = accounts
-            .iter()
-            .filter(|account| snapshot_billable(account))
-            .collect();
-        if with_snap.len() == 1 {
-            return OfficialTrafficLink::Resolved(with_snap[0]);
-        }
-    }
-
-    let vps_accounts: Vec<_> = accounts
-        .iter()
-        .filter(|account| account.category == PROVIDER_CATEGORY_VPS)
-        .collect();
-    if vps_accounts.len() == 1 {
-        return OfficialTrafficLink::Resolved(vps_accounts[0]);
-    }
-    if accounts.len() == 1 {
-        return OfficialTrafficLink::Resolved(&accounts[0]);
-    }
-    if accounts.len() > 1 {
-        OfficialTrafficLink::Ambiguous
-    } else {
-        OfficialTrafficLink::Missing
-    }
-}
-
-pub struct OfficialTrafficOverview {
-    pub account_id: String,
-    pub billing_cycle: String,
-    pub portal_ready: bool,
-    pub ambiguous: bool,
-    pub snapshot: Option<TrafficSnapshot>,
-}
-
-fn billing_cycle_or_default(cycle: &str) -> String {
-    let trimmed = cycle.trim();
-    if trimmed.is_empty() {
-        DEFAULT_BILLING_CYCLE.to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-/// 附加到 get_overview。无可用 totalBytes 的快照保持 None，不能用开机计数冒充。
-pub fn official_traffic_for_overview(cfg: &AppConfig) -> OfficialTrafficOverview {
-    match resolve_official_traffic_link(cfg) {
-        OfficialTrafficLink::Resolved(account) => OfficialTrafficOverview {
-            account_id: account.id.clone(),
-            billing_cycle: billing_cycle_or_default(&account.billing_cycle),
-            portal_ready: !account.portal_url.trim().is_empty(),
-            ambiguous: false,
-            snapshot: account
-                .traffic_snapshot
-                .clone()
-                .filter(|snap| snap.total_bytes > 0),
-        },
-        OfficialTrafficLink::Ambiguous => OfficialTrafficOverview {
-            account_id: String::new(),
-            billing_cycle: DEFAULT_BILLING_CYCLE.to_string(),
-            portal_ready: false,
-            ambiguous: true,
-            snapshot: None,
-        },
-        OfficialTrafficLink::Missing => OfficialTrafficOverview {
-            account_id: String::new(),
-            billing_cycle: DEFAULT_BILLING_CYCLE.to_string(),
-            portal_ready: false,
-            ambiguous: false,
-            snapshot: None,
-        },
-    }
-}
-
 /// 拼接标准 VLESS + Reality 分享链接
 pub fn build_vless_link(
     cfg: &AppConfig,
@@ -572,94 +450,19 @@ mod tests {
         assert!(!s2.contains('\\'), "unix paths should normalize backslashes: {s2}");
     }
 
-    fn sample_account(id: &str, category: &str, total_bytes: u64) -> ProviderAccountConfig {
-        ProviderAccountConfig {
-            id: id.to_string(),
-            category: category.to_string(),
-            portal_url: "https://panel.example.com/dashboard".to_string(),
-            billing_cycle: "monthly".to_string(),
-            traffic_snapshot: (total_bytes > 0).then(|| TrafficSnapshot {
-                used_bytes: 100,
-                total_bytes,
-                percent: 1.0,
-                source: "dashboard".to_string(),
-                ..TrafficSnapshot::default()
-            }),
-            ..ProviderAccountConfig::default()
-        }
-    }
-
-    fn config_with(accounts: Vec<ProviderAccountConfig>) -> AppConfig {
-        AppConfig {
-            provider_accounts: accounts,
-            ..AppConfig::default()
-        }
-    }
-
     #[test]
-    fn traffic_snapshot_without_anchor_stays_unanchored() {
-        let snap: TrafficSnapshot = serde_json::from_str(r#"{"totalBytes":10,"usedBytes":1}"#).unwrap();
-        assert!(snap.cycle_anchor_bytes.is_none());
-        assert!(snap.cycle_anchor_source.is_empty());
-    }
-
-    #[test]
-    fn legacy_config_without_traffic_account_still_loads() {
-        let raw = r#"{"name":"n","host":"198.51.100.10","monthlyQuotaGB":3000}"#;
+    fn legacy_config_ignores_retired_traffic_account_field() {
+        let raw = r#"{"name":"n","host":"198.51.100.10","monthlyQuotaGB":3000,"officialTrafficAccountId":"acc"}"#;
         let cfg: AppConfig = serde_json::from_str(raw).unwrap();
-        assert_eq!(cfg.official_traffic_account_id, "");
         assert_eq!(cfg.monthly_quota_gb, 3000);
         assert!(cfg.provider_accounts.is_empty());
     }
 
     #[test]
-    fn official_traffic_prefers_explicit_account_and_ignores_bootless_airport() {
-        let cfg = config_with(vec![
-            sample_account("airport", "airport", 2_000_u64 << 30),
-            sample_account("vps", "vps", 3_000_u64 << 30),
-        ]);
-        let auto = official_traffic_for_overview(&cfg);
-        assert_eq!(auto.account_id, "vps");
-        assert!(auto.snapshot.is_some());
-        assert!(!auto.ambiguous);
-
-        let pinned_cfg = AppConfig {
-            official_traffic_account_id: "airport".to_string(),
-            ..cfg
-        };
-        let pinned = official_traffic_for_overview(&pinned_cfg);
-        assert_eq!(pinned.account_id, "airport");
-        assert_eq!(
-            pinned.snapshot.as_ref().map(|snap| snap.total_bytes),
-            Some(2_000_u64 << 30)
-        );
-    }
-
-    #[test]
-    fn official_traffic_does_not_treat_airport_snapshot_as_vps_monthly() {
-        let cfg = config_with(vec![
-            sample_account("airport", "airport", 2_000_u64 << 30),
-            sample_account("vps", "vps", 0),
-        ]);
-        let view = official_traffic_for_overview(&cfg);
-        assert_eq!(view.account_id, "vps");
-        assert!(
-            view.snapshot.is_none(),
-            "开机或机场快照不能冒充这台 VPS 的月度用量"
-        );
-        assert!(view.portal_ready);
-        assert!(!view.ambiguous);
-    }
-
-    #[test]
-    fn official_traffic_stays_ambiguous_when_two_vps_snapshots_exist() {
-        let cfg = config_with(vec![
-            sample_account("vps_a", "vps", 1024),
-            sample_account("vps_b", "vps", 2048),
-        ]);
-        let view = official_traffic_for_overview(&cfg);
-        assert!(view.account_id.is_empty());
-        assert!(view.snapshot.is_none());
-        assert!(view.ambiguous);
+    fn traffic_snapshot_ignores_retired_cycle_anchor() {
+        let raw = r#"{"totalBytes":10,"usedBytes":1,"cycleAnchorBytes":99,"cycleAnchorSource":"vnstat"}"#;
+        let snap: TrafficSnapshot = serde_json::from_str(raw).unwrap();
+        assert_eq!(snap.used_bytes, 1);
+        assert_eq!(snap.total_bytes, 10);
     }
 }

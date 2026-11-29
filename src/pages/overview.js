@@ -13,8 +13,6 @@ import {
   MAX_HISTORY_POINTS,
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
-  TRAFFIC_CARD_ACTION,
-  TRAFFIC_CARD_COPY,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, isDemoMode, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -168,15 +166,10 @@ export async function loadOverview(appState, forceSecurity = false) {
     setHealthPill($('diskHealth'), dskDanger ? '空间紧张' : '空间充裕', dskDanger ? 'red' : 'green');
 
     const card = buildVpsTrafficCard({
-      snapshot: data.trafficSnapshot,
-      billingCycle: data.officialTrafficBillingCycle,
+      rxBytes: data.network?.rxBytes,
+      txBytes: data.network?.txBytes,
+      uptimeSec: data.uptimeSec,
       monthlyQuotaGB: data.monthlyQuotaGB,
-      machineCycleBytes: data.machineCycleBytes,
-      machineCycleSource: data.machineCycleSource,
-      machineCycle: data.machineCycle,
-      portalReady: data.officialTrafficPortalReady,
-      ambiguous: data.officialTrafficAmbiguous,
-      accountId: data.officialTrafficAccountId,
     });
     appState.trafficCard = card;
     renderTrafficCard(card);
@@ -305,6 +298,7 @@ export async function openIpCheckSheet() {
 function renderTrafficCard(card) {
   $('trafficCardLabel').textContent = card.label;
   $('trafficVal').textContent = card.valueText;
+  $('trafficUnit').textContent = card.unit || 'GB';
   $('trafficUnit').classList.toggle('hidden', !card.showUnit);
   $('trafficMeta').textContent = card.meta || '';
   $('trafficMeta').classList.toggle('hidden', !card.meta);
@@ -314,55 +308,10 @@ function renderTrafficCard(card) {
   $('trafficHealth').classList.add('num');
   if (card.ringPct > 0) setRing($('trafficRing'), card.ringPct, card.ringColor);
   else setRing($('trafficRing'), 0, 'transparent');
-  const actionBtn = $('trafficActionBtn');
-  if (card.action) {
-    actionBtn.classList.remove('hidden');
-    actionBtn.textContent = card.actionLabel;
-    actionBtn.dataset.action = card.action;
-  } else {
-    actionBtn.classList.add('hidden');
-    actionBtn.dataset.action = '';
-  }
   $('trafficCard').setAttribute('aria-label', card.label);
 }
 
 export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb }) {
-  $('trafficActionBtn')?.addEventListener('click', (ev) => {
-    ev.stopPropagation();
-    const action = ev.currentTarget.dataset.action;
-    if (action === TRAFFIC_CARD_ACTION.choose) {
-      switchTab('settings');
-      return;
-    }
-    if (action === TRAFFIC_CARD_ACTION.add || action === TRAFFIC_CARD_ACTION.portal) {
-      switchTab('assets');
-      return;
-    }
-    if (action !== TRAFFIC_CARD_ACTION.sync) return;
-    const accountId = appState.lastOverview?.officialTrafficAccountId;
-    if (!accountId) return;
-    withButtonLoading(ev.currentTarget, async () => {
-      try {
-        const res = await invokeCmd('sync_dashboard_traffic', {
-          targetKind: 'account',
-          targetId: accountId,
-          silentOnly: false,
-        });
-        if (res.needsWindowReady) {
-          showToast(res.message || TRAFFIC_CARD_COPY.pendingMeta);
-          return;
-        }
-        if (res.config) appState.localConfig = res.config;
-        const used = res.snapshot?.usedText;
-        const total = res.snapshot?.totalText;
-        showToast(used && total ? `${TRAFFIC_CARD_COPY.syncOk}：${used} / ${total}` : TRAFFIC_CARD_COPY.syncOk);
-        await loadOverview(appState);
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
-  });
-
   $('goAuditBtn').addEventListener('click', () => switchTab('audit'));
   $('ovOpenSbBtn')?.addEventListener('click', () => openTerminalSb());
   $('forceSecBtn').addEventListener('click', (ev) => {

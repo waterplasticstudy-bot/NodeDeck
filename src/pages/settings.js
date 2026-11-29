@@ -4,11 +4,9 @@
 
 import { showToast } from '../components/toast.js';
 import {
-  ACCOUNT_CATEGORY_LABELS,
   DEFAULT_DIALER_PROXY,
   DEFAULT_MIHOMO_URL,
   DEFAULT_MONTHLY_QUOTA_GB,
-  TRAFFIC_CARD_COPY,
 } from '../constants/ui-constants.js';
 import { invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import { esc } from '../utils/format.js';
@@ -75,26 +73,6 @@ export function applyAppearancePrefs(prefs, persist = true) {
   return normalized;
 }
 
-function renderTrafficAccountOptions(config) {
-  const sel = $('cfgTrafficAccount');
-  if (!sel) return;
-  const accounts = config.providerAccounts || [];
-  const current = config.officialTrafficAccountId || '';
-  const options = [`<option value="">${esc(TRAFFIC_CARD_COPY.accountAuto)}</option>`];
-  for (const acc of accounts) {
-    const cat = ACCOUNT_CATEGORY_LABELS[acc.category] || acc.category || '';
-    const name = acc.name || acc.id;
-    options.push(`<option value="${esc(acc.id)}">${esc(name)}${cat ? ` · ${esc(cat)}` : ''}</option>`);
-  }
-  if (current && !accounts.some((acc) => acc.id === current)) {
-    options.push(`<option value="${esc(current)}">${esc(current)} ${esc(TRAFFIC_CARD_COPY.accountMissing)}</option>`);
-  }
-  sel.innerHTML = options.join('');
-  sel.value = current && [...sel.options].some((opt) => opt.value === current) ? current : '';
-  const hint = $('cfgTrafficAccountHint');
-  if (hint) hint.textContent = TRAFFIC_CARD_COPY.accountHint;
-}
-
 export async function loadConfigUI(appState) {
   const { config, keyExists, resolvedKeyPath, panelDir } = await invokeCmd('get_config');
   appState.localConfig = config;
@@ -109,7 +87,6 @@ export async function loadConfigUI(appState) {
   $('cfgKeyPath').value = config.keyPath || '';
   $('cfgPbk').value = config.realityPublicKey || '';
   $('cfgQuota').value = config.monthlyQuotaGB || DEFAULT_MONTHLY_QUOTA_GB;
-  renderTrafficAccountOptions(config);
   $('cfgClashPort').value = config.clashApiPort || 19090;
   $('cfgMhUrl').value = config.mihomoApiUrl || DEFAULT_MIHOMO_URL;
   $('cfgMhSecret').value = config.mihomoSecret || '';
@@ -175,7 +152,6 @@ export function initSettingsEvents(
           keyPath: $('cfgKeyPath').value,
           realityPublicKey: $('cfgPbk').value,
           monthlyQuotaGB: Number($('cfgQuota').value) || DEFAULT_MONTHLY_QUOTA_GB,
-          officialTrafficAccountId: $('cfgTrafficAccount').value,
           clashApiPort: Number($('cfgClashPort').value) || 19090,
           mihomoApiUrl: $('cfgMhUrl').value,
           mihomoSecret: $('cfgMhSecret').value,

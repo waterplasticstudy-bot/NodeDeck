@@ -5,7 +5,6 @@
 
 import { RESIDENTIAL_GLOBAL_EXITS } from '../constants/ui-constants.js';
 import { randomHex, randomSs2022Key, randomUuidV4 } from './format.js';
-import { officialTrafficFields } from './traffic-view.js';
 
 function futureDate(offsetDays) {
   const d = new Date(Date.now() + offsetDays * 86400000);
@@ -28,7 +27,6 @@ function createInitialDemoState() {
       keyPath: '%USERPROFILE%\\.ssh\\id_ed25519',
       realityPublicKey: 'DemoPublicKeyX25519Placeholder1234567890ABCD',
       monthlyQuotaGB: 3000,
-      officialTrafficAccountId: 'acc_demo_vps',
       clashApiPort: 19090,
       mihomoApiUrl: 'http://127.0.0.1:9090',
       mihomoSecret: '',
@@ -134,10 +132,8 @@ function createInitialDemoState() {
             expiresAt: futureDate(20),
             syncedAt: synced,
             source: 'dashboard',
-            cycleAnchorBytes: Math.round(78.66 * (1024 ** 3)),
-            cycleAnchorSource: 'vnstat',
           },
-          notes: '主 VPS 官方流量示例：总览正面读这份仪表盘快照，开机网卡在卡片背面',
+          notes: '服务商账号页的仪表盘示例。总览开机流量卡不读这份快照',
         },
         {
           id: 'acc_demo_1',
@@ -219,9 +215,6 @@ function createInitialDemoState() {
     clashApiEnabled: true,
     auditLogLevel: 'warn',
     natAuditEnabled: { nat_demo_global: true, nat_demo_jp: false },
-    machineCycleBytes: Math.round(78.66 * (1024 ** 3)),
-    machineCycleSource: 'vnstat',
-    machineCycleMonth: '2026-11',
     ledgerActive: { vps_main: true, nat_demo_global: true, nat_demo_jp: false },
     ledgerUsers: {
       vps_main: {
@@ -541,7 +534,6 @@ export async function demoInvoke(cmd, args = {}) {
 
     case 'get_overview': {
       const audit = buildVpsAuditPayload();
-      const official = officialTrafficFields(state.config);
       return {
         ok: true,
         data: {
@@ -549,7 +541,7 @@ export async function demoInvoke(cmd, args = {}) {
           host: state.config.host,
           os: 'Ubuntu 24.04.2 LTS',
           kernel: '6.8.0-49-generic',
-          uptimeSec: 18 * 86400 + 6 * 3600 + 24 * 60,
+          uptimeSec: 3 * 60 + 12,
           sshLatencyMs: Math.round(jitter(146, 8)),
           monthlyQuotaGB: state.config.monthlyQuotaGB,
           cpu: { cores: 2, percent: jitter(13.2, 2.4), load: ['0.18', '0.22', '0.19'] },
@@ -557,8 +549,8 @@ export async function demoInvoke(cmd, args = {}) {
           disk: { total: 42949672960, used: 11274289152, free: 31675383808, percent: 26.3 },
           network: {
             iface: 'eth0',
-            rxBytes: 230000000000,
-            txBytes: 229900000000,
+            rxBytes: 6 * 1024 * 1024,
+            txBytes: Math.round(5.5 * 1024 * 1024),
             rxBps: Math.round(jitter(3100000, 900000)),
             txBps: Math.round(jitter(2800000, 800000)),
           },
@@ -595,12 +587,6 @@ export async function demoInvoke(cmd, args = {}) {
               'root     pts/0        198.51.100.200   Wed Nov 25 21:04 - 22:18  (01:14)',
             ],
           },
-          ...official,
-          machineCycleBytes: state.machineCycleBytes,
-          machineCycleSource: state.machineCycleSource,
-          machineCycleMonth: state.machineCycleMonth,
-          trafficCycleAnchorBytes: official.trafficSnapshot?.cycleAnchorBytes ?? null,
-          trafficCycleAnchorSource: official.trafficSnapshot?.cycleAnchorSource || '',
         },
       };
     }
@@ -1003,8 +989,6 @@ export async function demoInvoke(cmd, args = {}) {
         expiresAt: futureDate(180),
         syncedAt: nowUnixStr(),
         source: 'dashboard',
-        cycleAnchorBytes: state.machineCycleBytes,
-        cycleAnchorSource: state.machineCycleSource,
       };
       if (args.targetKind === 'account') {
         const acc = state.config.providerAccounts.find((item) => item.id === args.targetId);

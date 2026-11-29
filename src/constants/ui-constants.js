@@ -45,10 +45,12 @@ export const DEFAULT_MONTHLY_QUOTA_GB = 2000;
 /** 与仪表盘识别脚本的 GB→bytes（1024³）一致 */
 export const BYTES_PER_GB = 1024 ** 3;
 /**
- * 日均只在观察窗口达到该秒数后才显示。
- * 禁止再用 0.1 天保底，否则开机几分钟也会算出「总量 0.0、日均 0.1」。
+ * 开机日均只在运行达到该秒数后才显示。
+ * 禁止再用 0.1 天保底，否则开机几分钟会被外推成很大的日均。
  */
 export const DAILY_AVG_MIN_ELAPSED_SEC = 3600;
+/** 低于该 GB 数时改用 MB，避免 toFixed(1) 把几分钟流量显示成 0.0 GB */
+export const TRAFFIC_FINE_UNIT_GB = 0.1;
 export const DEFAULT_MIHOMO_URL = 'http://127.0.0.1:9090';
 export const DEFAULT_SNI = 'www.microsoft.com';
 export const DEFAULT_NAT_PORTAL_URL = '';
@@ -96,7 +98,7 @@ export const BILLING_MONTHLY_DIVISOR = {
   onetime: 0,
 };
 
-/** 服务商分类。主 VPS 官方流量在未手选账号时只自动关联这一类。 */
+/** 服务商分类：独享 VPS */
 export const PROVIDER_CATEGORY_VPS = 'vps';
 
 /** 服务商分类标签 */
@@ -106,14 +108,6 @@ export const ACCOUNT_CATEGORY_LABELS = {
   nat: '家宽 NAT',
 };
 
-/** 流量卡在「待同步」时的下一步动作 */
-export const TRAFFIC_CARD_ACTION = Object.freeze({
-  sync: 'sync',
-  choose: 'choose',
-  add: 'add',
-  portal: 'portal',
-});
-
 /** 仪表盘 / 订阅 / 宿主机快照来源的统一展示名 */
 export const TRAFFIC_SOURCE_LABELS = Object.freeze({
   dashboard: '仪表盘识别',
@@ -121,26 +115,14 @@ export const TRAFFIC_SOURCE_LABELS = Object.freeze({
   'host-billing': '宿主机计费',
 });
 
-/** 主 VPS 总览流量卡文案（计费周期单面、待同步、设置项） */
+/** 主 VPS 总览流量卡文案（开机双向，单面） */
 export const TRAFFIC_CARD_COPY = Object.freeze({
-  officialTitle: '本月双向总计',
-  quotaSuffix: '配额',
-  pending: '待同步',
-  pendingMeta: '尚无官方快照。数字是本机本月累计，不是开机网卡，也不会标成月度 0%',
-  pendingChoose: '有多个服务商账号，请在本机配置里指定官方流量来源',
-  pendingNoPortal: '该账号还没有官网控制台地址，填好后才能识别流量',
-  pendingNoAccount: '还没有服务商账号。添加并识别后，这里显示本月官方用量',
-  syncButton: '🪞 识别流量',
-  chooseButton: '去指定账号',
-  addButton: '去添加账号',
-  portalButton: '去填写官网',
+  bootTitle: '开机双向流量',
   uniAbout: '折算单向约',
   dailyAvg: '日均',
   usedPrefix: '已用',
-  accountAuto: '自动（唯一 VPS 账号或唯一快照时）',
-  accountMissing: '（已保存的账号不存在）',
-  accountHint: '总览显示这张服务商卡片的仪表盘已用，再加上识别之后的本机周期增量。留空时，只有一个 VPS 类账号会自动关联。',
-  syncOk: '已同步官方流量',
+  /** 用量大于 0 但百分比四舍五入会变成 0.0% 时使用 */
+  belowTenthPercent: '<0.1%',
 });
 
 /** 卡片主题强调色映射 */

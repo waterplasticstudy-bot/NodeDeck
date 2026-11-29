@@ -138,7 +138,6 @@ pub async fn fetch_nat_exit_status(
                 expires_at: short_exp.clone(),
                 synced_at: now_ts,
                 source: "host-billing".to_string(),
-                ..TrafficSnapshot::default()
             })
         } else {
             None
