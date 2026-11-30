@@ -58,13 +58,24 @@ pub const ALPINE_CONFIG_PATH_PATTERN: &str = r"^/[a-zA-Z0-9._/-]{1,180}$";
 pub const NAT_BACKUP_NAME_PATTERN: &str = r"^config\.json\.bak\.[0-9_]{8,24}$";
 pub const DEFAULT_NAT_CLASH_API_PORT: u16 = 19091;
 
-/// 宿主机多出口合法代号白名单
-pub const RESIDENTIAL_EXIT_CODES: &[&str] = &[
-    "us", "au", "hgc", "hkt", "jp", "kr", "mo", "mos", "my", "sgv", "direct",
-];
+/// 宿主机多出口合法代号正则与默认接口基址（支持动态发现任意新增出口，严防命令注入）
+pub const EXIT_CODE_PATTERN: &str = r"^[a-zA-Z0-9_-]{1,32}$";
+pub const DEFAULT_HOST_EXIT_API_URL: &str = "http://10.10.0.1:19090/v1";
 
-/// 四大主力入站协议白名单与 SS-2022 默认套件
-pub const SUPPORTED_INBOUND_PROTOS: &[&str] = &["vless", "shadowsocks", "socks", "http", "mixed"];
+/// 全引擎通用入站协议白名单与 SS-2022 默认套件（与前端 PROTOCOL_REGISTRY 强对齐）
+pub const SUPPORTED_INBOUND_PROTOS: &[&str] = &[
+    "vless",
+    "vmess",
+    "trojan",
+    "shadowsocks",
+    "hysteria2",
+    "tuic",
+    "anytls",
+    "socks",
+    "http",
+    "mixed",
+    "wireguard",
+];
 pub const SS2022_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
 
 /// SSH 免密向导公钥注释与远端 sshd 配置片段文件名

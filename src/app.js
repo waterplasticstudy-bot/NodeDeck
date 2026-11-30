@@ -10,6 +10,7 @@ import { showToast } from './components/toast.js';
 import {
   DEFAULT_POLL_MS,
   MAIN_VPS_NODE_ID,
+  NODE_ROLES,
   TAB_TITLES,
   THEME_STORAGE_KEY,
 } from './constants/ui-constants.js';
@@ -31,6 +32,7 @@ import { initUsersEvents, loadUsers } from './pages/users.js';
 import { isDemoMode, onTrayRefresh, setDemoMode, syncNativeTheme, withButtonLoading } from './utils/bridge.js';
 import { getDemoSeedHistories, resetDemoState } from './utils/demo-mock.js';
 import { countryFlag, esc } from './utils/format.js';
+import { filterNodePool, listProviders, normalizeNodePool } from './utils/node-pool.js';
 
 const LAST_NODE_STORAGE_KEY = 'nodedeck_last_node_id';
 const LAST_POLL_STORAGE_KEY = 'nodedeck_last_poll_ms';
@@ -51,6 +53,10 @@ const appState = {
   natAlpineCache: {},
   natExitCache: {},
   natExitLatency: {},
+  nodeCapCache: {},
+  nodeKnownExits: {},
+  nodeFilterRole: 'all',
+  nodeFilterProvider: 'all',
   isAutoPolling: false,
   accountSessions: {},
   usersViewMode: 'matrix',
@@ -77,6 +83,8 @@ function clearRuntimeHistories() {
   appState.natAlpineCache = {};
   appState.natExitCache = {};
   appState.natExitLatency = {};
+  appState.nodeCapCache = {};
+  appState.nodeKnownExits = {};
   appState.lastOverview = null;
 }
 
@@ -118,32 +126,43 @@ function applyTheme(theme) {
 function renderNodeSwitcher() {
   const sel = document.getElementById('nodeSwitcher');
   const pillsEl = document.getElementById('quickNodePills');
-  const vpsName = appState.localConfig?.name || 'My Primary VPS';
-  const vpsFlag = countryFlag(appState.localConfig?.region || 'US');
-  const nats = appState.localConfig?.natNodes || [];
-  const exists = appState.activeNodeId === MAIN_VPS_NODE_ID || nats.some((n) => n.id === appState.activeNodeId);
+  const provSel = document.getElementById('nodeProviderFilter');
+
+  const pool = normalizeNodePool(appState.localConfig || { name: 'My Primary VPS', region: 'US', natNodes: [] });
+  const exists = pool.some((n) => n.id === appState.activeNodeId);
   if (!exists) appState.activeNodeId = MAIN_VPS_NODE_ID;
 
+  const providers = listProviders(appState.localConfig);
+  if (provSel) {
+    if (appState.nodeFilterProvider !== 'all' && !providers.includes(appState.nodeFilterProvider)) {
+      appState.nodeFilterProvider = 'all';
+    }
+    provSel.innerHTML = `<option value="all">全部厂家 (${providers.length})</option>${providers.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}`;
+    provSel.value = appState.nodeFilterProvider;
+  }
+
+  const roleTagFor = (n) => (n.isPrimary ? '主 VPS' : n.nodeRole === NODE_ROLES.vps ? 'VPS' : 'NAT');
+
   if (sel) {
-    sel.innerHTML = `
-      <option value="${MAIN_VPS_NODE_ID}">${vpsFlag} ${esc(vpsName)} (主 VPS)</option>
-      ${nats.map((n) => `<option value="${esc(n.id)}">${countryFlag(n.region)} ${esc(n.name)} (NAT)</option>`).join('')}
-    `;
+    sel.innerHTML = pool.map((n) => {
+      const prov = n.providerName && !n.isPrimary ? ` · ${n.providerName}` : '';
+      return `<option value="${esc(n.id)}">${countryFlag(n.region)} ${esc(n.name)} (${roleTagFor(n)}${esc(prov)})</option>`;
+    }).join('');
     sel.value = appState.activeNodeId;
   }
 
   if (pillsEl) {
-    const items = [
-      { id: MAIN_VPS_NODE_ID, flag: vpsFlag, name: vpsName, tag: '主 VPS' },
-      ...nats.map((n) => ({ id: n.id, flag: countryFlag(n.region), name: n.name, tag: 'NAT' })),
-    ];
-    pillsEl.innerHTML = items.map((it) => `
-      <button class="quick-node-pill ${appState.activeNodeId === it.id ? 'active' : ''}" type="button" data-quick-node="${esc(it.id)}">
-        <span>${it.flag}</span>
+    const visible = filterNodePool(pool, {
+      role: appState.nodeFilterRole,
+      provider: appState.nodeFilterProvider,
+    });
+    pillsEl.innerHTML = visible.map((it) => `
+      <button class="quick-node-pill ${appState.activeNodeId === it.id ? 'active' : ''}" type="button" data-quick-node="${esc(it.id)}" title="${esc(it.providerName || '')}${it.groupName ? ` · ${esc(it.groupName)}` : ''}">
+        <span>${countryFlag(it.region)}</span>
         <span>${esc(it.name)}</span>
-        <span class="qn-tag">${esc(it.tag)}</span>
+        <span class="qn-tag">${esc(roleTagFor(it))}</span>
       </button>
-    `).join('');
+    `).join('') || '<span class="sub-note">当前筛选无匹配节点</span>';
   }
 }
 
@@ -292,19 +311,15 @@ function buildPaletteActions() {
     },
     { icon: '↻', title: '立即刷新当前页面', sub: '快捷键 Ctrl+R / F5', run: () => refreshCurrentTab(true) },
   ];
-  const vpsName = appState.localConfig?.name || '主 VPS';
-  actions.push({
-    icon: countryFlag(appState.localConfig?.region || 'US'),
-    title: `切换节点 · ${vpsName} (主 VPS)`,
-    sub: appState.localConfig?.host || '主服务器',
-    run: () => switchToNode(MAIN_VPS_NODE_ID, 'overview'),
-  });
-  for (const nat of appState.localConfig?.natNodes || []) {
+  const pool = normalizeNodePool(appState.localConfig);
+  for (const node of pool) {
+    const roleTag = node.isPrimary ? '主 VPS' : node.nodeRole === NODE_ROLES.vps ? 'VPS' : 'NAT';
+    const subHost = node.host ? `${node.host}${node.servicePort ? `:${node.servicePort}` : ''}` : '待补全地址';
     actions.push({
-      icon: countryFlag(nat.region),
-      title: `切换节点 · ${nat.name} (NAT)`,
-      sub: `${nat.publicIp || '--'}:${nat.servicePort || '--'} · ${nat.plan || '家宽 NAT'}`,
-      run: () => switchToNode(nat.id, 'overview'),
+      icon: countryFlag(node.region),
+      title: `切换节点 · ${node.name} (${roleTag})`,
+      sub: `${subHost} · ${node.providerName || '未分类厂家'}${node.groupName ? ` · ${node.groupName}` : ''}`,
+      run: () => switchToNode(node.id, 'overview'),
     });
   }
   return actions;
@@ -455,6 +470,21 @@ async function bootstrap() {
     if (nextId && nextId !== appState.activeNodeId) {
       switchToNode(nextId);
     }
+  });
+
+  document.getElementById('nodeRoleFilterSeg')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-role-filter]');
+    if (!btn) return;
+    appState.nodeFilterRole = btn.dataset.roleFilter || 'all';
+    document.querySelectorAll('#nodeRoleFilterSeg button').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+    });
+    renderNodeSwitcher();
+  });
+
+  document.getElementById('nodeProviderFilter')?.addEventListener('change', (ev) => {
+    appState.nodeFilterProvider = ev.target.value || 'all';
+    renderNodeSwitcher();
   });
 
   document.querySelectorAll('#pollSeg button').forEach((btn) => {

@@ -569,6 +569,84 @@ check('v1.3.0: SS-2022 EIH 多用户链接/YAML 拼装与根域名提取器回�
   assert.ok(ssYaml.includes(`password: "${eihPass}"`), 'Mihomo YAML 必须完整保留 server_psk:user_psk');
 });
 
+const nodePoolMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'node-pool.js')).href);
+
+await checkAsync('v1.5.0: 多机多厂家节点池、动态 NAT 出口发现、能力探测与 11 协议导出回归', async () => {
+  // 1) 多机节点池归一化与角色/厂家过滤（兼容无 nodeRole 的旧版 natNodes）
+  const pool = nodePoolMod.normalizeNodePool({
+    name: 'Main-US',
+    region: 'US',
+    host: '198.51.100.10',
+    providerName: 'CloudA',
+    natNodes: [
+      { id: 'vps_sg', name: 'SG-3xui', region: 'SG', nodeRole: 'vps', providerName: 'CloudB', publicIp: '198.51.100.20', sshPort: 22 },
+      { id: 'nat_jp', name: 'JP-Legacy', region: 'JP', providerProfileId: 'nat_main', publicIp: '203.0.113.21', sshPort: 22222 },
+    ],
+  });
+  assert.equal(pool.length, 3);
+  assert.equal(nodePoolMod.filterNodePool(pool, { role: 'vps' }).length, 2);
+  assert.equal(nodePoolMod.filterNodePool(pool, { role: 'nat' }).length, 1);
+  assert.equal(nodePoolMod.filterNodePool(pool, { provider: 'CloudB' }).length, 1);
+  assert.ok(nodePoolMod.listProviders({ name: 'Main-US', providerName: 'CloudA', natNodes: [{ id: 'a', providerName: 'CloudB' }] }).includes('CloudB'));
+
+  // 2) 动态出口发现、国旗推断与命令注入防护
+  assert.equal(nodePoolMod.isValidExitCode('uk_lon_01'), true);
+  assert.equal(nodePoolMod.isValidExitCode('us;rm -rf /'), false);
+  assert.equal(nodePoolMod.isValidExitCode('../etc'), false);
+  assert.equal(nodePoolMod.inferExitFlag('uk', 'UK Residential'), '🇬🇧');
+  const known = new Set(['us', 'jp']);
+  const exits = nodePoolMod.normalizeDynamicExits(
+    { kind: 'global', currentExitCode: 'jp', exits: [{ code: 'us', label: 'US' }, { code: 'uk', label: 'UK Home', multiplier: '1.5x' }] },
+    [{ code: 'tw', label: 'TW HiNet', reachable: true, ms: 42 }],
+    known,
+  );
+  assert.equal(exits.find((e) => e.code === 'uk')?.isNew, true, '新发现的 uk 出口必须标记 isNew');
+  assert.equal(exits.find((e) => e.code === 'tw')?.isNew, true, '从延迟探针合并的 tw 出口必须标记 isNew');
+  assert.equal(exits.find((e) => e.code === 'us')?.isNew, false, '已知 us 出口不应误标 isNew');
+
+  // 3) 多引擎动态协议解析（s-ui / 3x-ui / sb-script）
+  const suiProtos = nodePoolMod.resolveSupportedProtocols({ engineType: 's-ui' }, []);
+  assert.ok(suiProtos.some((p) => p.id === 'anytls') && suiProtos.some((p) => p.id === 'wireguard'), 's-ui 应解锁 anytls 与 wireguard');
+  const xuiProtos = nodePoolMod.resolveSupportedProtocols({ engineType: '3x-ui' }, []);
+  assert.ok(xuiProtos.some((p) => p.id === 'hysteria2') && xuiProtos.some((p) => p.id === 'vmess'), '3x-ui 应解锁 hysteria2 与 vmess');
+
+  // 4) 全协议分享链接与 Mihomo YAML 导出（vmess / trojan / hysteria2 / tuic / anytls / wireguard）
+  const protoCases = [
+    { type: 'vmess', prefix: 'vmess://', yamlType: 'vmess', user: { uuid: '11111111-4444-4aaa-8bbb-000000000011' } },
+    { type: 'trojan', prefix: 'trojan://', yamlType: 'trojan', user: { password: 'demo_trojan_pass' } },
+    { type: 'hysteria2', prefix: 'hysteria2://', yamlType: 'hysteria2', user: { password: 'demo_hy2_pass' } },
+    { type: 'tuic', prefix: 'tuic://', yamlType: 'tuic', user: { uuid: '11111111-4444-4aaa-8bbb-000000000022', password: 'demo_tuic_pass' } },
+    { type: 'anytls', prefix: 'anytls://', yamlType: 'anytls', user: { password: 'demo_anytls_pass' } },
+    { type: 'wireguard', prefix: 'wireguard://', yamlType: 'wireguard', user: { password: 'demo_wg_key_placeholder' } },
+  ];
+  for (const tc of protoCases) {
+    const inb = { tag: `${tc.type}-in`, type: tc.type, listenPort: 24443, sni: 'www.microsoft.com', usersDetail: [tc.user] };
+    const link = formatMod.buildStandardNodeLink(inb, '198.51.100.30', '', 'DemoMulti', tc.user);
+    assert.ok(link.startsWith(tc.prefix), `${tc.type} 链接应以 ${tc.prefix} 开头，实际: ${link}`);
+    const yaml = formatMod.buildMihomoYaml(inb, '198.51.100.30', '', 'DemoMulti', tc.user, '前置代理');
+    assert.match(yaml, new RegExp(`type:\\s*${tc.yamlType}`), `${tc.type} Mihomo YAML 应包含 type: ${tc.yamlType}`);
+  }
+
+  // 5) Demo Mock 能力探测与动态新出口发现 + 切换闭环
+  demoMod.resetDemoState();
+  const cap3x = await demoMod.demoInvoke('probe_node_capabilities', { nodeId: 'vps_demo_3xui' });
+  assert.equal(cap3x.ok, true);
+  assert.equal(cap3x.engineType, '3x-ui');
+  assert.ok(cap3x.supportedProtocols.includes('hysteria2'));
+
+  const capSui = await demoMod.demoInvoke('probe_node_capabilities', { nodeId: 'vps_demo_sui' });
+  assert.equal(capSui.ok, true);
+  assert.equal(capSui.engineType, 's-ui');
+  assert.ok(capSui.supportedProtocols.includes('anytls'));
+
+  const extDisc = await demoMod.demoInvoke('get_nat_exit_status', { nodeId: 'nat_demo_global', discoverNew: true });
+  assert.equal(extDisc.ok, true);
+  assert.ok(extDisc.exits.some((e) => e.code === 'uk'), '同步出口应动态发现宿主机新增的 uk 出口');
+  const swUk = await demoMod.demoInvoke('switch_nat_exit_cmd', { nodeId: 'nat_demo_global', exitCode: 'uk' });
+  assert.equal(swUk.ok, true);
+  assert.equal(swUk.currentExitCode, 'uk');
+});
+
 console.log('\n=== [3/4] 离线 QR Code ISO/IEC 18004 全链路解码闭环验证 ===');
 const qrMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'qrcode.js')).href);
 

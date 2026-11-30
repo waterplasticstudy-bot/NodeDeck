@@ -3,8 +3,9 @@
  * 全部使用 RFC 5737 国际文档保留 IP（198.51.100.x / 203.0.113.x）与虚构示例数据，绝不读取本机 config.json
  */
 
-import { RESIDENTIAL_GLOBAL_EXITS } from '../constants/ui-constants.js';
+import { ENGINE_CATALOG, PROTOCOL_REGISTRY } from '../constants/ui-constants.js';
 import { randomHex, randomSs2022Key, randomUuidV4 } from './format.js';
+import { isValidExitCode } from './node-pool.js';
 
 function futureDate(offsetDays) {
   const d = new Date(Date.now() + offsetDays * 86400000);
@@ -20,12 +21,15 @@ function createInitialDemoState() {
   return {
     config: {
       name: 'Demo US VPS · 洛杉矶',
+      providerName: 'CloudVPS',
+      groupName: '美洲主力',
       region: 'US',
       host: '198.51.100.10',
       sshPort: 22,
       user: 'root',
       keyPath: '%USERPROFILE%\\.ssh\\id_ed25519',
       realityPublicKey: 'DemoPublicKeyX25519Placeholder1234567890ABCD',
+      engineProfile: { engineHint: 'auto', panelUrl: '', panelToken: '', configPath: '/etc/sing-box/config.json' },
       monthlyQuotaGB: 2000,
       clashApiPort: 19090,
       mihomoApiUrl: 'http://127.0.0.1:9090',
@@ -40,8 +44,87 @@ function createInitialDemoState() {
       ],
       natNodes: [
         {
+          id: 'vps_demo_3xui',
+          name: 'Demo JP VPS · 东京 3x-ui',
+          nodeRole: 'vps',
+          providerName: 'TokyoCloud',
+          groupName: '亚太自建',
+          region: 'JP',
+          plan: 'Debian 12 · 2C2G (3x-ui / Xray)',
+          providerProfileId: 'tokyocloud_1',
+          portalUrl: 'https://tokyo.example.com/instances/201',
+          publicIp: '198.51.100.32',
+          servicePort: 443,
+          monthlyQuotaGB: 1500,
+          billingCycle: 'monthly',
+          priceCny: 36,
+          expiresAt: futureDate(42),
+          autoRenew: true,
+          shareLink: '',
+          sshPort: 22,
+          sshUser: 'root',
+          sshKeyPath: '',
+          singboxConfigPath: '/usr/local/x-ui/bin/config.json',
+          realityPublicKey: 'DemoTokyo3xuiPublicKeyPlaceholder9876543210',
+          engineProfile: {
+            engineHint: '3x-ui',
+            panelUrl: 'https://198.51.100.32:2053',
+            panelToken: '',
+            configPath: '/usr/local/x-ui/bin/config.json',
+          },
+          exitAdapter: { adapterType: 'none', apiBaseUrl: '', statusCmd: '', switchCmd: '', latencyCmd: '' },
+          trafficSnapshot: {
+            usedBytes: 128849018880,
+            totalBytes: 1610612736000,
+            usedText: '120.00 GB',
+            totalText: '1500 GB',
+            percent: 8.0,
+            cycleText: '每月 1 号重置',
+            expiresAt: futureDate(42),
+            syncedAt: synced,
+            source: 'dashboard',
+          },
+          notes: 'Debian 12 + systemd · 已安装 3x-ui 面板（Xray-core），动态同步 7 种协议',
+        },
+        {
+          id: 'vps_demo_sui',
+          name: 'Demo SG VPS · 新加坡 s-ui',
+          nodeRole: 'vps',
+          providerName: 'LionHost',
+          groupName: '亚太自建',
+          region: 'SG',
+          plan: 'Debian 12 · 1C1G (s-ui / sing-box)',
+          providerProfileId: 'lionhost_1',
+          portalUrl: 'https://sg.example.com/instances/301',
+          publicIp: '198.51.100.45',
+          servicePort: 8443,
+          monthlyQuotaGB: 1000,
+          billingCycle: 'quarterly',
+          priceCny: 75,
+          expiresAt: futureDate(66),
+          autoRenew: false,
+          shareLink: '',
+          sshPort: 22,
+          sshUser: 'root',
+          sshKeyPath: '',
+          singboxConfigPath: '/usr/local/s-ui/db/config.json',
+          realityPublicKey: 'DemoSgSuiPublicKeyPlaceholderABCDEF01234567',
+          engineProfile: {
+            engineHint: 's-ui',
+            panelUrl: 'https://198.51.100.45:2095',
+            panelToken: '',
+            configPath: '/usr/local/s-ui/db/config.json',
+          },
+          exitAdapter: { adapterType: 'none', apiBaseUrl: '', statusCmd: '', switchCmd: '', latencyCmd: '' },
+          trafficSnapshot: null,
+          notes: 'Debian 12 + systemd · 已安装 s-ui 面板（sing-box），支持 Hysteria2 / TUIC / AnyTLS 等 10 种协议',
+        },
+        {
           id: 'nat_demo_global',
           name: 'Demo Global NAT',
+          nodeRole: 'nat',
+          providerName: 'RelayCloud',
+          groupName: '全球家宽',
           region: 'HK',
           plan: '全球家宽多出口 (LXC NAT)',
           providerProfileId: 'relay_main',
@@ -59,6 +142,8 @@ function createInitialDemoState() {
           sshKeyPath: '',
           singboxConfigPath: '/usr/local/etc/sing-box/config.json',
           realityPublicKey: '',
+          engineProfile: { engineHint: 'sing-box', panelUrl: '', panelToken: '', configPath: '/usr/local/etc/sing-box/config.json' },
+          exitAdapter: { adapterType: 'auto_host_api', apiBaseUrl: '', statusCmd: '', switchCmd: '', latencyCmd: '' },
           trafficSnapshot: {
             usedBytes: 41467904000,
             totalBytes: 322122547200,
@@ -70,11 +155,14 @@ function createInitialDemoState() {
             syncedAt: synced,
             source: 'host-billing',
           },
-          notes: 'Alpine 3.21 · 支持 10 地区宿主机家宽单选切换与独立计费',
+          notes: 'Alpine 3.21 · 支持宿主机动态发现任意新增出口（点击“同步出口列表”体验实时发现 UK/TW）',
         },
         {
           id: 'nat_demo_jp',
           name: 'Demo Tokyo NAT',
+          nodeRole: 'nat',
+          providerName: 'RelayCloud',
+          groupName: '东京家宽',
           region: 'JP',
           plan: '东京 SoftBank 家宽 mini (LXC NAT)',
           providerProfileId: 'relay_main',
@@ -92,6 +180,8 @@ function createInitialDemoState() {
           sshKeyPath: '',
           singboxConfigPath: '/usr/local/etc/sing-box/config.json',
           realityPublicKey: '',
+          engineProfile: { engineHint: 'sing-box', panelUrl: '', panelToken: '', configPath: '/usr/local/etc/sing-box/config.json' },
+          exitAdapter: { adapterType: 'auto_host_api', apiBaseUrl: '', statusCmd: '', switchCmd: '', latencyCmd: '' },
           trafficSnapshot: {
             usedBytes: 13314398617,
             totalBytes: 107374182400,
@@ -104,6 +194,50 @@ function createInitialDemoState() {
             source: 'dashboard',
           },
           notes: 'Alpine 3.21 · 东京原生低延迟落地机',
+        },
+        {
+          id: 'nat_demo_custom',
+          name: 'Demo EU Custom NAT',
+          nodeRole: 'nat',
+          providerName: 'EuroNAT',
+          groupName: '欧洲多厂家',
+          region: 'DE',
+          plan: '法兰克福多出口 NAT (自定义适配器)',
+          providerProfileId: 'euronat_1',
+          portalUrl: 'https://eu-nat.example.com/nodes/88',
+          publicIp: '203.0.113.88',
+          servicePort: 31000,
+          monthlyQuotaGB: 500,
+          billingCycle: 'monthly',
+          priceCny: 15,
+          expiresAt: futureDate(31),
+          autoRenew: false,
+          shareLink: '',
+          sshPort: 31022,
+          sshUser: 'root',
+          sshKeyPath: '',
+          singboxConfigPath: '/usr/local/etc/sing-box/config.json',
+          realityPublicKey: '',
+          engineProfile: { engineHint: 'sing-box', panelUrl: '', panelToken: '', configPath: '/usr/local/etc/sing-box/config.json' },
+          exitAdapter: {
+            adapterType: 'custom_http_json',
+            apiBaseUrl: 'http://10.20.0.1:8080/api',
+            statusCmd: '',
+            switchCmd: '',
+            latencyCmd: '',
+          },
+          trafficSnapshot: {
+            usedBytes: 64424509440,
+            totalBytes: 536870912000,
+            usedText: '60.00 GB',
+            totalText: '500.00 GB',
+            percent: 12.0,
+            cycleText: '自定义 HTTP JSON 出口适配',
+            expiresAt: futureDate(31),
+            syncedAt: synced,
+            source: 'host-billing',
+          },
+          notes: '演示第三方 NAT 厂家自定义出口 API（DE / NL / FR / Direct 动态切换）',
         },
       ],
       providerAccounts: [
@@ -220,6 +354,82 @@ function createInitialDemoState() {
       },
     ],
     natInbounds: {
+      vps_demo_3xui: [
+        {
+          tag: 'vless-3xui-443',
+          type: 'vless',
+          listenPort: 443,
+          isPrimary: true,
+          sni: 'www.microsoft.com',
+          shortId: 'b2c3d4e5',
+          userCount: 2,
+          users: ['Alice', 'Kenji'],
+          usersDetail: [
+            { name: 'Alice', uuid: '44444444-4444-4aaa-8bbb-000000000001', flow: 'xtls-rprx-vision' },
+            { name: 'Kenji', uuid: '55555555-4444-4aaa-8bbb-000000000002', flow: 'xtls-rprx-vision' },
+          ],
+        },
+        {
+          tag: 'trojan-3xui-8443',
+          type: 'trojan',
+          listenPort: 8443,
+          isPrimary: false,
+          sni: 'cdn.example.com',
+          password: 'demo_trojan_pass_tokyo',
+          userCount: 1,
+          users: ['Bob'],
+          usersDetail: [{ name: 'Bob', username: 'Bob', password: 'demo_trojan_pass_tokyo' }],
+        },
+        {
+          tag: 'vmess-ws-2053',
+          type: 'vmess',
+          listenPort: 2053,
+          isPrimary: false,
+          sni: 'ws.example.com',
+          userCount: 1,
+          users: ['Charlie'],
+          usersDetail: [{ name: 'Charlie', uuid: '66666666-4444-4aaa-8bbb-000000000003' }],
+        },
+      ],
+      vps_demo_sui: [
+        {
+          tag: 'hy2-sui-8443',
+          type: 'hysteria2',
+          listenPort: 8443,
+          isPrimary: true,
+          sni: 'sg.example.com',
+          password: 'demo_hy2_pass_sg01',
+          userCount: 2,
+          users: ['Alice', 'SG_Team'],
+          usersDetail: [
+            { name: 'Alice', username: 'Alice', password: 'demo_hy2_pass_sg01' },
+            { name: 'SG_Team', username: 'SG_Team', password: 'demo_hy2_pass_sg02' },
+          ],
+        },
+        {
+          tag: 'tuic-sui-9443',
+          type: 'tuic',
+          listenPort: 9443,
+          isPrimary: false,
+          sni: 'sg.example.com',
+          userCount: 1,
+          users: ['Alice'],
+          usersDetail: [
+            { name: 'Alice', uuid: '77777777-4444-4aaa-8bbb-000000000007', password: 'demo_tuic_pass_sg' },
+          ],
+        },
+        {
+          tag: 'anytls-sui-10443',
+          type: 'anytls',
+          listenPort: 10443,
+          isPrimary: false,
+          sni: 'sg.example.com',
+          password: 'demo_anytls_pass_sg',
+          userCount: 1,
+          users: ['Bob'],
+          usersDetail: [{ name: 'Bob', username: 'Bob', password: 'demo_anytls_pass_sg' }],
+        },
+      ],
       nat_demo_global: [
         {
           tag: 'socks-in-25000',
@@ -247,7 +457,21 @@ function createInitialDemoState() {
           ],
         },
       ],
+      nat_demo_custom: [
+        {
+          tag: 'hy2-eu-31000',
+          type: 'hysteria2',
+          listenPort: 31000,
+          isPrimary: true,
+          sni: 'eu.example.com',
+          password: 'demo_eu_hy2_pass',
+          userCount: 1,
+          users: ['Alice'],
+          usersDetail: [{ username: 'Alice', name: 'Alice', password: 'demo_eu_hy2_pass' }],
+        },
+      ],
     },
+    natDiscoveredNewExits: false,
     natExits: {
       nat_demo_global: {
         ok: true,
@@ -265,6 +489,19 @@ function createInitialDemoState() {
         totalBytes: 322122547200,
         percent: 12.9,
         quotaStatus: '正常',
+        exits: [
+          { code: 'us', label: 'America AT&T 家宽', multiplier: '1×' },
+          { code: 'jp', label: 'Japan SoftBank 家宽', multiplier: '1.5×' },
+          { code: 'hkt', label: 'Hong Kong HKT 家宽', multiplier: '2×' },
+          { code: 'hgc', label: 'Hong Kong HGC 家宽', multiplier: '2×' },
+          { code: 'sgv', label: 'Singapore ViewQwest 家宽', multiplier: '2×' },
+          { code: 'au', label: 'Australia 家宽', multiplier: '3×' },
+          { code: 'kr', label: 'Korea 家宽', multiplier: '2×' },
+          { code: 'my', label: 'Malaysia 家宽', multiplier: '2×' },
+          { code: 'mo', label: 'Macau CTM 家宽', multiplier: '2×' },
+          { code: 'mos', label: 'Macau CTM 特价', multiplier: '1.5×' },
+          { code: 'direct', label: '默认直连', multiplier: '1×' },
+        ],
         breakdown: [
           { code: 'us', label: 'America AT&T', usageText: '34.20 GB', multiplier: '1' },
           { code: 'jp', label: 'Japan SoftBank', usageText: '2.80 GB', multiplier: '1.5' },
@@ -288,7 +525,38 @@ function createInitialDemoState() {
         totalBytes: 0,
         percent: 0,
         quotaStatus: '正常',
+        exits: [
+          { code: 'jp', label: 'Japan SoftBank 家宽', multiplier: '原生计费' },
+          { code: 'direct', label: '默认直连', multiplier: '原生计费' },
+        ],
         breakdown: [],
+      },
+      nat_demo_custom: {
+        ok: true,
+        kind: 'custom',
+        currentExitCode: 'de',
+        currentExit: 'Germany Frankfurt 家宽',
+        multiplier: '1×',
+        plan: '欧洲多厂家自定义出口',
+        cycle: '自定义 HTTP JSON 接口',
+        expiresAt: futureDate(31),
+        billedText: '60.00 GB',
+        totalText: '500.00 GB',
+        remainText: '440.00 GB',
+        usedBytes: 64424509440,
+        totalBytes: 536870912000,
+        percent: 12.0,
+        quotaStatus: '正常',
+        exits: [
+          { code: 'de', label: 'Germany Frankfurt 家宽', multiplier: '1×' },
+          { code: 'nl', label: 'Netherlands Amsterdam 家宽', multiplier: '1.2×' },
+          { code: 'fr', label: 'France Paris 家宽', multiplier: '1.5×' },
+          { code: 'direct', label: '默认直连', multiplier: '1×' },
+        ],
+        breakdown: [
+          { code: 'de', label: 'Germany Frankfurt 家宽', usageText: '48.20 GB', multiplier: '1' },
+          { code: 'nl', label: 'Netherlands Amsterdam 家宽', usageText: '11.80 GB', multiplier: '1.2' },
+        ],
       },
     },
     natLatencies: {
@@ -303,6 +571,11 @@ function createInitialDemoState() {
         { code: 'my', label: 'Malaysia 家宽', reachable: true, ms: 44.1 },
         { code: 'mo', label: 'Macau CTM 家宽', reachable: true, ms: 1.8 },
         { code: 'mos', label: 'Macau CTM 特价', reachable: false, ms: null },
+      ],
+      nat_demo_custom: [
+        { code: 'de', label: 'Germany Frankfurt 家宽', reachable: true, ms: 4.2 },
+        { code: 'nl', label: 'Netherlands Amsterdam 家宽', reachable: true, ms: 11.8 },
+        { code: 'fr', label: 'France Paris 家宽', reachable: true, ms: 16.4 },
       ],
     },
     mihomo: {
@@ -690,28 +963,42 @@ export async function demoInvoke(cmd, args = {}) {
 
     case 'mutate_node_inbound': {
       const { nodeId, payload } = args;
-      const list = nodeId === 'vps_main' ? state.vpsExtraInbounds : (state.natInbounds[nodeId] || []);
+      if (nodeId !== 'vps_main' && !state.natInbounds[nodeId]) {
+        state.natInbounds[nodeId] = [];
+      }
+      const list = nodeId === 'vps_main' ? state.vpsExtraInbounds : state.natInbounds[nodeId];
       if (payload.op === 'add') {
-        const proto = payload.proto || 'socks';
-        const pass = payload.password || (proto === 'vless' ? randomUuidV4() : proto === 'shadowsocks' ? randomSs2022Key() : randomHex(16));
+        const proto = String(payload.proto || 'socks').toLowerCase();
+        const meta = PROTOCOL_REGISTRY[proto] || PROTOCOL_REGISTRY.socks;
+        const pass = payload.password || (
+          meta.credType === 'uuid'
+            ? randomUuidV4()
+            : meta.credType === 'ss2022'
+              ? randomSs2022Key()
+              : randomHex(16)
+        );
         const uname = payload.username || 'user';
+        const detail = meta.credType === 'uuid'
+          ? { name: uname, uuid: pass, flow: proto === 'vless' ? 'xtls-rprx-vision' : '', password: proto === 'tuic' ? randomHex(12) : '' }
+          : { username: uname, name: uname, password: pass };
         list.push({
           tag: payload.tag,
           type: proto,
-          listenPort: payload.port || 25000,
+          listenPort: payload.port || meta.defaultPort || 25000,
           isPrimary: false,
           sni: payload.sni || 'www.microsoft.com',
-          method: '2022-blake3-aes-128-gcm',
+          method: payload.method || '2022-blake3-aes-128-gcm',
           password: pass,
           userCount: 1,
           users: [proto === 'shadowsocks' ? payload.tag : uname],
-          usersDetail: [proto === 'vless' ? { name: uname, uuid: pass, flow: 'xtls-rprx-vision' } : { username: uname, name: uname, password: pass }],
+          usersDetail: [detail],
         });
       } else if (payload.op === 'upsert_user') {
         const all = nodeId === 'vps_main' ? buildVpsInbounds() : list;
         const target = all.find((i) => i.tag === payload.tag);
         if (target) {
-          const pass = payload.password || (target.type === 'vless' ? randomUuidV4() : randomHex(16));
+          const meta = PROTOCOL_REGISTRY[target.type] || PROTOCOL_REGISTRY.socks;
+          const pass = payload.password || (meta.credType === 'uuid' ? randomUuidV4() : randomHex(16));
           if (nodeId === 'vps_main' && target.isPrimary) {
             const u = state.vpsUsers.find((x) => x.name === payload.origName);
             if (u) {
@@ -722,8 +1009,8 @@ export async function demoInvoke(cmd, args = {}) {
             }
           } else {
             const idx = target.usersDetail.findIndex((x) => (x.username || x.name) === (payload.origName || payload.username));
-            const item = target.type === 'vless'
-              ? { name: payload.username, uuid: pass, flow: 'xtls-rprx-vision' }
+            const item = meta.credType === 'uuid'
+              ? { name: payload.username, uuid: pass, flow: target.type === 'vless' ? 'xtls-rprx-vision' : '' }
               : { username: payload.username, name: payload.username, password: pass };
             if (idx >= 0) target.usersDetail[idx] = item;
             else target.usersDetail.push(item);
@@ -749,6 +1036,66 @@ export async function demoInvoke(cmd, args = {}) {
       return { ok: true, message: `[演示模式] 已完成节点变更 (${payload.op})` };
     }
 
+    case 'probe_node_capabilities': {
+      const nid = args.nodeId || 'vps_main';
+      if (nid === 'vps_main') {
+        const eng = ENGINE_CATALOG['sb-script'];
+        return {
+          ok: true,
+          sshLatencyMs: Math.round(jitter(142, 6)),
+          os: 'Ubuntu 24.04.2 LTS',
+          osId: 'ubuntu',
+          osVersion: '24.04',
+          kernel: '6.8.0-49-generic',
+          arch: 'x86_64',
+          initSystem: 'systemd',
+          firewall: 'ufw',
+          primaryEngine: 'sb-script',
+          engineType: 'sb-script',
+          engineLabel: eng.name,
+          engineVersion: 'sing-box 1.11.4',
+          writeMode: eng.writeMode,
+          detectedEngines: [
+            { id: 'sb-script', version: 'sing-box 1.11.4' },
+            { id: 'sing-box', version: 'sing-box 1.11.4' },
+          ],
+          supportedProtocols: [...eng.defaultProtocols],
+          configPath: '/etc/sing-box/config.json',
+          hostExitApiReachable: false,
+          probedAt: Math.floor(Date.now() / 1000),
+        };
+      }
+      const nat = state.config.natNodes.find((n) => n.id === nid);
+      const hint = nat?.engineProfile?.engineHint || 'auto';
+      let engineType = hint !== 'auto' ? hint : 'sing-box';
+      if (nid === 'vps_demo_3xui') engineType = '3x-ui';
+      if (nid === 'vps_demo_sui') engineType = 's-ui';
+      const eng = ENGINE_CATALOG[engineType] || ENGINE_CATALOG['sing-box'];
+      const isVps = nat?.nodeRole === 'vps';
+      const is3xui = engineType === '3x-ui' || engineType === 'xray-raw';
+      return {
+        ok: true,
+        sshLatencyMs: Math.round(jitter(isVps ? 68 : 42, 5)),
+        os: isVps ? 'Debian GNU/Linux 12 (bookworm)' : 'Alpine Linux v3.21',
+        osId: isVps ? 'debian' : 'alpine',
+        osVersion: isVps ? '12' : '3.21',
+        kernel: isVps ? '6.1.0-28-amd64' : '6.6.60-0-lts',
+        arch: 'x86_64',
+        initSystem: isVps ? 'systemd' : 'openrc',
+        firewall: isVps ? 'ufw' : 'nftables',
+        primaryEngine: engineType,
+        engineType,
+        engineLabel: eng.name,
+        engineVersion: is3xui ? 'Xray 25.1.30 / 3x-ui 2.4.9' : engineType === 's-ui' ? 's-ui 1.3.4 / sing-box 1.11.4' : 'sing-box 1.11.4',
+        writeMode: eng.writeMode,
+        detectedEngines: [{ id: engineType, version: is3xui ? '2.4.9' : '1.11.4' }],
+        supportedProtocols: [...eng.defaultProtocols],
+        configPath: nat?.singboxConfigPath || '/usr/local/etc/sing-box/config.json',
+        hostExitApiReachable: !isVps && (nat?.exitAdapter?.adapterType || 'auto_host_api') !== 'none',
+        probedAt: Math.floor(Date.now() / 1000),
+      };
+    }
+
     case 'get_all_nodes_users':
       return {
         ok: true,
@@ -757,6 +1104,7 @@ export async function demoInvoke(cmd, args = {}) {
             nodeId: 'vps_main',
             nodeKind: 'vps',
             name: state.config.name,
+            providerName: state.config.providerName || 'CloudVPS',
             region: state.config.region || 'US',
             host: state.config.host,
             publicKey: state.config.realityPublicKey,
@@ -765,8 +1113,9 @@ export async function demoInvoke(cmd, args = {}) {
           },
           ...state.config.natNodes.map((n) => ({
             nodeId: n.id,
-            nodeKind: 'nat',
+            nodeKind: n.nodeRole === 'vps' ? 'vps' : 'nat',
             name: n.name,
+            providerName: n.providerName || '',
             region: n.region,
             host: n.publicIp,
             publicKey: n.realityPublicKey || '',
@@ -776,18 +1125,28 @@ export async function demoInvoke(cmd, args = {}) {
         ],
       };
 
-    case 'get_nat_alpine_overview':
+    case 'get_nat_alpine_overview': {
+      const nat = state.config.natNodes.find((n) => n.id === args.nodeId);
+      const isVps = nat?.nodeRole === 'vps';
+      const hint = nat?.engineProfile?.engineHint || 'sing-box';
       return {
         ok: true,
-        os: 'Alpine Linux v3.21',
-        uptimeSec: 6 * 86400 + 11 * 3600,
-        sshLatencyMs: args.nodeId === 'nat_demo_jp' ? 42 : 58,
-        cpuPercent: jitter(2.4, 0.8),
-        memory: { total: 134217728, used: 29779558, percent: 22.2 },
-        disk: { percent: 38.4 },
-        network: { rxBytes: 8589934592, txBytes: 8589934592 },
-        singbox: { active: true, version: 'sing-box version 1.11.4', memoryBytes: 34603008 },
+        os: isVps ? 'Debian GNU/Linux 12 (bookworm)' : 'Alpine Linux v3.21',
+        uptimeSec: (isVps ? 24 : 6) * 86400 + 11 * 3600,
+        sshLatencyMs: args.nodeId === 'nat_demo_jp' ? 42 : isVps ? 66 : 58,
+        cpuPercent: jitter(isVps ? 9.6 : 2.4, 0.9),
+        memory: isVps
+          ? { total: 2147483648, used: 492830720, percent: 22.9 }
+          : { total: 134217728, used: 29779558, percent: 22.2 },
+        disk: { percent: isVps ? 28.1 : 38.4 },
+        network: { rxBytes: isVps ? 68719476736 : 8589934592, txBytes: isVps ? 64424509440 : 8589934592 },
+        singbox: {
+          active: true,
+          version: hint === '3x-ui' ? 'Xray 25.1.30 (3x-ui)' : hint === 's-ui' ? 'sing-box 1.11.4 (s-ui)' : 'sing-box version 1.11.4',
+          memoryBytes: isVps ? 52428800 : 34603008,
+        },
       };
+    }
 
     case 'get_nat_alpine_config': {
       const nat = state.config.natNodes.find((n) => n.id === args.nodeId);
@@ -905,21 +1264,62 @@ export async function demoInvoke(cmd, args = {}) {
     case 'close_remote_singbox_panel_conn':
       return { ok: true };
 
-    case 'get_nat_exit_status':
-      return structuredClone(state.natExits[args.nodeId] || { ok: true, kind: 'none' });
+    case 'get_nat_exit_status': {
+      const nat = state.config.natNodes.find((n) => n.id === args.nodeId);
+      if (nat?.nodeRole === 'vps' || nat?.exitAdapter?.adapterType === 'none') {
+        return { ok: true, kind: 'none', exits: [] };
+      }
+      // 模拟用户在“全球家宽 NAT”点击「同步出口列表」时，宿主机实时发现新增的英国/台湾家宽出口
+      if (args.nodeId === 'nat_demo_global' && args.discoverNew && !state.natDiscoveredNewExits) {
+        state.natDiscoveredNewExits = true;
+        const g = state.natExits.nat_demo_global;
+        if (g && Array.isArray(g.exits)) {
+          g.exits.splice(g.exits.length - 1, 0,
+            { code: 'uk', label: 'United Kingdom 家宽', multiplier: '2.5×' },
+            { code: 'tw', label: 'Taiwan HiNet 家宽', multiplier: '2×' },
+          );
+          state.natLatencies.nat_demo_global.push(
+            { code: 'uk', label: 'United Kingdom 家宽', reachable: true, ms: 184.5 },
+            { code: 'tw', label: 'Taiwan HiNet 家宽', reachable: true, ms: 19.6 },
+          );
+        }
+      }
+      if (!state.natExits[args.nodeId] && nat?.exitAdapter?.adapterType === 'custom_http_json') {
+        state.natExits[args.nodeId] = {
+          ok: true,
+          kind: 'custom',
+          currentExitCode: 'de',
+          currentExit: 'Germany Frankfurt 家宽',
+          multiplier: '1×',
+          plan: '自定义厂家出口',
+          cycle: nat.exitAdapter.apiBaseUrl || '自定义 HTTP API',
+          exits: [
+            { code: 'de', label: 'Germany Frankfurt 家宽', multiplier: '1×' },
+            { code: 'nl', label: 'Netherlands Amsterdam 家宽', multiplier: '1.2×' },
+            { code: 'direct', label: '默认直连', multiplier: '1×' },
+          ],
+          breakdown: [],
+        };
+      }
+      return structuredClone(state.natExits[args.nodeId] || { ok: true, kind: 'none', exits: [] });
+    }
 
     case 'get_nat_exit_latency':
       return { ok: true, items: structuredClone(state.natLatencies[args.nodeId] || []) };
 
     case 'switch_nat_exit_cmd': {
+      const code = String(args.exitCode || '').trim();
+      if (!isValidExitCode(code)) {
+        throw new Error(`出口代号格式非法: ${code}`);
+      }
       const cur = state.natExits[args.nodeId];
       if (cur) {
-        const meta = RESIDENTIAL_GLOBAL_EXITS.find((e) => e.code === args.exitCode);
-        cur.currentExitCode = args.exitCode;
-        cur.currentExit = meta ? meta.label : (args.exitCode === 'direct' ? '默认直连' : 'Japan SoftBank 家宽');
-        cur.multiplier = meta ? meta.mult : '原生计费';
+        const meta = (cur.exits || []).find((e) => e.code === code);
+        cur.currentExitCode = code;
+        cur.currentExit = meta ? meta.label : (code === 'direct' ? '默认直连' : `${code.toUpperCase()} 出口`);
+        cur.multiplier = meta?.multiplier || '1×';
       }
-      return structuredClone(cur || { ok: true, kind: 'none' });
+      return structuredClone(cur || { ok: true, kind: 'none', exits: [] });
     }
 
     case 'run_nat_exit_diag':

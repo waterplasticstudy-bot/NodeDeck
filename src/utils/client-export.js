@@ -609,6 +609,66 @@ function buildLandingProxyList(ctxs, extraManagedIps = []) {
         },
         'dialer-proxy': dialer,
       });
+    } else if (proto === 'vmess') {
+      proxies.push({
+        ...base,
+        type: 'vmess',
+        uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
+        alterId: 0,
+        cipher: 'auto',
+        tls: true,
+        udp: true,
+        servername: ctx.sni || DEFAULT_SNI,
+        'dialer-proxy': dialer,
+      });
+    } else if (proto === 'trojan') {
+      proxies.push({
+        ...base,
+        type: 'trojan',
+        password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
+        sni: ctx.sni || DEFAULT_SNI,
+        udp: true,
+        'dialer-proxy': dialer,
+      });
+    } else if (proto === 'hysteria2') {
+      proxies.push({
+        ...base,
+        type: 'hysteria2',
+        password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
+        sni: ctx.sni || DEFAULT_SNI,
+        'skip-cert-verify': false,
+        'dialer-proxy': dialer,
+      });
+    } else if (proto === 'tuic') {
+      proxies.push({
+        ...base,
+        type: 'tuic',
+        uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
+        password: ctx.password || 'REPLACE_PASSWORD',
+        sni: ctx.sni || DEFAULT_SNI,
+        'congestion-controller': 'bbr',
+        'udp-relay-mode': 'native',
+        'dialer-proxy': dialer,
+      });
+    } else if (proto === 'anytls') {
+      proxies.push({
+        ...base,
+        type: 'anytls',
+        password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
+        sni: ctx.sni || DEFAULT_SNI,
+        'client-fingerprint': 'chrome',
+        udp: true,
+        'dialer-proxy': dialer,
+      });
+    } else if (proto === 'wireguard') {
+      proxies.push({
+        ...base,
+        type: 'wireguard',
+        'private-key': ctx.password || ctx.credential || 'REPLACE_PRIVATE_KEY',
+        'public-key': ctx.publicKey || 'REPLACE_PUBLIC_KEY',
+        udp: true,
+        'dialer-proxy': dialer,
+      });
     } else if (proto === 'shadowsocks') {
       proxies.push({
         ...base,
@@ -809,6 +869,48 @@ function renderProxyYamlBlock(obj, indent = '  ') {
       `${indent}  reality-opts:`,
       `${indent}    public-key: ${q(obj['reality-opts']['public-key'])}`,
       `${indent}    short-id: ${q(obj['reality-opts']['short-id'])}`,
+    );
+  } else if (obj.type === 'vmess') {
+    lines.push(
+      `${indent}  uuid: ${q(obj.uuid)}`,
+      `${indent}  alterId: ${obj.alterId ?? 0}`,
+      `${indent}  cipher: ${q(obj.cipher || 'auto')}`,
+      `${indent}  tls: true`,
+      `${indent}  udp: true`,
+      `${indent}  servername: ${q(obj.servername)}`,
+    );
+  } else if (obj.type === 'trojan') {
+    lines.push(
+      `${indent}  password: ${q(obj.password)}`,
+      `${indent}  sni: ${q(obj.sni)}`,
+      `${indent}  udp: true`,
+    );
+  } else if (obj.type === 'hysteria2') {
+    lines.push(
+      `${indent}  password: ${q(obj.password)}`,
+      `${indent}  sni: ${q(obj.sni)}`,
+      `${indent}  skip-cert-verify: false`,
+    );
+  } else if (obj.type === 'tuic') {
+    lines.push(
+      `${indent}  uuid: ${q(obj.uuid)}`,
+      `${indent}  password: ${q(obj.password)}`,
+      `${indent}  sni: ${q(obj.sni)}`,
+      `${indent}  congestion-controller: ${q(obj['congestion-controller'] || 'bbr')}`,
+      `${indent}  udp-relay-mode: ${q(obj['udp-relay-mode'] || 'native')}`,
+    );
+  } else if (obj.type === 'anytls') {
+    lines.push(
+      `${indent}  password: ${q(obj.password)}`,
+      `${indent}  sni: ${q(obj.sni)}`,
+      `${indent}  client-fingerprint: chrome`,
+      `${indent}  udp: true`,
+    );
+  } else if (obj.type === 'wireguard') {
+    lines.push(
+      `${indent}  private-key: ${q(obj['private-key'])}`,
+      `${indent}  public-key: ${q(obj['public-key'])}`,
+      `${indent}  udp: true`,
     );
   } else if (obj.type === 'ss') {
     lines.push(

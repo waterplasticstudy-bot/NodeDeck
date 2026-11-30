@@ -190,6 +190,7 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
   const u = user || (Array.isArray(inb.usersDetail) && inb.usersDetail[0]) || {};
   const rawUser = u.username || u.name || '';
   const rawPass = u.password || inb.password || '';
+  const sni = inb.sni || DEFAULT_SNI;
   const remark = buildNodeRemark(nodeName, inb.tag, u.name || u.username);
   const hash = encodeURIComponent(remark);
 
@@ -199,13 +200,67 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
       encryption: 'none',
       flow: u.flow || 'xtls-rprx-vision',
       security: 'reality',
-      sni: inb.sni || DEFAULT_SNI,
+      sni,
       fp: 'chrome',
       pbk: publicKey || '',
       sid: inb.shortId || '',
       type: 'tcp',
     });
     return `vless://${uid}@${host}:${port}?${q.toString()}#${hash}`;
+  }
+  if (type === 'vmess') {
+    const payload = {
+      v: '2',
+      ps: remark,
+      add: host,
+      port: String(port),
+      id: u.uuid || '',
+      aid: '0',
+      scy: 'auto',
+      net: inb.transport || 'ws',
+      type: 'none',
+      host: sni,
+      path: inb.path || '/',
+      tls: inb.tls === false ? '' : 'tls',
+      sni,
+    };
+    return `vmess://${toBase64Utf8(JSON.stringify(payload))}`;
+  }
+  if (type === 'trojan') {
+    const q = new URLSearchParams({
+      security: 'tls',
+      sni,
+      type: 'tcp',
+    });
+    return `trojan://${encodeURIComponent(rawPass)}@${host}:${port}?${q.toString()}#${hash}`;
+  }
+  if (type === 'hysteria2') {
+    const q = new URLSearchParams({
+      sni,
+      insecure: '0',
+    });
+    return `hysteria2://${encodeURIComponent(rawPass)}@${host}:${port}/?${q.toString()}#${hash}`;
+  }
+  if (type === 'tuic') {
+    const uid = u.uuid || '';
+    const q = new URLSearchParams({
+      congestion_control: 'bbr',
+      alpn: 'h3',
+      sni,
+      udp_relay_mode: 'native',
+    });
+    return `tuic://${encodeURIComponent(uid)}:${encodeURIComponent(rawPass)}@${host}:${port}?${q.toString()}#${hash}`;
+  }
+  if (type === 'anytls') {
+    const q = new URLSearchParams({ sni });
+    return `anytls://${encodeURIComponent(rawPass)}@${host}:${port}/?${q.toString()}#${hash}`;
+  }
+  if (type === 'wireguard') {
+    const q = new URLSearchParams({
+      publickey: publicKey || inb.publicKey || '',
+      mtu: String(inb.mtu || 1420),
+    });
+    return `wireguard://${encodeURIComponent(rawPass)}@${host}:${port}/?${q.toString()}#${hash}`;
   }
   if (type === 'shadowsocks') {
     const method = inb.method || '2022-blake3-aes-128-gcm';
@@ -241,6 +296,7 @@ export function buildMihomoYaml(
   const proto = String(inb.type || '').toLowerCase();
   const u = user || (Array.isArray(inb.usersDetail) && inb.usersDetail[0]) || {};
   const displayName = buildNodeRemark(nodeName, inb.tag, u.name || u.username);
+  const usesUuid = proto === 'vless' || proto === 'vmess' || proto === 'tuic';
   return renderSingleProxyYaml({
     nodeName,
     landingName: displayName,
@@ -252,7 +308,8 @@ export function buildMihomoYaml(
     publicKey,
     method: inb.method || '',
     username: u.username || u.name || '',
-    credential: proto === 'vless' ? (u.uuid || '') : (u.password || inb.password || ''),
+    credential: usesUuid ? (u.uuid || '') : (u.password || inb.password || ''),
+    password: u.password || inb.password || '',
     flow: u.flow || 'xtls-rprx-vision',
     dialerProxy,
   });

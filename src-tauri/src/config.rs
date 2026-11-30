@@ -96,12 +96,59 @@ pub struct TrafficSnapshot {
     pub source: String,
 }
 
-/// 轻量 LXC / Alpine NAT 实例配置（同时服务节点控制面板与续费台账）
+/// 节点代理引擎 / 面板描述档案（支持自动探测或人工指定 sing-box / sb-script / s-ui / 3x-ui / xray-raw）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EngineProfileConfig {
+    pub engine_hint: String,
+    pub panel_url: String,
+    pub panel_token: String,
+    pub config_path: String,
+}
+
+impl Default for EngineProfileConfig {
+    fn default() -> Self {
+        Self {
+            engine_hint: "auto".to_string(),
+            panel_url: String::new(),
+            panel_token: String::new(),
+            config_path: String::new(),
+        }
+    }
+}
+
+/// 跨厂家 NAT 出口适配器配置（兼容原厂 10.10.0.1 API、自定义 HTTP JSON 与自定义 SSH 命令）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ExitAdapterConfig {
+    pub adapter_type: String,
+    pub api_base_url: String,
+    pub status_cmd: String,
+    pub switch_cmd: String,
+    pub latency_cmd: String,
+}
+
+impl Default for ExitAdapterConfig {
+    fn default() -> Self {
+        Self {
+            adapter_type: "auto_host_api".to_string(),
+            api_base_url: String::new(),
+            status_cmd: String::new(),
+            switch_cmd: String::new(),
+            latency_cmd: String::new(),
+        }
+    }
+}
+
+/// 统一托管机器实例配置（同时支持任意数量 NAT 与扩展 VPS，向后兼容旧版 natNodes[]）
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct NatNodeConfig {
     pub id: String,
     pub name: String,
+    pub node_role: String,
+    pub provider_name: String,
+    pub group_name: String,
     pub region: String,
     pub plan: String,
     pub provider_profile_id: String,
@@ -120,6 +167,8 @@ pub struct NatNodeConfig {
     pub ssh_key_path: String,
     pub singbox_config_path: String,
     pub reality_public_key: String,
+    pub engine_profile: EngineProfileConfig,
+    pub exit_adapter: ExitAdapterConfig,
     pub traffic_snapshot: Option<TrafficSnapshot>,
     pub notes: String,
 }
@@ -129,6 +178,9 @@ impl Default for NatNodeConfig {
         Self {
             id: String::new(),
             name: String::new(),
+            node_role: "nat".to_string(),
+            provider_name: String::new(),
+            group_name: String::new(),
             region: "JP".to_string(),
             plan: String::new(),
             provider_profile_id: "provider_1".to_string(),
@@ -146,6 +198,8 @@ impl Default for NatNodeConfig {
             ssh_key_path: String::new(),
             singbox_config_path: DEFAULT_NAT_SINGBOX_CONFIG.to_string(),
             reality_public_key: String::new(),
+            engine_profile: EngineProfileConfig::default(),
+            exit_adapter: ExitAdapterConfig::default(),
             traffic_snapshot: None,
             notes: String::new(),
         }
@@ -201,12 +255,15 @@ impl Default for ProviderAccountConfig {
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub name: String,
+    pub provider_name: String,
+    pub group_name: String,
     pub region: String,
     pub host: String,
     pub ssh_port: u16,
     pub user: String,
     pub key_path: String,
     pub reality_public_key: String,
+    pub engine_profile: EngineProfileConfig,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: u64,
     pub clash_api_port: u16,
@@ -232,12 +289,15 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             name: DEFAULT_SERVER_NAME.to_string(),
+            provider_name: String::new(),
+            group_name: String::new(),
             region: "US".to_string(),
             host: DEFAULT_HOST.to_string(),
             ssh_port: DEFAULT_SSH_PORT,
             user: DEFAULT_SSH_USER.to_string(),
             key_path: DEFAULT_KEY_PATH.to_string(),
             reality_public_key: String::new(),
+            engine_profile: EngineProfileConfig::default(),
             monthly_quota_gb: DEFAULT_MONTHLY_QUOTA_GB,
             clash_api_port: DEFAULT_CLASH_API_PORT,
             mihomo_api_url: DEFAULT_MIHOMO_API_URL.to_string(),

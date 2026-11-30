@@ -1,0 +1,5 @@
+{
+  "name": "NodeDeck",
+  "description": "Local-only multi-node workbench for VPS, Alpine NAT, sing-box protocols, Mihomo control, offline config export, and renewal tracking.",
+  "requestFramePermissions": []
+}

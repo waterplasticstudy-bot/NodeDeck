@@ -55,6 +55,7 @@ pub fn run() {
             commands::restore_singbox_backup,
             commands::mutate_node_inbound,
             commands::get_all_nodes_users,
+            commands::probe_node_capabilities,
             commands::get_nat_alpine_overview,
             commands::get_nat_alpine_config,
             commands::get_nat_alpine_logs,

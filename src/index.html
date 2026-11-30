@@ -4,6 +4,9 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>NodeDeck</title>
+  <meta name="description" content="Local-only multi-node workbench for VPS, Alpine NAT, sing-box protocols, Mihomo control, offline config export, and renewal tracking." />
+  <meta property="og:title" content="NodeDeck" />
+  <meta property="og:description" content="Local-only multi-node workbench for VPS, Alpine NAT, sing-box protocols, Mihomo control, offline config export, and renewal tracking." />
   <link rel="stylesheet" href="./styles/tokens.css" />
   <link rel="stylesheet" href="./styles/layout.css" />
   <link rel="stylesheet" href="./styles/components.css" />
@@ -23,7 +26,7 @@
 
     <div class="node-switcher-wrap">
       <div class="node-switcher-label">当前托管节点</div>
-      <select class="node-switcher" id="nodeSwitcher" title="一键切换主 VPS 与全部家宽 NAT 实例"></select>
+      <select class="node-switcher" id="nodeSwitcher" title="一键切换多机 VPS 与全部厂家 NAT 实例"></select>
     </div>
 
     <div class="nav-group-label">节点控制面板</div>
@@ -107,9 +110,19 @@
     </header>
 
     <div class="quick-node-bar" id="quickNodeBar">
-      <div class="quick-node-pills" id="quickNodePills"></div>
+      <div class="node-filter-bar">
+        <div class="seg" id="nodeRoleFilterSeg" title="按节点角色筛选">
+          <button type="button" data-role-filter="all" class="active">全部</button>
+          <button type="button" data-role-filter="vps">VPS</button>
+          <button type="button" data-role-filter="nat">NAT</button>
+        </div>
+        <select id="nodeProviderFilter" title="按服务商厂家筛选">
+          <option value="all">全部厂家</option>
+        </select>
+        <div class="quick-node-pills" id="quickNodePills"></div>
+      </div>
       <div class="toolbar">
-        <button class="btn sm" id="quickOpenSbBtn" title="在内置交互终端中直接为当前节点打开 sing-box 管理脚本 (sb)">⌨️ 当前节点 sb 脚本</button>
+        <button class="btn sm" id="quickOpenSbBtn" title="在内置交互终端中直接为当前节点打开代理管理脚本">⌨️ 当前节点脚本终端</button>
       </div>
     </div>
 
@@ -187,6 +200,17 @@
               </svg>
             </div>
           </div>
+        </div>
+
+        <div class="card mb-lg" id="vpsCapCard">
+          <div class="card-head mb-xs">
+            <div>
+              <h3 class="card-title-lg">系统与代理引擎能力画像</h3>
+              <div class="sub-note">自动探测 OS、Init 服务、防火墙与已安装脚本/面板 (sing-box / sb / s-ui / 3x-ui / Xray)，实时同步可用协议</div>
+            </div>
+            <button class="btn sm" id="vpsProbeCapBtn" type="button">🔍 重新探测</button>
+          </div>
+          <div id="vpsCapBody"><span class="sub-note">正在自动探测本机系统与代理核心能力...</span></div>
         </div>
 
         <div class="grid-2">
@@ -328,6 +352,17 @@
             </div>
           </div>
           <div class="grid-4" id="natKpiGrid"></div>
+        </div>
+
+        <div class="card mb-lg hidden" id="natCapCard">
+          <div class="card-head mb-xs">
+            <div>
+              <h3 class="card-title-lg">系统与代理引擎能力画像</h3>
+              <div class="sub-note">零 Python POSIX SSH 探测 · 自动识别 Alpine / Debian / Ubuntu 与 sing-box / s-ui / 3x-ui / Xray</div>
+            </div>
+            <button class="btn sm" id="natProbeCapBtn" type="button">🔍 重新探测</button>
+          </div>
+          <div id="natCapBody"><div class="sub-note">正在自动探测该机器系统与引擎能力...</div></div>
         </div>
 
         <div class="card mb-lg hidden" id="natExitCard"></div>
@@ -760,6 +795,17 @@
           </div>
         </div>
 
+        <div class="card mb-lg" id="sbCapMatrixCard">
+          <div class="card-head mb-xs">
+            <div>
+              <h3 class="card-title-lg">当前机器动态可用协议矩阵</h3>
+              <div class="sub-note" id="sbCapSummary">正在读取本机探测到的系统与代理核心/面板支持列表...</div>
+            </div>
+            <button class="btn sm" id="sbReprobeCapBtn" type="button">🔍 重新探测引擎</button>
+          </div>
+          <div class="proto-chip-grid" id="sbCapMatrixGrid"></div>
+        </div>
+
         <div class="grid-2" id="sbInboundsGrid"></div>
 
         <div class="grid-2">
@@ -933,9 +979,9 @@
           </div>
           <div class="toolbar">
             <button class="btn sm" id="syncAllAssetsTrafficBtn">↻ 一键同步全部流量</button>
-            <button class="btn sm" id="pingAllNatBtn">⚡ 全部 NAT 测速</button>
+            <button class="btn sm" id="pingAllNatBtn">⚡ 全部机器测速</button>
             <button class="btn primary sm" id="addAccountBtn">＋ 新增账号</button>
-            <button class="btn sm" id="addNatBtn">＋ 新增 NAT</button>
+            <button class="btn sm" id="addNatBtn">＋ 新增机器 (VPS/NAT)</button>
           </div>
         </div>
       </div>
@@ -943,7 +989,19 @@
       <div class="card-label mb-sm">服务商 / 订阅多账号（独立 WebView2 Profile 会话隔离）</div>
       <div class="grid-3" id="providerAccountsGrid"></div>
 
-      <div class="card-label mt-lg mb-sm">纳管家宽 NAT 实例（与左上角节点切换器实时联动）</div>
+      <div class="flex-between mt-lg mb-sm">
+        <div class="card-label" style="margin:0;">多机节点池（独立 VPS + 多厂家 NAT · 与顶部节点切换器实时联动）</div>
+        <div class="node-filter-bar">
+          <div class="seg" id="assetsMachineRoleSeg">
+            <button type="button" data-role="all" class="active">全部机器</button>
+            <button type="button" data-role="vps">独立 VPS</button>
+            <button type="button" data-role="nat">家宽 NAT</button>
+          </div>
+          <select id="assetsMachineProviderFilter" title="按服务商厂家筛选机器">
+            <option value="all">全部厂家</option>
+          </select>
+        </div>
+      </div>
       <div class="grid-2" id="assetsNatGrid"></div>
     </section>
 
@@ -1130,12 +1188,19 @@
     </div>
   </div>
 
-  <!-- Modal: Edit / Create NAT Node -->
+  <!-- Modal: Edit / Create Managed Machine (VPS or Multi-Vendor NAT) -->
   <div class="modal-bg" id="natEditModal">
     <div class="modal wide modal-scroll">
-      <h3 id="natModalTitle">编辑家宽 NAT 节点</h3>
+      <h3 id="natModalTitle">编辑纳管机器节点</h3>
       <div class="form-grid mb-md">
-        <div class="field"><label>节点名称</label><input class="input" id="natName" placeholder="例如 Tokyo NAT" /></div>
+        <div class="field"><label>节点名称</label><input class="input" id="natName" placeholder="例如 Tokyo NAT / Singapore 3x-ui VPS" /></div>
+        <div class="field">
+          <label>节点角色</label>
+          <select id="natRole">
+            <option value="nat">🌍 家宽 / LXC NAT 实例</option>
+            <option value="vps">🖥️ 独立 VPS 服务器</option>
+          </select>
+        </div>
         <div class="field">
           <label>地区</label>
           <select id="natRegion">
@@ -1150,10 +1215,23 @@
             <option value="DE">🇩🇪 德国 (DE)</option>
           </select>
         </div>
-        <div class="field col-span-full"><label>套餐与形态描述</label><input class="input" id="natPlan" placeholder="例如 Alpine LXC IPv4 NAT" /></div>
+        <div class="field"><label>服务商 / 厂家名称</label><input class="input" id="natProviderName" placeholder="例如 CloudB / RackC / 自有宿主机" /></div>
+        <div class="field"><label>所属分组</label><input class="input" id="natGroupName" placeholder="例如 亚太家宽 / 欧美好线 / 生产节点" /></div>
+        <div class="field">
+          <label>代理引擎 / 面板提示</label>
+          <select id="natEngineHint">
+            <option value="auto">🤖 自动 SSH 探测（推荐）</option>
+            <option value="sing-box">sing-box 原生</option>
+            <option value="sb-script">sing-box (sb 脚本)</option>
+            <option value="s-ui">s-ui 面板 (sing-box)</option>
+            <option value="3x-ui">3x-ui 面板 (Xray-core)</option>
+            <option value="xray-raw">Xray-core 原生</option>
+          </select>
+        </div>
+        <div class="field col-span-full"><label>套餐与形态描述</label><input class="input" id="natPlan" placeholder="例如 Alpine LXC IPv4 NAT 或 Debian 12 KVM 2C2G" /></div>
         <div class="field col-span-full"><label>官方实例详情页 URL（点击直达 Web 终端 / 端口映射 / 续费）</label><input class="input mono" id="natPortalUrl" placeholder="https://panel.example.com/instances/1" /></div>
         <div class="field"><label>公网 IPv4（用于原生 TCP 测速与 SSH）</label><input class="input mono" id="natPublicIp" placeholder="例如 203.0.113.21" /></div>
-        <div class="field"><label>sing-box 映射公网端口</label><input class="input mono" id="natServicePort" type="number" placeholder="例如 25000" /></div>
+        <div class="field"><label>主入站公网端口</label><input class="input mono" id="natServicePort" type="number" placeholder="例如 25000 或 8443" /></div>
         <div class="field"><label>月费 / 周期价 (¥)</label><input class="input mono" id="natPrice" type="number" step="0.1" /></div>
         <div class="field"><label>到期日期 (YYYY-MM-DD)</label><input class="input mono" id="natExpires" type="date" /></div>
         <div class="field"><label>月流量配额 (GB)</label><input class="input mono" id="natQuota" type="number" /></div>
@@ -1165,33 +1243,53 @@
           </select>
         </div>
         <div class="field"><label>关联账号沙箱标识</label><input class="input mono" id="natProfileId" value="nat_main" /></div>
-        <div class="field"><label>可选：公网 SSH 映射端口（填 0 则免 SSH）</label><input class="input mono" id="natSshPort" type="number" placeholder="0 表示暂未映射" /></div>
-        <div class="field col-span-full"><label>可选：sing-box 节点分享链接（便于免 SSH 一键复制）</label><input class="input mono" id="natShareLink" placeholder="socks://... 或 vless://..." /></div>
-        <div class="field col-span-full"><label>可选：Alpine sing-box 配置文件路径</label><input class="input mono" id="natSbCfgPath" value="/usr/local/etc/sing-box/config.json" /></div>
+        <div class="field"><label>公网 SSH 端口（独立 VPS 常为 22，填 0 免 SSH）</label><input class="input mono" id="natSshPort" type="number" placeholder="0 表示暂未映射" /></div>
+        <div class="field col-span-full"><label>可选：远端 s-ui / 3x-ui 面板地址（用于标注或快速访问）</label><input class="input mono" id="natPanelUrl" placeholder="例如 http://127.0.0.1:2053" /></div>
+        <div class="field">
+          <label>多厂家 NAT 出口发现适配器</label>
+          <select id="natExitAdapterType">
+            <option value="auto_host_api">宿主机自动发现 HTTP API（推荐）</option>
+            <option value="custom_http_json">自定义厂家 HTTP JSON 接口</option>
+            <option value="custom_ssh_cmd">自定义容器内 CLI 切换命令</option>
+            <option value="none">单出口 / 独立 VPS（无切换）</option>
+          </select>
+        </div>
+        <div class="field" id="natExitApiWrap">
+          <label>宿主机 / 厂家出口 API 基地址（仅允许私网/回环）</label>
+          <input class="input mono" id="natExitApiUrl" placeholder="http://172.16.0.1:18080/api" />
+        </div>
+        <div class="field col-span-full"><label>可选：节点分享链接（便于免 SSH 一键复制）</label><input class="input mono" id="natShareLink" placeholder="socks://... 或 vless://..." /></div>
+        <div class="field col-span-full"><label>可选：代理配置文件路径</label><input class="input mono" id="natSbCfgPath" value="/usr/local/etc/sing-box/config.json" /></div>
         <div class="field col-span-full"><label>备注</label><input class="input" id="natNotes" /></div>
       </div>
       <div class="toolbar toolbar-between">
-        <button class="btn sm danger hidden" id="natDeleteBtn">🗑️ 删除此 NAT</button>
+        <button class="btn sm danger hidden" id="natDeleteBtn">🗑️ 删除此机器</button>
         <div class="toolbar">
           <button class="btn" id="natCancelBtn">取消</button>
-          <button class="btn primary" id="natSaveBtn">保存 NAT</button>
+          <button class="btn primary" id="natSaveBtn">保存节点</button>
         </div>
       </div>
     </div>
   </div>
 
-  <!-- Modal: Add / Edit Inbound Node (All 4 Protocols across VPS & NATs) -->
+  <!-- Modal: Add / Edit Inbound Node (Dynamic 11 Protocols synced by machine capability) -->
   <div class="modal-bg" id="addInbModal">
     <div class="modal wide modal-scroll">
-      <h3 id="inbModalTitle">新增 sing-box 入站节点</h3>
+      <h3 id="inbModalTitle">新增入站节点</h3>
       <div class="field mb-md">
-        <label>协议类型（四大主力协议全覆盖）</label>
+        <label>协议类型（已按当前机器探测引擎自动过滤同步）</label>
         <select id="newInbProto">
-          <option value="socks">SOCKS5（家宽落地主力 · 支持多用户与账号密码）</option>
-          <option value="vless">VLESS + Reality（TLS 伪装传输 · 自动生成/复用 X25519 密钥对）</option>
-          <option value="shadowsocks">Shadowsocks-2022（无 SNI · 适合兼容特定前置中转）</option>
-          <option value="http">HTTP 代理（支持账号密码认证）</option>
-          <option value="mixed">Mixed 混合代理（同端口同时支持 HTTP + SOCKS5）</option>
+          <option value="vless">VLESS + Reality</option>
+          <option value="vmess">VMess</option>
+          <option value="trojan">Trojan</option>
+          <option value="shadowsocks">Shadowsocks-2022</option>
+          <option value="hysteria2">Hysteria2 (QUIC)</option>
+          <option value="tuic">TUIC v5 (QUIC)</option>
+          <option value="anytls">AnyTLS</option>
+          <option value="socks">SOCKS5</option>
+          <option value="http">HTTP 代理</option>
+          <option value="mixed">Mixed 混合代理</option>
+          <option value="wireguard">WireGuard</option>
         </select>
       </div>
       <div class="form-grid mb-md">

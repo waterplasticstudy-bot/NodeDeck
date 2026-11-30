@@ -3,7 +3,8 @@
 ACTION="${1:-overview}"
 SB_CFG="${2:-/usr/local/etc/sing-box/config.json}"
 EXTRA="${3:-}"
-HOST_EXIT_API="http://10.10.0.1:19090/v1"
+API_OVERRIDE="${4:-}"
+HOST_EXIT_API="${API_OVERRIDE:-http://10.10.0.1:19090/v1}"
 
 find_sb_bin() {
   for p in /usr/local/bin/sing-box /usr/bin/sing-box /root/sing-box; do
@@ -720,17 +721,117 @@ if [ "$ACTION" = "close_conn" ]; then
   exit $?
 fi
 
+if [ "$ACTION" = "probe_capabilities" ]; then
+  OS_NAME=$(grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+  OS_ID=$(grep -m1 '^ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+  OS_VER=$(grep -m1 '^VERSION_ID=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"')
+  [ -z "$OS_NAME" ] && OS_NAME="$(uname -s 2>/dev/null || echo Linux)"
+  KERNEL=$(uname -r 2>/dev/null || echo "unknown")
+  ARCH=$(uname -m 2>/dev/null || echo "unknown")
+
+  INIT_SYS="unknown"
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    INIT_SYS="systemd"
+  elif command -v rc-service >/dev/null 2>&1 || [ -d /etc/init.d ]; then
+    if command -v rc-service >/dev/null 2>&1; then
+      INIT_SYS="openrc"
+    else
+      INIT_SYS="sysvinit"
+    fi
+  fi
+
+  FIREWALL="none"
+  if command -v ufw >/dev/null 2>&1; then
+    FIREWALL="ufw"
+  elif command -v nft >/dev/null 2>&1; then
+    FIREWALL="nftables"
+  elif command -v iptables >/dev/null 2>&1; then
+    FIREWALL="iptables"
+  fi
+
+  SB_BIN=$(find_sb_bin)
+  SB_VER=""
+  [ -n "$SB_BIN" ] && SB_VER=$("$SB_BIN" version 2>/dev/null | head -n 1)
+
+  SB_SCRIPT="false"
+  if command -v sb >/dev/null 2>&1 || [ -x /usr/local/bin/sb ] || [ -d /etc/sing-box/conf ]; then
+    SB_SCRIPT="true"
+  fi
+
+  SUI_INSTALLED="false"
+  SUI_VER=""
+  if [ -x /usr/local/s-ui/sui ] || [ -f /etc/systemd/system/s-ui.service ] || [ -x /etc/init.d/s-ui ] || command -v s-ui >/dev/null 2>&1; then
+    SUI_INSTALLED="true"
+    [ -x /usr/local/s-ui/sui ] && SUI_VER=$(/usr/local/s-ui/sui -v 2>/dev/null | head -n 1)
+  fi
+
+  XUI_INSTALLED="false"
+  XUI_VER=""
+  if [ -x /usr/local/x-ui/x-ui ] || [ -f /etc/systemd/system/x-ui.service ] || [ -x /etc/init.d/x-ui ] || command -v x-ui >/dev/null 2>&1; then
+    XUI_INSTALLED="true"
+    [ -x /usr/local/x-ui/x-ui ] && XUI_VER=$(/usr/local/x-ui/x-ui -v 2>/dev/null | head -n 1)
+  fi
+
+  XRAY_BIN=""
+  for xp in /usr/local/x-ui/bin/xray-linux-amd64 /usr/local/x-ui/bin/xray-linux-arm64 /usr/local/bin/xray /usr/bin/xray; do
+    if [ -x "$xp" ]; then XRAY_BIN="$xp"; break; fi
+  done
+  [ -z "$XRAY_BIN" ] && XRAY_BIN=$(command -v xray 2>/dev/null || echo "")
+  XRAY_VER=""
+  [ -n "$XRAY_BIN" ] && XRAY_VER=$("$XRAY_BIN" version 2>/dev/null | head -n 1)
+
+  HOST_API_OK="false"
+  PROBE_API=$(http_get "${HOST_EXIT_API}/usage" 3 2>/dev/null || http_get "${HOST_EXIT_API}/status" 3 2>/dev/null || http_get "${HOST_EXIT_API}/exits" 3 2>/dev/null || true)
+  [ -n "$PROBE_API" ] && HOST_API_OK="true"
+
+  echo "OS_NAME=$OS_NAME"
+  echo "OS_ID=$OS_ID"
+  echo "OS_VER=$OS_VER"
+  echo "KERNEL=$KERNEL"
+  echo "ARCH=$ARCH"
+  echo "INIT_SYS=$INIT_SYS"
+  echo "FIREWALL=$FIREWALL"
+  echo "SB_BIN=$SB_BIN"
+  echo "SB_VER=$SB_VER"
+  echo "SB_SCRIPT=$SB_SCRIPT"
+  echo "SUI_INSTALLED=$SUI_INSTALLED"
+  echo "SUI_VER=$SUI_VER"
+  echo "XUI_INSTALLED=$XUI_INSTALLED"
+  echo "XUI_VER=$XUI_VER"
+  echo "XRAY_BIN=$XRAY_BIN"
+  echo "XRAY_VER=$XRAY_VER"
+  echo "CFG_PATH=$SB_CFG"
+  echo "HOST_API_OK=$HOST_API_OK"
+  exit 0
+fi
+
 if [ "$ACTION" = "exit_status" ]; then
+  EXITS_JSON=$(http_get "${HOST_EXIT_API}/exits" 6 2>/dev/null || true)
   OUT=$(http_get "${HOST_EXIT_API}/usage" 10 2>/dev/null || true)
   if [ -n "$OUT" ] && printf '%s' "$OUT" | grep -q '当前出口'; then
     echo "KIND=global"
     printf '%s\n' "$OUT"
+    if [ -n "$EXITS_JSON" ]; then
+      printf '\n===NODEDECK_EXITS_JSON===\n%s\n' "$EXITS_JSON"
+    fi
     exit 0
   fi
   OUT2=$(http_get "${HOST_EXIT_API}/status" 10 2>/dev/null || true)
-  if [ -n "$OUT2" ] && printf '%s' "$OUT2" | grep -q '"mode"'; then
-    echo "KIND=jp"
+  if [ -n "$OUT2" ] && (printf '%s' "$OUT2" | grep -q '"mode"' || printf '%s' "$OUT2" | grep -q '"currentExit"' || printf '%s' "$OUT2" | grep -q '"exits"'); then
+    if printf '%s' "$OUT2" | grep -q '"exits"'; then
+      echo "KIND=custom"
+    else
+      echo "KIND=jp"
+    fi
     printf '%s\n' "$OUT2"
+    if [ -n "$EXITS_JSON" ]; then
+      printf '\n===NODEDECK_EXITS_JSON===\n%s\n' "$EXITS_JSON"
+    fi
+    exit 0
+  fi
+  if [ -n "$EXITS_JSON" ]; then
+    echo "KIND=custom"
+    printf '%s\n' "$EXITS_JSON"
     exit 0
   fi
   echo "KIND=none"
@@ -744,9 +845,12 @@ fi
 
 if [ "$ACTION" = "exit_switch" ]; then
   case "$EXTRA" in
-    au|my|hgc|hkt|kr|jp|mo|us|mos|sgv|direct) ;;
-    *) echo "ERROR: 不支持的出口代号 $EXTRA" >&2; exit 2 ;;
+    ''|*[!a-zA-Z0-9_-]*) echo "ERROR: 非法出口代号 $EXTRA" >&2; exit 2 ;;
   esac
+  if [ "${#EXTRA}" -gt 32 ]; then
+    echo "ERROR: 出口代号超长 $EXTRA" >&2
+    exit 2
+  fi
   RES=$(http_get "${HOST_EXIT_API}/switch/${EXTRA}" 20)
   printf '%s' "$RES" | grep -q '"ok"[ ]*:[ ]*true' || { echo "ERROR: 宿主机返回切换失败: $RES" >&2; exit 1; }
   echo "$RES"

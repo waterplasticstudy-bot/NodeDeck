@@ -6,9 +6,13 @@ import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
 import {
   ACCOUNT_CATEGORY_LABELS,
+  DEFAULT_HOST_EXIT_API_URL,
   DEFAULT_NAT_PORTAL_URL,
   DEFAULT_NAT_SINGBOX_CONFIG,
+  ENGINE_CATALOG,
   HEALTH_THRESHOLDS,
+  NODE_ROLE_LABELS,
+  NODE_ROLES,
 } from '../constants/ui-constants.js';
 import { invokeCmd, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -27,6 +31,8 @@ const $ = (id) => document.getElementById(id);
 
 let editingAccountId = null;
 let editingNatId = null;
+let machineRoleFilter = 'all';
+let machineProviderFilter = 'all';
 
 export function updateAssetsNavBadge(appState) {
   const cfg = appState.localConfig;
@@ -102,15 +108,18 @@ export function renderAssetsPage(appState) {
   for (const nat of nats) {
     const mc = calcMonthlyCost(nat.priceCny, nat.billingCycle);
     monthlyTotal += mc;
-    natCost += mc;
+    if (nat.nodeRole === NODE_ROLES.vps) vpsCost += mc;
+    else natCost += mc;
     if (getExpiryMeta(nat.expiresAt, nat.autoRenew).urgent) urgentCount += 1;
   }
 
+  const vpsExtraCount = nats.filter((n) => n.nodeRole === NODE_ROLES.vps).length;
+  const natOnlyCount = nats.length - vpsExtraCount;
   const activeSessionProfiles = Object.values(sessions).filter(Boolean).length;
   $('assetsMonthlyCost').textContent = `¥${monthlyTotal.toFixed(1)}`;
   $('assetsCostSub').textContent = `约 ¥${(monthlyTotal * 12).toFixed(0)}/年 · 订阅 ¥${airportCost.toFixed(0)} · VPS ¥${vpsCost.toFixed(0)} · NAT ¥${natCost.toFixed(0)}`;
   $('assetsTotalCount').textContent = String(accounts.length + nats.length);
-  $('assetsCountSub').textContent = `${accounts.length} 个服务商账号 · ${nats.length} 台家宽 NAT`;
+  $('assetsCountSub').textContent = `${accounts.length} 个服务商账号 · ${vpsExtraCount} 台扩展 VPS · ${natOnlyCount} 台 NAT`;
   $('assetsUrgentCount').textContent = String(urgentCount);
   $('assetsUrgentSub').textContent = urgentCount > 0 ? '请留意下方标橙/标红卡片续费' : '当前所有资产到期充裕';
   $('assetsSessionCount').textContent = String(activeSessionProfiles);
@@ -171,7 +180,30 @@ export function renderAssetsPage(appState) {
     </div>
   `;
 
-  $('assetsNatGrid').innerHTML = nats.map((nat) => {
+  const providerSel = $('assetsMachineProviderFilter');
+  const providers = [...new Set(nats.map((n) => (n.providerName || n.providerProfileId || '未分类厂家').trim()).filter(Boolean))];
+  if (providerSel) {
+    if (machineProviderFilter !== 'all' && !providers.includes(machineProviderFilter)) {
+      machineProviderFilter = 'all';
+    }
+    providerSel.innerHTML = `<option value="all">全部厂家 (${providers.length})</option>${providers.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}`;
+    providerSel.value = machineProviderFilter;
+  }
+
+  const filteredNats = nats.filter((nat) => {
+    const role = nat.nodeRole === NODE_ROLES.vps ? NODE_ROLES.vps : NODE_ROLES.nat;
+    const prov = (nat.providerName || nat.providerProfileId || '未分类厂家').trim();
+    if (machineRoleFilter !== 'all' && role !== machineRoleFilter) return false;
+    if (machineProviderFilter !== 'all' && prov !== machineProviderFilter) return false;
+    return true;
+  });
+
+  $('assetsNatGrid').innerHTML = filteredNats.map((nat) => {
+    const role = nat.nodeRole === NODE_ROLES.vps ? NODE_ROLES.vps : NODE_ROLES.nat;
+    const isVpsRole = role === NODE_ROLES.vps;
+    const prov = (nat.providerName || nat.providerProfileId || '').trim();
+    const engHint = nat.engineProfile?.engineHint || 'auto';
+    const engMeta = ENGINE_CATALOG[engHint];
     const exp = getExpiryMeta(nat.expiresAt, nat.autoRenew);
     const flag = countryFlag(nat.region);
     const ping = appState.natPingHist[nat.id]?.last;
@@ -193,11 +225,17 @@ export function renderAssetsPage(appState) {
             <span class="pill ${exp.tone}">${esc(exp.text)}</span>
           </div>
         </div>
-        <div class="sub-note">${esc(nat.plan || 'LXC IPv4 NAT')} · <strong>¥${Number(nat.priceCny || 0).toFixed(1)}/月</strong> · 配额 ${nat.monthlyQuotaGB || '--'} GB</div>
-        <div class="sub-note mono">公网入口：${nat.publicIp && nat.servicePort ? `${esc(nat.publicIp)}:${nat.servicePort}` : '点编辑补全公网 IP 与端口'} · 到期 ${esc(nat.expiresAt || '--')}</div>
+        <div class="row-wrap">
+          <span class="pill ${isVpsRole ? 'blue' : 'purple'} xs">${esc(NODE_ROLE_LABELS[role] || '家宽 NAT')}</span>
+          ${prov ? `<span class="pill gray xs">🏷️ ${esc(prov)}</span>` : ''}
+          ${nat.groupName ? `<span class="pill gray xs">${esc(nat.groupName)}</span>` : ''}
+          ${engMeta ? `<span class="pill ${engMeta.tone} xs">${esc(engMeta.badge)}</span>` : ''}
+        </div>
+        <div class="sub-note">${esc(nat.plan || (isVpsRole ? '独立 VPS' : 'LXC IPv4 NAT'))} · <strong>¥${Number(nat.priceCny || 0).toFixed(1)}/月</strong> · 配额 ${nat.monthlyQuotaGB || '--'} GB</div>
+        <div class="sub-note mono">公网入口：${nat.publicIp && nat.servicePort ? `${esc(nat.publicIp)}:${nat.servicePort}` : '点编辑补全公网 IP 与端口'} · SSH ${nat.sshPort ? `:${nat.sshPort}` : '未配'} · 到期 ${esc(nat.expiresAt || '--')}</div>
         ${renderTrafficProgressBlock(nat.trafficSnapshot)}
         <div class="toolbar mt-xs">
-          <button class="btn sm primary" data-action="nat-goto-monitor" data-id="${esc(nat.id)}">📊 节点与出口控制</button>
+          <button class="btn sm primary" data-action="nat-goto-monitor" data-id="${esc(nat.id)}">${isVpsRole ? '📊 节点与协议管理' : '📊 节点与出口控制'}</button>
           <button class="btn sm" data-action="nat-sync-traffic" data-id="${esc(nat.id)}">🪞 同步流量</button>
           <button class="btn sm" data-action="nat-open-portal" data-id="${esc(nat.id)}" ${nat.portalUrl ? '' : 'disabled'}>🖥️ 官方后台</button>
           <button class="btn sm" data-action="nat-edit" data-id="${esc(nat.id)}">✏️ 编辑</button>
@@ -207,7 +245,7 @@ export function renderAssetsPage(appState) {
   }).join('') || `
     <div class="card empty-state-box col-span-full">
       <div class="empty-state-icon">🌍</div>
-      <div class="sub-note">尚未引入家宽 / LXC NAT 实例。点击右上角「＋ 新增 NAT」即可接入 TCP 探活、Alpine 零 Python SSH 托管与多出口控制。</div>
+      <div class="sub-note">${nats.length ? '当前筛选条件下没有匹配的机器，请切换角色或厂家过滤器。' : '尚未添加扩展机器。点击右上角「＋ 新增机器 (VPS/NAT)」即可接入任意厂家的 VPS（含 3x-ui / s-ui / sing-box）或家宽 NAT。'}</div>
     </div>
   `;
 
@@ -257,14 +295,29 @@ function openAccountEditor(appState, accId = null) {
   openModal('accountEditModal');
 }
 
+function syncNatAdapterVisibility() {
+  const role = $('natRole')?.value || NODE_ROLES.nat;
+  const adapter = $('natExitAdapterType')?.value || 'auto_host_api';
+  const showApi = role !== NODE_ROLES.vps && (adapter === 'auto_host_api' || adapter === 'custom_http_json');
+  $('natExitApiWrap')?.classList.toggle('hidden', !showApi);
+}
+
 export function openNatEditor(appState, natId = null) {
   const nats = appState.localConfig?.natNodes || [];
   const nat = natId ? nats.find((n) => n.id === natId) : null;
   editingNatId = nat ? nat.id : null;
 
-  $('natModalTitle').textContent = nat ? `编辑 NAT「${nat.name}」` : '新增加宽 NAT 节点';
+  const role = nat?.nodeRole === NODE_ROLES.vps ? NODE_ROLES.vps : NODE_ROLES.nat;
+  const defaultAdapter = role === NODE_ROLES.vps ? 'none' : 'auto_host_api';
+  const adapterType = nat?.exitAdapter?.adapterType || defaultAdapter;
+
+  $('natModalTitle').textContent = nat ? `编辑机器「${nat.name}」` : '新增纳管机器 (VPS / NAT)';
   $('natName').value = nat?.name || '';
+  $('natRole').value = role;
   $('natRegion').value = nat?.region || 'JP';
+  $('natProviderName').value = nat?.providerName || '';
+  $('natGroupName').value = nat?.groupName || '';
+  $('natEngineHint').value = nat?.engineProfile?.engineHint || 'auto';
   $('natPlan').value = nat?.plan || '';
   $('natPortalUrl').value = nat?.portalUrl || DEFAULT_NAT_PORTAL_URL;
   $('natPublicIp').value = nat?.publicIp || '';
@@ -274,11 +327,15 @@ export function openNatEditor(appState, natId = null) {
   $('natQuota').value = nat?.monthlyQuotaGB || 100;
   $('natAutoRenew').value = String(nat ? Boolean(nat.autoRenew) : true);
   $('natProfileId').value = nat?.providerProfileId || 'nat_main';
-  $('natSshPort').value = nat?.sshPort || 0;
+  $('natSshPort').value = nat?.sshPort || (role === NODE_ROLES.vps ? 22 : 0);
+  $('natPanelUrl').value = nat?.engineProfile?.panelUrl || '';
+  $('natExitAdapterType').value = adapterType;
+  $('natExitApiUrl').value = nat?.exitAdapter?.apiBaseUrl || (adapterType === 'auto_host_api' ? DEFAULT_HOST_EXIT_API_URL : '');
   $('natShareLink').value = nat?.shareLink || '';
-  $('natSbCfgPath').value = nat?.singboxConfigPath || DEFAULT_NAT_SINGBOX_CONFIG;
+  $('natSbCfgPath').value = nat?.engineProfile?.configPath || nat?.singboxConfigPath || DEFAULT_NAT_SINGBOX_CONFIG;
   $('natNotes').value = nat?.notes || '';
 
+  syncNatAdapterVisibility();
   $('natDeleteBtn').classList.toggle('hidden', !nat);
   openModal('natEditModal');
 }
@@ -288,6 +345,34 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
   $('addNatBtn').addEventListener('click', () => openNatEditor(appState, null));
   $('accCancelBtn').addEventListener('click', () => closeModal('accountEditModal'));
   $('natCancelBtn').addEventListener('click', () => closeModal('natEditModal'));
+
+  $('natRole')?.addEventListener('change', (ev) => {
+    if (ev.target.value === NODE_ROLES.vps) {
+      $('natExitAdapterType').value = 'none';
+      if (!$('natSshPort').value || Number($('natSshPort').value) === 0) {
+        $('natSshPort').value = '22';
+      }
+    } else if ($('natExitAdapterType').value === 'none') {
+      $('natExitAdapterType').value = 'auto_host_api';
+      if (!$('natExitApiUrl').value) $('natExitApiUrl').value = DEFAULT_HOST_EXIT_API_URL;
+    }
+    syncNatAdapterVisibility();
+  });
+  $('natExitAdapterType')?.addEventListener('change', syncNatAdapterVisibility);
+
+  $('assetsMachineRoleSeg')?.addEventListener('click', (ev) => {
+    const btn = ev.target.closest('[data-role]');
+    if (!btn) return;
+    machineRoleFilter = btn.dataset.role || 'all';
+    $('assetsMachineRoleSeg').querySelectorAll('button').forEach((b) => {
+      b.classList.toggle('active', b === btn);
+    });
+    renderAssetsPage(appState);
+  });
+  $('assetsMachineProviderFilter')?.addEventListener('change', (ev) => {
+    machineProviderFilter = ev.target.value || 'all';
+    renderAssetsPage(appState);
+  });
 
   $('accSaveBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const name = $('accName').value.trim();
@@ -377,13 +462,19 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
 
   $('natSaveBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const name = $('natName').value.trim();
-    if (!name) return showToast('请填写 NAT 节点名称', true);
+    if (!name) return showToast('请填写机器节点名称', true);
     const list = [...(appState.localConfig?.natNodes || [])];
     const existing = editingNatId ? list.find((n) => n.id === editingNatId) : null;
+    const role = $('natRole').value === NODE_ROLES.vps ? NODE_ROLES.vps : NODE_ROLES.nat;
+    const cfgPath = $('natSbCfgPath').value.trim() || DEFAULT_NAT_SINGBOX_CONFIG;
+    const adapterType = role === NODE_ROLES.vps ? 'none' : ($('natExitAdapterType').value || 'auto_host_api');
     const nextNat = {
-      id: editingNatId || `nat_${Date.now().toString(36)}`,
+      id: editingNatId || `${role}_${Date.now().toString(36)}`,
       name,
       region: $('natRegion').value,
+      nodeRole: role,
+      providerName: $('natProviderName').value.trim(),
+      groupName: $('natGroupName').value.trim(),
       plan: $('natPlan').value.trim(),
       providerProfileId: $('natProfileId').value.trim() || 'nat_main',
       portalUrl: $('natPortalUrl').value.trim() || DEFAULT_NAT_PORTAL_URL,
@@ -398,7 +489,20 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
       sshPort: Number($('natSshPort').value) || 0,
       sshUser: existing?.sshUser || 'root',
       sshKeyPath: existing?.sshKeyPath || '',
-      singboxConfigPath: $('natSbCfgPath').value.trim() || DEFAULT_NAT_SINGBOX_CONFIG,
+      singboxConfigPath: cfgPath,
+      engineProfile: {
+        engineHint: $('natEngineHint').value || 'auto',
+        configPath: cfgPath,
+        panelUrl: $('natPanelUrl').value.trim(),
+        panelToken: existing?.engineProfile?.panelToken || '',
+      },
+      exitAdapter: {
+        adapterType,
+        apiBaseUrl: $('natExitApiUrl').value.trim(),
+        statusCmd: existing?.exitAdapter?.statusCmd || '',
+        switchCmd: existing?.exitAdapter?.switchCmd || '',
+        latencyCmd: existing?.exitAdapter?.latencyCmd || '',
+      },
       realityPublicKey: existing?.realityPublicKey || '',
       trafficSnapshot: existing?.trafficSnapshot || null,
       notes: $('natNotes').value.trim(),
@@ -410,8 +514,10 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
     try {
       const res = await invokeCmd('save_nat_nodes', { nodes: list });
       appState.localConfig.natNodes = res.natNodes;
+      if (appState.nodeCapCache) delete appState.nodeCapCache[nextNat.id];
+      if (appState.natExitCache) delete appState.natExitCache[nextNat.id];
       closeModal('natEditModal');
-      showToast(`已保存 NAT「${name}」`);
+      showToast(`已保存节点「${name}」`);
       onNodesChanged();
       await loadAssets(appState);
     } catch (err) {

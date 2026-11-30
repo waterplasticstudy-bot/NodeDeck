@@ -7,10 +7,13 @@ import { closeModal, openModal } from '../components/modal.js';
 import { setHealthPill, setRing } from '../components/ring-card.js';
 import { showToast } from '../components/toast.js';
 import {
+  CAPABILITY_CACHE_TTL_MS,
   DEFAULT_MONTHLY_QUOTA_GB,
   DEFAULT_PORT_BANDWIDTH_MBPS,
+  ENGINE_CATALOG,
   EXTERNAL_IP_CHECKERS,
   HEALTH_THRESHOLDS,
+  MAIN_VPS_NODE_ID,
   MAX_HISTORY_POINTS,
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
@@ -27,6 +30,7 @@ import {
   fmtUptime,
   nowTimeStr,
 } from '../utils/format.js';
+import { resolveSupportedProtocols } from '../utils/node-pool.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -99,6 +103,53 @@ function renderOverviewMembers(ml) {
       </div>
     `;
   }).join('');
+}
+
+function renderVpsCapabilityStrip(appState) {
+  const box = $('vpsCapBody');
+  if (!box) return;
+  const cache = appState.nodeCapCache?.[MAIN_VPS_NODE_ID];
+  const cap = cache?.data;
+  if (!cap) {
+    box.innerHTML = cache?.error
+      ? `<span class="sub-note text-danger">探测失败：${esc(cache.error)}</span>`
+      : '<span class="sub-note">点击右侧「🔍 重新探测」自动识别本机 OS、Init 服务、防火墙与已安装代理核心/面板</span>';
+    return;
+  }
+  const eng = ENGINE_CATALOG[cap.engineType] || ENGINE_CATALOG.unknown;
+  const protos = resolveSupportedProtocols(cap, []);
+  box.innerHTML = `
+    <div class="cap-strip mb-xs">
+      <span class="pill blue">🖥️ ${esc(cap.os || 'Linux')} (${esc(cap.arch || 'amd64')})</span>
+      <span class="pill ${eng.tone}">🧩 ${esc(cap.engineLabel || eng.name)}</span>
+      <span class="pill gray">⚙️ ${esc(cap.initSystem || 'systemd')} · 防火墙 ${esc(cap.firewall || 'ufw')}</span>
+      ${appState.localConfig?.providerName ? `<span class="pill gray">🏷️ ${esc(appState.localConfig.providerName)}</span>` : ''}
+    </div>
+    <div class="row-wrap">
+      <span class="sub-note">动态支持协议 (${protos.length})：</span>
+      ${protos.map((p) => `<span class="pill ${p.tone} xs">${esc(p.shortLabel)}</span>`).join('')}
+    </div>
+  `;
+}
+
+async function probeVpsCapabilities(appState, force = false) {
+  if (!appState.nodeCapCache) appState.nodeCapCache = {};
+  const cache = appState.nodeCapCache[MAIN_VPS_NODE_ID] || { data: null, error: null, fetchedAt: 0 };
+  appState.nodeCapCache[MAIN_VPS_NODE_ID] = cache;
+  if (!force && cache.fetchedAt > 0 && Date.now() - cache.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
+    renderVpsCapabilityStrip(appState);
+    return;
+  }
+  try {
+    const res = await invokeCmd('probe_node_capabilities', { nodeId: MAIN_VPS_NODE_ID });
+    cache.data = res;
+    cache.error = null;
+    cache.fetchedAt = Date.now();
+  } catch (err) {
+    cache.error = err.message;
+    cache.fetchedAt = Date.now();
+  }
+  renderVpsCapabilityStrip(appState);
 }
 
 export async function loadOverview(appState, forceSecurity = false) {
@@ -222,6 +273,7 @@ export async function loadOverview(appState, forceSecurity = false) {
     $('sbVerRow').textContent = `${sb.version.replace('sing-box version ', 'v')} (${fmtBytes(sb.memoryBytes)})`;
     $('sbPortRow').textContent = `TCP :${sb.config.listenPort} · Reality (${sb.config.sni})`;
     $('recentLogins').textContent = sec.recentLogins.length ? sec.recentLogins.join('\n') : '暂无记录';
+    probeVpsCapabilities(appState, forceSecurity);
   } catch (err) {
     $('connDot').className = 'dot red';
     $('connText').textContent = '未连接';
@@ -302,6 +354,10 @@ export async function openIpCheckSheet() {
 export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb }) {
   $('goAuditBtn').addEventListener('click', () => switchTab('audit'));
   $('ovOpenSbBtn')?.addEventListener('click', () => openTerminalSb());
+  $('vpsProbeCapBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    await probeVpsCapabilities(appState, true);
+    showToast('已完成主 VPS 系统与引擎能力探测');
+  }));
   $('forceSecBtn').addEventListener('click', (ev) => {
     withButtonLoading(ev.currentTarget, async () => {
       showToast('正在全量复检安全状态...');

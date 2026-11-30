@@ -8,12 +8,12 @@ use crate::alpine::{
     close_alpine_conn, configure_alpine_audit, fetch_alpine_audit, fetch_alpine_clash_info,
     fetch_alpine_config, fetch_alpine_config_fast, fetch_alpine_logs, fetch_alpine_overview,
     fetch_nat_exit_latency, fetch_nat_exit_status, manage_alpine_ledger, mutate_alpine_inbound,
-    restore_alpine_backup, run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit,
-    InboundMutateInput,
+    probe_node_capabilities_ssh, probe_vps_capabilities_ssh, restore_alpine_backup,
+    run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit, InboundMutateInput,
 };
 use crate::config::{
     build_vless_link, load_config, resolve_key_path, resolve_panel_dir, update_config, AppConfig,
-    ExportPresetConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
+    EngineProfileConfig, ExportPresetConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
 };
 use crate::constants::{
     DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SNI, INBOUND_TAG_PATTERN, MAIN_WINDOW_LABEL,
@@ -71,12 +71,15 @@ fn bad_request(msg: impl Into<String>) -> SshError {
 #[serde(rename_all = "camelCase")]
 pub struct PartialConfigInput {
     pub name: Option<String>,
+    pub provider_name: Option<String>,
+    pub group_name: Option<String>,
     pub region: Option<String>,
     pub host: Option<String>,
     pub ssh_port: Option<u16>,
     pub user: Option<String>,
     pub key_path: Option<String>,
     pub reality_public_key: Option<String>,
+    pub engine_profile: Option<EngineProfileConfig>,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: Option<u64>,
     pub clash_api_port: Option<u16>,
@@ -117,6 +120,12 @@ pub async fn save_config_cmd(
         if let Some(v) = input.name.filter(|s| !s.trim().is_empty()) {
             current.name = v.trim().to_string();
         }
+        if let Some(v) = input.provider_name {
+            current.provider_name = v.trim().to_string();
+        }
+        if let Some(v) = input.group_name {
+            current.group_name = v.trim().to_string();
+        }
         if let Some(v) = input.region.filter(|s| !s.trim().is_empty()) {
             current.region = v.trim().to_ascii_uppercase();
         }
@@ -134,6 +143,9 @@ pub async fn save_config_cmd(
         }
         if let Some(v) = input.reality_public_key {
             current.reality_public_key = v.trim().to_string();
+        }
+        if let Some(ep) = input.engine_profile {
+            current.engine_profile = ep;
         }
         if let Some(q) = input.monthly_quota_gb.filter(|&q| q > 0) {
             current.monthly_quota_gb = q;
@@ -751,6 +763,16 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
 }
 
 // ---------- Alpine NAT 深度托管、备份、实时审计与宿主机多出口控制命令 ----------
+
+#[tauri::command]
+pub async fn probe_node_capabilities(node_id: String) -> Result<Value, SshError> {
+    let cfg = load_config();
+    if node_id == "vps_main" {
+        return probe_vps_capabilities_ssh(&cfg).await;
+    }
+    let node = find_nat_node(&cfg, &node_id)?;
+    probe_node_capabilities_ssh(&node, &cfg.key_path).await
+}
 
 #[tauri::command]
 pub async fn get_nat_alpine_overview(node_id: String) -> Result<Value, SshError> {

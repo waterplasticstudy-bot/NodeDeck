@@ -16,5 +16,6 @@ pub use exits::{
     fetch_nat_exit_latency, fetch_nat_exit_status, run_nat_exit_diagnostics, switch_nat_exit,
 };
 pub use ssh::{
-    fetch_alpine_logs, fetch_alpine_overview, restore_alpine_backup, run_alpine_service_action,
+    fetch_alpine_logs, fetch_alpine_overview, probe_node_capabilities_ssh,
+    probe_vps_capabilities_ssh, restore_alpine_backup, run_alpine_service_action,
 };

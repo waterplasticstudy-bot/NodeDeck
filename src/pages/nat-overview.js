@@ -1,17 +1,20 @@
 /**
- * 家宽 NAT 专属节点总览模块（SWR 无闪烁缓存 + 独立流量条 + 宿主机多出口单选控制 + 延迟与 AI 体检）
+ * 通用多机/多厂家节点总览模块（额外独立 VPS + 全部 NAT：SWR 无闪烁缓存 + 系统/面板能力探测 + 动态 NAT 出口发现与单选控制）
  */
 
 import { drawAreaChart } from '../components/area-chart.js';
 import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
 import {
+  CAPABILITY_CACHE_TTL_MS,
   DEFAULT_NAT_PORTAL_URL,
+  ENGINE_CATALOG,
+  EXIT_ADAPTER_PRESETS,
   HEALTH_THRESHOLDS,
   MAX_HISTORY_POINTS,
   NAT_ALPINE_MIN_POLL_MS,
-  RESIDENTIAL_GLOBAL_EXITS,
-  RESIDENTIAL_JP_EXITS,
+  NODE_ROLE_LABELS,
+  NODE_ROLES,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -25,12 +28,14 @@ import {
   getExpiryMeta,
   nowTimeStr,
 } from '../utils/format.js';
+import { normalizeDynamicExits, resolveSupportedProtocols } from '../utils/node-pool.js';
 
 const $ = (id) => document.getElementById(id);
 
 const inFlightPing = new Set();
 const inFlightAlpine = new Set();
 const inFlightExit = new Set();
+const inFlightCap = new Set();
 const inFlightAutoTraffic = new Set();
 const lastAutoTrafficAt = {};
 let lastDiagText = '';
@@ -61,6 +66,22 @@ function getExitCache(appState, nodeId) {
   return appState.natExitCache[nodeId];
 }
 
+function getCapCache(appState, nodeId) {
+  if (!appState.nodeCapCache) appState.nodeCapCache = {};
+  if (!appState.nodeCapCache[nodeId]) {
+    appState.nodeCapCache[nodeId] = { data: null, error: null, fetchedAt: 0 };
+  }
+  return appState.nodeCapCache[nodeId];
+}
+
+function getKnownExitCodes(appState, nodeId) {
+  if (!appState.nodeKnownExits) appState.nodeKnownExits = {};
+  if (!appState.nodeKnownExits[nodeId]) {
+    appState.nodeKnownExits[nodeId] = new Set();
+  }
+  return appState.nodeKnownExits[nodeId];
+}
+
 export function renderNatPingChart(appState, nodeId) {
   const store = getPingStore(appState, nodeId);
   if (!store.times.length) {
@@ -82,7 +103,7 @@ export function renderNatPingChart(appState, nodeId) {
 }
 
 function resolveNatTrafficView(node, exitInfo, alpine) {
-  if (exitInfo?.kind === 'global' && exitInfo.totalBytes > 0) {
+  if ((exitInfo?.kind === 'global' || exitInfo?.kind === 'custom') && exitInfo.totalBytes > 0) {
     return {
       hasOfficial: true,
       usedText: exitInfo.billedText || fmtBytes(exitInfo.usedBytes),
@@ -117,8 +138,8 @@ function resolveNatTrafficView(node, exitInfo, alpine) {
       totalText: `${node.monthlyQuotaGB || 100} GB`,
       remainText: '',
       percent: Number(pct.toFixed(1)),
-      sourceLabel: '容器网卡累计',
-      subNote: '点下方「🪞 一键同步官方流量」可静默同步官方账单',
+      sourceLabel: '主机网卡累计',
+      subNote: '可点「🪞 一键同步官方流量」同步商家账单',
     };
   }
   return {
@@ -128,28 +149,35 @@ function resolveNatTrafficView(node, exitInfo, alpine) {
     remainText: '',
     percent: 0,
     sourceLabel: '待同步',
-    subNote: '点「🪞 一键同步官方流量」静默同步面板官方已用流量',
+    subNote: '可在续费中心或此处同步官方本月流量',
   };
 }
 
 function renderNatHeaderAndCards(appState, node) {
+  const isVps = node.nodeRole === NODE_ROLES.vps;
+  const roleTag = isVps ? 'VPS' : 'NAT';
+  const roleLabel = NODE_ROLE_LABELS[isVps ? 'vps' : 'nat'];
+  const providerTag = node.providerName ? ` · ${node.providerName}` : '';
   const flag = countryFlag(node.region);
   const exp = getExpiryMeta(node.expiresAt, node.autoRenew);
   const store = getPingStore(appState, node.id);
   const alpine = getAlpineCache(appState, node.id);
   const exitInfo = getExitCache(appState, node.id).data;
+  const cap = getCapCache(appState, node.id).data;
   const last = store.last;
-  const sshRtt = alpine.data?.sshLatencyMs;
+  const sshRtt = alpine.data?.sshLatencyMs || cap?.sshLatencyMs;
+  const engineId = cap?.engineType || node.engineProfile?.engineHint || 'sing-box';
+  const engineMeta = ENGINE_CATALOG[engineId] || ENGINE_CATALOG['sing-box'];
 
-  $('sideHost').textContent = node.publicIp ? `${node.publicIp}:${node.servicePort || '--'}` : 'NAT 官方托管模式';
+  $('sideHost').textContent = node.publicIp ? `${node.publicIp}:${node.servicePort || '--'}` : `${roleTag} 托管模式`;
   $('connDot').className = `dot ${last ? (last.reachable ? 'green' : 'red') : 'orange'}`;
-  $('connText').textContent = `${flag} ${node.name} (NAT)`;
+  $('connText').textContent = `${flag} ${node.name} (${roleTag})`;
   $('sbDot').className = `dot ${alpine.data ? (alpine.data.singbox?.active ? 'green' : 'red') : (node.sshPort > 0 ? 'green' : 'blue')}`;
   $('sbText').textContent = alpine.data?.singbox?.active
-    ? `sing-box 运行中 · SSH :${node.sshPort}`
+    ? `${engineMeta.badge} 运行中 · SSH :${node.sshPort}`
     : node.sshPort > 0
-      ? `Alpine SSH :${node.sshPort}`
-      : 'sing-box · 官方 Web 终端托管';
+      ? `${engineMeta.badge} · SSH :${node.sshPort}`
+      : `${engineMeta.badge} · Web 终端托管`;
   $('latChip').textContent = sshRtt
     ? `实测 SSH 往返 ${sshRtt} ms`
     : last
@@ -159,12 +187,14 @@ function renderNatHeaderAndCards(appState, node) {
     ? `${sshRtt}ms`
     : last && last.reachable
       ? fmtPingMs(last.ms).replace(' ', '')
-      : 'NAT';
+      : roleTag;
   $('upChip').textContent = alpine.data?.uptimeSec ? `已运行 ${fmtUptime(alpine.data.uptimeSec)}` : exp.text;
   $('syncChip').textContent = `更新于 ${alpine.timeStr || nowTimeStr()}`;
 
-  $('natTitleLine').textContent = `${flag} ${node.name} · ${node.plan || '家宽 LXC NAT'}`;
-  $('natSubLine').textContent = node.notes || '支持一键切换宿主机家宽出口、修改 sing-box 协议与密码或打开隔离官方终端';
+  $('natTitleLine').textContent = `${flag} ${node.name} · ${node.plan || roleLabel}${providerTag}`;
+  $('natSubLine').textContent = node.notes || (isVps
+    ? '支持自动探测系统/面板能力、多协议节点管理、成员审计与内置 SSH 交互终端'
+    : '支持自动发现宿主机新增出口、多厂家出口适配、协议密码修改与隔离官方终端');
 
   const pingValText = last ? (last.reachable ? fmtPingMs(last.ms) : '超时') : '--';
   const pingTone = !last
@@ -180,18 +210,23 @@ function renderNatHeaderAndCards(appState, node) {
   $('natLatestPingPill').className = `pill num ${pingTone}`;
 
   const traffic = resolveNatTrafficView(node, exitInfo, alpine);
-  const exitLabel = exitInfo?.currentExit || (node.region === 'JP' ? 'Japan SoftBank 家宽' : '标准出口');
-  const exitSub = exitInfo?.kind === 'global'
-    ? `当前倍率 ${exitInfo.multiplier || '--'} · 状态 ${exitInfo.quotaStatus || '正常'}`
-    : exitInfo?.kind === 'jp'
-      ? '面板原生流量计费（无倍率）'
-      : `隔离沙箱：${node.providerProfileId || 'nat_main'}`;
+  const thirdCardTitle = isVps ? '探测引擎与可用协议' : '当前生效家宽出口';
+  const thirdCardVal = isVps
+    ? (cap?.engineLabel || engineMeta.name)
+    : (exitInfo?.currentExit || (node.region === 'JP' ? 'Japan SoftBank 家宽' : '标准直连出口'));
+  const thirdCardSub = isVps
+    ? (cap ? `已支持 ${(cap.supportedProtocols || []).length} 种协议 · ${cap.initSystem || 'linux'}` : `配置提示：${engineMeta.badge}`)
+    : (exitInfo?.kind === 'global' || exitInfo?.kind === 'custom'
+      ? `当前倍率 ${exitInfo.multiplier || '1×'} · 动态发现 ${(exitInfo.exits || []).length} 个出口`
+      : exitInfo?.kind === 'jp'
+        ? '面板原生流量计费（无倍率）'
+        : `服务商：${node.providerName || node.providerProfileId || '默认'}`);
 
   $('natKpiGrid').innerHTML = `
     <div class="sub-panel">
       <div class="card-label">TCP 端口存活与握手</div>
       <div class="hero-num num mt-xs">${esc(pingValText)}</div>
-      <div class="sub-note">${node.publicIp && node.servicePort ? `${esc(node.publicIp)}:${node.servicePort}` : '点「编辑节点」补全 IP 与端口'}</div>
+      <div class="sub-note">${node.publicIp && node.servicePort ? `${esc(node.publicIp)}:${node.servicePort}` : '点「编辑」补全公网 IP 与端口'}</div>
     </div>
     <div class="sub-panel">
       <div class="flex-between">
@@ -203,21 +238,62 @@ function renderNatHeaderAndCards(appState, node) {
       <div class="sub-note">${esc(traffic.subNote)}</div>
     </div>
     <div class="sub-panel">
-      <div class="card-label">当前生效家宽出口</div>
-      <div class="hero-num-sm mt-xs">${esc(exitLabel)}</div>
-      <div class="sub-note">${esc(exitSub)}</div>
+      <div class="card-label">${esc(thirdCardTitle)}</div>
+      <div class="hero-num-sm mt-xs">${esc(thirdCardVal)}</div>
+      <div class="sub-note">${esc(thirdCardSub)}</div>
     </div>
     <div class="sub-panel">
-      <div class="card-label">月费与 Alpine SSH</div>
+      <div class="card-label">月费与 SSH 连接</div>
       <div class="hero-num-sm num mt-xs">¥${Number(node.priceCny || 0).toFixed(1)}<span class="hero-unit">/月</span> · ${node.sshPort > 0 ? `:${node.sshPort}` : '免SSH'}</div>
       <div class="sub-note"><span class="pill ${exp.tone} xs">${esc(exp.text)}</span> ${sshRtt ? `· 往返 ${sshRtt} ms` : ''}</div>
     </div>
   `;
 }
 
+function renderNodeCapabilityCard(appState, node) {
+  const card = $('natCapCard');
+  const body = $('natCapBody');
+  if (!card || !body) return;
+  if (!node.sshPort || !node.publicIp) {
+    card.classList.add('hidden');
+    return;
+  }
+  card.classList.remove('hidden');
+  const cache = getCapCache(appState, node.id);
+  const cap = cache.data;
+  if (!cap) {
+    body.innerHTML = cache.error
+      ? `<div class="sub-note text-danger">探测失败：${esc(cache.error)}</div>`
+      : '<div class="sub-note">正在自动探测该机器的操作系统、Init 服务、防火墙与已安装代理核心/面板...</div>';
+    return;
+  }
+  const protos = resolveSupportedProtocols(cap, []);
+  const eng = ENGINE_CATALOG[cap.engineType] || ENGINE_CATALOG.unknown;
+  const writeLabel = cap.writeMode === 'read-write' || cap.writeMode === 'direct-json'
+    ? '原子读写 + 自动回滚'
+    : cap.writeMode === 'panel-sync' || cap.writeMode === 'panel-api'
+      ? '面板同步模式'
+      : '只读检视';
+
+  body.innerHTML = `
+    <div class="cap-strip mb-sm">
+      <span class="pill blue">🖥️ ${esc(cap.os || 'Linux')} (${esc(cap.arch || 'amd64')})</span>
+      <span class="pill ${eng.tone}">🧩 ${esc(cap.engineLabel || eng.name)}</span>
+      <span class="pill gray">⚙️ ${esc(cap.initSystem || 'init')} · 防火墙 ${esc(cap.firewall || 'none')}</span>
+      <span class="pill green">🔒 ${esc(writeLabel)}</span>
+      ${node.providerName ? `<span class="pill gray">🏷️ ${esc(node.providerName)}</span>` : ''}
+    </div>
+    <div class="row-wrap">
+      <span class="sub-note">动态适配协议 (${protos.length})：</span>
+      ${protos.map((p) => `<span class="pill ${p.tone} xs">${esc(p.shortLabel)}</span>`).join('')}
+    </div>
+  `;
+}
+
 function renderExitControlCard(appState, node) {
   const card = $('natExitCard');
-  if (!node.sshPort || !node.publicIp) {
+  const adapterType = node.exitAdapter?.adapterType || (node.nodeRole === NODE_ROLES.vps ? 'none' : 'auto_host_api');
+  if (!node.sshPort || !node.publicIp || node.nodeRole === NODE_ROLES.vps || adapterType === 'none') {
     card.classList.add('hidden');
     return;
   }
@@ -236,110 +312,88 @@ function renderExitControlCard(appState, node) {
 
   card.classList.remove('hidden');
   const latItems = appState.natExitLatency[node.id] || [];
-  const latMap = new Map(latItems.map((it) => [it.code, it]));
+  const knownCodes = getKnownExitCodes(appState, node.id);
+  const exits = normalizeDynamicExits(exitInfo, latItems, knownCodes);
+  const curCode = exitInfo.currentExitCode || '';
+  const breakdownRows = (exitInfo.breakdown || []).filter((b) => !/^0\.00\s*B$/i.test(b.usageText));
+  const adapterMeta = EXIT_ADAPTER_PRESETS[adapterType] || EXIT_ADAPTER_PRESETS.auto_host_api;
 
-  if (exitInfo.kind === 'global') {
-    const usageMap = new Map((exitInfo.breakdown || []).map((b) => [b.code, b]));
-    const curCode = exitInfo.currentExitCode || '';
-    const breakdownRows = (exitInfo.breakdown || []).filter((b) => !/^0\.00\s*B$/i.test(b.usageText));
+  const isMulti = exitInfo.kind === 'global' || exitInfo.kind === 'custom' || exits.length > 2;
+  const subText = (exitInfo.kind === 'global' || exitInfo.kind === 'custom') && exitInfo.totalText
+    ? `严格单选互斥 · 已动态发现 <strong>${exits.length}</strong> 个出口 · 已计费 <strong>${esc(exitInfo.billedText || '--')}</strong> / ${esc(exitInfo.totalText)}（剩 <strong>${esc(exitInfo.remainText || '--')}</strong>）`
+    : `适配器：${esc(adapterMeta.label)} · 已动态发现 <strong>${exits.length}</strong> 个可用出口`;
 
-    card.innerHTML = `
-      <div class="card-head">
-        <div>
-          <h3 class="card-title-lg">🌍 宿主机多出口单选与计费明细</h3>
-          <div class="sub-note">严格单选互斥（同一时间仅 1 个出口生效）· 已计费 <strong>${esc(exitInfo.billedText)}</strong> / ${esc(exitInfo.totalText)}（剩 <strong>${esc(exitInfo.remainText)}</strong>）</div>
-        </div>
-        <div class="toolbar">
-          <button class="btn sm" data-action="exit-latency">⚡ 测全出口延迟</button>
-          <button class="btn sm" data-action="exit-diag">🩺 落地 IP 与 AI 体检</button>
-          <button class="btn sm" data-action="exit-refresh">↻ 刷新计费</button>
-        </div>
-      </div>
-
-      <div class="exit-grid mb-md">
-        ${RESIDENTIAL_GLOBAL_EXITS.map((ex) => {
-          const active = curCode === ex.code;
-          const lat = latMap.get(ex.code);
-          const u = usageMap.get(ex.code);
-          const latPill = lat
-            ? (lat.reachable
-              ? `<span class="pill ${lat.ms < 80 ? 'green' : lat.ms < 160 ? 'blue' : 'orange'} xs num">${lat.ms.toFixed(1)} ms</span>`
-              : '<span class="pill red xs">不可用</span>')
-            : '';
-          return `
-            <button class="exit-tile ${active ? 'selected' : ''}" data-action="exit-switch" data-code="${esc(ex.code)}" data-label="${esc(ex.label)}" data-mult="${esc(ex.mult)}">
-              <div class="exit-tile-main">
-                <div class="exit-tile-title">${ex.flag} ${esc(ex.label)} <span class="pill gray xs num">${esc(ex.mult)}</span></div>
-                <div class="exit-tile-sub num">本期实耗：${esc(u ? u.usageText : '0.00 B')}${active ? ' · 当前生效出口' : ''}</div>
-              </div>
-              <div class="exit-tile-right">
-                ${latPill}
-                ${active ? '<span class="pill blue xs">● 当前</span>' : '<span class="pill gray xs">切换</span>'}
-              </div>
-            </button>
-          `;
-        }).join('')}
-      </div>
-
-      ${breakdownRows.length ? `
-        <div class="sub-note mb-xs">已产生流量的地区实耗明细（${esc(exitInfo.cycle || '')}）：</div>
-        <div class="port-grid">
-          ${breakdownRows.map((b) => `<div class="port-chip"><strong>${esc(b.label)}</strong><span class="mono num">${esc(b.usageText)} × ${esc(b.multiplier)}</span></div>`).join('')}
-        </div>
-      ` : ''}
-    `;
-    return;
-  }
-
-  const curCode = exitInfo.currentExitCode || 'jp';
   card.innerHTML = `
     <div class="card-head">
       <div>
-        <h3 class="card-title-lg">🇯🇵 宿主机家宽出口单选与官方流量同步</h3>
-        <div class="sub-note">当前采用面板原生流量计费（无倍率）· 点击右侧按钮静默后台一键同步官方本月流量（无需手动弹窗切页）</div>
+        <h3 class="card-title-lg">${isMulti ? '🌍 宿主机多出口动态单选与计费' : '🇯🇵 宿主机家宽出口单选与流量同步'}</h3>
+        <div class="sub-note">${subText}</div>
       </div>
       <div class="toolbar">
-        <button class="btn sm primary" data-action="nat-scrape-traffic">🪞 一键同步官方流量</button>
+        <button class="btn sm primary" data-action="exit-sync-discover" title="从宿主机实时同步最新可用出口列表（自动发现新增地区）">🔄 同步出口列表</button>
+        ${exitInfo.kind === 'jp' ? '<button class="btn sm" data-action="nat-scrape-traffic">🪞 同步官方流量</button>' : ''}
+        <button class="btn sm" data-action="exit-latency">⚡ 测全出口延迟</button>
         <button class="btn sm" data-action="exit-diag">🩺 落地 IP 与 AI 体检</button>
-        <button class="btn sm" data-action="exit-refresh">↻ 刷新状态</button>
+        <button class="btn sm" data-action="exit-edit-adapter">⚙️ 适配器</button>
       </div>
     </div>
-    <div class="exit-grid">
-      ${RESIDENTIAL_JP_EXITS.map((ex) => {
+
+    <div class="exit-grid mb-md">
+      ${exits.map((ex) => {
         const active = curCode === ex.code;
+        const latPill = ex.reachable === true && ex.ms !== null
+          ? `<span class="pill ${ex.ms < 80 ? 'green' : ex.ms < 160 ? 'blue' : 'orange'} xs num">${Number(ex.ms).toFixed(1)} ms</span>`
+          : ex.reachable === false
+            ? '<span class="pill red xs">不可用</span>'
+            : '';
         return `
           <button class="exit-tile ${active ? 'selected' : ''}" data-action="exit-switch" data-code="${esc(ex.code)}" data-label="${esc(ex.label)}" data-mult="${esc(ex.mult)}">
             <div class="exit-tile-main">
-              <div class="exit-tile-title">${ex.flag} ${esc(ex.label)}</div>
-              <div class="exit-tile-sub">${esc(ex.mult)}${active ? ' · 当前生效出口' : ''}</div>
+              <div class="exit-tile-title">
+                ${ex.flag} ${esc(ex.label)}
+                <span class="pill gray xs num">${esc(ex.mult)}</span>
+                ${ex.isNew ? '<span class="pill green xs exit-new-badge">✨ 新发现</span>' : ''}
+              </div>
+              <div class="exit-tile-sub num">
+                ${isMulti ? `本期实耗：${esc(ex.usageText)}` : esc(ex.mult)}${active ? ' · 当前生效出口' : ''}
+              </div>
             </div>
             <div class="exit-tile-right">
+              ${latPill}
               ${active ? '<span class="pill blue xs">● 当前</span>' : '<span class="pill gray xs">切换</span>'}
             </div>
           </button>
         `;
       }).join('')}
     </div>
+
+    ${breakdownRows.length ? `
+      <div class="sub-note mb-xs">已产生流量的地区实耗明细（${esc(exitInfo.cycle || '')}）：</div>
+      <div class="port-grid">
+        ${breakdownRows.map((b) => `<div class="port-chip"><strong>${esc(b.label)}</strong><span class="mono num">${esc(b.usageText)} × ${esc(b.multiplier)}</span></div>`).join('')}
+      </div>
+    ` : ''}
   `;
 }
 
 function renderAlpineCard(node, cache) {
   const box = $('natAlpineBody');
+  const isVps = node.nodeRole === NODE_ROLES.vps;
   if (!node.sshPort || !node.publicIp) {
     $('natAlpineSub').textContent = '当前为免端口标准模式（零配置开箱即用）';
     box.innerHTML = `
       <div class="ios-list mb-md">
         <div class="ios-row">
           <div>
-            <div class="ios-row-title">方式 A：直接用官方 Web 终端管理 sing-box（推荐）</div>
-            <div class="ios-row-desc">无需多占 1 个端口映射，点击上方「打开官方 Web 终端」即可在隔离窗口内直接操作 Alpine 中的 sing-box。</div>
+            <div class="ios-row-title">方式 A：直接用官方 Web 终端管理（推荐）</div>
+            <div class="ios-row-desc">无需多占端口映射，点击上方「官方后台」即可在隔离窗口内直接操作远端实例。</div>
           </div>
           <button class="btn sm primary" data-action="nat-open-web">打开终端</button>
         </div>
         <div class="ios-row">
           <div>
-            <div class="ios-row-title">方式 B：映射 1 个公网 SSH 端口解锁实时监控与出口单选</div>
-            <div class="ios-row-desc">在服务商端口映射里将内网 22 映射到公网端口并填入本节点，即可直控多出口、改协议密码与查流量。</div>
+            <div class="ios-row-title">方式 B：填写公网 SSH 端口解锁实时监控、能力探测与多出口单选</div>
+            <div class="ios-row-desc">在机器编辑中补全公网 IP 与 SSH 端口，即可直控任意新增出口、修改协议密码与查流量。</div>
           </div>
           <button class="btn sm" data-action="nat-edit-inline">去填写</button>
         </div>
@@ -357,26 +411,53 @@ function renderAlpineCard(node, cache) {
       <div class="ios-list mb-md">
         <div class="ios-row"><span class="ios-row-title">系统与运行时间</span><span class="mono">${esc(res.os)} · ${fmtUptime(res.uptimeSec)}</span></div>
         <div class="ios-row"><span class="ios-row-title">CPU / 内存 / 硬盘</span><span class="mono num">CPU ${res.cpuPercent}% · 内存 ${fmtBytes(res.memory.used)}/${fmtBytes(res.memory.total)} · 盘 ${res.disk.percent}%</span></div>
-        <div class="ios-row"><span class="ios-row-title">sing-box 进程</span><span class="pill ${sb.active ? 'green' : 'red'}">${sb.active ? `运行中 (${fmtBytes(sb.memoryBytes)})` : '未运行'}</span></div>
-        <div class="ios-row"><span class="ios-row-title">sing-box 版本</span><span class="mono">${esc(sb.version || '--')}</span></div>
+        <div class="ios-row"><span class="ios-row-title">代理核心进程</span><span class="pill ${sb.active ? 'green' : 'red'}">${sb.active ? `运行中 (${fmtBytes(sb.memoryBytes)})` : '未运行'}</span></div>
+        <div class="ios-row"><span class="ios-row-title">核心版本</span><span class="mono">${esc(sb.version || '--')}</span></div>
       </div>
       ${cache.error ? `<div class="sub-note text-danger mb-sm">最近一次后台静默刷新波动：${esc(cache.error)}（已保留上次正常数据）</div>` : ''}
       <div class="toolbar">
         <button class="btn sm" data-action="nat-alpine-act" data-act="check">✅ 语法校验</button>
-        <button class="btn sm" data-action="nat-alpine-act" data-act="restart">🔁 重启 sb</button>
+        <button class="btn sm" data-action="nat-alpine-act" data-act="restart">🔁 重启服务</button>
         <button class="btn sm" data-action="nat-alpine-act" data-act="ports">🔌 监听端口</button>
-        <button class="btn sm" data-action="nat-goto-sb">🧩 改协议/密码</button>
+        <button class="btn sm" data-action="nat-goto-sb">🧩 ${isVps ? '协议与引擎管理' : '改协议/密码'}</button>
       </div>
     `;
     return;
   }
 
   if (cache.error) {
-    box.innerHTML = `<div class="notice-box">连接 Alpine SSH 失败：${esc(cache.error)}（你仍可直接使用上方「打开官方 Web 终端」）</div>`;
+    box.innerHTML = `<div class="notice-box">连接远端 SSH 失败：${esc(cache.error)}（你仍可直接使用上方「官方后台」）</div>`;
     return;
   }
 
-  box.innerHTML = '<div class="sub-note">首次拉取 Alpine 实时指标中...</div>';
+  box.innerHTML = '<div class="sub-note">首次拉取远端实时指标中...</div>';
+}
+
+export async function loadNodeCapabilities(appState, node, force = false) {
+  const cache = getCapCache(appState, node.id);
+  renderNodeCapabilityCard(appState, node);
+  if (!node.sshPort || !node.publicIp) return;
+  const now = Date.now();
+  if (!force && cache.fetchedAt > 0 && now - cache.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
+    return;
+  }
+  if (inFlightCap.has(node.id)) return;
+  inFlightCap.add(node.id);
+  try {
+    const res = await invokeCmd('probe_node_capabilities', { nodeId: node.id });
+    cache.data = res;
+    cache.error = null;
+    cache.fetchedAt = Date.now();
+  } catch (err) {
+    cache.error = err.message;
+    cache.fetchedAt = Date.now();
+  } finally {
+    inFlightCap.delete(node.id);
+    if (appState.activeNodeId === node.id) {
+      renderNatHeaderAndCards(appState, node);
+      renderNodeCapabilityCard(appState, node);
+    }
+  }
 }
 
 async function loadAlpineMetrics(appState, node, force = false) {
@@ -409,24 +490,43 @@ async function loadAlpineMetrics(appState, node, force = false) {
   }
 }
 
-async function loadExitStatus(appState, node, force = false) {
+async function loadExitStatus(appState, node, force = false, discoverNew = false) {
+  const adapterType = node.exitAdapter?.adapterType || (node.nodeRole === NODE_ROLES.vps ? 'none' : 'auto_host_api');
   const cache = getExitCache(appState, node.id);
   renderExitControlCard(appState, node);
-  if (!node.sshPort || !node.publicIp) return;
+  if (!node.sshPort || !node.publicIp || node.nodeRole === NODE_ROLES.vps || adapterType === 'none') return;
 
   const now = Date.now();
-  if (!force && cache.fetchedAt > 0 && now - cache.fetchedAt < NAT_ALPINE_MIN_POLL_MS) {
+  if (!force && !discoverNew && cache.fetchedAt > 0 && now - cache.fetchedAt < NAT_ALPINE_MIN_POLL_MS) {
     return;
   }
   if (inFlightExit.has(node.id)) return;
   inFlightExit.add(node.id);
 
   try {
-    const res = await invokeCmd('get_nat_exit_status', { nodeId: node.id });
+    const prevKnown = getKnownExitCodes(appState, node.id);
+    const prevExits = cache.data ? normalizeDynamicExits(cache.data, appState.natExitLatency[node.id] || []) : [];
+    if (prevKnown.size === 0 && prevExits.length > 0) {
+      prevExits.forEach((e) => prevKnown.add(e.code));
+    }
+
+    const res = await invokeCmd('get_nat_exit_status', { nodeId: node.id, discoverNew });
     cache.data = res;
     cache.error = null;
     cache.fetchedAt = Date.now();
-    if (res.kind === 'global' && res.totalBytes > 0) {
+
+    const nextExits = normalizeDynamicExits(res, appState.natExitLatency[node.id] || [], prevKnown);
+    const newlyFound = nextExits.filter((e) => e.isNew);
+    if (discoverNew && newlyFound.length > 0) {
+      showToast(`已从宿主机发现 ${newlyFound.length} 个新出口：${newlyFound.map((e) => `${e.flag} ${e.label}`).join('、')}`);
+    } else if (discoverNew) {
+      showToast(`已同步宿主机出口列表（共 ${nextExits.length} 个可用出口）`);
+    }
+    if (prevKnown.size === 0) {
+      nextExits.forEach((e) => prevKnown.add(e.code));
+    }
+
+    if ((res.kind === 'global' || res.kind === 'custom') && res.totalBytes > 0) {
       node.trafficSnapshot = {
         usedBytes: res.usedBytes,
         totalBytes: res.totalBytes,
@@ -439,7 +539,6 @@ async function loadExitStatus(appState, node, force = false) {
         source: 'host-billing',
       };
     } else if (res.kind === 'jp' && node.portalUrl) {
-      // 日本 NAT 采用面板原生计费：已登录沙箱时自动后台静默同步官方流量（10 分钟节流或手动强制刷新时触发，绝不弹窗打扰）
       const stale = Date.now() - (lastAutoTrafficAt[node.id] || 0) > 600000;
       if ((force || stale) && !inFlightAutoTraffic.has(node.id)) {
         inFlightAutoTraffic.add(node.id);
@@ -470,7 +569,7 @@ async function loadExitStatus(appState, node, force = false) {
 
 export async function pingActiveNat(appState, node) {
   if (!node.publicIp || !node.servicePort) {
-    $('natPingNote').textContent = '尚未填写公网 IP 与映射端口，点「编辑节点」补充后自动开启实时 TCP 测速';
+    $('natPingNote').textContent = '尚未填写公网 IP 与服务端口，点「编辑」补充后自动开启实时 TCP 测速';
     renderNatHeaderAndCards(appState, node);
     return;
   }
@@ -508,12 +607,14 @@ export async function loadNatOverview(appState, forceAlpine = false) {
   const node = getActiveNatNode(appState);
   if (!node) return;
   renderNatHeaderAndCards(appState, node);
+  renderNodeCapabilityCard(appState, node);
   renderExitControlCard(appState, node);
   renderNatPingChart(appState, node.id);
   await Promise.all([
     pingActiveNat(appState, node),
     loadAlpineMetrics(appState, node, forceAlpine),
-    loadExitStatus(appState, node, forceAlpine),
+    loadNodeCapabilities(appState, node, forceAlpine),
+    loadExitStatus(appState, node, forceAlpine, false),
   ]);
 }
 
@@ -522,14 +623,21 @@ export function initNatOverviewEvents(appState, { openNatEditor, switchTab, open
   $('natQuickAuditBtn')?.addEventListener('click', () => switchTab('audit'));
   $('natQuickSbBtn')?.addEventListener('click', () => switchTab('singbox'));
 
+  $('natProbeCapBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    const node = getActiveNatNode(appState);
+    if (!node) return;
+    await loadNodeCapabilities(appState, node, true);
+    showToast(`已完成「${node.name}」系统与协议能力探测`);
+  }));
+
   $('natOpenTerminalBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const node = getActiveNatNode(appState);
     if (!node) return;
-    if (!node.portalUrl) return showToast('请先在「编辑节点」中填写官方控制台 URL', true);
+    if (!node.portalUrl) return showToast('请先在「编辑」中填写官方控制台 URL', true);
     try {
       await invokeCmd('open_account_window', {
         profileId: node.providerProfileId || 'nat_main',
-        title: `${node.name} · NAT 控制台`,
+        title: `${node.name} · 控制台`,
         url: node.portalUrl || DEFAULT_NAT_PORTAL_URL,
       });
     } catch (err) {
@@ -572,7 +680,13 @@ export function initNatOverviewEvents(appState, { openNatEditor, switchTab, open
 
   $('natAlpineRefreshBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const node = getActiveNatNode(appState);
-    if (node) await Promise.all([loadAlpineMetrics(appState, node, true), loadExitStatus(appState, node, true)]);
+    if (node) {
+      await Promise.all([
+        loadAlpineMetrics(appState, node, true),
+        loadNodeCapabilities(appState, node, true),
+        loadExitStatus(appState, node, true, false),
+      ]);
+    }
   }));
 
   $('closeExitDiagBtn').addEventListener('click', () => closeModal('exitDiagModal'));
@@ -592,8 +706,10 @@ export function initNatOverviewEvents(appState, { openNatEditor, switchTab, open
     if (!node) return;
     const act = btn.dataset.action;
 
-    if (act === 'exit-refresh') {
-      await withButtonLoading(btn, () => loadExitStatus(appState, node, true));
+    if (act === 'exit-refresh' || act === 'exit-sync-discover') {
+      await withButtonLoading(btn, () => loadExitStatus(appState, node, true, true));
+    } else if (act === 'exit-edit-adapter') {
+      openNatEditor(node.id);
     } else if (act === 'exit-latency') {
       await withButtonLoading(btn, async () => {
         try {

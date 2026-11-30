@@ -1736,3 +1736,75 @@ pre.terminal.code-preview {
     max-height: 290px;
   }
 }
+
+/* ==========================================================================
+   v1.5.0 — Multi-Machine Filters, Capability Strip & Dynamic Protocol Matrix
+   ========================================================================== */
+
+.node-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1;
+  min-width: 0;
+}
+
+.node-filter-bar select {
+  padding: 4px 9px;
+  font-size: 12px;
+  border-radius: var(--radius-sm);
+}
+
+.cap-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.proto-chip-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.proto-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-sub);
+  color: var(--text);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  cursor: pointer;
+  transition: all var(--ease-fast);
+}
+
+.proto-chip:hover {
+  border-color: var(--blue);
+  background: var(--bg-elev);
+  transform: translateY(-1px);
+}
+
+.proto-chip.deployed {
+  border-color: var(--blue);
+  background: var(--blue-bg);
+}
+
+.proto-chip-name {
+  font-family: var(--font-mono);
+  letter-spacing: 0.01em;
+}
+
+.exit-new-badge {
+  background: var(--green-bg);
+  color: var(--green);
+  border: 1px solid var(--green);
+  font-weight: 700;
+}
+
