@@ -21,8 +21,13 @@ use tokio::time::timeout;
 /// 编译期静态内嵌 POSIX /bin/sh 采集与运维脚本（兼容 Alpine 3.21 / OpenRC，无需 Python）
 const ALPINE_AGENT_SH: &str = include_str!("../../assets/remote_agent_alpine.sh");
 
+static ALPINE_AGENT_SH_LF: OnceLock<String> = OnceLock::new();
 static ALPINE_CFG_PATH_RE: OnceLock<Regex> = OnceLock::new();
 static NAT_BACKUP_RE: OnceLock<Regex> = OnceLock::new();
+
+fn alpine_agent_sh_lf() -> &'static str {
+    ALPINE_AGENT_SH_LF.get_or_init(|| ALPINE_AGENT_SH.replace('\r', ""))
+}
 
 fn validate_alpine_cfg_path(raw: &str) -> Result<String, SshError> {
     let trimmed = raw.trim();
@@ -146,7 +151,7 @@ async fn exec_alpine_script_once(
         .map_err(|e| SshError::new("SSH_ERROR", format!("无法启动 ssh 进程: {e}"), None))?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(ALPINE_AGENT_SH.as_bytes()).await;
+        let _ = stdin.write_all(alpine_agent_sh_lf().as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
 
@@ -237,6 +242,7 @@ pub(crate) async fn exec_alpine_script_with_api(
     }
 }
 
+#[allow(dead_code)]
 pub(crate) async fn exec_alpine_script_timeout(
     node: &NatNodeConfig,
     fallback_key_path: &str,

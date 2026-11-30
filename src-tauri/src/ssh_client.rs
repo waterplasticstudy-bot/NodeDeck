@@ -208,7 +208,8 @@ impl PersistentSshClient {
             }
         });
 
-        let payload = format!("{}\n", B64.encode(REMOTE_AGENT_PY.as_bytes()));
+        let script_lf = REMOTE_AGENT_PY.replace('\r', "");
+        let payload = format!("{}\n", B64.encode(script_lf.as_bytes()));
         if let Err(e) = stdin.write_all(payload.as_bytes()).await {
             let _ = child.kill().await;
             return Err(SshError::new(

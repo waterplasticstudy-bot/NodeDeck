@@ -159,6 +159,17 @@ check('开源仓库无残留 __pycache__ / exports / 个人 config.json', () => 
   assert.equal(fs.existsSync(path.join(ROOT, 'config.json')), false);
 });
 
+check('远端 SSH 脚本强制 LF 且 Rust 发送前统一清洗 CR (防 Windows CRLF 触发 sh: not found)', () => {
+  const alpineSh = fs.readFileSync(path.join(ROOT, 'src-tauri', 'assets', 'remote_agent_alpine.sh'), 'utf8');
+  const remotePy = fs.readFileSync(path.join(ROOT, 'src-tauri', 'assets', 'remote_agent.py'), 'utf8');
+  assert.equal(alpineSh.includes('\r'), false, 'remote_agent_alpine.sh 不得包含 CR (\\r) 字符');
+  assert.equal(remotePy.includes('\r'), false, 'remote_agent.py 不得包含 CR (\\r) 字符');
+  const alpineSshRs = fs.readFileSync(path.join(ROOT, 'src-tauri', 'src', 'alpine', 'ssh.rs'), 'utf8');
+  const sshClientRs = fs.readFileSync(path.join(ROOT, 'src-tauri', 'src', 'ssh_client.rs'), 'utf8');
+  assert.ok(alpineSshRs.includes(".replace('\\r', \"\")"), 'alpine/ssh.rs 发送前必须执行 .replace(\'\\r\', "") 清洗');
+  assert.ok(sshClientRs.includes(".replace('\\r', \"\")"), 'ssh_client.rs 发送前必须执行 .replace(\'\\r\', "") 清洗');
+});
+
 console.log('\n=== [2/4] 导出引擎、倍率过滤与 Demo Mock 回归 ===');
 const clientExport = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'client-export.js')).href);
 const formatMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'format.js')).href);
