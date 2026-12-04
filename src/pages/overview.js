@@ -30,7 +30,7 @@ import {
   fmtUptime,
   nowTimeStr,
 } from '../utils/format.js';
-import { resolveSupportedProtocols } from '../utils/node-pool.js';
+import { isUnifiedVpsNode, resolveSupportedProtocols } from '../utils/node-pool.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -42,6 +42,15 @@ function showBanner(html, isErr = false) {
 
 export function hideBanner() {
   $('setupBanner').className = 'banner';
+}
+
+export function showEmptyOverview() {
+  $('connDot').className = 'dot';
+  $('connText').textContent = '暂无托管节点';
+  $('navConnBadge').textContent = '--';
+  showBanner(`<div class="flex-between"><strong>尚未绑定机器</strong>
+    <div class="toolbar"><button class="btn primary sm" data-action="add-machine">＋ 添加 VPS / NAT</button>
+    <button class="btn sm" data-action="goto-settings">⚙️ 配置主 VPS</button></div></div>`);
 }
 
 function renderOverviewMembers(ml) {
@@ -105,10 +114,31 @@ function renderOverviewMembers(ml) {
   }).join('');
 }
 
-function renderVpsCapabilityStrip(appState) {
+function getVpsHist(appState, nodeId) {
+  if (!appState.vpsHistories) appState.vpsHistories = {};
+  if (!appState.vpsHistories[nodeId]) {
+    appState.vpsHistories[nodeId] = {
+      times: [],
+      cpuHist: [],
+      memHist: [],
+      rxHist: [],
+      txHist: [],
+      peakMbps: 0,
+    };
+  }
+  return appState.vpsHistories[nodeId];
+}
+
+function getProviderNameForNode(appState, nodeId) {
+  if (nodeId === MAIN_VPS_NODE_ID) return appState.localConfig?.providerName || '';
+  const hit = (appState.localConfig?.natNodes || []).find((n) => n.id === nodeId);
+  return hit?.providerName || '';
+}
+
+function renderVpsCapabilityStrip(appState, nodeId = appState.activeNodeId || MAIN_VPS_NODE_ID) {
   const box = $('vpsCapBody');
   if (!box) return;
-  const cache = appState.nodeCapCache?.[MAIN_VPS_NODE_ID];
+  const cache = appState.nodeCapCache?.[nodeId];
   const cap = cache?.data;
   if (!cap) {
     box.innerHTML = cache?.error
@@ -118,12 +148,13 @@ function renderVpsCapabilityStrip(appState) {
   }
   const eng = ENGINE_CATALOG[cap.engineType] || ENGINE_CATALOG.unknown;
   const protos = resolveSupportedProtocols(cap, []);
+  const providerName = getProviderNameForNode(appState, nodeId);
   box.innerHTML = `
     <div class="cap-strip mb-xs">
       <span class="pill blue">🖥️ ${esc(cap.os || 'Linux')} (${esc(cap.arch || 'amd64')})</span>
       <span class="pill ${eng.tone}">🧩 ${esc(cap.engineLabel || eng.name)}</span>
       <span class="pill gray">⚙️ ${esc(cap.initSystem || 'systemd')} · 防火墙 ${esc(cap.firewall || 'ufw')}</span>
-      ${appState.localConfig?.providerName ? `<span class="pill gray">🏷️ ${esc(appState.localConfig.providerName)}</span>` : ''}
+      ${providerName ? `<span class="pill gray">🏷️ ${esc(providerName)}</span>` : ''}
     </div>
     <div class="row-wrap">
       <span class="sub-note">动态支持协议 (${protos.length})：</span>
@@ -132,16 +163,16 @@ function renderVpsCapabilityStrip(appState) {
   `;
 }
 
-async function probeVpsCapabilities(appState, force = false) {
+async function probeVpsCapabilities(appState, force = false, nodeId = appState.activeNodeId || MAIN_VPS_NODE_ID) {
   if (!appState.nodeCapCache) appState.nodeCapCache = {};
-  const cache = appState.nodeCapCache[MAIN_VPS_NODE_ID] || { data: null, error: null, fetchedAt: 0 };
-  appState.nodeCapCache[MAIN_VPS_NODE_ID] = cache;
+  const cache = appState.nodeCapCache[nodeId] || { data: null, error: null, fetchedAt: 0 };
+  appState.nodeCapCache[nodeId] = cache;
   if (!force && cache.fetchedAt > 0 && Date.now() - cache.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
-    renderVpsCapabilityStrip(appState);
+    if (appState.activeNodeId === nodeId) renderVpsCapabilityStrip(appState, nodeId);
     return;
   }
   try {
-    const res = await invokeCmd('probe_node_capabilities', { nodeId: MAIN_VPS_NODE_ID });
+    const res = await invokeCmd('probe_node_capabilities', { nodeId });
     cache.data = res;
     cache.error = null;
     cache.fetchedAt = Date.now();
@@ -149,12 +180,21 @@ async function probeVpsCapabilities(appState, force = false) {
     cache.error = err.message;
     cache.fetchedAt = Date.now();
   }
-  renderVpsCapabilityStrip(appState);
+  if (appState.activeNodeId === nodeId) {
+    renderVpsCapabilityStrip(appState, nodeId);
+  }
 }
 
-export async function loadOverview(appState, forceSecurity = false) {
+export async function loadOverview(appState, forceSecurity = false, opts = {}) {
+  const targetNodeId = appState.activeNodeId;
+  if (!isUnifiedVpsNode(appState.localConfig, targetNodeId, appState.vpsNoPythonIds)) return;
+  const seq = appState.navSeq;
+  const hist = getVpsHist(appState, targetNodeId);
+  renderOverviewCharts(appState);
+  renderVpsCapabilityStrip(appState, targetNodeId);
   try {
-    const { data } = await invokeCmd('get_overview', { forceSecurity });
+    const { data } = await invokeCmd('get_overview', { forceSecurity, nodeId: targetNodeId });
+    if (appState.activeNodeId !== targetNodeId || seq !== appState.navSeq) return;
     appState.lastOverview = data;
     if (isDemoMode()) {
       showBanner(`
@@ -171,7 +211,6 @@ export async function loadOverview(appState, forceSecurity = false) {
 
     $('connDot').className = 'dot green';
     $('connText').textContent = `${data.serverName} (${data.host})`;
-    $('sideHost').textContent = `${data.host} · ${isDemoMode() ? '演示' : '已连接'}`;
 
     const sb = data.singbox;
     appState.antiChinaEnabled = Boolean(sb.config.antiChinaEnabled);
@@ -231,24 +270,24 @@ export async function loadOverview(appState, forceSecurity = false) {
 
     const rxM = fmtMbpsNum(data.network.rxBps);
     const txM = fmtMbpsNum(data.network.txBps);
-    appState.peakMbps = Math.max(appState.peakMbps, rxM, txM);
-    appState.times.push(nowTimeStr());
-    appState.cpuHist.push(cpu);
-    appState.memHist.push(mem);
-    appState.rxHist.push(rxM);
-    appState.txHist.push(txM);
-    if (appState.times.length > MAX_HISTORY_POINTS) {
-      appState.times.shift();
-      appState.cpuHist.shift();
-      appState.memHist.shift();
-      appState.rxHist.shift();
-      appState.txHist.shift();
+    hist.peakMbps = Math.max(hist.peakMbps, rxM, txM);
+    hist.times.push(nowTimeStr());
+    hist.cpuHist.push(cpu);
+    hist.memHist.push(mem);
+    hist.rxHist.push(rxM);
+    hist.txHist.push(txM);
+    if (hist.times.length > MAX_HISTORY_POINTS) {
+      hist.times.shift();
+      hist.cpuHist.shift();
+      hist.memHist.shift();
+      hist.rxHist.shift();
+      hist.txHist.shift();
     }
     $('legCpu').textContent = `${cpu.toFixed(1)}%`;
     $('legMem').textContent = `${mem.toFixed(1)}%`;
     $('legRx').textContent = fmtMbps(data.network.rxBps);
     $('legTx').textContent = fmtMbps(data.network.txBps);
-    $('netPeakNote').textContent = `端口参考上限 ${DEFAULT_PORT_BANDWIDTH_MBPS} Mbps · 本次观测峰值 ${appState.peakMbps.toFixed(2)} Mbps`;
+    $('netPeakNote').textContent = `端口参考上限 ${DEFAULT_PORT_BANDWIDTH_MBPS} Mbps · 本次观测峰值 ${hist.peakMbps.toFixed(2)} Mbps`;
     renderOverviewCharts(appState);
 
     renderOverviewMembers(data.memberLive);
@@ -262,9 +301,10 @@ export async function loadOverview(appState, forceSecurity = false) {
     $('f2bPill').textContent = sec.fail2banActive ? `封禁中 ${sec.fail2banCurrent} IP` : '未运行';
     $('f2bPill').className = `pill num ${sec.fail2banActive ? 'green' : 'red'}`;
 
+    const portCtx = { sshPort: data.sshPort, servicePort: data.servicePort || sb.config.listenPort };
     $('ufwPorts').innerHTML = sec.ufwRules.length
       ? sec.ufwRules.map((rule) => {
-        const info = annotatePort(rule);
+        const info = annotatePort(rule, portCtx);
         return `<div class="port-chip"><span class="mono text-strong">${esc(info.port)}</span><span class="pill ${info.tone}">${esc(info.desc)}</span></div>`;
       }).join('')
       : '<span class="sub-note">未检测到 UFW 放行规则</span>';
@@ -273,22 +313,30 @@ export async function loadOverview(appState, forceSecurity = false) {
     $('sbVerRow').textContent = `${sb.version.replace('sing-box version ', 'v')} (${fmtBytes(sb.memoryBytes)})`;
     $('sbPortRow').textContent = `TCP :${sb.config.listenPort} · Reality (${sb.config.sni})`;
     $('recentLogins').textContent = sec.recentLogins.length ? sec.recentLogins.join('\n') : '暂无记录';
-    probeVpsCapabilities(appState, forceSecurity);
+    probeVpsCapabilities(appState, forceSecurity, targetNodeId);
   } catch (err) {
+    if (appState.activeNodeId !== targetNodeId || seq !== appState.navSeq) return;
+    if (err.code === 'NO_PYTHON3' && targetNodeId !== MAIN_VPS_NODE_ID) {
+      if (!appState.vpsNoPythonIds) appState.vpsNoPythonIds = new Set();
+      appState.vpsNoPythonIds.add(targetNodeId);
+      if (typeof opts.onFallbackNat === 'function') {
+        opts.onFallbackNat();
+        return;
+      }
+    }
     $('connDot').className = 'dot red';
     $('connText').textContent = '未连接';
     if (err.code === 'NO_SSH_KEY' || err.code === 'AUTH_FAILED') {
       showBanner(`
         <div class="flex-between">
           <div>
-            <strong>🔑 需配置 SSH 免密登录：</strong>点击右侧向导输入 1 次 root 密码上传公钥，以后永久免密。<br />
+            <strong>需配置 SSH 免密登录</strong>。向导会将本机公钥安装到当前节点的 SSH 用户。<br />
             <span class="sub-note">详情：${esc(err.message)}</span>
           </div>
           <button class="btn primary sm" data-action="launch-ssh-wizard">一键配置 SSH 免密</button>
         </div>
       `, false);
     } else if (err.code === 'NO_HOST') {
-      $('sideHost').textContent = '欢迎使用 · 待配置';
       showBanner(`
         <div class="flex-between">
           <div>
@@ -296,7 +344,7 @@ export async function loadOverview(appState, forceSecurity = false) {
           </div>
           <div class="toolbar">
             <button class="btn primary sm" data-action="goto-settings">⚙️ 配置主 VPS</button>
-            <button class="btn sm" data-action="goto-assets">＋ 添加 NAT / 账号</button>
+            <button class="btn sm" data-action="add-machine">＋ 添加 VPS / NAT</button>
             <button class="btn sm" data-action="enter-demo-mode">🎭 体验演示模式</button>
           </div>
         </div>
@@ -307,12 +355,13 @@ export async function loadOverview(appState, forceSecurity = false) {
   }
 }
 
-export async function openIpCheckSheet() {
+export async function openIpCheckSheet(appState = null) {
+  const nodeId = appState?.activeNodeId || MAIN_VPS_NODE_ID;
   openModal('ipCheckModal');
   const body = $('ipCheckBody');
   body.innerHTML = '<div class="sub-note empty-cell">正在从服务器实时联合查询 ipinfo + ip-api...</div>';
   try {
-    const { data: d } = await invokeCmd('check_vps_ip');
+    const { data: d } = await invokeCmd('check_vps_ip', { nodeId });
     const flag = countryFlag(d.countryCode);
     const hostOk = d.hosting === false;
     const proxyOk = d.proxy === false;
@@ -351,12 +400,12 @@ export async function openIpCheckSheet() {
   }
 }
 
-export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb }) {
+export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb, openNatEditor }) {
   $('goAuditBtn').addEventListener('click', () => switchTab('audit'));
   $('ovOpenSbBtn')?.addEventListener('click', () => openTerminalSb());
   $('vpsProbeCapBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
-    await probeVpsCapabilities(appState, true);
-    showToast('已完成主 VPS 系统与引擎能力探测');
+    await probeVpsCapabilities(appState, true, appState.activeNodeId || MAIN_VPS_NODE_ID);
+    showToast('已完成当前 VPS 系统与引擎能力探测');
   }));
   $('forceSecBtn').addEventListener('click', (ev) => {
     withButtonLoading(ev.currentTarget, async () => {
@@ -369,7 +418,10 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
     const sw = ev.currentTarget;
     sw.disabled = true;
     try {
-      const res = await invokeCmd('toggle_antichina', { enable: !appState.antiChinaEnabled });
+      const res = await invokeCmd('toggle_antichina', {
+        enable: !appState.antiChinaEnabled,
+        nodeId: appState.activeNodeId || MAIN_VPS_NODE_ID,
+      });
       showToast(res.message);
       setTimeout(() => loadOverview(appState), POST_MUTATION_REFRESH_MS);
     } catch (err) {
@@ -383,7 +435,11 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
     const sw = ev.currentTarget;
     sw.disabled = true;
     try {
-      const res = await invokeCmd('configure_audit', { enable: !appState.clashApiEnabled, logLevel: null });
+      const res = await invokeCmd('configure_audit', {
+        enable: !appState.clashApiEnabled,
+        logLevel: null,
+        nodeId: appState.activeNodeId || MAIN_VPS_NODE_ID,
+      });
       showToast(res.message);
       setTimeout(() => loadOverview(appState), POST_MUTATION_REFRESH_MS);
     } catch (err) {
@@ -393,7 +449,7 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
     }
   });
 
-  $('quickIpBtn').addEventListener('click', openIpCheckSheet);
+  $('quickIpBtn').addEventListener('click', () => openIpCheckSheet(appState));
   $('closeIpModal').addEventListener('click', () => closeModal('ipCheckModal'));
 
   $('ipCheckBody').addEventListener('click', async (ev) => {
@@ -423,8 +479,8 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
     const act = btn.dataset.action;
     if (act === 'goto-settings') {
       switchTab('settings');
-    } else if (act === 'goto-assets') {
-      switchTab('assets');
+    } else if (act === 'add-machine') {
+      openNatEditor();
     } else if (act === 'enter-demo-mode') {
       await toggleDemoMode(true);
     } else if (act === 'exit-demo-mode') {
@@ -432,7 +488,7 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
     } else if (act === 'launch-ssh-wizard') {
       await withButtonLoading(btn, async () => {
         try {
-          const res = await invokeCmd('launch_ssh_wizard');
+          const res = await invokeCmd('launch_ssh_wizard', { nodeId: appState.activeNodeId });
           showToast(res.message);
         } catch (err) {
           showToast(err.message, true);

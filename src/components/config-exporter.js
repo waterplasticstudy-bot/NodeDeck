@@ -2,12 +2,16 @@
  * 独立多节点离线客户端配置生成器弹窗（含本机常用方案预设管理、导出前校验、Rust 原生落盘与定位打开）
  */
 
-import { DEFAULT_DIALER_PROXY } from '../constants/ui-constants.js';
+import {
+  DEFAULT_DIALER_PROXY, EXPORT_FORMAT_CATALOG, EXPORT_SCENARIO_TEMPLATES, MAIN_VPS_NODE_ID,
+  MANAGED_NODE_ROLE_META, MEDIA_GOOGLE_MODES, MRS_MIRROR_CATALOG, STANDALONE_LAYOUT_OPTIONS, TOPOLOGY_ROLE_META,
+} from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import {
   APP_ROUTE_CATALOG,
   buildAllPlatformYaml,
   buildBettboxUniversalJs,
+  buildStandaloneYaml,
   createAppRouteFromPreset,
   DEFAULT_TEST_URL,
   EXPORT_REGIONS,
@@ -15,7 +19,8 @@ import {
   suggestExportFilename,
   validateExportDraft,
 } from '../utils/client-export.js';
-import { countryFlag, esc } from '../utils/format.js';
+import { countryFlag, esc, getExportCredentials } from '../utils/format.js';
+import { normalizeNodePool } from '../utils/node-pool.js';
 import { closeModal, confirmDialog, openModal } from './modal.js';
 import { showToast } from './toast.js';
 
@@ -24,6 +29,8 @@ const EXPORT_SUB_STORAGE_KEY = 'nodedeck_last_front_sub_url';
 const DEFAULT_APAC_REGIONS = ['HK', 'TW', 'JP', 'SG', 'KR'];
 
 let exportCandidates = [];
+let exportMember = '';
+let exportFrontKeys = new Set();
 let exportSelectedKeys = new Set();
 let selectedExitRegions = new Set();
 let selectedFrontRegions = new Set(DEFAULT_APAC_REGIONS);
@@ -199,19 +206,22 @@ function renderAppRoutesList() {
 
 function collectExportCandidates(appState) {
   const items = [];
+  const machines = new Map(normalizeNodePool(appState.localConfig).map((node) => [node.id, node]));
   const dialer = appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY;
   for (const n of appState.allNodesUsers || []) {
-    if (!n || !n.ok) continue;
+    const machine = machines.get(n?.nodeId);
+    if (!n?.ok || !machine || machine.host !== n.host) continue;
     for (const inb of n.inbounds || []) {
       const proto = String(inb.type || '').toLowerCase();
       const details = Array.isArray(inb.usersDetail) ? inb.usersDetail : [];
       for (const u of details) {
         const uname = u.name || u.username || inb.tag;
-        const cred = proto === 'vless' ? (u.uuid || '') : (u.password || inb.password || '');
         items.push({
           key: `${n.nodeId}::${inb.tag}::${uname}`,
           nodeId: n.nodeId,
           nodeKind: n.nodeKind,
+          nodeRole: machine.nodeRole,
+          topologyRole: machine.topologyRole,
           region: n.region || '',
           nodeName: n.name || 'Node',
           host: n.host || '',
@@ -222,7 +232,7 @@ function collectExportCandidates(appState) {
           publicKey: n.publicKey || '',
           method: inb.method || '',
           username: uname,
-          credential: cred,
+          ...getExportCredentials(inb, u),
           flow: u.flow || 'xtls-rprx-vision',
           dialerProxy: dialer,
         });
@@ -232,8 +242,73 @@ function collectExportCandidates(appState) {
   return items;
 }
 
+function getSelectedFrontItems() {
+  return exportCandidates.filter((it) => exportFrontKeys.has(it.key));
+}
+
+function visibleCandidates() {
+  return exportCandidates.filter((item) => !exportMember || item.username === exportMember);
+}
+
+function renderMemberBar() {
+  const members = [...new Set(exportCandidates.map((item) => item.username).filter(Boolean))];
+  $('exportMemberBar').innerHTML = ['', ...members].map((name) =>
+    `<button type="button" class="region-chip${name === exportMember ? ' active' : ''}" data-export-member="${esc(name)}">${esc(name || '全部成员')}</button>`
+  ).join('');
+  $('exportMemberTopologyBtn').disabled = !exportMember;
+}
+
+function readRoutingOptions() {
+  return {
+    standaloneLayout: $('exportLayout').value, mediaGoogleRegionMode: $('exportMediaMode').value,
+    mrsMirrorId: $('exportMirror').value, includeCnFallbackDirect: $('exportCnDirect').checked,
+  };
+}
+
+function setRoutingOptions(options = {}) {
+  $('exportLayout').value = Object.hasOwn(STANDALONE_LAYOUT_OPTIONS, options.standaloneLayout) ? options.standaloneLayout : 'standard';
+  $('exportMediaMode').value = Object.hasOwn(MEDIA_GOOGLE_MODES, options.mediaGoogleRegionMode) ? options.mediaGoogleRegionMode : 'default';
+  $('exportMirror').value = Object.hasOwn(MRS_MIRROR_CATALOG, options.mrsMirrorId) ? options.mrsMirrorId : 'testingcf';
+  $('exportCnDirect').checked = options.includeCnFallbackDirect !== false;
+}
+
 function getSelectedExportItems() {
   return exportCandidates.filter((it) => exportSelectedKeys.has(it.key));
+}
+
+function exportRoleLabel(item) {
+  const role = item.nodeId === MAIN_VPS_NODE_ID ? 'primary' : (item.nodeRole || item.nodeKind);
+  return (MANAGED_NODE_ROLE_META[role] || MANAGED_NODE_ROLE_META.nat).label;
+}
+
+function topologyBadge(item) {
+  const meta = TOPOLOGY_ROLE_META[item.topologyRole];
+  if (!meta) return '';
+  return `<span class="pill ${esc(meta.color)} xs">${esc(meta.label)}</span>`;
+}
+
+function renderFrontChecklist() {
+  const box = $('exportFrontChecklist');
+  if (!box) return;
+  if (!exportCandidates.length) {
+    box.innerHTML = '<div class="sub-note" style="grid-column:1/-1;padding:6px 4px;">暂无可用自建中转节点（可留空仅使用机场前置）</div>';
+    if ($('exportFrontSelectedCount')) $('exportFrontSelectedCount').textContent = '已选 0 个';
+    return;
+  }
+  box.innerHTML = visibleCandidates().sort((a, b) => Number(b.topologyRole === 'front') - Number(a.topologyRole === 'front')).map((it) => {
+    const checked = exportFrontKeys.has(it.key);
+    const badge = exportRoleLabel(it);
+    return `
+      <label class="export-node-item ${checked ? 'checked' : ''} ${it.topologyRole === 'front' ? 'topology-front' : ''}" data-export-front-key="${esc(it.key)}">
+        <input type="checkbox" ${checked ? 'checked' : ''} data-export-front-chk="${esc(it.key)}" />
+        <div class="export-node-meta">
+          <div class="export-node-title">${countryFlag(it.region)} ${esc(it.nodeName)} · ${esc(it.username)} ${topologyBadge(it)}${it.topologyRole === 'front' ? `<span class="pill blue xs">${esc(TOPOLOGY_ROLE_META.front.recommendation)}</span>` : ''}</div>
+          <div class="export-node-sub mono">${badge} · ${esc(it.proto.toUpperCase())} :${esc(it.port)} · ${esc(it.host || '--')}</div>
+        </div>
+      </label>
+    `;
+  }).join('');
+  if ($('exportFrontSelectedCount')) $('exportFrontSelectedCount').textContent = `已选 ${getSelectedFrontItems().length} 个`;
 }
 
 function renderExportChecklist() {
@@ -243,14 +318,14 @@ function renderExportChecklist() {
     $('exportSelectedCount').textContent = '已选 0 个';
     return;
   }
-  box.innerHTML = exportCandidates.map((it) => {
+  box.innerHTML = visibleCandidates().sort((a, b) => Number(b.topologyRole === 'landing') - Number(a.topologyRole === 'landing')).map((it) => {
     const checked = exportSelectedKeys.has(it.key);
-    const badge = it.nodeKind === 'vps' ? '主 VPS' : 'NAT';
+    const badge = exportRoleLabel(it);
     return `
-      <label class="export-node-item ${checked ? 'checked' : ''}" data-export-key="${esc(it.key)}">
+      <label class="export-node-item ${checked ? 'checked' : ''} ${it.topologyRole === 'landing' ? 'topology-landing' : ''}" data-export-key="${esc(it.key)}">
         <input type="checkbox" ${checked ? 'checked' : ''} data-export-chk="${esc(it.key)}" />
         <div class="export-node-meta">
-          <div class="export-node-title">${countryFlag(it.region)} ${esc(it.nodeName)} · ${esc(it.username)}</div>
+          <div class="export-node-title">${countryFlag(it.region)} ${esc(it.nodeName)} · ${esc(it.username)} ${topologyBadge(it)}${it.topologyRole === 'landing' ? `<span class="pill green xs">${esc(TOPOLOGY_ROLE_META.landing.recommendation)}</span>` : ''}</div>
           <div class="export-node-sub mono">${badge} · ${esc(it.proto.toUpperCase())} :${esc(it.port)} · ${esc(it.host || '--')}</div>
         </div>
       </label>
@@ -262,9 +337,14 @@ function renderExportChecklist() {
 function renderPresetOptions(appState, activeId = '') {
   const sel = $('exportPresetSelect');
   const presets = appState.localConfig?.exportPresets || [];
-  sel.innerHTML = '<option value="">选择已保存方案（一键复原勾选与参数）...</option>' + presets.map((p) => (
-    `<option value="${esc(p.id)}">${esc(p.name)} (${p.format === 'bettbox_js' ? '.js' : '.yaml'} · ${(p.nodeKeys || []).length}节点)</option>`
-  )).join('');
+  sel.innerHTML = '<option value="">选择已保存方案（一键复原勾选与参数）...</option>' + presets.map((p) => {
+    const fmtMeta = EXPORT_FORMAT_CATALOG[p.format] || EXPORT_FORMAT_CATALOG.all_platform_yaml;
+    const fmtTag = p.format === 'standalone_yaml' ? '纯自建.yaml' : fmtMeta.ext;
+    const fCnt = Array.isArray(p.frontNodeKeys) ? p.frontNodeKeys.length : 0;
+    const lCnt = Array.isArray(p.nodeKeys) ? p.nodeKeys.length : 0;
+    const nodeDesc = fCnt > 0 ? `${fCnt}前置+${lCnt}落地` : `${lCnt}落地`;
+    return `<option value="${esc(p.id)}">${esc(p.name)} (${fmtTag} · ${nodeDesc})</option>`;
+  }).join('');
   if (activeId && presets.some((p) => p.id === activeId)) {
     sel.value = activeId;
   }
@@ -272,6 +352,7 @@ function renderPresetOptions(appState, activeId = '') {
 }
 
 function buildExportOutput(appState) {
+  const selectedFronts = getSelectedFrontItems();
   const selected = getSelectedExportItems();
   const format = $('exportFormatSelect')?.value || 'all_platform_yaml';
   const devicePreset = $('exportDevicePreset')?.value || 'universal';
@@ -289,20 +370,27 @@ function buildExportOutput(appState) {
   const customRejectDomains = $('exportCustomRejectDomains')?.value || '';
 
   const isYaml = format === 'all_platform_yaml';
+  const isStandalone = format === 'standalone_yaml';
+  $('exportLayoutWrap').classList.toggle('hidden', !isStandalone);
+  $('exportMediaModeWrap').classList.toggle('hidden', isStandalone);
   $('exportYamlOptsWrap')?.classList.toggle('hidden', !isYaml);
-  $('exportExitRegionsWrap')?.classList.toggle('hidden', exitFallbackMode !== 'custom');
-  $('exportFrontRegionsWrap')?.classList.toggle('hidden', frontRegionMode !== 'custom');
+  $('exportAirportConfigSection')?.classList.toggle('hidden', isStandalone);
+  $('exportCustomExcludeWrap')?.classList.toggle('hidden', isStandalone);
+  $('exportExitRegionsWrap')?.classList.toggle('hidden', isStandalone || exitFallbackMode !== 'custom');
+  $('exportFrontRegionsWrap')?.classList.toggle('hidden', isStandalone || frontRegionMode !== 'custom');
   $('exportAllIpsLabel')?.classList.toggle('hidden', !includeOpsChannel);
 
   const fileInput = $('exportFileNameInput');
   if (!exportFilenameEdited && fileInput) {
-    fileInput.value = suggestExportFilename(selected, format, devicePreset);
+    fileInput.value = suggestExportFilename(selected, format, devicePreset, selectedFronts);
   }
-  const filename = fileInput?.value.trim() || suggestExportFilename(selected, format, devicePreset);
+  const filename = fileInput?.value.trim() || suggestExportFilename(selected, format, devicePreset, selectedFronts);
 
   const exportOpts = {
+    ...readRoutingOptions(),
     format,
     devicePreset,
+    frontCtxs: selectedFronts,
     includeOpsChannel,
     includeAllManagedIps,
     extraManagedIps: collectAllManagedIps(appState),
@@ -320,7 +408,10 @@ function buildExportOutput(appState) {
     customRejectDomains,
     appRoutes: exportAppRoutes,
   };
-  const check = validateExportDraft(selected, exportOpts);
+  const hasAnyNode = selected.length > 0 || (isStandalone && selectedFronts.length > 0);
+  const generate = isStandalone ? buildStandaloneYaml : isYaml ? buildAllPlatformYaml : buildBettboxUniversalJs;
+  const content = hasAnyNode ? generate(selected, exportOpts) : '# 请先勾选可用节点\n';
+  const check = validateExportDraft(selected, { ...exportOpts, generatedContent: hasAnyNode ? content : undefined });
 
   const vbar = $('exportValidationBar');
   if (vbar) {
@@ -328,10 +419,11 @@ function buildExportOutput(appState) {
       vbar.className = 'export-val-bar err mb-sm';
       vbar.textContent = `⚠️ ${check.errors.join('；')}`;
     } else {
+      const frontPart = check.frontCount ? `直连前置 ${check.frontCount} 个 · ` : '';
       const exitLabel = check.resolvedExitRegions.length ? check.resolvedExitRegions.join('+') : '仅自建';
       const appPart = check.appRouteCount ? ` · APP分流 ${check.appRouteCount} 组` : '';
       const customPart = check.customRuleCount ? ` · 规则 ${check.customRuleCount} 条` : '';
-      const summary = `落地 ${check.nodeCount} 个 · 备选国 ${exitLabel} · 前置 ${check.resolvedFrontLabel} · 保护IP ${check.ipCount} 个${appPart}${customPart}`;
+      const summary = `${frontPart}落地 ${check.nodeCount} 个 · 备选国 ${exitLabel} · 前置 ${check.resolvedFrontLabel} · 保护IP ${check.ipCount} 个${appPart}${customPart}`;
       if (check.warnings.length) {
         vbar.className = 'export-val-bar warn mb-sm';
         vbar.textContent = `✓ ${summary} ｜ 提示：${check.warnings.join('；')}`;
@@ -342,20 +434,7 @@ function buildExportOutput(appState) {
     }
   }
 
-  if (!selected.length) {
-    return {
-      filename,
-      selected,
-      check,
-      content: '# 请先在上方 ① 勾选至少 1 个落地节点（支持同时勾选多台 NAT / VPS 组合打包）\n',
-    };
-  }
-
-  const content = isYaml
-    ? buildAllPlatformYaml(selected, exportOpts)
-    : buildBettboxUniversalJs(selected, exportOpts);
-
-  return { filename, selected, check, content };
+  return { filename, selected, selectedFronts, check, content };
 }
 
 function refreshExportPreview(appState) {
@@ -392,6 +471,8 @@ export async function openConfigExporter(appState, seedCtx = null) {
   }
 
   exportCandidates = collectExportCandidates(appState);
+  exportMember = seedCtx?.username || '';
+  exportFrontKeys = new Set();
   exportSelectedKeys = new Set();
 
   if (seedCtx) {
@@ -404,16 +485,20 @@ export async function openConfigExporter(appState, seedCtx = null) {
       exportSelectedKeys.add(match.key);
     } else {
       const fallbackKey = `seed::${seedCtx.nodeName || 'node'}::${seedCtx.username || 'user'}`;
-      exportCandidates.unshift({ ...seedCtx, key: fallbackKey, nodeKind: seedCtx.proto === 'vless' ? 'vps' : 'nat', region: '' });
+      const machine = normalizeNodePool(appState.localConfig).find((n) => n.host === seedCtx.host && n.name === seedCtx.nodeName);
+      exportCandidates.unshift({ ...seedCtx, key: fallbackKey, nodeId: machine?.id, nodeRole: machine?.nodeRole,
+        topologyRole: machine?.topologyRole, region: machine?.region || '' });
       exportSelectedKeys.add(fallbackKey);
     }
   } else {
-    const natItems = exportCandidates.filter((c) => c.nodeKind === 'nat');
+    const natItems = exportCandidates.filter((c) => c.nodeRole === 'nat');
     const defaults = natItems.length ? natItems : exportCandidates;
     defaults.forEach((c) => exportSelectedKeys.add(c.key));
   }
 
   exportFilenameEdited = false;
+  setRoutingOptions();
+  renderMemberBar();
   lastExportSavedPath = '';
   $('exportSavedBar').classList.add('hidden');
   $('exportSavedBar').textContent = '';
@@ -449,6 +534,7 @@ export async function openConfigExporter(appState, seedCtx = null) {
 
   populateExportAirportOptions(appState);
   renderPresetOptions(appState);
+  renderFrontChecklist();
   renderExportChecklist();
   refreshExportPreview(appState);
   openModal('clientExportModal');
@@ -513,14 +599,85 @@ export async function openConfigExporterWithDomain(appState, rootDomain, mode = 
 }
 
 export function initConfigExporter(appState) {
+  for (const [id, catalog] of [['exportLayout', STANDALONE_LAYOUT_OPTIONS], ['exportMediaMode', MEDIA_GOOGLE_MODES], ['exportMirror', MRS_MIRROR_CATALOG]]) {
+    $(id).innerHTML = Object.entries(catalog).map(([key, value]) => `<option value="${esc(key)}">${esc(value.label)}</option>`).join('');
+  }
+  $('exportScenarioBar').innerHTML = Object.entries(EXPORT_SCENARIO_TEMPLATES).map(([key, item]) =>
+    `<button type="button" class="region-chip" data-export-scenario="${esc(key)}">${esc(item.label)}</button>`
+  ).join('');
+  $('exportScenarioBar').addEventListener('click', (event) => {
+    const template = EXPORT_SCENARIO_TEMPLATES[event.target.closest('[data-export-scenario]')?.dataset.exportScenario];
+    if (!template) return;
+    $('exportFormatSelect').value = template.format;
+    $('exportDefaultOutbound').value = template.defaultOutboundMode;
+    $('exportExcludeHighMult').checked = true;
+    setRoutingOptions(template);
+    exportFilenameEdited = false;
+    refreshExportPreview(appState);
+  });
+  const refreshSelection = () => {
+    renderMemberBar();
+    renderFrontChecklist();
+    renderExportChecklist();
+    renderAppRoutesList();
+    refreshExportPreview(appState);
+  };
+  $('exportMemberBar').addEventListener('click', (event) => {
+    const button = event.target.closest('[data-export-member]');
+    if (!button) return;
+    exportMember = button.dataset.exportMember;
+    const visible = visibleCandidates();
+    exportFrontKeys = new Set(visible.filter((item) => exportFrontKeys.has(item.key)).map((item) => item.key));
+    exportSelectedKeys = new Set(visible.filter((item) => exportSelectedKeys.has(item.key)).map((item) => item.key));
+    refreshSelection();
+  });
+  $('exportMemberTopologyBtn').addEventListener('click', () => {
+    if (!exportMember) return;
+    const visible = visibleCandidates();
+    exportFrontKeys = new Set(visible.filter((item) => item.topologyRole === 'front').map((item) => item.key));
+    exportSelectedKeys = new Set(visible.filter((item) => item.topologyRole === 'landing').map((item) => item.key));
+    refreshSelection();
+  });
   $('closeExportConfigBtn')?.addEventListener('click', () => closeModal('clientExportModal'));
+
+  $('exportFrontChecklist')?.addEventListener('change', (ev) => {
+    const chk = ev.target.closest('input[data-export-front-chk]');
+    if (!chk) return;
+    const key = chk.dataset.exportFrontChk;
+    if (chk.checked) {
+      exportFrontKeys.add(key);
+      if (exportSelectedKeys.delete(key)) {
+        renderExportChecklist();
+        showToast('已将该节点切换为直连前置（自动移出落地列表以防自环）');
+      }
+    } else {
+      exportFrontKeys.delete(key);
+    }
+    const tile = chk.closest('.export-node-item');
+    if (tile) tile.classList.toggle('checked', chk.checked);
+    if ($('exportFrontSelectedCount')) $('exportFrontSelectedCount').textContent = `已选 ${getSelectedFrontItems().length} 个`;
+    refreshExportPreview(appState);
+  });
+
+  $('exportClearFrontBtn')?.addEventListener('click', () => {
+    exportFrontKeys.clear();
+    renderFrontChecklist();
+    refreshExportPreview(appState);
+  });
 
   $('exportNodeChecklist')?.addEventListener('change', (ev) => {
     const chk = ev.target.closest('input[data-export-chk]');
     if (!chk) return;
     const key = chk.dataset.exportChk;
-    if (chk.checked) exportSelectedKeys.add(key);
-    else exportSelectedKeys.delete(key);
+    if (chk.checked) {
+      exportSelectedKeys.add(key);
+      if (exportFrontKeys.delete(key)) {
+        renderFrontChecklist();
+        showToast('已将该节点切换为链式落地（自动移出前置列表以防自环）');
+      }
+    } else {
+      exportSelectedKeys.delete(key);
+    }
     const tile = chk.closest('.export-node-item');
     if (tile) tile.classList.toggle('checked', chk.checked);
     if ($('exportSelectedCount')) $('exportSelectedCount').textContent = `已选 ${getSelectedExportItems().length} 个`;
@@ -529,7 +686,9 @@ export function initConfigExporter(appState) {
   });
 
   $('exportSelectAllBtn')?.addEventListener('click', () => {
-    exportCandidates.forEach((c) => exportSelectedKeys.add(c.key));
+    visibleCandidates().forEach((c) => {
+      if (!exportFrontKeys.has(c.key)) exportSelectedKeys.add(c.key);
+    });
     renderExportChecklist();
     renderAppRoutesList();
     refreshExportPreview(appState);
@@ -548,8 +707,14 @@ export function initConfigExporter(appState) {
     if (!pid) return;
     const preset = (appState.localConfig?.exportPresets || []).find((p) => p.id === pid);
     if (!preset) return;
+    exportMember = '';
+    renderMemberBar();
+    setRoutingOptions(preset);
+    exportFrontKeys = new Set(
+      (preset.frontNodeKeys || []).filter((k) => exportCandidates.some((c) => c.key === k)),
+    );
     exportSelectedKeys = new Set(
-      (preset.nodeKeys || []).filter((k) => exportCandidates.some((c) => c.key === k)),
+      (preset.nodeKeys || []).filter((k) => !exportFrontKeys.has(k) && exportCandidates.some((c) => c.key === k)),
     );
     if ($('exportFormatSelect')) $('exportFormatSelect').value = preset.format || 'all_platform_yaml';
     if ($('exportDevicePreset')) $('exportDevicePreset').value = preset.devicePreset || 'universal';
@@ -611,6 +776,7 @@ export function initConfigExporter(appState) {
     } else {
       exportFilenameEdited = false;
     }
+    renderFrontChecklist();
     renderExportChecklist();
     refreshExportPreview(appState);
     showToast(`已载入方案「${preset.name}」`);
@@ -618,17 +784,23 @@ export function initConfigExporter(appState) {
 
   $('saveExportPresetBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const name = $('exportPresetNameInput')?.value.trim() || '';
-    if (!name) return showToast('请先在左侧填写方案名称（如：日韩双NAT-iOS）', true);
+    if (!name) return showToast('请先在左侧填写方案名称（如：云悠前置+丽萨落地）', true);
+    const selectedFronts = getSelectedFrontItems();
     const selected = getSelectedExportItems();
-    if (!selected.length) return showToast('请先勾选至少 1 个落地节点', true);
+    const fmt = $('exportFormatSelect')?.value || 'all_platform_yaml';
+    if (!selected.length && !(fmt === 'standalone_yaml' && selectedFronts.length)) {
+      return showToast('请先勾选至少 1 个落地节点（纯自建模式可勾选前置/落地）', true);
+    }
 
     const list = [...(appState.localConfig?.exportPresets || [])];
     const existing = list.find((p) => p.name === name);
     const nextPreset = {
+      ...readRoutingOptions(),
       id: existing?.id || `exp_${Date.now().toString(36)}`,
       name,
-      format: $('exportFormatSelect')?.value || 'all_platform_yaml',
+      format: fmt,
       devicePreset: $('exportDevicePreset')?.value || 'universal',
+      frontNodeKeys: selectedFronts.map((c) => c.key),
       nodeKeys: selected.map((c) => c.key),
       frontSubUrl: $('exportFrontSubUrl')?.value.trim() || '',
       excludeHighMult: $('exportExcludeHighMult')?.checked !== false,
@@ -902,6 +1074,7 @@ export function initConfigExporter(appState) {
 
   [
     'exportFormatSelect',
+    'exportLayout', 'exportMediaMode', 'exportMirror', 'exportCnDirect',
     'exportDevicePreset',
     'exportIncludeOps',
     'exportIncludeAllManagedIps',
@@ -917,19 +1090,21 @@ export function initConfigExporter(appState) {
   });
 
   $('copyExportConfigBtn')?.addEventListener('click', async () => {
-    const { content, selected, check } = buildExportOutput(appState);
-    if (!selected.length || !check.ok) return showToast(check.errors[0] || '请先勾选至少 1 个落地节点', true);
+    const { content, selected, selectedFronts, check } = buildExportOutput(appState);
+    const totalCount = selected.length + (selectedFronts?.length || 0);
+    if (!totalCount || !check.ok) return showToast(check.errors[0] || '请先勾选有效节点', true);
     try {
       await copyToClipboard(content);
-      showToast(`已复制含 ${selected.length} 个落地节点的完整配置到剪贴板`);
+      showToast(`已复制含 ${selectedFronts?.length ? `${selectedFronts.length}前置+` : ''}${selected.length}落地的完整配置到剪贴板`);
     } catch (err) {
       showToast(err.message, true);
     }
   });
 
   $('downloadExportConfigBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
-    const { filename, content, selected, check } = buildExportOutput(appState);
-    if (!selected.length || !check.ok) return showToast(check.errors[0] || '请先勾选至少 1 个落地节点', true);
+    const { filename, content, selected, selectedFronts, check } = buildExportOutput(appState);
+    const totalCount = selected.length + (selectedFronts?.length || 0);
+    if (!totalCount || !check.ok) return showToast(check.errors[0] || '请先勾选有效节点', true);
     try {
       const res = await invokeCmd('save_export_file', { filename, content });
       lastExportSavedPath = res.filePath || '';

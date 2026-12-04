@@ -12,22 +12,27 @@ use crate::alpine::{
     run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit, InboundMutateInput,
 };
 use crate::config::{
-    build_vless_link, load_config, resolve_key_path, resolve_panel_dir, update_config, AppConfig,
+    build_vless_link, clear_primary_binding, load_config, promote_primary_binding,
+    resolve_key_path, resolve_panel_dir, try_update_config, update_config, AppConfig,
     EngineProfileConfig, ExportPresetConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
 };
 use crate::constants::{
     DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SNI, INBOUND_TAG_PATTERN, MAIN_WINDOW_LABEL,
-    MEMBER_NAME_PATTERN, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS,
+    MEMBER_NAME_PATTERN, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS, TOPOLOGY_ROLES,
+    DEFAULT_SERVICE_PORT, HOP_PROBE_SAMPLE_COUNT, HOP_PROBE_TIMEOUT_MS,
 };
 use crate::mihomo::MihomoClient;
-use crate::ssh_client::{launch_ssh_key_wizard, PersistentSshClient, SshError};
+use crate::ssh_client::{
+    launch_ssh_key_wizard, probe_ssh_target_quick_fill, validate_ssh_target, PersistentSshClient,
+    SshError, SshTarget,
+};
 use crate::terminal::{PtyTarget, TerminalManager};
 use crate::tunnel::{panel_window_label, TunnelManager, TunnelTarget};
 use regex::Regex;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tauri::{AppHandle, Manager, State, Theme};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::Mutex;
@@ -44,27 +49,137 @@ pub struct NetSample {
 }
 
 pub struct AppState {
-    pub ssh: PersistentSshClient,
+    pub ssh: Arc<PersistentSshClient>,
     pub mihomo: MihomoClient,
     pub tunnels: TunnelManager,
     pub terminal: TerminalManager,
-    pub prev_net: Mutex<Option<NetSample>>,
+    pub prev_net: Mutex<HashMap<String, NetSample>>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         Self {
-            ssh: PersistentSshClient::new(),
+            ssh: Arc::new(PersistentSshClient::new()),
             mihomo: MihomoClient::new(),
             tunnels: TunnelManager::new(),
             terminal: TerminalManager::new(),
-            prev_net: Mutex::new(None),
+            prev_net: Mutex::new(HashMap::new()),
         }
     }
 }
 
+struct ResolvedVpsMeta {
+    target: SshTarget,
+    server_name: String,
+    monthly_quota_gb: u64,
+    service_port: u16,
+    provider_name: String,
+}
+
+fn resolve_vps_target(cfg: &AppConfig, node_id: Option<&str>) -> Result<ResolvedVpsMeta, SshError> {
+    let id = match node_id {
+        Some(id) if id.trim().is_empty() => return Err(bad_request("独立 VPS 节点 ID 不能为空")),
+        Some(id) => id.trim(),
+        None => "vps_main",
+    };
+    if id == "vps_main" {
+        if cfg.host.trim().is_empty() {
+            return Err(bad_request("尚未绑定主 VPS"));
+        }
+        return Ok(ResolvedVpsMeta {
+            target: SshTarget {
+                node_id: "vps_main".to_string(),
+                host: cfg.host.clone(),
+                ssh_port: cfg.ssh_port,
+                user: cfg.user.clone(),
+                key_path: cfg.key_path.clone(),
+            },
+            server_name: cfg.name.clone(),
+            monthly_quota_gb: cfg.monthly_quota_gb,
+            service_port: cfg.service_port,
+            provider_name: cfg.provider_name.clone(),
+        });
+    }
+    let node = find_nat_node(cfg, id)?;
+    if node.node_role != "vps" {
+        return Err(bad_request("当前节点不是独立 VPS"));
+    }
+    let key_path = if node.ssh_key_path.trim().is_empty() {
+        cfg.key_path.clone()
+    } else {
+        node.ssh_key_path.clone()
+    };
+    Ok(ResolvedVpsMeta {
+        target: SshTarget {
+            node_id: node.id.clone(),
+            host: node.public_ip.clone(),
+            ssh_port: node.ssh_port,
+            user: node.ssh_user.clone(),
+            key_path,
+        },
+        server_name: node.name.clone(),
+        monthly_quota_gb: node.monthly_quota_gb,
+        service_port: node.service_port,
+        provider_name: node.provider_name.clone(),
+    })
+}
+
 fn bad_request(msg: impl Into<String>) -> SshError {
     SshError::new("VALIDATION_ERROR", msg, None)
+}
+
+/// 诊断只连接另一台受管独立 VPS 已配置的服务端口。
+fn resolve_hop_probe(
+    cfg: &AppConfig,
+    from_node_id: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<SshTarget, SshError> {
+    let source = resolve_vps_target(cfg, Some(from_node_id))?.target;
+    validate_ssh_target(&source)?;
+    let destination = SshTarget {
+        host: target_host.to_string(),
+        ssh_port: target_port,
+        ..source.clone()
+    };
+    validate_ssh_target(&destination)?;
+    let same_host = |host: &str| host.eq_ignore_ascii_case(target_host);
+    let primary_matches = from_node_id != "vps_main"
+        && !cfg.host.trim().is_empty()
+        && same_host(&cfg.host)
+        && target_port == if cfg.service_port == 0 { DEFAULT_SERVICE_PORT } else { cfg.service_port };
+    let secondary_matches = cfg.nat_nodes.iter().any(|node| {
+        node.id != from_node_id && node.node_role == "vps" && same_host(&node.public_ip)
+            && target_port == if node.service_port == 0 { DEFAULT_SERVICE_PORT } else { node.service_port }
+    });
+    if same_host(&source.host) || !(primary_matches || secondary_matches) {
+        return Err(bad_request("仅可诊断另一台受管独立 VPS 的已配置服务端口"));
+    }
+    Ok(source)
+}
+
+#[tauri::command]
+pub async fn probe_hop_latency(
+    from_node_id: String,
+    target_host: String,
+    target_port: u16,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let source = resolve_hop_probe(&cfg, &from_node_id, &target_host, target_port)?;
+    let response = state.ssh.call_target(
+        &source,
+        "probe_tcp_hop",
+        json!({ "host": target_host, "port": target_port, "count": HOP_PROBE_SAMPLE_COUNT }),
+        HOP_PROBE_TIMEOUT_MS,
+    ).await;
+    match response {
+        Ok((data, _)) => Ok(data),
+        Err(error) if error.code == "NO_PYTHON3" => Err(SshError::new(
+            "NO_PYTHON3", "来源 VPS 缺少 Python3，无法执行双跳 TCP 延迟诊断", None,
+        )),
+        Err(error) => Err(error),
+    }
 }
 
 #[derive(Deserialize)]
@@ -73,6 +188,17 @@ pub struct PartialConfigInput {
     pub name: Option<String>,
     pub provider_name: Option<String>,
     pub group_name: Option<String>,
+    pub topology_role: Option<String>,
+    pub provider_profile_id: Option<String>,
+    pub billing_included_in_account: Option<bool>,
+    pub price_cny: Option<f64>,
+    pub expires_at: Option<String>,
+    pub auto_renew: Option<bool>,
+    pub portal_url: Option<String>,
+    pub plan: Option<String>,
+    pub notes: Option<String>,
+    pub service_port: Option<u16>,
+    pub billing_cycle: Option<String>,
     pub region: Option<String>,
     pub host: Option<String>,
     pub ssh_port: Option<u16>,
@@ -107,16 +233,62 @@ pub async fn save_config_cmd(
     input: PartialConfigInput,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
+    if input
+        .topology_role
+        .as_ref()
+        .is_some_and(|role| !TOPOLOGY_ROLES.contains(&role.as_str()))
+    {
+        return Err(bad_request("未知拓扑定位"));
+    }
     let mut ssh_changed = false;
     let saved = update_config(|current| {
-        ssh_changed = input.host.as_ref().is_some_and(|h| h.trim() != current.host)
+        ssh_changed = input
+            .host
+            .as_ref()
+            .is_some_and(|h| h.trim() != current.host)
             || input.ssh_port.is_some_and(|p| p != current.ssh_port)
-            || input.user.as_ref().is_some_and(|u| u.trim() != current.user)
+            || input
+                .user
+                .as_ref()
+                .is_some_and(|u| u.trim() != current.user)
             || input
                 .key_path
                 .as_ref()
                 .is_some_and(|k| k.trim() != current.key_path);
 
+        if let Some(value) = input.topology_role {
+            current.topology_role = value;
+        }
+        if let Some(value) = input.provider_profile_id {
+            current.provider_profile_id = value;
+        }
+        if let Some(value) = input.billing_included_in_account {
+            current.billing_included_in_account = value;
+        }
+        if let Some(value) = input.price_cny {
+            current.price_cny = value;
+        }
+        if let Some(value) = input.expires_at {
+            current.expires_at = value;
+        }
+        if let Some(value) = input.auto_renew {
+            current.auto_renew = value;
+        }
+        if let Some(value) = input.portal_url {
+            current.portal_url = value;
+        }
+        if let Some(value) = input.plan {
+            current.plan = value;
+        }
+        if let Some(value) = input.notes {
+            current.notes = value;
+        }
+        if let Some(value) = input.service_port {
+            current.service_port = value;
+        }
+        if let Some(value) = input.billing_cycle {
+            current.billing_cycle = value;
+        }
         if let Some(v) = input.name.filter(|s| !s.trim().is_empty()) {
             current.name = v.trim().to_string();
         }
@@ -169,16 +341,29 @@ pub async fn save_config_cmd(
     .map_err(|e| SshError::new("CONFIG_SAVE_ERR", e, None))?;
 
     if ssh_changed {
-        *state.prev_net.lock().await = None;
-        state.ssh.reset().await;
+        state.prev_net.lock().await.remove("vps_main");
+        state.ssh.reset_node("vps_main").await;
+        state.tunnels.close_node("vps_main").await;
     }
     Ok(json!({ "ok": true, "config": saved }))
 }
 
 #[tauri::command]
-pub fn save_nat_nodes(nodes: Vec<NatNodeConfig>) -> Result<Value, SshError> {
+pub async fn save_nat_nodes(
+    nodes: Vec<NatNodeConfig>,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    if nodes
+        .iter()
+        .any(|node| !TOPOLOGY_ROLES.contains(&node.topology_role.as_str()))
+    {
+        return Err(bad_request("未知拓扑定位"));
+    }
     let saved = update_config(|cfg| cfg.nat_nodes = nodes)
         .map_err(|e| SshError::new("CONFIG_SAVE_ERR", e, None))?;
+    state.prev_net.lock().await.retain(|k, _| k == "vps_main");
+    state.ssh.reset_non_main().await;
+    state.tunnels.close_non_main().await;
     Ok(json!({ "ok": true, "natNodes": saved.nat_nodes }))
 }
 
@@ -274,9 +459,106 @@ pub fn pty_close(session_id: String, state: State<'_, AppState>) -> Result<Value
 }
 
 #[tauri::command]
-pub fn launch_ssh_wizard() -> Result<Value, SshError> {
-    let msg = launch_ssh_key_wizard()?;
+pub fn launch_ssh_wizard(
+    node_id: Option<String>,
+    host: Option<String>,
+    ssh_port: Option<u16>,
+    user: Option<String>,
+    key_path: Option<String>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    // 表单可逐项覆盖选中机器，缺省机器为主 VPS；允许尚未绑定的主位。
+    let mut target =
+        if node_id.is_none() || node_id.as_deref() == Some("vps_main") {
+            SshTarget {
+                node_id: "vps_main".to_string(),
+                host: cfg.host.clone(),
+                ssh_port: cfg.ssh_port,
+                user: cfg.user.clone(),
+                key_path: cfg.key_path.clone(),
+            }
+        } else {
+            let id = node_id.as_deref().unwrap_or_default();
+            if id.trim().is_empty() {
+                return Err(bad_request("SSH 目标节点 ID 不能为空"));
+            }
+            let node = find_nat_node(&cfg, id)?;
+            SshTarget {
+                node_id: id.to_string(),
+                host: node.public_ip,
+                ssh_port: node.ssh_port,
+                user: node.ssh_user,
+                key_path: if node.ssh_key_path.is_empty() {
+                    cfg.key_path.clone()
+                } else {
+                    node.ssh_key_path
+                },
+            }
+        };
+    if let Some(value) = host {
+        target.host = value;
+    }
+    if let Some(value) = ssh_port {
+        target.ssh_port = value;
+    }
+    if let Some(value) = user.filter(|value| !value.trim().is_empty()) {
+        target.user = value;
+    }
+    if let Some(value) = key_path.filter(|value| !value.trim().is_empty()) {
+        target.key_path = value;
+    }
+    let msg = launch_ssh_key_wizard(target)?;
     Ok(json!({ "ok": true, "message": msg }))
+}
+
+#[tauri::command]
+pub async fn probe_ssh_quick_fill(
+    host: String,
+    ssh_port: u16,
+    user: Option<String>,
+    key_path: Option<String>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let target = SshTarget {
+        node_id: "quick_fill".to_string(),
+        host,
+        ssh_port,
+        user: user
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "root".to_string()),
+        key_path: key_path
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(cfg.key_path),
+    };
+    let data = probe_ssh_target_quick_fill(&target).await?;
+    Ok(json!({"ok": true, "data": data}))
+}
+
+#[tauri::command]
+pub async fn unbind_primary_vps(state: State<'_, AppState>) -> Result<Value, SshError> {
+    let cfg = update_config(clear_primary_binding)
+        .map_err(|error| SshError::new("CONFIG_SAVE_ERR", error, None))?;
+    state.prev_net.lock().await.remove("vps_main");
+    state.ssh.reset_node("vps_main").await;
+    state.tunnels.close_node("vps_main").await;
+    Ok(json!({"ok": true, "config": cfg}))
+}
+
+#[tauri::command]
+pub async fn promote_node_to_primary(
+    node_id: String,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    let mut demoted_node_id = None;
+    let cfg = try_update_config(|cfg| {
+        demoted_node_id = promote_primary_binding(cfg, &node_id)?;
+        Ok(())
+    })
+    .map_err(|error| SshError::new("CONFIG_SAVE_ERR", error, None))?;
+    state.prev_net.lock().await.clear();
+    state.ssh.reset().await;
+    state.tunnels.close_all().await;
+    Ok(json!({"ok": true, "config": cfg, "demotedNodeId": demoted_node_id}))
 }
 
 // ---------- 主 VPS (Ubuntu / Debian systemd) 管理命令 ----------
@@ -284,12 +566,15 @@ pub fn launch_ssh_wizard() -> Result<Value, SshError> {
 #[tauri::command]
 pub async fn get_overview(
     force_security: bool,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
     let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (mut data, elapsed_ms) = state
         .ssh
-        .call(
+        .call_target(
+            &meta.target,
             "overview",
             json!({ "forceSecurity": force_security }),
             SSH_DEFAULT_CALL_TIMEOUT_MS,
@@ -303,19 +588,22 @@ pub async fn get_overview(
 
     let (mut rx_bps, mut tx_bps) = (0u64, 0u64);
     let mut prev_guard = state.prev_net.lock().await;
-    if let Some(prev) = prev_guard.as_ref() {
+    if let Some(prev) = prev_guard.get(&meta.target.node_id) {
         if prev.iface == iface && ts > prev.timestamp {
             let dt = ts - prev.timestamp;
             rx_bps = ((rx_bytes.saturating_sub(prev.rx_bytes)) as f64 / dt).round() as u64;
             tx_bps = ((tx_bytes.saturating_sub(prev.tx_bytes)) as f64 / dt).round() as u64;
         }
     }
-    *prev_guard = Some(NetSample {
-        iface,
-        rx_bytes,
-        tx_bytes,
-        timestamp: ts,
-    });
+    prev_guard.insert(
+        meta.target.node_id.clone(),
+        NetSample {
+            iface,
+            rx_bytes,
+            tx_bytes,
+            timestamp: ts,
+        },
+    );
     drop(prev_guard);
 
     if let Some(net_obj) = data.get_mut("network").and_then(Value::as_object_mut) {
@@ -323,10 +611,14 @@ pub async fn get_overview(
         net_obj.insert("txBps".to_string(), json!(tx_bps));
     }
     if let Some(root) = data.as_object_mut() {
+        root.insert("nodeId".to_string(), json!(meta.target.node_id));
         root.insert("sshLatencyMs".to_string(), json!(elapsed_ms));
-        root.insert("monthlyQuotaGB".to_string(), json!(cfg.monthly_quota_gb));
-        root.insert("serverName".to_string(), json!(cfg.name));
-        root.insert("host".to_string(), json!(cfg.host));
+        root.insert("sshPort".to_string(), json!(meta.target.ssh_port));
+        root.insert("servicePort".to_string(), json!(meta.service_port));
+        root.insert("monthlyQuotaGB".to_string(), json!(meta.monthly_quota_gb));
+        root.insert("serverName".to_string(), json!(meta.server_name));
+        root.insert("providerName".to_string(), json!(meta.provider_name));
+        root.insert("host".to_string(), json!(meta.target.host));
     }
     Ok(json!({ "ok": true, "data": data }))
 }
@@ -379,10 +671,12 @@ pub async fn add_user(
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
     let trimmed = name.trim();
-    let name_re = MEMBER_NAME_RE
-        .get_or_init(|| Regex::new(MEMBER_NAME_PATTERN).expect("valid member regex"));
+    let name_re =
+        MEMBER_NAME_RE.get_or_init(|| Regex::new(MEMBER_NAME_PATTERN).expect("valid member regex"));
     if !name_re.is_match(trimmed) {
-        return Err(bad_request("成员名称仅支持 1-24 位中英文、数字、下划线或短横线"));
+        return Err(bad_request(
+            "成员名称仅支持 1-24 位中英文、数字、下划线或短横线",
+        ));
     }
     let uid = match uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -411,10 +705,12 @@ pub async fn edit_vps_user(
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
     let trimmed = name.trim();
-    let name_re = MEMBER_NAME_RE
-        .get_or_init(|| Regex::new(MEMBER_NAME_PATTERN).expect("valid member regex"));
+    let name_re =
+        MEMBER_NAME_RE.get_or_init(|| Regex::new(MEMBER_NAME_PATTERN).expect("valid member regex"));
     if !name_re.is_match(trimmed) {
-        return Err(bad_request("成员名称仅支持 1-24 位中英文、数字、下划线或短横线"));
+        return Err(bad_request(
+            "成员名称仅支持 1-24 位中英文、数字、下划线或短横线",
+        ));
     }
     let validated_new_uid = match new_uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => {
@@ -473,11 +769,15 @@ pub async fn delete_user(uuid: String, state: State<'_, AppState>) -> Result<Val
 #[tauri::command]
 pub async fn toggle_antichina(
     enable: bool,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (res, _) = state
         .ssh
-        .call(
+        .call_target(
+            &meta.target,
             "mutate",
             json!({ "action": "toggle_antichina", "enable": enable }),
             SSH_MUTATE_CALL_TIMEOUT_MS,
@@ -487,10 +787,20 @@ pub async fn toggle_antichina(
 }
 
 #[tauri::command]
-pub async fn get_audit(state: State<'_, AppState>) -> Result<Value, SshError> {
+pub async fn get_audit(
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (data, _) = state
         .ssh
-        .call("audit", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
+        .call_target(
+            &meta.target,
+            "audit",
+            json!({}),
+            SSH_DEFAULT_CALL_TIMEOUT_MS,
+        )
         .await?;
     Ok(json!({ "ok": true, "data": data }))
 }
@@ -499,12 +809,15 @@ pub async fn get_audit(state: State<'_, AppState>) -> Result<Value, SshError> {
 pub async fn configure_audit(
     enable: bool,
     log_level: Option<String>,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
     let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (res, _) = state
         .ssh
-        .call(
+        .call_target(
+            &meta.target,
             "mutate",
             json!({
                 "action": "configure_audit",
@@ -519,23 +832,45 @@ pub async fn configure_audit(
 }
 
 #[tauri::command]
-pub async fn close_vps_conn(id: String, state: State<'_, AppState>) -> Result<Value, SshError> {
+pub async fn close_vps_conn(
+    id: String,
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     if id.trim().is_empty() {
         return Err(bad_request("缺少连接 ID"));
     }
     let (res, _) = state
         .ssh
-        .call("close_conn", json!({ "id": id }), SSH_DEFAULT_CALL_TIMEOUT_MS)
+        .call_target(
+            &meta.target,
+            "close_conn",
+            json!({ "id": id }),
+            SSH_DEFAULT_CALL_TIMEOUT_MS,
+        )
         .await?;
     Ok(res)
 }
 
 #[tauri::command]
-pub async fn get_logs(lines: u64, state: State<'_, AppState>) -> Result<Value, SshError> {
+pub async fn get_logs(
+    lines: u64,
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let clamped = lines.clamp(20, 400);
     let (res, _) = state
         .ssh
-        .call("logs", json!({ "lines": clamped }), SSH_DEFAULT_CALL_TIMEOUT_MS)
+        .call_target(
+            &meta.target,
+            "logs",
+            json!({ "lines": clamped }),
+            SSH_DEFAULT_CALL_TIMEOUT_MS,
+        )
         .await?;
     Ok(json!({ "ok": true, "logs": res["logs"] }))
 }
@@ -543,11 +878,15 @@ pub async fn get_logs(lines: u64, state: State<'_, AppState>) -> Result<Value, S
 #[tauri::command]
 pub async fn run_service_action(
     action: String,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (res, _) = state
         .ssh
-        .call(
+        .call_target(
+            &meta.target,
             "service",
             json!({ "action": action }),
             SSH_MUTATE_CALL_TIMEOUT_MS,
@@ -557,10 +896,20 @@ pub async fn run_service_action(
 }
 
 #[tauri::command]
-pub async fn check_vps_ip(state: State<'_, AppState>) -> Result<Value, SshError> {
+pub async fn check_vps_ip(
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (data, _) = state
         .ssh
-        .call("ipcheck", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
+        .call_target(
+            &meta.target,
+            "ipcheck",
+            json!({}),
+            SSH_DEFAULT_CALL_TIMEOUT_MS,
+        )
         .await?;
     Ok(json!({ "ok": true, "data": data }))
 }
@@ -614,8 +963,9 @@ pub async fn mutate_node_inbound(
     if node_id == "vps_main" {
         if matches!(payload.op.as_str(), "add" | "edit") {
             if let Some(ref tag) = payload.tag {
-                let tag_re = INBOUND_TAG_RE
-                    .get_or_init(|| Regex::new(INBOUND_TAG_PATTERN).expect("valid inbound tag regex"));
+                let tag_re = INBOUND_TAG_RE.get_or_init(|| {
+                    Regex::new(INBOUND_TAG_PATTERN).expect("valid inbound tag regex")
+                });
                 if !tag_re.is_match(tag.trim()) {
                     return Err(bad_request(
                         "节点标识仅支持 2-32 位英文字母、数字、下划线或短横线",
@@ -672,14 +1022,15 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
         if cfg.host.trim().is_empty() {
             return None;
         }
+        let target = resolve_vps_target(&cfg, None).ok()?.target;
         let item = match state
             .ssh
-            .call("sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
+            .call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
             .await
         {
             Ok((data, _)) => json!({
                 "nodeId": "vps_main",
-                "nodeKind": "vps",
+                "nodeKind": "vps", "nodeRole": "vps", "topologyRole": cfg.topology_role,
                 "name": cfg.name,
                 "region": vps_region,
                 "host": cfg.host,
@@ -689,7 +1040,7 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
             }),
             Err(err) => json!({
                 "nodeId": "vps_main",
-                "nodeKind": "vps",
+                "nodeKind": "vps", "nodeRole": "vps", "topologyRole": cfg.topology_role,
                 "name": cfg.name,
                 "region": vps_region,
                 "host": cfg.host,
@@ -705,11 +1056,12 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
         let mut nat_handles = Vec::with_capacity(cfg.nat_nodes.len());
         for nat in cfg.nat_nodes.clone() {
             let fallback_key = cfg.key_path.clone();
+            let ssh = Arc::clone(&state.ssh);
             nat_handles.push(tokio::spawn(async move {
                 if nat.ssh_port == 0 || nat.public_ip.trim().is_empty() {
                     return json!({
                         "nodeId": nat.id,
-                        "nodeKind": "nat",
+                        "nodeKind": "nat", "nodeRole": if nat.node_role == "vps" { "vps" } else { "nat" }, "topologyRole": nat.topology_role,
                         "name": nat.name,
                         "region": nat.region,
                         "host": nat.public_ip,
@@ -719,10 +1071,19 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
                         "inbounds": []
                     });
                 }
-                match fetch_alpine_config_fast(&nat, &fallback_key).await {
+                let result = if nat.node_role == "vps" {
+                    let target = SshTarget { node_id: nat.id.clone(), host: nat.public_ip.clone(), ssh_port: nat.ssh_port,
+                        user: nat.ssh_user.clone(), key_path: if nat.ssh_key_path.is_empty() { fallback_key.clone() } else { nat.ssh_key_path.clone() } };
+                    match ssh.call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
+                        Ok((data, _)) => Ok(data),
+                        Err(error) if error.code == "NO_PYTHON3" => fetch_alpine_config_fast(&nat, &fallback_key).await,
+                        Err(error) => Err(error),
+                    }
+                } else { fetch_alpine_config_fast(&nat, &fallback_key).await };
+                match result {
                     Ok(data) => json!({
                         "nodeId": nat.id,
-                        "nodeKind": "nat",
+                        "nodeKind": "nat", "nodeRole": if nat.node_role == "vps" { "vps" } else { "nat" }, "topologyRole": nat.topology_role,
                         "name": nat.name,
                         "region": nat.region,
                         "host": nat.public_ip,
@@ -732,7 +1093,7 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
                     }),
                     Err(err) => json!({
                         "nodeId": nat.id,
-                        "nodeKind": "nat",
+                        "nodeKind": "nat", "nodeRole": if nat.node_role == "vps" { "vps" } else { "nat" }, "topologyRole": nat.topology_role,
                         "name": nat.name,
                         "region": nat.region,
                         "host": nat.public_ip,
@@ -817,10 +1178,7 @@ pub async fn get_nat_alpine_audit(node_id: String) -> Result<Value, SshError> {
 }
 
 #[tauri::command]
-pub async fn configure_nat_alpine_audit(
-    node_id: String,
-    enable: bool,
-) -> Result<Value, SshError> {
+pub async fn configure_nat_alpine_audit(node_id: String, enable: bool) -> Result<Value, SshError> {
     let cfg = load_config();
     let node = find_nat_node(&cfg, &node_id)?;
     configure_alpine_audit(&node, &cfg.key_path, enable).await
@@ -843,24 +1201,34 @@ pub async fn manage_node_ledger(
     scope: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
-    if node_id == "vps_main" {
-        let (res, _) = state
+    let cfg = load_config();
+    let is_vps = node_id == "vps_main" || find_nat_node(&cfg, &node_id)?.node_role == "vps";
+    if is_vps {
+        let meta = resolve_vps_target(&cfg, Some(&node_id))?;
+        match state
             .ssh
-            .call(
+            .call_target(
+                &meta.target,
                 "ledger_manage",
-                json!({
-                    "action": action,
-                    "username": username,
-                    "scope": scope
-                }),
+                json!({"action": action, "username": username, "scope": scope}),
                 SSH_MUTATE_CALL_TIMEOUT_MS,
             )
-            .await?;
-        return Ok(res);
+            .await
+        {
+            Ok((result, _)) => return Ok(result),
+            Err(error) if error.code == "NO_PYTHON3" && node_id != "vps_main" => {}
+            Err(error) => return Err(error),
+        }
     }
-    let cfg = load_config();
     let node = find_nat_node(&cfg, &node_id)?;
-    manage_alpine_ledger(&node, &cfg.key_path, &action, username.as_deref(), scope.as_deref()).await
+    manage_alpine_ledger(
+        &node,
+        &cfg.key_path,
+        &action,
+        username.as_deref(),
+        scope.as_deref(),
+    )
+    .await
 }
 
 #[tauri::command]
@@ -1115,7 +1483,15 @@ pub async fn sync_dashboard_traffic(
         _ => return Err(bad_request("无效的识别目标类型")),
     };
 
-    match scrape_window_traffic(&app, &profile_id, &title, &url, silent_only.unwrap_or(false)).await? {
+    match scrape_window_traffic(
+        &app,
+        &profile_id,
+        &title,
+        &url,
+        silent_only.unwrap_or(false),
+    )
+    .await?
+    {
         ScrapeOutcome::NeedsWindowReady(msg) => Ok(json!({
             "ok": true,
             "needsWindowReady": true,
@@ -1162,7 +1538,9 @@ pub async fn sync_subscription_traffic(
         .map(|a| a.subscription_url.trim().to_string())
         .ok_or_else(|| bad_request("未找到指定服务商账号"))?;
     if sub_url.is_empty() {
-        return Err(bad_request("该卡片尚未填写订阅链接，请点「编辑」填写或改用「识别流量」"));
+        return Err(bad_request(
+            "该卡片尚未填写订阅链接，请点「编辑」填写或改用「识别流量」",
+        ));
     }
 
     let (snap, via_proxy) = match fetch_subscription_snapshot(&sub_url, None).await {
@@ -1224,10 +1602,7 @@ pub async fn probe_connectivity(state: State<'_, AppState>) -> Result<Value, Ssh
 }
 
 #[tauri::command]
-pub async fn set_mihomo_mode(
-    mode: String,
-    state: State<'_, AppState>,
-) -> Result<Value, SshError> {
+pub async fn set_mihomo_mode(mode: String, state: State<'_, AppState>) -> Result<Value, SshError> {
     let cfg = load_config();
     state
         .mihomo
@@ -1291,10 +1666,7 @@ pub async fn get_mihomo_rules(state: State<'_, AppState>) -> Result<Value, SshEr
 }
 
 #[tauri::command]
-pub async fn close_mihomo_conn(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<Value, SshError> {
+pub async fn close_mihomo_conn(id: String, state: State<'_, AppState>) -> Result<Value, SshError> {
     let cfg = load_config();
     state
         .mihomo
@@ -1372,8 +1744,13 @@ pub fn save_export_file(filename: String, content: String) -> Result<Value, SshE
     }
     let safe_name = sanitize_export_filename(&filename)?;
     let exports_dir = resolve_panel_dir().join("exports");
-    std::fs::create_dir_all(&exports_dir)
-        .map_err(|e| SshError::new("EXPORT_DIR_ERR", format!("创建 exports 目录失败: {e}"), None))?;
+    std::fs::create_dir_all(&exports_dir).map_err(|e| {
+        SshError::new(
+            "EXPORT_DIR_ERR",
+            format!("创建 exports 目录失败: {e}"),
+            None,
+        )
+    })?;
     let target = exports_dir.join(&safe_name);
     std::fs::write(&target, content.as_bytes())
         .map_err(|e| SshError::new("EXPORT_WRITE_ERR", format!("写入配置文件失败: {e}"), None))?;
@@ -1389,8 +1766,13 @@ pub fn save_export_file(filename: String, content: String) -> Result<Value, SshE
 #[tauri::command]
 pub fn open_export_folder(file_path: Option<String>, app: AppHandle) -> Result<(), SshError> {
     let exports_dir = resolve_panel_dir().join("exports");
-    std::fs::create_dir_all(&exports_dir)
-        .map_err(|e| SshError::new("EXPORT_DIR_ERR", format!("创建 exports 目录失败: {e}"), None))?;
+    std::fs::create_dir_all(&exports_dir).map_err(|e| {
+        SshError::new(
+            "EXPORT_DIR_ERR",
+            format!("创建 exports 目录失败: {e}"),
+            None,
+        )
+    })?;
     let canon_dir = std::fs::canonicalize(&exports_dir).unwrap_or_else(|_| exports_dir.clone());
     let clean_dir = strip_win_verbatim(&canon_dir);
 
@@ -1449,6 +1831,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vps_resolution_rejects_empty_unbound_and_nat_targets() {
+        let mut cfg = AppConfig {
+            host: "192.0.2.10".to_string(),
+            nat_nodes: vec![
+                NatNodeConfig {
+                    id: "nat".to_string(),
+                    node_role: "nat".to_string(),
+                    public_ip: "198.51.100.20".to_string(),
+                    ..Default::default()
+                },
+                NatNodeConfig {
+                    id: "vps".to_string(),
+                    node_role: "vps".to_string(),
+                    public_ip: "203.0.113.20".to_string(),
+                    ssh_port: 22,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(resolve_vps_target(&cfg, Some("")).is_err());
+        assert!(resolve_vps_target(&cfg, Some(" ")).is_err());
+        assert!(resolve_vps_target(&cfg, Some("nat")).is_err());
+        assert_eq!(
+            resolve_vps_target(&cfg, Some("vps")).unwrap().target.host,
+            "203.0.113.20"
+        );
+        assert_eq!(
+            resolve_vps_target(&cfg, None).unwrap().target.host,
+            "192.0.2.10"
+        );
+        cfg.host.clear();
+        assert!(resolve_vps_target(&cfg, None).is_err());
+    }
+
+    #[test]
     fn sanitize_export_filename_blocks_traversal_and_bad_ext() {
         assert!(sanitize_export_filename("../evil.yaml").is_err());
         assert!(sanitize_export_filename("sub/file.yaml").is_err());
@@ -1458,5 +1876,28 @@ mod tests {
             "my_node_cfg.yaml"
         );
         assert_eq!(sanitize_export_filename("logs.txt").unwrap(), "logs.txt");
+    }
+
+    #[test]
+    fn hop_probe_accepts_only_another_managed_vps_service_endpoint() {
+        let cfg = AppConfig {
+            host: "192.0.2.10".to_string(),
+            nat_nodes: vec![NatNodeConfig {
+                id: "landing".to_string(), node_role: "vps".to_string(),
+                public_ip: "203.0.113.20".to_string(), service_port: 8443, ssh_port: 22,
+                ..Default::default()
+            }], ..Default::default()
+        };
+        assert!(resolve_hop_probe(&cfg, "vps_main", "203.0.113.20", 8443).is_ok());
+        assert!(resolve_hop_probe(&cfg, "landing", "192.0.2.10", 8443).is_ok());
+        for host in ["example.com;echo", "-oProxyCommand=example", "203.0.113.20\n", "999.0.0.1", "198.51.100.9", "192.0.2.10"] {
+            assert!(resolve_hop_probe(&cfg, "vps_main", host, 8443).is_err());
+        }
+        assert!(resolve_hop_probe(&cfg, "vps_main", "203.0.113.20", 0).is_err());
+        assert!(resolve_hop_probe(&cfg, "vps_main", "203.0.113.20", 443).is_err());
+        assert!(resolve_hop_probe(&cfg, "", "203.0.113.20", 8443).is_err());
+        let mut nat = cfg.clone();
+        nat.nat_nodes[0].node_role = "nat".to_string();
+        assert!(resolve_hop_probe(&nat, "vps_main", "203.0.113.20", 8443).is_err());
     }
 }

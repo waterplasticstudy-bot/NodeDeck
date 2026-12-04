@@ -197,8 +197,14 @@ if [ "$ACTION" = "audit_bundle" ]; then
   printf '\n===NODEDECK_LEDGER===\n'
   L_INST="false"
   L_ACT="false"
-  [ -x /usr/local/bin/nodedeck-ledger.sh ] && [ -x /etc/init.d/nodedeck-ledger ] && L_INST="true"
-  if command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
+  if [ -x /usr/local/bin/nodedeck-ledger.sh ] && { [ -x /etc/init.d/nodedeck-ledger ] || [ -f /etc/systemd/system/nodedeck-ledger.service ]; }; then
+    L_INST="true"
+  elif [ -x /usr/local/bin/nodedeck-ledger.py ] && [ -f /etc/systemd/system/nodedeck-ledger.service ]; then
+    L_INST="true"
+  fi
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
+    L_ACT="true"
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
     L_ACT="true"
   elif [ -f /run/nodedeck-ledger.pid ] && kill -0 "$(cat /run/nodedeck-ledger.pid 2>/dev/null)" 2>/dev/null; then
     L_ACT="true"
@@ -209,6 +215,8 @@ if [ "$ACTION" = "audit_bundle" ]; then
   LEDGER_JSON="${SB_DIR}/traffic_ledger.json"
   if [ -f "$LEDGER_JSON" ]; then
     cat "$LEDGER_JSON"
+  elif [ -f /var/lib/nodedeck/traffic_ledger.json ]; then
+    cat /var/lib/nodedeck/traffic_ledger.json
   else
     echo "{}"
   fi
@@ -218,8 +226,9 @@ fi
 if [ "$ACTION" = "ledger_install" ]; then
   [ ! -f "$SB_CFG" ] && echo "ERROR: 配置文件不存在 ($SB_CFG)" >&2 && exit 1
   ADDR=$(extract_clash_field "external_controller")
-  [ -z "$ADDR" ] && echo "ERROR: 请先开启该 NAT 的 127.0.0.1 本地统计接口" >&2 && exit 1
-  mkdir -p /usr/local/bin /etc/init.d /run 2>/dev/null || true
+  [ -z "$ADDR" ] && echo "ERROR: 请先开启该节点的 127.0.0.1 本地统计接口" >&2 && exit 1
+  mkdir -p /usr/local/bin /run /var/lib/nodedeck 2>/dev/null || true
+  chmod 700 /var/lib/nodedeck 2>/dev/null || true
 
   cat <<'NODEDECK_LEDGER_EOF' > /usr/local/bin/nodedeck-ledger.sh
 #!/bin/sh
@@ -451,7 +460,34 @@ while true; do
 done
 NODEDECK_LEDGER_EOF
   chmod 700 /usr/local/bin/nodedeck-ledger.sh
+  # 同步软链至 /var/lib/nodedeck/traffic_ledger.json，保证 sb 交互脚本与面板读取同一账本
+  ln -sf "${SB_DIR}/traffic_ledger.json" /var/lib/nodedeck/traffic_ledger.json 2>/dev/null || true
 
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    cat <<NODEDECK_SYSTEMD_EOF > /etc/systemd/system/nodedeck-ledger.service
+[Unit]
+Description=NodeDeck Per-Member Persistent Traffic Ledger
+After=network.target sing-box.service
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /usr/local/bin/nodedeck-ledger.sh ${SB_CFG}
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
+NODEDECK_SYSTEMD_EOF
+    systemctl daemon-reload
+    systemctl enable --now nodedeck-ledger >/dev/null 2>&1 || systemctl restart nodedeck-ledger
+    systemctl is-active --quiet nodedeck-ledger || { echo "ERROR: systemd 启动 nodedeck-ledger 失败" >&2; exit 1; }
+    echo "已安装并启动持久化流量账本（systemd POSIX sh+awk，常驻内存 <2 MB）"
+    exit 0
+  fi
+
+  mkdir -p /etc/init.d 2>/dev/null || true
   cat <<NODEDECK_INIT_EOF > /etc/init.d/nodedeck-ledger
 #!/sbin/openrc-run
 description="NodeDeck Per-Member Persistent Traffic Ledger"
@@ -475,7 +511,7 @@ NODEDECK_INIT_EOF
   if command -v rc-service >/dev/null 2>&1; then
     rc-service nodedeck-ledger restart >/dev/null 2>&1 || rc-service nodedeck-ledger start
   else
-    echo "ERROR: 未检测到 OpenRC rc-service" >&2
+    echo "ERROR: 未检测到 systemd 或 OpenRC 服务管理器" >&2
     exit 1
   fi
   echo "已安装并启动 Alpine 超轻持久化流量账本（BusyBox sh+awk，常驻内存 <1.5 MB）"
@@ -483,13 +519,18 @@ NODEDECK_INIT_EOF
 fi
 
 if [ "$ACTION" = "ledger_disable" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ -f /etc/systemd/system/nodedeck-ledger.service ]; then
+    systemctl disable --now nodedeck-ledger >/dev/null 2>&1 || true
+    echo "已停用 systemd 持久化流量账本（历史统计文件已保留）"
+    exit 0
+  fi
   if command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/nodedeck-ledger ]; then
     rc-service nodedeck-ledger stop >/dev/null 2>&1 || true
   fi
   if command -v rc-update >/dev/null 2>&1; then
     rc-update del nodedeck-ledger default >/dev/null 2>&1 || true
   fi
-  echo "已停用 Alpine 持久化流量账本（历史统计文件已保留）"
+  echo "已停用持久化流量账本（历史统计文件已保留）"
   exit 0
 fi
 
@@ -501,7 +542,12 @@ if [ "$ACTION" = "ledger_reset" ]; then
   JSON="${SB_DIR}/traffic_ledger.json"
   META="${SB_DIR}/.nodedeck_ledger.meta"
   WAS_ACTIVE=0
-  if command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
+  USE_SYSTEMD=0
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
+    WAS_ACTIVE=1
+    USE_SYSTEMD=1
+    systemctl stop nodedeck-ledger >/dev/null 2>&1 || true
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
     WAS_ACTIVE=1
     rc-service nodedeck-ledger stop >/dev/null 2>&1 || true
   fi
@@ -533,7 +579,11 @@ if [ "$ACTION" = "ledger_reset" ]; then
   ' "$TSV" > "${JSON}.tmp" && mv -f "${JSON}.tmp" "$JSON"
   printf '%s\t%s\t%s\n' "$CUR_DAY" "$CUR_MON" "$NOW_TS" > "${META}.tmp" && mv -f "${META}.tmp" "$META"
   if [ "$WAS_ACTIVE" = "1" ]; then
-    rc-service nodedeck-ledger start >/dev/null 2>&1 || true
+    if [ "$USE_SYSTEMD" = "1" ]; then
+      systemctl start nodedeck-ledger >/dev/null 2>&1 || true
+    else
+      rc-service nodedeck-ledger start >/dev/null 2>&1 || true
+    fi
   fi
   if [ "$UNAME" = "__ALL__" ]; then
     echo "已清零全部成员的账本统计"
@@ -781,8 +831,10 @@ if [ "$ACTION" = "probe_capabilities" ]; then
   [ -n "$XRAY_BIN" ] && XRAY_VER=$("$XRAY_BIN" version 2>/dev/null | head -n 1)
 
   HOST_API_OK="false"
-  PROBE_API=$(http_get "${HOST_EXIT_API}/usage" 3 2>/dev/null || http_get "${HOST_EXIT_API}/status" 3 2>/dev/null || http_get "${HOST_EXIT_API}/exits" 3 2>/dev/null || true)
-  [ -n "$PROBE_API" ] && HOST_API_OK="true"
+  if [ "$API_OVERRIDE" != "__NONE__" ]; then
+    PROBE_API=$(http_get "${HOST_EXIT_API}/usage" 3 2>/dev/null || http_get "${HOST_EXIT_API}/status" 3 2>/dev/null || http_get "${HOST_EXIT_API}/exits" 3 2>/dev/null || true)
+    [ -n "$PROBE_API" ] && HOST_API_OK="true"
+  fi
 
   echo "OS_NAME=$OS_NAME"
   echo "OS_ID=$OS_ID"

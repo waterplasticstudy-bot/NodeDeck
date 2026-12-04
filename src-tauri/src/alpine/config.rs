@@ -3,8 +3,8 @@
 use super::ssh::exec_alpine_script;
 use crate::config::NatNodeConfig;
 use crate::constants::{
-    DEFAULT_SNI, DEFAULT_VLESS_FLOW, INBOUND_TAG_PATTERN, NODE_USERNAME_PATTERN,
-    SS2022_DEFAULT_METHOD, SUPPORTED_INBOUND_PROTOS,
+    DEFAULT_SNI, DEFAULT_VLESS_FLOW, INBOUND_TAG_PATTERN, MIN_HIGH_LISTEN_PORT,
+    NODE_USERNAME_PATTERN, SS2022_DEFAULT_METHOD, STANDARD_TLS_PORT, SUPPORTED_INBOUND_PROTOS,
 };
 use crate::ssh_client::SshError;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -677,8 +677,12 @@ pub async fn mutate_alpine_inbound(
                 ));
             }
             let port = req.port.unwrap_or(0);
-            if port < 1024 {
-                return Err(SshError::new("VALIDATION_ERROR", "监听端口必须在 1024-65535 之间", None));
+            if port != STANDARD_TLS_PORT && port < MIN_HIGH_LISTEN_PORT {
+                return Err(SshError::new(
+                    "VALIDATION_ERROR",
+                    "监听端口必须为 443 或 1024-65535 之间",
+                    None,
+                ));
             }
             if let Some(inbs) = sc.get("inbounds").and_then(Value::as_array) {
                 if inbs.iter().any(|x| x.get("listen_port").and_then(Value::as_u64) == Some(u64::from(port))) {
@@ -759,7 +763,7 @@ pub async fn mutate_alpine_inbound(
             }
             let port = req
                 .port
-                .filter(|&p| p >= 1024)
+                .filter(|&p| p == STANDARD_TLS_PORT || p >= MIN_HIGH_LISTEN_PORT)
                 .unwrap_or_else(|| {
                     cur_clone.get("listen_port").and_then(Value::as_u64).unwrap_or(25000) as u16
                 });

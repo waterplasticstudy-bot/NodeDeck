@@ -69,9 +69,16 @@ export function countSubnets24(ips) {
   return set.size;
 }
 
-export function annotatePort(ruleLine) {
+export function annotatePort(ruleLine, ctx = {}) {
   const match = String(ruleLine).match(/^(\d+\/\w+)/);
   const port = match ? match[1] : String(ruleLine);
+  const portNum = Number(port.split('/')[0]);
+  if (ctx.sshPort && portNum === Number(ctx.sshPort)) {
+    return { port, desc: 'SSH 管理 · 防爆限速', tone: 'blue' };
+  }
+  if (ctx.servicePort && portNum === Number(ctx.servicePort)) {
+    return { port, desc: '代理主力入站', tone: 'green' };
+  }
   const hit = PORT_ANNOTATIONS.find((item) => port.startsWith(item.prefix));
   return hit ? { port, desc: hit.desc, tone: hit.tone } : { port, desc: '自定义放行', tone: 'orange' };
 }
@@ -284,6 +291,13 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
   return `${host}:${port}`;
 }
 
+/** 用户矩阵与配置导出共用协议凭证映射。TUIC 同时需要 UUID 与密码。 */
+export function getExportCredentials(inb, user = {}) {
+  const password = user.password || inb.password || '';
+  const usesUuid = ['vless', 'vmess', 'tuic'].includes(String(inb.type || '').toLowerCase());
+  return { credential: usesUuid ? (user.uuid || '') : password, password };
+}
+
 /** 一键构造 Mihomo / Clash 链式落地节点 YAML 片段（自带 dialer-proxy，复用统一渲染引擎） */
 export function buildMihomoYaml(
   inb,
@@ -296,7 +310,6 @@ export function buildMihomoYaml(
   const proto = String(inb.type || '').toLowerCase();
   const u = user || (Array.isArray(inb.usersDetail) && inb.usersDetail[0]) || {};
   const displayName = buildNodeRemark(nodeName, inb.tag, u.name || u.username);
-  const usesUuid = proto === 'vless' || proto === 'vmess' || proto === 'tuic';
   return renderSingleProxyYaml({
     nodeName,
     landingName: displayName,
@@ -308,8 +321,7 @@ export function buildMihomoYaml(
     publicKey,
     method: inb.method || '',
     username: u.username || u.name || '',
-    credential: usesUuid ? (u.uuid || '') : (u.password || inb.password || ''),
-    password: u.password || inb.password || '',
+    ...getExportCredentials(inb, u),
     flow: u.flow || 'xtls-rprx-vision',
     dialerProxy,
   });

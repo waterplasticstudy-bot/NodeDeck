@@ -1,22 +1,114 @@
 /**
- * 成员流量与实时在线监控页（支持主 VPS 与 Alpine NAT 127.0.0.1 零公网暴露统计）
+ * 成员流量与实时在线监控页（统一独立 VPS 长连接与 POSIX 降级统计）
  */
 
 import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
 import {
   DEFAULT_NAT_PORTAL_URL,
+  DEFAULT_POLL_MS,
+  AUDIT_RECENT_LIMIT,
+  AUDIT_RECENT_TTL_MS,
+  DOMESTIC_LEAK_DOMAIN_RE,
   HEALTH_THRESHOLDS,
   MAIN_VPS_NODE_ID,
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
 } from '../constants/ui-constants.js';
 import { invokeCmd, withButtonLoading } from '../utils/bridge.js';
-import { annotateHost, countSubnets24, countryFlag, esc, fmtBytes } from '../utils/format.js';
+import { annotateHost, countSubnets24, countryFlag, esc, fmtBytes, nowTimeStr } from '../utils/format.js';
+import { getManagedNode, isUnifiedVpsNode, normalizeNodePool } from '../utils/node-pool.js';
 import { getActiveNatNode } from './nat-overview.js';
 
 const $ = (id) => document.getElementById(id);
 let activeQuotaCtx = null;
+let hopRequestSeq = 0;
+let hopPaused = false;
+let hopSnapshots = null;
+let hopTimer = null;
+let hopInFlight = null;
+
+function availableHopNodes(appState) {
+  return normalizeNodePool(appState.localConfig).filter((node) =>
+    isUnifiedVpsNode(appState.localConfig, node.id, appState.vpsNoPythonIds));
+}
+
+function normalizeAddress(value) {
+  return String(value || '').trim().replace(/^\[|\]$/g, '').toLowerCase().replace(/\.$/, '');
+}
+
+function targetsMachine(connection, machine) {
+  const address = normalizeAddress(machine?.host);
+  return Boolean(address && [connection.destIP, connection.host].some((value) => normalizeAddress(value) === address));
+}
+
+function localInfrastructure(connection, current) {
+  const host = normalizeAddress(connection.destIP || connection.host);
+  const octets = host.split('.');
+  const loopback = host === 'localhost' || /^::0*1$/.test(host) || (octets.length === 4 && Number(octets[0]) === 127);
+  return loopback || (Number(connection.port) === Number(current?.sshPort) && targetsMachine(connection, current));
+}
+
+/** 仅根据当前连接观测与受管主机地址标注链路，不从 SNI 推断真实目的 IP。 */
+export function describeAuditConnection(config, currentId, connection) {
+  const pool = normalizeNodePool(config);
+  const current = pool.find((node) => node.id === currentId);
+  const destination = pool.find((node) => node.id !== currentId && node.nodeRole === 'vps' && targetsMachine(connection, node));
+  const source = pool.find((node) => node.nodeRole === 'vps' && normalizeAddress(node.host) === normalizeAddress(connection.sourceIP));
+  const result = { sourceLabel: '', sourceTone: 'gray', targetLabel: '', targetTone: 'gray', directEgress: false, domesticLeak: false };
+  if (current?.topologyRole === 'front') {
+    if (destination?.topologyRole === 'landing') {
+      result.targetLabel = `➡️ 转发至 落地·${destination.name} (${connection.destIP || destination.host}:${connection.port})`;
+      result.targetTone = 'teal';
+    } else if (!destination && !localInfrastructure(connection, current)) {
+      result.targetLabel = '⚠️ 前置直出公网';
+      result.targetTone = 'orange';
+      result.directEgress = true;
+    }
+  }
+  if (current?.topologyRole === 'landing') {
+    result.sourceLabel = source?.topologyRole === 'front' ? `🚀 来自 前置·${source.name}` : '🌐 外部/机场来源';
+    result.sourceTone = source?.topologyRole === 'front' ? 'blue' : 'gray';
+    result.domesticLeak = DOMESTIC_LEAK_DOMAIN_RE.test(String(connection.host || ''));
+    if (result.domesticLeak) {
+      result.targetLabel = '🇨🇳 疑似国内绕流';
+      result.targetTone = 'orange';
+    }
+  }
+  return result;
+}
+
+/** 最近连接按节点隔离，断开后保留有限时间。仅在成功响应时更新活动状态。 */
+export function mergeRecentConnections(appState, nodeId, connections, now = Date.now()) {
+  appState.auditRecentConnections ??= new Map();
+  const previous = appState.auditRecentConnections.get(nodeId) || new Map();
+  const next = new Map();
+  for (const [key, row] of previous) {
+    if (now - row.lastSeen <= AUDIT_RECENT_TTL_MS) next.set(key, { ...row, ended: true });
+  }
+  for (const connection of connections || []) {
+    const key = String(connection.id || `${connection.user}|${connection.sourceIP}|${connection.destIP}|${connection.host}|${connection.port}|${connection.network}`);
+    next.set(key, { ...connection, lastSeen: now, ended: false });
+  }
+  const rows = [...next.entries()].sort((a, b) => b[1].lastSeen - a[1].lastSeen).slice(0, AUDIT_RECENT_LIMIT);
+  const bounded = new Map(rows);
+  appState.auditRecentConnections.set(nodeId, bounded);
+  return [...bounded.values()];
+}
+
+async function auditInvoke(appState, nodeId, command, args, fallback) {
+  if (!getManagedNode(appState.localConfig, nodeId)) throw new Error('当前节点已解绑，请重新选择机器');
+  if (isUnifiedVpsNode(appState.localConfig, nodeId, appState.vpsNoPythonIds)) {
+    try {
+      return await invokeCmd(command, { ...args, nodeId });
+    } catch (err) {
+      if (!(err.code === 'NO_PYTHON3' || String(err.message).includes('NO_PYTHON3')) || nodeId === MAIN_VPS_NODE_ID) throw err;
+      appState.vpsNoPythonIds ??= new Set();
+      appState.vpsNoPythonIds.add(nodeId);
+    }
+  }
+  return invokeCmd(fallback, { ...args, nodeId });
+}
 
 export function renderConnectionsTable(appState) {
   const data = appState.auditData;
@@ -24,37 +116,72 @@ export function renderConnectionsTable(appState) {
   const uf = $('auditUserFilter').value;
   const kw = $('auditSearch').value.trim().toLowerCase();
   const hideSsh = $('hideSelfSsh').checked;
+  const current = getManagedNode(appState.localConfig, appState.activeNodeId);
 
-  const list = (data.connections || []).filter((c) => {
-    if (hideSsh && c.port === '22' && c.host === appState.lastOverview?.host) return false;
+  const source = appState.auditConnPaused && appState.auditPausedNodeId === appState.activeNodeId
+    ? (appState.auditPausedConnections || []).filter((row) => appState.auditConnWindow === 'recent' || !row.ended)
+    : appState.auditConnWindow === 'recent'
+      ? [...(appState.auditRecentConnections?.get(appState.activeNodeId)?.values() || [])].filter((row) => !row.ended || Date.now() - row.lastSeen <= AUDIT_RECENT_TTL_MS)
+      : data.connections || [];
+  const list = source.filter((c) => {
+    if (hideSsh && current && Number(c.port) === Number(current.sshPort) && targetsMachine(c, current)) return false;
     if (uf && c.user !== uf) return false;
-    if (kw && !`${c.host}:${c.port} ${c.sourceIP} ${c.user}`.toLowerCase().includes(kw)) return false;
+    if (kw && !`${c.host}:${c.port} ${c.destIP || ''} ${c.sourceIP} ${c.user}`.toLowerCase().includes(kw)) return false;
     return true;
   });
 
   $('connCountTag').textContent = `${list.length} 条`;
   $('connTableBody').innerHTML = list.map((c) => {
-    const tag = annotateHost(c.host, c.port);
+    const isOwnSsh = Number(c.port) === Number(current?.sshPort) && targetsMachine(c, current);
+    const tag = isOwnSsh ? { label: '本机面板 SSH', cls: 'gray' } : annotateHost(c.host, 0);
+    const route = describeAuditConnection(appState.localConfig, appState.activeNodeId, c);
     return `
-      <tr class="${c.suspicious ? 'suspicious' : ''}">
+      <tr class="${c.suspicious ? 'suspicious' : ''} ${c.ended ? 'audit-ended' : ''}">
         <td><strong>${esc(c.user)}</strong></td>
-        <td class="mono">${esc(c.sourceIP)}</td>
+        <td class="mono">${esc(c.sourceIP)}${route.sourceLabel ? `<div><span class="pill ${route.sourceTone}">${esc(route.sourceLabel)}</span></div>` : ''}</td>
         <td class="mono">
           ${esc(c.host)}:${esc(c.port)}
+          ${c.destIP && c.destIP !== c.host ? `<div class="sub-note">目的 IP ${esc(c.destIP)}</div>` : ''}
           ${tag ? `<span class="pill ${tag.cls} ml-sm">${tag.label}</span>` : ''}
           ${c.suspicious ? '<span class="pill red ml-sm">⚠️ 定位域</span>' : ''}
+          ${route.targetLabel ? `<div><span class="pill ${route.targetTone}" title="${route.domesticLeak ? '请排查客户端全局模式与国内规则集是否加载' : '根据当前观测的主机名和目的 IP 匹配受管机器'}">${esc(route.targetLabel)}</span></div>` : ''}
         </td>
-        <td><span class="pill gray">${esc(c.network.toUpperCase())}</span></td>
+        <td><span class="pill gray">${esc(String(c.network || '').toUpperCase())}</span></td>
         <td class="mono num">↑ ${fmtBytes(c.upload)} / ↓ ${fmtBytes(c.download)}</td>
-        <td><button class="btn sm danger" data-action="vps-close" data-id="${esc(c.id)}">掐断</button></td>
+        <td>${c.ended ? '<span class="pill gray">已结束</span>' : ''}<button class="btn sm danger" data-action="vps-close" data-node="${esc(appState.activeNodeId)}" data-id="${esc(c.id)}" ${c.ended ? 'disabled' : ''}>掐断</button></td>
       </tr>
     `;
   }).join('') || '<tr><td colspan="6" class="empty-cell">当前无匹配的活跃连接</td></tr>';
 }
 
-export async function loadAudit(appState) {
-  const isVps = !appState || appState.activeNodeId === MAIN_VPS_NODE_ID;
+export async function loadAudit(appState, { silent = false } = {}) {
+  const nodeId = appState.activeNodeId;
+  const navSeq = appState.navSeq;
+  const loadSeq = appState.auditLoadSeq = (appState.auditLoadSeq || 0) + 1;
+  const isVps = isUnifiedVpsNode(appState.localConfig, nodeId, appState.vpsNoPythonIds);
   const nat = isVps ? null : getActiveNatNode(appState);
+  const current = getManagedNode(appState.localConfig, nodeId);
+  const previousNodeId = appState.auditRenderedNodeId;
+  const keepFrame = previousNodeId === nodeId && Boolean(appState.auditData?.enabled);
+  const sameNodeSilent = silent && keepFrame;
+  if (!keepFrame) {
+    appState.auditData = null;
+    $('auditOnBox').classList.add('hidden');
+  }
+  if (previousNodeId !== nodeId) {
+    appState.auditConnPaused = false;
+    appState.auditPausedConnections = null;
+    $('auditConnPauseBtn').textContent = '⏸️ 暂停刷新';
+    $('auditConnPauseBtn').classList.remove('primary');
+  }
+  $('auditHopOpenBtn').classList.toggle('hidden', availableHopNodes(appState).length < 2);
+  $('hideSelfSshLabel').textContent = `隐藏面板自身 SSH (:${current?.sshPort || '--'})`;
+  if (!current) {
+    $('vpsAuditPane').classList.add('hidden');
+    $('natAuditPane').classList.remove('hidden');
+    $('natAuditPane').innerHTML = '<div class="card empty-state-box">请先添加或选择机器，再查看流量审计</div>';
+    return;
+  }
 
   if (!isVps && (!nat || !nat.sshPort || !nat.publicIp)) {
     $('vpsAuditPane').classList.add('hidden');
@@ -82,9 +209,9 @@ export async function loadAudit(appState) {
   $('auditLogHistoryCard').classList.toggle('hidden', !isVps);
 
   if (isVps) {
-    $('auditScopeTitle').textContent = '主 VPS · 按成员实时流量与防外泄审计';
+    $('auditScopeTitle').textContent = `${current?.name || '独立 VPS'} · 按成员实时流量与防外泄审计`;
     $('auditScopeSub').textContent = '同一成员并发出现 ≥3 个不同 /24 网段自动标红预警（智能识别前置同段多 IP 负载均衡）';
-    $('auditOffTitle').textContent = '尚未开启主 VPS 本地统计接口';
+    $('auditOffTitle').textContent = '尚未开启当前 VPS 本地统计接口';
     $('auditOffDesc').innerHTML = '开启后仅监听在服务器 <code>127.0.0.1</code>（带随机 32 位密钥），公网零暴露，同时自动写入按成员归属的 <code>auth_user</code> 路由标记。';
   } else {
     const flag = countryFlag(nat.region);
@@ -95,10 +222,21 @@ export async function loadAudit(appState) {
   }
 
   try {
-    const { data } = isVps
-      ? await invokeCmd('get_audit')
-      : await invokeCmd('get_nat_alpine_audit', { nodeId: nat.id });
+    const { data } = await auditInvoke(appState, nodeId, 'get_audit', {}, 'get_nat_alpine_audit');
+    if (appState.activeNodeId !== nodeId || appState.auditLoadSeq !== loadSeq || appState.navSeq !== navSeq) return;
+    if (isVps && appState.vpsNoPythonIds?.has(nodeId)) return loadAudit(appState);
+    if (data?.apiError) throw new Error(data.apiError);
+    if (!data || typeof data.enabled !== 'boolean' || !Array.isArray(data.connections)) throw new Error('审计响应不完整，请重试');
     appState.auditData = data;
+    appState.auditRenderedNodeId = nodeId;
+    mergeRecentConnections(appState, nodeId, data.connections || []);
+    const totalActive = Object.values(data.userSummary || {}).reduce((sum, user) => sum + (Number(user.activeConnections) || 0), 0);
+    $('navConnBadge').textContent = String(data.enabled ? Math.max(totalActive, data.connections.length) : 0);
+    $('syncChip').textContent = `更新于 ${nowTimeStr()}`;
+    if (/等待|同步中|未连接/.test($('connText').textContent)) {
+      $('connText').textContent = `${current.name} (${current.host})`;
+      $('connDot').className = 'dot green';
+    }
     if (!data.enabled) {
       $('auditOffBox').classList.remove('hidden');
       $('auditOnBox').classList.add('hidden');
@@ -112,7 +250,7 @@ export async function loadAudit(appState) {
     const ledger = data.ledger || { installed: false, active: false, users: {} };
     const ledgerUsers = ledger.users || {};
     const quotasMap = appState.localConfig?.memberQuotasGb || {};
-    const curNodeId = isVps ? MAIN_VPS_NODE_ID : nat.id;
+    const curNodeId = nodeId;
 
     $('auditControls').innerHTML = `
       <span class="pill green">● 本地统计 (${esc(data.controller)})</span>
@@ -222,6 +360,7 @@ export async function loadAudit(appState) {
           </div>
           ${warnLoc ? `<span class="pill red">定位域：${st.suspiciousHosts.map(esc).join(', ')}</span>` : ''}
           <div class="toolbar mt-xs">
+            ${availableHopNodes(appState).length >= 2 ? `<button class="btn sm" data-action="member-hop" data-user="${esc(u)}">🔗 双跳透视</button>` : ''}
             <button class="btn sm" data-action="member-set-quota" data-user="${esc(u)}" data-quota="${quotaGb || ''}">🎯 ${quotaGb > 0 ? `配额 ${quotaGb}G` : '设月配额'}</button>
             ${(ledger.installed || ledger.active || lu)
               ? `<button class="btn sm" data-action="member-reset-ledger" data-user="${esc(u)}">↺ 清零计数</button>`
@@ -256,16 +395,215 @@ export async function loadAudit(appState) {
     const prevSel = appState.pendingAuditFilter !== undefined ? appState.pendingAuditFilter : sel.value;
     appState.pendingAuditFilter = undefined;
     const names = Array.from(new Set([...(data.configuredUsers || []), ...(data.connections || []).map((c) => c.user)]));
-    sel.innerHTML = '<option value="">全部用户</option>' + names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-    if (names.includes(prevSel)) sel.value = prevSel;
+    if (document.activeElement !== sel) {
+      const options = '<option value="">全部用户</option>' + names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+      if (sel.innerHTML !== options) sel.innerHTML = options;
+      if (names.includes(prevSel)) sel.value = prevSel;
+    }
 
-    renderConnectionsTable(appState);
+    if (!appState.auditConnPaused) renderConnectionsTable(appState);
   } catch (err) {
+    if (appState.activeNodeId !== nodeId || appState.auditLoadSeq !== loadSeq || appState.navSeq !== navSeq) return;
     showToast(err.message, true);
+    if (sameNodeSilent) return;
   }
 }
 
+function hopConnectionList(connections, currentId, config) {
+  if (!connections.length) return '<div class="sub-note">本次采样暂无匹配连接</div>';
+  return '<div class="hop-connection-list">' + connections.map((connection) => {
+    const tag = annotateHost(connection.host, 0);
+    const route = describeAuditConnection(config, currentId, connection);
+    return `<div class="ios-row"><div>
+      <div class="ios-row-title mono">${esc(connection.host || connection.destIP)}:${esc(connection.port)}</div>
+      <div class="ios-row-desc mono">${esc(connection.sourceIP)} → ${esc(connection.destIP || connection.host)}</div>
+      <div class="sub-note num">↑ ${fmtBytes(connection.upload)} · ↓ ${fmtBytes(connection.download)}</div>
+      ${tag ? `<span class="pill ${tag.cls} xs">${esc(tag.label)}</span>` : ''}
+      ${connection.suspicious ? '<span class="pill red xs">定位域</span>' : ''}
+      ${route.targetLabel ? `<span class="pill ${route.targetTone} xs">${esc(route.targetLabel)}</span>` : ''}
+    </div></div>`;
+  }).join('') + '</div>';
+}
+
+function renderHopSnapshots(appState) {
+  if (!hopSnapshots) return;
+  const { front, landing, left, right, refreshedAt } = hopSnapshots;
+  const member = $('hopMemberSelect').value;
+  const filterMember = (row) => !member || row.user === member;
+  const leftConnections = (left.data?.connections || []).filter(filterMember);
+  const rightConnections = (right.data?.connections || []).filter(filterMember);
+  const forwarded = leftConnections.filter((connection) => targetsMachine(connection, landing));
+  const direct = leftConnections.filter((connection) => !targetsMachine(connection, landing) &&
+    !localInfrastructure(connection, front) &&
+    !normalizeNodePool(appState.localConfig).some((machine) => machine.id !== front.id && targetsMachine(connection, machine)));
+  const fromFront = rightConnections.filter((connection) => normalizeAddress(connection.sourceIP) === normalizeAddress(front.host));
+  const otherSources = rightConnections.filter((connection) => normalizeAddress(connection.sourceIP) !== normalizeAddress(front.host));
+  const ips = [...new Set(leftConnections.map((connection) => connection.sourceIP).filter(Boolean))];
+  const volume = leftConnections.reduce((sum, connection) => sum + Number(connection.upload || 0) + Number(connection.download || 0), 0);
+  const leftValid = !left.error && left.data?.enabled;
+  const rightValid = !right.error && right.data?.enabled;
+  const failure = (snapshot) => snapshot.error
+    ? `<div class="notice-box">${esc(snapshot.error)}</div>`
+    : snapshot.data?.enabled === false ? '<div class="notice-box">该机尚未开启本地统计，本次采样不可用于链路判断</div>' : '';
+  $('hopFlowBody').innerHTML = `
+    <section class="sub-panel"><h4>① 进前置来源</h4><div class="sub-note">客户端 → ${esc(front.name)}</div>
+      ${failure(left)}<div class="hop-metric num">${leftValid ? `${leftConnections.length} 条连接 · ${fmtBytes(volume)}` : '本次采样不可用'}</div>
+      <div class="uuid-box mono">${ips.length ? ips.map(esc).join(' , ') : '本次采样暂无来源 IP'}</div>
+    </section>
+    <section class="sub-panel"><h4>② 前置转发校验</h4><div class="sub-note">${esc(front.name)} → ${esc(landing.name)}</div>
+      ${failure(left)}<div class="hop-metric num">${leftValid ? `${forwarded.length}/${leftConnections.length} 条连接转发至所选落地` : '等待有效的前置采样'}</div>
+      ${leftValid ? direct.length ? `<span class="pill orange">⚠️ 前置直出公网 ${direct.length} 条</span>` : '<span class="pill gray">本次采样未见未匹配受管目标的连接</span>' : ''}
+      ${direct.length ? `<details open class="mt-xs"><summary>⚠️ 前置直出公网明细 (${direct.length})</summary>${hopConnectionList(direct, front.id, appState.localConfig)}</details>` : ''}
+      ${hopConnectionList(forwarded, front.id, appState.localConfig)}
+    </section>
+    <section class="sub-panel"><h4>③ 落地实际出口</h4><div class="sub-note">${esc(landing.name)} → 目标站点</div>
+      ${failure(right)}<div class="hop-metric num">${rightValid ? `来自所选前置 ${fromFront.length} 条 · 其他来源 ${otherSources.length} 条` : '本次落地采样不可用'}</div>
+      ${hopConnectionList(fromFront, landing.id, appState.localConfig)}
+      ${otherSources.length ? `<details><summary>其他来源连接 (${otherSources.length})</summary>${hopConnectionList(otherSources, landing.id, appState.localConfig)}</details>` : ''}
+    </section>`;
+  $('hopUpdatedAt').textContent = `采样于 ${refreshedAt} · 按同名成员与观测 IP 展示，主机名与 SNAT 可能影响匹配`;
+}
+
+async function refreshHopSnapshots(appState) {
+  if (hopPaused) return;
+  const nodes = availableHopNodes(appState);
+  const front = nodes.find((node) => node.id === $('hopFrontSelect').value);
+  const landing = nodes.find((node) => node.id === $('hopLandingSelect').value);
+  if (!front || !landing || front.id === landing.id) {
+    $('hopFlowBody').innerHTML = '<div class="notice-box col-span-full">请选择两台不同且可用的独立 VPS</div>';
+    return;
+  }
+  if (hopInFlight?.frontId === front.id && hopInFlight?.landingId === landing.id) return;
+  const request = ++hopRequestSeq;
+  hopInFlight = { frontId: front.id, landingId: landing.id, request };
+  $('hopUpdatedAt').textContent = '正在并发读取两台 VPS 的当前连接...';
+  const capture = async (node) => {
+    try {
+      const result = await invokeCmd('get_audit', { nodeId: node.id });
+      if (result.data?.apiError) throw new Error(result.data.apiError);
+      if (!result.data || typeof result.data.enabled !== 'boolean' || !Array.isArray(result.data.connections)) throw new Error('该机审计响应不完整，请刷新重试');
+      return { data: result.data };
+    } catch (error) {
+      return { error: error.code === 'NO_PYTHON3' ? '该机缺少 Python，双跳透视需要 Python 远端探针' : error.message };
+    }
+  };
+  const [left, right] = await Promise.all([capture(front), capture(landing)]);
+  if (hopInFlight?.request === request) hopInFlight = null;
+  if (request !== hopRequestSeq || hopPaused || !$('hopInspectorModal').classList.contains('show') ||
+      front.id !== $('hopFrontSelect').value || landing.id !== $('hopLandingSelect').value) return;
+  hopSnapshots = { front, landing, left, right, refreshedAt: nowTimeStr() };
+  const users = [...new Set([
+    ...(left.data?.configuredUsers || []), ...(right.data?.configuredUsers || []),
+    ...(left.data?.connections || []).map((row) => row.user), ...(right.data?.connections || []).map((row) => row.user),
+  ].filter(Boolean))];
+  const selected = $('hopMemberSelect').value;
+  const optionUsers = selected && !users.includes(selected) ? [selected, ...users] : users;
+  $('hopMemberSelect').innerHTML = '<option value="">全部成员</option>' +
+    optionUsers.map((user) => `<option value="${esc(user)}">${esc(user)}</option>`).join('');
+  if (selected) $('hopMemberSelect').value = selected;
+  renderHopSnapshots(appState);
+}
+
+export async function openHopInspector(appState, username = '') {
+  const nodes = availableHopNodes(appState);
+  if (nodes.length < 2) return showToast('双跳透视需要两台可用的独立 VPS', true);
+  hopPaused = false;
+  hopSnapshots = null;
+  hopInFlight = null;
+  hopRequestSeq++;
+  $('hopPauseBtn').textContent = '⏸️ 暂停刷新';
+  $('hopPauseBtn').classList.remove('primary');
+  const options = nodes.map((node) => `<option value="${esc(node.id)}">${esc(node.name)} · ${esc(node.host)}</option>`).join('');
+  $('hopFrontSelect').innerHTML = options;
+  $('hopLandingSelect').innerHTML = options;
+  const front = nodes.find((node) => node.topologyRole === 'front') || nodes[0];
+  const landing = nodes.find((node) => node.id !== front.id && node.topologyRole === 'landing') || nodes.find((node) => node.id !== front.id);
+  $('hopFrontSelect').value = front.id;
+  $('hopLandingSelect').value = landing.id;
+  $('hopMemberSelect').innerHTML = '<option value="">全部成员</option>' +
+    (username ? `<option selected value="${esc(username)}">${esc(username)}</option>` : '');
+  $('hopProbeResult').textContent = '';
+  $('hopFlowBody').innerHTML = '<div class="sub-note col-span-full">正在读取双机连接...</div>';
+  openModal('hopInspectorModal');
+  clearInterval(hopTimer);
+  hopTimer = setInterval(() => {
+    if (!$('hopInspectorModal').classList.contains('show')) {
+      clearInterval(hopTimer);
+      hopTimer = null;
+      return;
+    }
+    if (!document.hidden) refreshHopSnapshots(appState);
+  }, appState.pollMs > 0 ? appState.pollMs : DEFAULT_POLL_MS);
+  await refreshHopSnapshots(appState);
+}
+
 export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
+  $('auditConnPauseBtn').addEventListener('click', () => {
+    appState.auditConnPaused = !appState.auditConnPaused;
+    appState.auditPausedNodeId = appState.activeNodeId;
+    const currentRows = [...(appState.auditRecentConnections?.get(appState.activeNodeId)?.values() || [])];
+    appState.auditPausedConnections = appState.auditConnPaused ? structuredClone(currentRows) : null;
+    $('auditConnPauseBtn').textContent = appState.auditConnPaused ? '▶️ 已暂停(点此恢复)' : '⏸️ 暂停刷新';
+    $('auditConnPauseBtn').classList.toggle('primary', appState.auditConnPaused);
+    renderConnectionsTable(appState);
+  });
+  $('auditConnWindowSeg').addEventListener('click', (ev) => {
+    const button = ev.target.closest('[data-audit-window]');
+    if (!button) return;
+    appState.auditConnWindow = button.dataset.auditWindow;
+    $('auditConnWindowSeg').querySelectorAll('button').forEach((item) => item.classList.toggle('active', item === button));
+    renderConnectionsTable(appState);
+  });
+  $('auditClearRecentBtn').addEventListener('click', () => {
+    appState.auditRecentConnections?.delete(appState.activeNodeId);
+    mergeRecentConnections(appState, appState.activeNodeId, appState.auditData?.connections || []);
+    if (appState.auditConnPaused) appState.auditPausedConnections = structuredClone(appState.auditData?.connections || []);
+    renderConnectionsTable(appState);
+  });
+  $('auditHopOpenBtn').addEventListener('click', () => openHopInspector(appState, $('auditUserFilter').value));
+  $('hopCloseBtn').addEventListener('click', () => {
+    hopRequestSeq++;
+    clearInterval(hopTimer);
+    hopTimer = null;
+    closeModal('hopInspectorModal');
+  });
+  $('hopRefreshBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, () => refreshHopSnapshots(appState)));
+  $('hopPauseBtn').addEventListener('click', () => {
+    hopPaused = !hopPaused;
+    hopRequestSeq++;
+    $('hopPauseBtn').textContent = hopPaused ? '▶️ 已暂停(点此恢复)' : '⏸️ 暂停刷新';
+    $('hopPauseBtn').classList.toggle('primary', hopPaused);
+    if (!hopPaused) refreshHopSnapshots(appState);
+  });
+  for (const id of ['hopFrontSelect', 'hopLandingSelect']) {
+    $(id).addEventListener('change', () => {
+      hopRequestSeq++;
+      hopSnapshots = null;
+      $('hopProbeResult').textContent = '';
+      $('hopFlowBody').innerHTML = '<div class="sub-note col-span-full">等待所选机器的新采样</div>';
+      if (!hopPaused) refreshHopSnapshots(appState);
+    });
+  }
+  $('hopMemberSelect').addEventListener('change', () => renderHopSnapshots(appState));
+  $('hopProbeBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    const nodes = availableHopNodes(appState);
+    const front = nodes.find((node) => node.id === $('hopFrontSelect').value);
+    const landing = nodes.find((node) => node.id === $('hopLandingSelect').value);
+    if (!front || !landing || front.id === landing.id || !landing.servicePort) return showToast('请选择两台不同 VPS，并配置落地服务端口', true);
+    const fromId = front.id;
+    const landingId = landing.id;
+    $('hopProbeResult').textContent = '正在进行 3 次 TCP 握手...';
+    try {
+      const response = await invokeCmd('probe_hop_latency', { fromNodeId: fromId, targetHost: landing.host, targetPort: landing.servicePort });
+      if (fromId !== $('hopFrontSelect').value || landingId !== $('hopLandingSelect').value || !$('hopInspectorModal').classList.contains('show')) return;
+      const result = response.data || response;
+      $('hopProbeResult').textContent = result.avgMs === null || result.avgMs === undefined
+        ? `无成功握手 · ${result.lossPct ?? 100}% 丢包${result.error ? ` · ${result.error}` : ''}`
+        : `avg ${Number(result.avgMs).toFixed(1)}ms · ${result.lossPct}% 丢包`;
+    } catch (error) {
+      if (fromId === $('hopFrontSelect').value && landingId === $('hopLandingSelect').value) $('hopProbeResult').textContent = error.message;
+    }
+  }));
   $('natAuditPane').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
@@ -294,10 +632,8 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
 
   $('enableAuditBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     try {
-      const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID;
-      const res = isVps
-        ? await invokeCmd('configure_audit', { enable: true, logLevel: null })
-        : await invokeCmd('configure_nat_alpine_audit', { nodeId: appState.activeNodeId, enable: true });
+      const nodeId = appState.activeNodeId;
+      const res = await auditInvoke(appState, nodeId, 'configure_audit', { enable: true, logLevel: null }, 'configure_nat_alpine_audit');
       showToast(res.message);
       setTimeout(() => { loadAudit(appState); reloadOverview(); }, POST_MUTATION_REFRESH_MS);
     } catch (err) {
@@ -309,13 +645,13 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
     const act = btn.dataset.action;
-    const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID;
+    const nodeId = appState.activeNodeId;
 
     if (act === 'open-remote-panel') {
       await withButtonLoading(btn, async () => {
         try {
           const theme = document.documentElement.getAttribute('data-theme') || 'light';
-          const res = await invokeCmd('open_remote_singbox_panel', { nodeId: appState.activeNodeId, theme });
+          const res = await invokeCmd('open_remote_singbox_panel', { nodeId, theme });
           showToast(res.message || `已打开远端 sing-box 面板（仅本机回环 127.0.0.1:${res.localPort}）`);
         } catch (err) {
           showToast(err.message, true);
@@ -328,7 +664,7 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
       await withButtonLoading(btn, async () => {
         try {
           const res = await invokeCmd('manage_node_ledger', {
-            nodeId: appState.activeNodeId,
+            nodeId,
             action: 'install',
             username: null,
             scope: null,
@@ -353,7 +689,7 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
       await withButtonLoading(btn, async () => {
         try {
           const res = await invokeCmd('manage_node_ledger', {
-            nodeId: appState.activeNodeId,
+            nodeId,
             action: 'disable',
             username: null,
             scope: null,
@@ -377,9 +713,7 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
       if (!ok) return;
       await withButtonLoading(btn, async () => {
         try {
-          const res = isVps
-            ? await invokeCmd('configure_audit', { enable: false, logLevel: 'warn' })
-            : await invokeCmd('configure_nat_alpine_audit', { nodeId: appState.activeNodeId, enable: false });
+          const res = await auditInvoke(appState, nodeId, 'configure_audit', { enable: false, logLevel: 'warn' }, 'configure_nat_alpine_audit');
           showToast(res.message);
           setTimeout(() => { loadAudit(appState); reloadOverview(); }, POST_MUTATION_REFRESH_MS);
         } catch (err) {
@@ -393,8 +727,13 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
     const { action, user: uname, quota } = btn.dataset;
+    const nodeId = appState.activeNodeId;
+    if (action === 'member-hop') {
+      await openHopInspector(appState, uname);
+      return;
+    }
     if (action === 'member-set-quota') {
-      activeQuotaCtx = { nodeId: appState.activeNodeId, username: uname };
+      activeQuotaCtx = { nodeId, username: uname };
       $('memberQuotaModalTitle').textContent = `🎯 设置月度流量配额 · ${uname}`;
       $('memberQuotaInput').value = quota || '';
       openModal('memberQuotaModal');
@@ -412,7 +751,7 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
       await withButtonLoading(btn, async () => {
         try {
           const res = await invokeCmd('manage_node_ledger', {
-            nodeId: appState.activeNodeId,
+            nodeId,
             action: 'reset_user',
             username: uname,
             scope: 'all',
@@ -467,9 +806,10 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
   }));
 
   document.querySelectorAll('#logLevelSeg button').forEach((btn) => btn.addEventListener('click', async () => {
-    if (appState.activeNodeId !== MAIN_VPS_NODE_ID) return;
+    const nodeId = appState.activeNodeId;
+    if (!isUnifiedVpsNode(appState.localConfig, nodeId, appState.vpsNoPythonIds)) return;
     try {
-      await invokeCmd('configure_audit', { enable: true, logLevel: btn.dataset.lvl });
+      await auditInvoke(appState, nodeId, 'configure_audit', { enable: true, logLevel: btn.dataset.lvl }, 'configure_nat_alpine_audit');
       showToast(`已切换日志级别为 ${btn.dataset.lvl}`);
       setTimeout(() => loadAudit(appState), POST_MUTATION_REFRESH_MS);
     } catch (err) {
@@ -479,6 +819,7 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
 
   $('closeAllConnBtn').addEventListener('click', async (ev) => {
     const btn = ev.currentTarget;
+    const nodeId = appState.activeNodeId;
     const ok = await confirmDialog({
       title: '断开当前节点全部活跃连接',
       message: '确认立即切断该节点 sing-box 上的所有活跃连接？',
@@ -488,11 +829,7 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
     if (!ok) return;
     await withButtonLoading(btn, async () => {
       try {
-        if (appState.activeNodeId === MAIN_VPS_NODE_ID) {
-          await invokeCmd('close_vps_conn', { id: '__ALL__' });
-        } else {
-          await invokeCmd('close_nat_alpine_conn', { nodeId: appState.activeNodeId, id: '__ALL__' });
-        }
+        await auditInvoke(appState, nodeId, 'close_vps_conn', { id: '__ALL__' }, 'close_nat_alpine_conn');
         showToast('已断开全部活跃连接');
         await loadAudit(appState);
       } catch (err) {
@@ -504,13 +841,11 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
   $('connTableBody').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-action="vps-close"]');
     if (!btn) return;
+    const nodeId = btn.dataset.node;
+    if (nodeId !== appState.activeNodeId || btn.disabled) return;
     await withButtonLoading(btn, async () => {
       try {
-        if (appState.activeNodeId === MAIN_VPS_NODE_ID) {
-          await invokeCmd('close_vps_conn', { id: btn.dataset.id });
-        } else {
-          await invokeCmd('close_nat_alpine_conn', { nodeId: appState.activeNodeId, id: btn.dataset.id });
-        }
+        await auditInvoke(appState, nodeId, 'close_vps_conn', { id: btn.dataset.id }, 'close_nat_alpine_conn');
         showToast('已掐断该连接');
         await loadAudit(appState);
       } catch (err) {

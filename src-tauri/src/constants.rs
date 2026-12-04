@@ -61,6 +61,11 @@ pub const DEFAULT_NAT_CLASH_API_PORT: u16 = 19091;
 /// 宿主机多出口合法代号正则与默认接口基址（支持动态发现任意新增出口，严防命令注入）
 pub const EXIT_CODE_PATTERN: &str = r"^[a-zA-Z0-9_-]{1,32}$";
 pub const DEFAULT_HOST_EXIT_API_URL: &str = "http://10.10.0.1:19090/v1";
+/// 独立 VPS 或无多出口适配器时传递给远端探针的哨兵值，跳过宿主机 HTTP API 探测超时
+pub const SKIP_HOST_EXIT_API_SENTINEL: &str = "__NONE__";
+/// 扩展机入站允许的标准 HTTPS/TLS 端口与常规高位端口下限
+pub const STANDARD_TLS_PORT: u16 = 443;
+pub const MIN_HIGH_LISTEN_PORT: u16 = 1024;
 
 /// 全引擎通用入站协议白名单与 SS-2022 默认套件（与前端 PROTOCOL_REGISTRY 强对齐）
 pub const SUPPORTED_INBOUND_PROTOS: &[&str] = &[
@@ -78,9 +83,8 @@ pub const SUPPORTED_INBOUND_PROTOS: &[&str] = &[
 ];
 pub const SS2022_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
 
-/// SSH 免密向导公钥注释与远端 sshd 配置片段文件名
+/// SSH 免密向导生成的本机公钥注释
 pub const SSH_KEY_COMMENT: &str = "nodedeck-desktop";
-pub const SSHD_PUBKEY_CONF_NAME: &str = "00-nodedeck-pubkey.conf";
 
 /// 多账号隔离 WebView2 沙箱窗口、仪表盘识别与可选单次订阅查询参数
 pub const PROFILES_SUBDIR: &str = "profiles";
@@ -116,11 +120,19 @@ pub const PROBE_USER_AGENT: &str = "Mozilla/5.0";
 
 /// 连通性并发探针清单：(唯一ID, 显示名称, 目标地址)
 pub const CONNECTIVITY_PROBES: &[(&str, &str, &str)] = &[
-    ("gemini", "Gemini API", "https://generativelanguage.googleapis.com/"),
+    (
+        "gemini",
+        "Gemini API",
+        "https://generativelanguage.googleapis.com/",
+    ),
     ("claude", "Claude", "https://claude.ai/"),
     ("chatgpt", "ChatGPT", "https://chatgpt.com/"),
     ("cloudflare", "Cloudflare", "https://1.1.1.1/cdn-cgi/trace"),
-    ("google", "Google 204", "https://www.gstatic.com/generate_204"),
+    (
+        "google",
+        "Google 204",
+        "https://www.gstatic.com/generate_204",
+    ),
 ];
 
 /// Mihomo / Clash 策略组类型白名单与通用置顶排序
@@ -159,3 +171,14 @@ pub const SUSPICIOUS_LOCATION_DOMAINS: &[&str] = &[
     "locationreporting-pa.googleapis.com",
     "geomobileservices-pa.googleapis.com",
 ];
+
+/// 机器向导只读 SSH 快填的整体时间上限（毫秒）与用户名白名单。
+pub const SSH_QUICK_FILL_TIMEOUT_MS: u64 = 8_000;
+pub const SSH_USER_PATTERN: &str = r"^[a-zA-Z0-9._-]{1,32}$";
+/// 拓扑字段合法值，空字符串兼容尚未分类的旧配置。
+pub const TOPOLOGY_ROLES: &[&str] = &["", "front", "landing", "standalone"];
+/// 双跳诊断仅执行三次 TCP 连接，RPC 超时涵盖各次连接的三秒超时。
+pub const HOP_PROBE_SAMPLE_COUNT: u8 = 3;
+pub const HOP_PROBE_TIMEOUT_MS: u64 = 12_000;
+/// 未配置主服务端口时与机器池展示一致的兼容值。
+pub const DEFAULT_SERVICE_PORT: u16 = 8443;

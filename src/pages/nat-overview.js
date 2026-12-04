@@ -169,7 +169,6 @@ function renderNatHeaderAndCards(appState, node) {
   const engineId = cap?.engineType || node.engineProfile?.engineHint || 'sing-box';
   const engineMeta = ENGINE_CATALOG[engineId] || ENGINE_CATALOG['sing-box'];
 
-  $('sideHost').textContent = node.publicIp ? `${node.publicIp}:${node.servicePort || '--'}` : `${roleTag} 托管模式`;
   $('connDot').className = `dot ${last ? (last.reachable ? 'green' : 'red') : 'orange'}`;
   $('connText').textContent = `${flag} ${node.name} (${roleTag})`;
   $('sbDot').className = `dot ${alpine.data ? (alpine.data.singbox?.active ? 'green' : 'red') : (node.sshPort > 0 ? 'green' : 'blue')}`;
@@ -379,6 +378,12 @@ function renderExitControlCard(appState, node) {
 function renderAlpineCard(node, cache) {
   const box = $('natAlpineBody');
   const isVps = node.nodeRole === NODE_ROLES.vps;
+  if ($('natPingCardTitle')) {
+    $('natPingCardTitle').textContent = isVps ? 'VPS 公网端口实时延迟 (ms)' : 'NAT 公网映射端口实时延迟 (ms)';
+  }
+  if ($('natAlpineCardTitle')) {
+    $('natAlpineCardTitle').textContent = isVps ? 'VPS 轻量 POSIX 托管（可选 SSH）' : 'Alpine 轻量深度托管（可选 SSH）';
+  }
   if (!node.sshPort || !node.publicIp) {
     $('natAlpineSub').textContent = '当前为免端口标准模式（零配置开箱即用）';
     box.innerHTML = `

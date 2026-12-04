@@ -14,12 +14,12 @@ import {
   TAB_TITLES,
   THEME_STORAGE_KEY,
 } from './constants/ui-constants.js';
-import { initAssetsEvents, loadAssets, openNatEditor, updateAssetsNavBadge } from './pages/assets.js';
+import { initAssetsEvents, loadAssets, openNatEditor, unbindManagedNode, updateAssetsNavBadge } from './pages/assets.js';
 import { initAuditEvents, loadAudit } from './pages/audit.js';
 import { initLogsEvents, loadLogs } from './pages/logs.js';
 import { initMihomoEvents, loadMihomo } from './pages/mihomo.js';
 import { initNatOverviewEvents, loadNatOverview, renderNatPingChart } from './pages/nat-overview.js';
-import { hideBanner, initOverviewEvents, loadOverview } from './pages/overview.js';
+import { hideBanner, initOverviewEvents, loadOverview, showEmptyOverview } from './pages/overview.js';
 import { applyAppearancePrefs, initSettingsEvents, loadAppearancePrefs, loadConfigUI } from './pages/settings.js';
 import { initSingboxEvents, loadSingboxConfig } from './pages/singbox.js';
 import {
@@ -32,7 +32,7 @@ import { initUsersEvents, loadUsers } from './pages/users.js';
 import { isDemoMode, onTrayRefresh, setDemoMode, syncNativeTheme, withButtonLoading } from './utils/bridge.js';
 import { getDemoSeedHistories, resetDemoState } from './utils/demo-mock.js';
 import { countryFlag, esc } from './utils/format.js';
-import { filterNodePool, listProviders, normalizeNodePool } from './utils/node-pool.js';
+import { filterNodePool, getManagedNode, isUnifiedVpsNode, listProviders, normalizeNodePool } from './utils/node-pool.js';
 
 const LAST_NODE_STORAGE_KEY = 'nodedeck_last_node_id';
 const LAST_POLL_STORAGE_KEY = 'nodedeck_last_poll_ms';
@@ -49,6 +49,8 @@ const appState = {
   rxHist: [],
   txHist: [],
   peakMbps: 0,
+  vpsHistories: {},
+  vpsNoPythonIds: new Set(),
   natPingHist: {},
   natAlpineCache: {},
   natExitCache: {},
@@ -63,6 +65,7 @@ const appState = {
   allNodesUsers: [],
   rawLogs: '',
   auditData: null,
+  auditRenderedNodeId: '',
   mhData: null,
   mhFilter: 'all',
   lastOverview: null,
@@ -79,6 +82,8 @@ function clearRuntimeHistories() {
   appState.rxHist = [];
   appState.txHist = [];
   appState.peakMbps = 0;
+  appState.vpsHistories = {};
+  appState.vpsNoPythonIds = new Set();
   appState.natPingHist = {};
   appState.natAlpineCache = {};
   appState.natExitCache = {};
@@ -86,6 +91,12 @@ function clearRuntimeHistories() {
   appState.nodeCapCache = {};
   appState.nodeKnownExits = {};
   appState.lastOverview = null;
+  appState.allNodesUsers = [];
+  appState.auditData = null;
+  appState.auditRenderedNodeId = '';
+  appState.auditRecentConnections?.clear();
+  appState.auditPausedConnections = null;
+  appState.auditLoadSeq = (appState.auditLoadSeq || 0) + 1;
 }
 
 function seedHistoriesIfDemo() {
@@ -98,8 +109,23 @@ function seedHistoriesIfDemo() {
   appState.rxHist = seed.rxHist;
   appState.txHist = seed.txHist;
   appState.peakMbps = Math.max(...seed.rxHist, ...seed.txHist);
+  appState.vpsHistories[MAIN_VPS_NODE_ID] = {
+    times: [...seed.times],
+    cpuHist: [...seed.cpuHist],
+    memHist: [...seed.memHist],
+    rxHist: [...seed.rxHist],
+    txHist: [...seed.txHist],
+    peakMbps: appState.peakMbps,
+  };
   appState.natPingHist = seed.natPingHist;
   appState.natExitLatency = seed.natExitLatency;
+}
+
+function syncSideHost() {
+  const node = getManagedNode(appState.localConfig, appState.activeNodeId);
+  const text = node?.nodeRole === NODE_ROLES.nat && node.host && node.servicePort
+    ? `${node.host}:${node.servicePort}` : node?.host;
+  document.getElementById('sideHost').textContent = text || (node ? '待补全地址' : '未绑定节点');
 }
 
 function syncDemoToggleUI() {
@@ -128,9 +154,19 @@ function renderNodeSwitcher() {
   const pillsEl = document.getElementById('quickNodePills');
   const provSel = document.getElementById('nodeProviderFilter');
 
-  const pool = normalizeNodePool(appState.localConfig || { name: 'My Primary VPS', region: 'US', natNodes: [] });
+  const pool = normalizeNodePool(appState.localConfig);
   const exists = pool.some((n) => n.id === appState.activeNodeId);
-  if (!exists) appState.activeNodeId = MAIN_VPS_NODE_ID;
+  const hasNat = pool.some((node) => node.nodeRole === NODE_ROLES.nat);
+  if (!hasNat && appState.nodeFilterRole === NODE_ROLES.nat) appState.nodeFilterRole = 'all';
+  document.querySelectorAll('#nodeRoleFilterSeg [data-role-filter]').forEach((button) => {
+    button.classList.toggle('hidden', button.dataset.roleFilter === NODE_ROLES.nat && !hasNat);
+    button.classList.toggle('active', button.dataset.roleFilter === appState.nodeFilterRole);
+  });
+  if (!exists) appState.activeNodeId = pool[0]?.id || '';
+  syncSideHost();
+  for (const id of ['quickEditNodeBtn', 'quickUnbindNodeBtn', 'quickOpenSbBtn']) {
+    document.getElementById(id).disabled = !pool.length;
+  }
 
   const providers = listProviders(appState.localConfig);
   if (provSel) {
@@ -147,7 +183,8 @@ function renderNodeSwitcher() {
     sel.innerHTML = pool.map((n) => {
       const prov = n.providerName && !n.isPrimary ? ` · ${n.providerName}` : '';
       return `<option value="${esc(n.id)}">${countryFlag(n.region)} ${esc(n.name)} (${roleTagFor(n)}${esc(prov)})</option>`;
-    }).join('');
+    }).join('') || '<option value="">暂未绑定节点</option>';
+    sel.disabled = !pool.length;
     sel.value = appState.activeNodeId;
   }
 
@@ -167,17 +204,32 @@ function renderNodeSwitcher() {
 }
 
 async function loadActiveOverview(force = false) {
-  const mySeq = ++appState.navSeq;
-  const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID;
-  document.getElementById('vpsOverviewPane').classList.toggle('hidden', !isVps);
-  document.getElementById('natOverviewPane').classList.toggle('hidden', isVps);
-  if (isVps) {
-    await loadOverview(appState);
+  const mySeq = appState.overviewLoadSeq = (appState.overviewLoadSeq || 0) + 1;
+  const targetId = appState.activeNodeId;
+  if (!targetId) {
+    document.getElementById('vpsOverviewPane').classList.add('hidden');
+    document.getElementById('natOverviewPane').classList.add('hidden');
+    showEmptyOverview();
+    return;
+  }
+  const useVpsPane = isUnifiedVpsNode(appState.localConfig, targetId, appState.vpsNoPythonIds);
+  document.getElementById('vpsOverviewPane').classList.toggle('hidden', !useVpsPane);
+  document.getElementById('natOverviewPane').classList.toggle('hidden', useVpsPane);
+  if (useVpsPane) {
+    await loadOverview(appState, force, {
+      onFallbackNat: () => {
+        if (appState.activeNodeId !== targetId) return;
+        document.getElementById('vpsOverviewPane').classList.add('hidden');
+        document.getElementById('natOverviewPane').classList.remove('hidden');
+        hideBanner();
+        loadNatOverview(appState, true);
+      },
+    });
   } else {
     hideBanner();
     await loadNatOverview(appState, force);
   }
-  return mySeq === appState.navSeq;
+  return mySeq === appState.overviewLoadSeq;
 }
 
 async function refreshCurrentTab(force = false) {
@@ -215,7 +267,8 @@ async function refreshCurrentTab(force = false) {
 }
 
 function switchTab(tabName, filterUser = null) {
-  const validTab = TAB_TITLES[tabName] ? tabName : 'overview';
+  const needsNode = ['logs', 'audit', 'terminal', 'singbox'].includes(tabName);
+  const validTab = TAB_TITLES[tabName] && (!needsNode || appState.activeNodeId) ? tabName : 'overview';
   document.querySelectorAll('.nav-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === validTab);
   });
@@ -234,7 +287,20 @@ function switchTab(tabName, filterUser = null) {
 }
 
 function switchToNode(nodeId, targetTab = null) {
+  if (!getManagedNode(appState.localConfig, nodeId)) return;
   appState.activeNodeId = nodeId;
+  appState.navSeq++;
+  appState.lastOverview = null;
+  appState.auditData = null;
+  appState.auditRenderedNodeId = '';
+  syncSideHost();
+  document.getElementById('sbDot').className = 'dot';
+  for (const [id, value] of Object.entries({
+    sbText: '状态同步中...', latChip: '往返 --', upChip: '已运行 --', syncChip: '等待同步',
+    navLatBadge: '--', navUserBadge: '--', navConnBadge: '--',
+  })) document.getElementById(id).textContent = value;
+  document.getElementById('connText').textContent = '等待当前节点状态';
+  document.getElementById('connDot').className = 'dot orange';
   if (!isDemoMode()) {
     try { localStorage.setItem(LAST_NODE_STORAGE_KEY, nodeId); } catch { /* ignore */ }
   }
@@ -248,6 +314,7 @@ function switchToNode(nodeId, targetTab = null) {
     svcOut.textContent = '';
     svcOut.classList.add('hidden');
   }
+  if ((targetTab || appState.tab) !== 'overview') void loadActiveOverview(false);
   if (targetTab) switchTab(targetTab);
   else refreshCurrentTab();
 }
@@ -280,8 +347,8 @@ function resetTimer() {
       try {
         if (appState.tab === 'overview') await loadActiveOverview(false);
         else if (appState.tab === 'mihomo' && appState.mhData?.connected) await loadMihomo(appState);
-        else if (appState.tab === 'audit' && appState.auditData?.enabled) {
-          await loadAudit(appState);
+        else if (appState.activeNodeId && appState.tab === 'audit' && appState.auditData?.enabled !== false) {
+          await loadAudit(appState, { silent: true });
         }
       } finally {
         appState.isAutoPolling = false;
@@ -521,18 +588,31 @@ async function bootstrap() {
       switchTab('terminal');
       loadTerminal(appState, { autoConnect: true, initialCmd: null });
     },
-    onNodesChanged: (deletedId = null) => {
-      if (deletedId && appState.activeNodeId === deletedId) {
-        appState.activeNodeId = MAIN_VPS_NODE_ID;
-      }
+    onNodesChanged: (removedId = null) => {
+      appState.navSeq++;
+      appState.lastOverview = null;
+      appState.auditData = null;
+      appState.auditRenderedNodeId = '';
+      appState.auditRecentConnections?.clear();
+      appState.auditPausedConnections = null;
+      appState.allNodesUsers = [];
+      hideBanner();
       renderNodeSwitcher();
       updateAssetsNavBadge(appState);
-      if (appState.tab === 'overview') loadActiveOverview(true);
-      else if (appState.tab === 'logs' || appState.tab === 'singbox') refreshCurrentTab(true);
+      if (!appState.activeNodeId && ['logs', 'audit', 'terminal', 'singbox'].includes(appState.tab)) switchTab('overview');
+      else if (appState.tab === 'settings' && removedId === MAIN_VPS_NODE_ID) loadConfigUI(appState);
+      else if (!['assets', 'settings'].includes(appState.tab)) refreshCurrentTab(true);
     },
   };
 
   document.getElementById('quickOpenSbBtn')?.addEventListener('click', () => ctx.openTerminalSb());
+  document.getElementById('sidebarAddNodeBtn').addEventListener('click', () => openNatEditor(appState));
+  document.getElementById('quickAddNodeBtn').addEventListener('click', () => openNatEditor(appState));
+  document.getElementById('quickEditNodeBtn').addEventListener('click', () => {
+    if (appState.activeNodeId === MAIN_VPS_NODE_ID) switchTab('settings');
+    else if (appState.activeNodeId) openNatEditor(appState, appState.activeNodeId);
+  });
+  document.getElementById('quickUnbindNodeBtn').addEventListener('click', () => unbindManagedNode(appState, appState.activeNodeId));
 
   initOverviewEvents(appState, ctx);
   initNatOverviewEvents(appState, ctx);
@@ -550,7 +630,8 @@ async function bootstrap() {
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       if (appState.tab === 'overview') {
-        if (appState.activeNodeId === MAIN_VPS_NODE_ID) renderOverviewCharts(appState);
+        if (!appState.activeNodeId) return;
+        if (isUnifiedVpsNode(appState.localConfig, appState.activeNodeId, appState.vpsNoPythonIds)) renderOverviewCharts(appState);
         else renderNatPingChart(appState, appState.activeNodeId);
       } else if (appState.tab === 'terminal') {
         fitActiveTerminal();

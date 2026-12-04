@@ -104,13 +104,21 @@ export function drawAreaChart(svgId, wrapId, tipId, cfg) {
   };
 }
 
-/** 统一渲染总览页两张趋势图（供数据刷新与窗口 resize 复用） */
+/** 统一渲染总览页两张趋势图（按当前活动 VPS 节点独立取历史，供数据刷新与窗口 resize 复用） */
 export function renderOverviewCharts(appState) {
-  if (!appState.times.length) return;
+  const store = appState.vpsHistories?.[appState.activeNodeId] || appState;
+  const times = store.times || [];
+  if (!times.length) {
+    const c1 = document.getElementById('cpuMemChart');
+    const c2 = document.getElementById('netChart');
+    if (c1) c1.innerHTML = '';
+    if (c2) c2.innerHTML = '';
+    return;
+  }
   drawAreaChart('cpuMemChart', 'cpuChartWrap', 'cpuTip', {
-    times: appState.times,
-    seriesA: appState.cpuHist,
-    seriesB: appState.memHist,
+    times,
+    seriesA: store.cpuHist || [],
+    seriesB: store.memHist || [],
     colorA: 'var(--blue)',
     colorB: 'var(--purple)',
     labelA: 'CPU',
@@ -120,9 +128,9 @@ export function renderOverviewCharts(appState) {
     fmtTip: (v) => `${v.toFixed(1)}%`,
   });
   drawAreaChart('netChart', 'netChartWrap', 'netTip', {
-    times: appState.times,
-    seriesA: appState.rxHist,
-    seriesB: appState.txHist,
+    times,
+    seriesA: store.rxHist || [],
+    seriesB: store.txHist || [],
     colorA: 'var(--green)',
     colorB: 'var(--orange)',
     labelA: '下行 RX',

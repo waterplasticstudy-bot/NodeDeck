@@ -10,6 +10,7 @@ import {
   DEFAULT_DIALER_PROXY,
   DEFAULT_NAT_PORTAL_URL,
   MAIN_VPS_NODE_ID,
+  MANAGED_NODE_ROLE_META,
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
 } from '../constants/ui-constants.js';
@@ -20,16 +21,23 @@ import {
   countryFlag,
   esc,
   fmtBytes,
+  getExportCredentials,
   randomHex,
   randomSs2022Key,
   randomUuidV4,
 } from '../utils/format.js';
 import { getActiveNatNode } from './nat-overview.js';
+import { getManagedNode, isUnifiedVpsNode } from '../utils/node-pool.js';
 
 const $ = (id) => document.getElementById(id);
 
 let activeUserModalCtx = null;
 let vpsUsersCache = null;
+
+function nodeRoleMeta(node) {
+  const role = node.nodeId === MAIN_VPS_NODE_ID ? 'primary' : (node.nodeRole || node.nodeKind);
+  return MANAGED_NODE_ROLE_META[role] || MANAGED_NODE_ROLE_META.nat;
+}
 
 function isSs2022Eih(proto, method = '') {
   return String(proto || '').toLowerCase() === 'shadowsocks'
@@ -69,15 +77,39 @@ function openNodeUserModal(ctx) {
   if (!isSS || isEih) $('nodeUserNameInput').focus();
 }
 
+// 只有某一端的全部节点均成功读取，才可判断该端确实缺少成员凭证。
+export function getCredentialGaps(nodes) {
+  const endpoints = new Map();
+  const gaps = new Map();
+  for (const role of ['front', 'landing']) {
+    const machines = nodes.filter((node) => node.nodeRole === 'vps' && node.topologyRole === role);
+    if (!machines.length) return gaps;
+    const names = new Set();
+    for (const machine of machines.filter((node) => node.ok)) {
+      for (const inbound of machine.inbounds || []) {
+        for (const user of inbound.usersDetail || []) names.add(user.name || user.username || inbound.tag);
+      }
+    }
+    endpoints.set(role, { names, complete: machines.every((node) => node.ok) });
+  }
+  for (const [role, other, label] of [['front', 'landing', '缺落地凭证'], ['landing', 'front', '缺前置凭证']]) {
+    const opposite = endpoints.get(other);
+    if (!opposite.complete) continue;
+    for (const name of endpoints.get(role).names) if (!opposite.names.has(name)) gaps.set(name, label);
+  }
+  return gaps;
+}
+
 function renderMatrixView(appState) {
   const nodes = appState.allNodesUsers || [];
+  const gaps = getCredentialGaps(nodes);
   const kw = $('matrixUserSearch').value.trim().toLowerCase();
   const nodeFilter = $('matrixNodeFilter').value;
 
   const sel = $('matrixNodeFilter');
   const prevVal = sel.value;
   sel.innerHTML = '<option value="">全部节点 (VPS + NAT)</option>' + nodes.map((n) => (
-    `<option value="${esc(n.nodeId)}">${countryFlag(n.region)} ${esc(n.name)} (${n.nodeKind === 'vps' ? '主 VPS' : 'NAT'})</option>`
+    `<option value="${esc(n.nodeId)}">${countryFlag(n.region)} ${esc(n.name)} (${nodeRoleMeta(n).label})</option>`
   )).join('');
   if (nodes.some((n) => n.nodeId === prevVal)) sel.value = prevVal;
 
@@ -95,7 +127,7 @@ function renderMatrixView(appState) {
             <div class="card-head">
               <div class="row-inline">
                 <strong class="user-name-lg">${flag} ${esc(n.name)}</strong>
-                <span class="pill gray">${n.nodeKind === 'vps' ? '主 VPS' : '家宽 NAT'}</span>
+                <span class="pill ${nodeRoleMeta(n).color}">${nodeRoleMeta(n).label}</span>
               </div>
               <span class="pill orange">未就绪</span>
             </div>
@@ -128,7 +160,7 @@ function renderMatrixView(appState) {
             <div>
               <div class="row-inline">
                 <strong class="user-name-lg">${flag} ${esc(n.name)}</strong>
-                <span class="pill ${n.nodeKind === 'vps' ? 'blue' : 'purple'}">${n.nodeKind === 'vps' ? '主 VPS' : '家宽 NAT'}</span>
+                <span class="pill ${nodeRoleMeta(n).color}">${nodeRoleMeta(n).label}</span>
                 <span class="pill gray mono">${esc(n.host || '--')}</span>
               </div>
               <div class="sub-note mt-xs">共 ${(n.inbounds || []).length} 个入站 · 匹配 ${rows.length} 条使用用户</div>
@@ -147,6 +179,7 @@ function renderMatrixView(appState) {
                 <div>
                   <div class="row-inline">
                     <strong>${esc(r.uname)}</strong>
+                    ${gaps.has(r.uname) ? `<span class="pill orange xs">⚠️ ${gaps.get(r.uname)}</span>` : ''}
                     <span class="pill blue xs">${esc(r.proto.toUpperCase())} :${esc(r.inb.listenPort)}</span>
                     <span class="pill gray xs mono">${esc(r.inb.tag)}</span>
                   </div>
@@ -182,9 +215,12 @@ function renderMatrixView(appState) {
 }
 
 async function loadMatrixUsers(appState) {
+  const seq = appState.usersLoadSeq;
+  const revision = appState.navSeq;
   $('matrixSummaryText').textContent = '正在并发拉取全部纳管节点的用户清单...';
   try {
     const res = await invokeCmd('get_all_nodes_users');
+    if (seq !== appState.usersLoadSeq || revision !== appState.navSeq) return;
     appState.allNodesUsers = res.nodes || [];
     renderMatrixView(appState);
   } catch (err) {
@@ -194,6 +230,8 @@ async function loadMatrixUsers(appState) {
 }
 
 async function loadCurrentNatUsers(appState, node) {
+  const loadSeq = appState.usersLoadSeq;
+  const unifiedVps = isUnifiedVpsNode(appState.localConfig, node.id, appState.vpsNoPythonIds);
   const flag = countryFlag(node.region);
   const pane = $('natUsersPane');
   if (!node.sshPort || !node.publicIp) {
@@ -213,9 +251,10 @@ async function loadCurrentNatUsers(appState, node) {
     return;
   }
 
-  pane.innerHTML = '<div class="card"><div class="sub-note">正在读取该 NAT 节点的用户与凭证清单...</div></div>';
+  pane.innerHTML = `<div class="card"><div class="sub-note">正在读取${unifiedVps ? '独立 VPS' : '当前节点'}的用户与凭证清单...</div></div>`;
   try {
     const data = await invokeCmd('get_nat_alpine_config', { nodeId: node.id });
+    if (appState.activeNodeId !== node.id || appState.usersLoadSeq !== loadSeq) return;
     const inbs = data.inbounds || [];
     pane.innerHTML = inbs.map((inb) => {
       const proto = String(inb.type || '').toLowerCase();
@@ -261,16 +300,19 @@ async function loadCurrentNatUsers(appState, node) {
     }).join('') || '<div class="card"><div class="sub-note">当前 NAT 暂无入站节点</div></div>';
     pane.dataset.cfgJson = JSON.stringify({ host: data.host, publicKey: data.publicKey, name: node.name, inbounds: inbs });
   } catch (err) {
+    if (appState.activeNodeId !== node.id || appState.usersLoadSeq !== loadSeq) return;
     pane.innerHTML = `<div class="card"><div class="notice-box">读取 NAT 用户失败：${esc(err.message)}</div></div>`;
   }
 }
 
 async function loadCurrentVpsUsers(appState) {
+  const loadSeq = appState.usersLoadSeq;
   try {
     const [res, aud] = await Promise.all([
       invokeCmd('get_users'),
-      invokeCmd('get_audit').catch(() => null),
+      invokeCmd('get_audit', { nodeId: MAIN_VPS_NODE_ID }).catch(() => null),
     ]);
+    if (appState.activeNodeId !== MAIN_VPS_NODE_ID || appState.usersLoadSeq !== loadSeq) return;
     vpsUsersCache = res;
     const liveMap = aud?.data?.userSummary || {};
     appState.antiChinaEnabled = Boolean(res.antiChinaEnabled);
@@ -340,6 +382,7 @@ async function loadCurrentVpsUsers(appState) {
 }
 
 export async function loadUsers(appState) {
+  appState.usersLoadSeq = (appState.usersLoadSeq || 0) + 1;
   const mode = appState.usersViewMode || 'matrix';
   document.querySelectorAll('#usersViewSeg button').forEach((b) => {
     b.classList.toggle('active', b.dataset.uv === mode);
@@ -354,7 +397,7 @@ export async function loadUsers(appState) {
   }
 
   $('allNodesUsersPane').classList.add('hidden');
-  const isVps = !appState || appState.activeNodeId === MAIN_VPS_NODE_ID;
+  const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID && Boolean(getManagedNode(appState.localConfig, appState.activeNodeId));
   $('vpsUsersPane').classList.toggle('hidden', !isVps);
   $('natUsersPane').classList.toggle('hidden', isVps);
 
@@ -363,6 +406,7 @@ export async function loadUsers(appState) {
   } else {
     const node = getActiveNatNode(appState);
     if (node) await loadCurrentNatUsers(appState, node);
+    else $('natUsersPane').innerHTML = '<div class="card empty-state-box">请先添加或选择机器</div>';
   }
 }
 
@@ -493,7 +537,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
         publicKey: node.publicKey || '',
         method: inb.method || '',
         username: uname,
-        credential: proto === 'vless' ? (user?.uuid || '') : (user?.password || inb.password || ''),
+          ...getExportCredentials(inb, user || {}),
         flow: user?.flow || 'xtls-rprx-vision',
         dialerProxy: appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
       });
@@ -616,7 +660,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
         publicKey: snap.publicKey || '',
         method: inb.method || '',
         username: btn.dataset.user,
-        credential: proto === 'vless' ? (u?.uuid || '') : (u?.password || inb.password || ''),
+          ...getExportCredentials(inb, u || {}),
         flow: u?.flow || 'xtls-rprx-vision',
         dialerProxy: appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
       });
@@ -685,6 +729,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
   $('cancelAddUser').addEventListener('click', () => closeModal('addUserModal'));
 
   $('confirmAddUser').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    if (appState.activeNodeId !== MAIN_VPS_NODE_ID) return showToast('请切回主 VPS 后再操作', true);
     const name = $('newUserName').value.trim();
     const uuid = $('newUserUuid').value.trim();
     if (!name) {
@@ -702,6 +747,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
   }));
 
   $('toggleAntiChinaBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    if (appState.activeNodeId !== MAIN_VPS_NODE_ID) return showToast('请切回主 VPS 后再操作', true);
     try {
       const res = await invokeCmd('toggle_antichina', { enable: !appState.antiChinaEnabled });
       showToast(res.message);
@@ -712,6 +758,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
   }));
 
   async function handleCardClick(ev) {
+    if (appState.activeNodeId !== MAIN_VPS_NODE_ID) return;
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
     const { action, uuid, name, link, yaml } = btn.dataset;

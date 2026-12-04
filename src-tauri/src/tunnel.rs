@@ -414,6 +414,20 @@ impl TunnelManager {
         }
     }
 
+    pub async fn close_non_main(&self) {
+        let mut guard = self.tunnels.lock().await;
+        let keys: Vec<String> = guard
+            .keys()
+            .filter(|k| k.as_str() != "vps_main")
+            .cloned()
+            .collect();
+        for key in keys {
+            if let Some(mut t) = guard.remove(&key) {
+                let _ = t.child.kill().await;
+            }
+        }
+    }
+
     pub async fn close_by_window_label(&self, label: &str) {
         let mut guard = self.tunnels.lock().await;
         let target_key = guard

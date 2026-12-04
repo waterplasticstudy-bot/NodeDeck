@@ -1,20 +1,25 @@
 /**
- * 纯本地离线客户端配置生成器（零个人硬编码、零在线托管、支持单节点或多节点组合打包）
- * 支持两种离线生成形态：
- *   1. all_platform_yaml -> 全平台单文件离线配置 (.yaml)（Win10/11 · iOS 蓝猫/Stash · 鸿蒙 4/7 通用，含 iOS 50MB 防崩护栏）
- *   2. bettbox_js        -> Bettbox / Clash Verge Rev 万能通用覆写脚本 v4.3 (.js)（Win10/11 · 鸿蒙 4/7 · 安卓通用）
+ * 纯本地离线客户端配置生成器（零个人硬编码、零在线托管、支持多节点前置直连 + 链式落地组合打包）
+ * 支持三种离线生成形态：
+ *   1. all_platform_yaml -> 全平台单文件离线配置 (.yaml)（含前置机场订阅 + 可选直连自建前置 + 链式落地）
+ *   2. standalone_yaml   -> 纯自建无订阅独立配置 (.yaml)（零机场依赖，自建前置 + 链式落地直接导入 Bettbox/Mihomo）
+ *   3. bettbox_js        -> Bettbox / Clash Verge Rev 万能通用覆写脚本 v4.6 (.js)（前置与机场平级、杜绝 3 跳套娃）
  */
 
-import { DEFAULT_DIALER_PROXY, DEFAULT_SNI } from '../constants/ui-constants.js';
+import { CORE_CN_FALLBACK_DOMAINS, DEFAULT_DIALER_PROXY, DEFAULT_SNI, EXPORT_DNS_ENDPOINTS, MRS_MIRROR_CATALOG } from '../constants/ui-constants.js';
 
-const MRS_MIRROR = 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo';
+const INFO_FILTER_STR = '剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|邀请|返利|工单|Expire|Traffic|Reset|Website';
+const resolveMrsMirror = (opts) => (MRS_MIRROR_CATALOG[opts.mrsMirrorId] || MRS_MIRROR_CATALOG.testingcf).url;
 export const DEFAULT_TEST_URL = 'https://www.gstatic.com/generate_204';
 
 // 精准匹配 >1.0x 高倍率节点（兼容 Go RE2 与 JS 正则）：
 // - 精准命中：1.05x / 1.2x / 1.5x / 1.8x / 2x / 2.5x / 3x / 8x / 10x / 2倍 / 3倍率 / ×2 / x3 / 倍率:2.5
 // - 严格放行：0.01x / 0.1倍率 / 0.5x / 0.9x 神秘优化 / 1x / 1.0x / 1倍 / 带任意 emoji 图标 / x86 / x64 / v6 / 香港1
-export const HIGH_MULT_RE2 = '(?:^|[^0-9.])(?:1\\.(?:[1-9]\\d*|0+[1-9]\\d*)|(?:[2-9]|[1-9]\\d)(?:\\.\\d+)?)\\s*(?:x|×|倍)|(?:倍率\\s*[:：=]?\\s*|×\\s*|(?:^|[^a-zA-Z0-9.])x)(?:1\\.(?:[1-9]\\d*|0+[1-9]\\d*)|(?:[2-9]|1\\d|20)(?:\\.\\d+)?)(?:$|[^a-zA-Z0-9.])';
-const APAC_FILTER_RE2 = '(?i)香港|台湾|日本|东京|大阪|新加坡|韩国|澳门|Hong\\s*Kong|Taiwan|Japan|Tokyo|Osaka|Singapore|Korea|Macau|HK|TW|JP|SG|KR|MO';
+const aboveOne = '(?:1\\.0*[1-9]\\d*|(?:[2-9]|[1-9]\\d+)(?:\\.\\d+)?)';
+// x64 与 x86 是架构名称。显式倍率（64x、×86 等）仍按实际价格处理。
+const xPrefixRate = '(?:1\\.0*[1-9]\\d*|(?:[2-9]|[1-579]\\d|6[0-35-9]|8[0-57-9]|[1-9]\\d{2,})(?:\\.\\d+)?)';
+export const HIGH_MULT_RE2 = '(?:^|[^0-9.])' + aboveOne + '\\s*(?:[xX×]|倍)|(?:倍率\\s*[:：=]?\\s*|×\\s*)' + aboveOne + '(?:$|[^a-zA-Z0-9.])|(?:^|[^a-zA-Z0-9.])[xX]' + xPrefixRate + '(?:$|[^a-zA-Z0-9.])';
+const APAC_FILTER_RE2 = '(?i)(?:香港|台湾|日本|东京|大阪|新加坡|韩国|澳门|Hong\\s*Kong|Taiwan|Japan|Tokyo|Osaka|Singapore|Korea|Macau|HK|TW|JP|SG|KR|MO)';
 
 /** 标准化地区词典（全量严格 Go RE2 + JS 双引擎兼容，零前瞻/后顾断言） */
 export const EXPORT_REGIONS = [
@@ -29,6 +34,84 @@ export const EXPORT_REGIONS = [
   { code: 'AU', flag: '🇦🇺', label: '澳洲', re2: '澳大利亚|澳洲|悉尼|墨尔本|Australia|Sydney|Melbourne|(?:^|[^a-zA-Z])AU(?:$|[^a-zA-Z])|🇦🇺' },
   { code: 'CA', flag: '🇨🇦', label: '加拿大', re2: '加拿大|多伦多|温哥华|蒙特利尔|Canada|Toronto|Vancouver|(?:^|[^a-zA-Z])CA(?:$|[^a-zA-Z])|🇨🇦' },
 ];
+
+
+// 三种导出共用既有服务规则与兼容规则，按目标组替换，不重复维护域名清单。
+const COMPATIBILITY_RULES = [
+  "DOMAIN-SUFFIX,locationhistory-pa.googleapis.com,REJECT",
+  "DOMAIN-SUFFIX,footprints-pa.googleapis.com,REJECT",
+  "DOMAIN-SUFFIX,timeline.google.com,REJECT",
+  "DOMAIN-SUFFIX,locationreporting-pa.googleapis.com,REJECT",
+  "DOMAIN-SUFFIX,geomobileservices-pa.googleapis.com,REJECT",
+  "DOMAIN-SUFFIX,stun.miwifi.com,REJECT",
+  "DOMAIN-SUFFIX,stun.qq.com,REJECT",
+  "DOMAIN-SUFFIX,stun.chat.bilibili.com,REJECT",
+  "DOMAIN-SUFFIX,stun.hitv.com,REJECT",
+  "DOMAIN-SUFFIX,stun.cdnbye.com,REJECT",
+  "DOMAIN-SUFFIX,stun.l.google.com,落地出口",
+  "DOMAIN-SUFFIX,stun.cloudflare.com,落地出口",
+  "DOMAIN-SUFFIX,global.stun.twilio.com,落地出口",
+  "DOMAIN-SUFFIX,stun.stunprotocol.org,落地出口",
+  "DOMAIN-SUFFIX,stun.nextcloud.com,落地出口",
+  "DOMAIN-SUFFIX,stun.sipgate.net,落地出口"
+];
+const SERVICE_RULES = [
+  "DOMAIN-SUFFIX,ipinfo.io,落地出口",
+  "DOMAIN-SUFFIX,ippure.com,落地出口",
+  "DOMAIN-SUFFIX,ipure.dev,落地出口",
+  "DOMAIN-SUFFIX,scamalytics.com,落地出口",
+  "DOMAIN-SUFFIX,ipqualityscore.com,落地出口",
+  "DOMAIN-SUFFIX,browserleaks.com,落地出口",
+  "DOMAIN-SUFFIX,ipleak.net,落地出口",
+  "DOMAIN-SUFFIX,whoer.net,落地出口",
+  "DOMAIN-SUFFIX,ip.net.coffee,落地出口",
+  "DOMAIN-SUFFIX,ip.sb,落地出口",
+  "DOMAIN-SUFFIX,ip.skk.moe,落地出口",
+  "DOMAIN-SUFFIX,ping0.cc,落地出口",
+  "DOMAIN-SUFFIX,accounts.google.com,落地出口",
+  "DOMAIN-SUFFIX,apis.google.com,落地出口",
+  "DOMAIN-SUFFIX,aicode.googleapis.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,generativelanguage.googleapis.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,makersuite.google.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,proactivebackend-pa.googleapis.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,ai.google.dev,🤖 AI 服务",
+  "DOMAIN-SUFFIX,deepmind.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,deepmind.google,🤖 AI 服务",
+  "DOMAIN-SUFFIX,notebooklm.google.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,labs.google,🤖 AI 服务",
+  "DOMAIN-SUFFIX,jules.google.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务",
+  "DOMAIN-SUFFIX,openai.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,oaistatic.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,oaiusercontent.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,sora.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,livekit.cloud,🤖 AI 服务",
+  "DOMAIN-SUFFIX,ai.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,anthropic.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,claude.ai,🤖 AI 服务",
+  "DOMAIN-SUFFIX,claude.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,claudeusercontent.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,clau.de,🤖 AI 服务",
+  "DOMAIN-SUFFIX,x.ai,🤖 AI 服务",
+  "DOMAIN-SUFFIX,grok.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,perplexity.ai,🤖 AI 服务",
+  "DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务",
+  "DOMAIN-SUFFIX,cursor.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,oauth2.googleapis.com,落地出口",
+  "DOMAIN-SUFFIX,challenges.cloudflare.com,落地出口",
+  "DOMAIN-SUFFIX,gemini.google.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,cloudcode-pa.googleapis.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,daily-cloudcode-pa.googleapis.com,🤖 AI 服务",
+  "DOMAIN-SUFFIX,aiplatform.googleapis.com,🤖 AI 服务"
+];
+function sharedServiceRules(exitGroup = '落地出口', aiGroup = '🤖 AI 服务') {
+  return SERVICE_RULES.map((rule) => rule.replace(/,落地出口$/, ',' + exitGroup).replace(/,🤖 AI 服务$/, ',' + aiGroup));
+}
+function yamlRules(rules) { return rules.map((rule) => '  - ' + JSON.stringify(rule)).join('\n') + '\n'; }
 
 const REGION_MAP = new Map(EXPORT_REGIONS.map((r) => [r.code, r]));
 const DOMAIN_CLEAN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -110,7 +193,7 @@ export const APP_ROUTE_CATALOG = [
     category: 'ai',
     name: 'ChatGPT',
     icon: '🤖',
-    domains: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'sora.com', 'livekit.cloud', 'auth0.com'],
+    domains: ['openai.com', 'chatgpt.com', 'oaistatic.com', 'oaiusercontent.com', 'sora.com', 'livekit.cloud'],
     keywords: [],
     processes: [],
     defaultTargetMode: 'custom_group',
@@ -298,9 +381,13 @@ export const APP_ROUTE_CATALOG = [
 const APP_CATALOG_MAP = new Map(APP_ROUTE_CATALOG.map((a) => [a.id, a]));
 const BUILTIN_GROUP_NAMES = new Set([
   '前置代理', '⚡ 前置测速', '🛡️ 前置稳定', '落地出口', '🔧 运维通道',
+  '🛡️ 自建前置自动切换', '🌐 日常代理',
   '🚀 机场直出', '🤖 AI 服务', '🔍 Google 服务', '🎬 YouTube & 流媒体',
   '💬 Telegram & 社交', '💻 GitHub & 开发', '🐟 漏网之鱼',
   'DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL',
+  ...EXPORT_REGIONS.flatMap((region) => [
+    region.flag + ' 机场' + region.label, '⚡ ' + region.label + '区测速', '🛡️ ' + region.label + '区稳定',
+  ]),
 ]);
 
 export function parseCustomTokenList(raw, regex) {
@@ -545,8 +632,157 @@ function normalizeCtxList(ctxs) {
   return arr;
 }
 
-function buildLandingProxyList(ctxs, extraManagedIps = []) {
+function buildSingleProxyObject(ctx, displayName, { dialer = '', isFront = false } = {}) {
+  const proto = String(ctx.proto || 'vless').toLowerCase();
+  const host = String(ctx.host || '').trim();
+  const base = {
+    name: displayName,
+    server: host || '198.51.100.10',
+    port: Number(ctx.port || 8443),
+  };
+
+  let obj;
+  if (proto === 'vless') {
+    obj = {
+      ...base,
+      type: 'vless',
+      uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
+      network: 'tcp',
+      tls: true,
+      udp: true,
+      flow: ctx.flow || 'xtls-rprx-vision',
+      servername: ctx.sni || DEFAULT_SNI,
+      'client-fingerprint': 'chrome',
+      ...(isFront ? { 'ip-version': 'ipv4-prefer' } : {}),
+      'reality-opts': {
+        'public-key': ctx.publicKey || 'REPLACE_WITH_PUBLIC_KEY',
+        'short-id': ctx.shortId || '',
+      },
+    };
+  } else if (proto === 'vmess') {
+    obj = {
+      ...base,
+      type: 'vmess',
+      uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
+      alterId: 0,
+      cipher: 'auto',
+      tls: true,
+      udp: true,
+      servername: ctx.sni || DEFAULT_SNI,
+      ...(isFront ? { 'ip-version': 'ipv4-prefer' } : {}),
+    };
+  } else if (proto === 'trojan') {
+    obj = {
+      ...base,
+      type: 'trojan',
+      password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
+      sni: ctx.sni || DEFAULT_SNI,
+      udp: true,
+      ...(isFront ? { 'ip-version': 'ipv4-prefer' } : {}),
+    };
+  } else if (proto === 'hysteria2') {
+    obj = {
+      ...base,
+      type: 'hysteria2',
+      password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
+      sni: ctx.sni || DEFAULT_SNI,
+      'skip-cert-verify': false,
+    };
+  } else if (proto === 'tuic') {
+    obj = {
+      ...base,
+      type: 'tuic',
+      uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
+      password: ctx.password || 'REPLACE_PASSWORD',
+      sni: ctx.sni || DEFAULT_SNI,
+      'congestion-controller': 'bbr',
+      'udp-relay-mode': 'native',
+    };
+  } else if (proto === 'anytls') {
+    obj = {
+      ...base,
+      type: 'anytls',
+      password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
+      sni: ctx.sni || DEFAULT_SNI,
+      'client-fingerprint': 'chrome',
+      udp: true,
+    };
+  } else if (proto === 'wireguard') {
+    obj = {
+      ...base,
+      type: 'wireguard',
+      'private-key': ctx.password || ctx.credential || 'REPLACE_PRIVATE_KEY',
+      'public-key': ctx.publicKey || 'REPLACE_PUBLIC_KEY',
+      udp: true,
+    };
+  } else if (proto === 'shadowsocks') {
+    obj = {
+      ...base,
+      type: 'ss',
+      cipher: ctx.method || '2022-blake3-aes-128-gcm',
+      password: ctx.credential || 'REPLACE_PASSWORD',
+      udp: true,
+    };
+  } else if (proto === 'socks' || proto === 'socks5' || proto === 'mixed') {
+    obj = {
+      ...base,
+      type: 'socks5',
+      username: ctx.username || '',
+      password: ctx.credential || '',
+      udp: true,
+    };
+  } else {
+    obj = {
+      ...base,
+      type: 'http',
+      username: ctx.username || '',
+      password: ctx.credential || '',
+    };
+  }
+
+  if (!isFront && dialer) {
+    obj['dialer-proxy'] = dialer;
+  }
+  return obj;
+}
+
+function buildFrontProxyList(frontCtxs = []) {
+  const list = normalizeCtxList(frontCtxs);
+  const nodeNameCount = new Map();
+  for (const c of list) {
+    const k = String(c.nodeName || '中转节点').trim();
+    nodeNameCount.set(k, (nodeNameCount.get(k) || 0) + 1);
+  }
+  const usedNames = new Set();
+  const proxies = [];
+  const directIps = [];
+  const targetKeys = new Set();
+
+  for (const ctx of list) {
+    const nodeBase = String(ctx.nodeName || '中转节点').trim();
+    const userPart = String(ctx.username || '').trim();
+    const multiSameNode = (nodeNameCount.get(nodeBase) || 0) > 1;
+    const rawDisplay = ctx.frontName
+      || (multiSameNode && userPart ? `前置-${nodeBase}-${userPart}(直连)` : `前置-${nodeBase}(直连)`);
+    let displayName = rawDisplay;
+    let seq = 2;
+    while (usedNames.has(displayName)) {
+      displayName = `${rawDisplay}-${seq++}`;
+    }
+    usedNames.add(displayName);
+    const host = String(ctx.host || '').trim();
+    if (host && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) && !directIps.includes(host)) {
+      directIps.push(host);
+    }
+    targetKeys.add(`${host.toLowerCase()}:${Number(ctx.port || 0)}`);
+    proxies.push(buildSingleProxyObject(ctx, displayName, { dialer: '', isFront: true }));
+  }
+  return { proxies, directIps, targetKeys };
+}
+
+function buildLandingProxyList(ctxs, extraManagedIps = [], excludeDirectIps = []) {
   const list = normalizeCtxList(ctxs);
+  const directIpSet = new Set((Array.isArray(excludeDirectIps) ? excludeDirectIps : []).filter(Boolean));
   const nodeNameCount = new Map();
   for (const c of list) {
     const k = String(c.nodeName || '自建节点').trim();
@@ -558,15 +794,15 @@ function buildLandingProxyList(ctxs, extraManagedIps = []) {
   const managedIps = [];
   const keyToProxyName = new Map();
   const proxyNameToCtx = new Map();
+  const targetKeys = new Set();
   const pushIp = (raw) => {
     const ip = String(raw || '').trim();
-    if (ip && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && !managedIps.includes(ip)) {
+    if (ip && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(ip) && !directIpSet.has(ip) && !managedIps.includes(ip)) {
       managedIps.push(ip);
     }
   };
 
   for (const ctx of list) {
-    const proto = String(ctx.proto || 'vless').toLowerCase();
     const nodeBase = String(ctx.nodeName || '自建节点').trim();
     const userPart = String(ctx.username || '').trim();
     const multiSameNode = (nodeNameCount.get(nodeBase) || 0) > 1;
@@ -582,126 +818,18 @@ function buildLandingProxyList(ctxs, extraManagedIps = []) {
     if (ctx.key) keyToProxyName.set(ctx.key, displayName);
     proxyNameToCtx.set(displayName, ctx);
 
-    const dialer = ctx.dialerProxy || DEFAULT_DIALER_PROXY;
+    const dialer = ctx.dialerProxy === '' ? '' : (ctx.dialerProxy || DEFAULT_DIALER_PROXY);
     const host = String(ctx.host || '').trim();
     pushIp(host);
+    targetKeys.add(`${host.toLowerCase()}:${Number(ctx.port || 0)}`);
 
-    const base = {
-      name: displayName,
-      server: host || '198.51.100.10',
-      port: Number(ctx.port || 8443),
-    };
-
-    if (proto === 'vless') {
-      proxies.push({
-        ...base,
-        type: 'vless',
-        uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
-        network: 'tcp',
-        tls: true,
-        udp: true,
-        flow: ctx.flow || 'xtls-rprx-vision',
-        servername: ctx.sni || DEFAULT_SNI,
-        'client-fingerprint': 'chrome',
-        'reality-opts': {
-          'public-key': ctx.publicKey || 'REPLACE_WITH_PUBLIC_KEY',
-          'short-id': ctx.shortId || '',
-        },
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'vmess') {
-      proxies.push({
-        ...base,
-        type: 'vmess',
-        uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
-        alterId: 0,
-        cipher: 'auto',
-        tls: true,
-        udp: true,
-        servername: ctx.sni || DEFAULT_SNI,
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'trojan') {
-      proxies.push({
-        ...base,
-        type: 'trojan',
-        password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
-        sni: ctx.sni || DEFAULT_SNI,
-        udp: true,
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'hysteria2') {
-      proxies.push({
-        ...base,
-        type: 'hysteria2',
-        password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
-        sni: ctx.sni || DEFAULT_SNI,
-        'skip-cert-verify': false,
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'tuic') {
-      proxies.push({
-        ...base,
-        type: 'tuic',
-        uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
-        password: ctx.password || 'REPLACE_PASSWORD',
-        sni: ctx.sni || DEFAULT_SNI,
-        'congestion-controller': 'bbr',
-        'udp-relay-mode': 'native',
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'anytls') {
-      proxies.push({
-        ...base,
-        type: 'anytls',
-        password: ctx.password || ctx.credential || 'REPLACE_PASSWORD',
-        sni: ctx.sni || DEFAULT_SNI,
-        'client-fingerprint': 'chrome',
-        udp: true,
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'wireguard') {
-      proxies.push({
-        ...base,
-        type: 'wireguard',
-        'private-key': ctx.password || ctx.credential || 'REPLACE_PRIVATE_KEY',
-        'public-key': ctx.publicKey || 'REPLACE_PUBLIC_KEY',
-        udp: true,
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'shadowsocks') {
-      proxies.push({
-        ...base,
-        type: 'ss',
-        cipher: ctx.method || '2022-blake3-aes-128-gcm',
-        password: ctx.credential || 'REPLACE_PASSWORD',
-        udp: true,
-        'dialer-proxy': dialer,
-      });
-    } else if (proto === 'socks' || proto === 'socks5' || proto === 'mixed') {
-      proxies.push({
-        ...base,
-        type: 'socks5',
-        username: ctx.username || '',
-        password: ctx.credential || '',
-        udp: true,
-        'dialer-proxy': dialer,
-      });
-    } else {
-      proxies.push({
-        ...base,
-        type: 'http',
-        username: ctx.username || '',
-        password: ctx.credential || '',
-        'dialer-proxy': dialer,
-      });
-    }
+    proxies.push(buildSingleProxyObject(ctx, displayName, { dialer, isFront: false }));
   }
 
   for (const ip of (Array.isArray(extraManagedIps) ? extraManagedIps : [])) {
     pushIp(ip);
   }
-  return { proxies, managedIps, keyToProxyName, proxyNameToCtx };
+  return { proxies, managedIps, keyToProxyName, proxyNameToCtx, targetKeys };
 }
 
 /** 解析并校验自定义 APP 专属分流列表（支持独立策略组、节点精确绑定、防风控禁区预警与防重名） */
@@ -866,6 +994,11 @@ function renderProxyYamlBlock(obj, indent = '  ') {
       `${indent}  flow: ${q(obj.flow)}`,
       `${indent}  servername: ${q(obj.servername)}`,
       `${indent}  client-fingerprint: chrome`,
+    );
+    if (obj['ip-version']) {
+      lines.push(`${indent}  ip-version: ${obj['ip-version']}`);
+    }
+    lines.push(
       `${indent}  reality-opts:`,
       `${indent}    public-key: ${q(obj['reality-opts']['public-key'])}`,
       `${indent}    short-id: ${q(obj['reality-opts']['short-id'])}`,
@@ -935,19 +1068,130 @@ export function renderSingleProxyYaml(ctx) {
   return proxies.length ? renderProxyYamlBlock(proxies[0], '') : '';
 }
 
-/** 导出前离线静态校验（4 重防出错护栏：正则/Go RE2 兼容、域名清洗、测速 URL、隐私防误发预警） */
+/** 导出前离线静态校验（防套娃自环、正则/Go RE2 兼容、域名清洗、测速 URL、隐私防误发预警） */
+
+/** 对本模块生成的 YAML / JavaScript 做离线结构检查，不执行订阅代码或网络请求。 */
+export function lintGeneratedExport(content, format = 'all_platform_yaml') {
+  const errors = [];
+  const warnings = [];
+  const source = String(content || '');
+  if (!source.trim()) errors.push('配置内容为空');
+  if (/^\t|^ +\t/m.test(source)) errors.push('禁止使用 Tab 缩进');
+  if (format === 'bettbox_js') {
+    if (!/function main\(config\)/.test(source) || !/return config;/.test(source)) {
+      errors.push('缺少完整的覆写脚本入口');
+    }
+    const raw = source.match(/customExcludePattern:\s*("(?:\\.|[^"\\])*")/);
+    if (raw) {
+      try {
+        if (GO_RE2_UNSUPPORTED_RE.test(JSON.parse(raw[1]))) errors.push('订阅过滤正则包含 Go RE2 不支持的零宽断言');
+      } catch { errors.push('订阅过滤正则无法解析'); }
+    }
+    return { ok: errors.length === 0, errors, warnings };
+  }
+  const sections = new Map();
+  let current = '';
+  for (const line of source.split(/\r?\n/)) {
+    const top = line.match(/^([a-z][a-z-]*):/);
+    if (top) {
+      current = top[1];
+      if (!sections.has(current)) sections.set(current, []);
+    } else if (current) sections.get(current).push(line);
+  }
+  const scalar = (value) => {
+    const text = value.trim();
+    if (text.startsWith('"')) {
+      try { return JSON.parse(text); } catch { errors.push('YAML 引号或转义无效'); }
+    }
+    return text.replace(/\s+#.*$/, '').trim().replace(/^'|'$/g, '');
+  };
+  const proxies = new Set();
+  for (const line of sections.get('proxies') || []) {
+    const match = line.match(/^  - name:\s*(.+)$/);
+    if (match) {
+      const name = scalar(match[1]);
+      if (proxies.has(name)) errors.push('重复代理名称：' + name);
+      proxies.add(name);
+    }
+  }
+  const groupLines = sections.get('proxy-groups') || [];
+  const groups = new Set();
+  for (const line of groupLines) {
+    const match = line.match(/^  - name:\s*(.+)$/);
+    if (match) {
+      const name = scalar(match[1]);
+      if (groups.has(name) || proxies.has(name)) errors.push('重复策略组名称：' + name);
+      groups.add(name);
+    }
+    const filter = line.match(/^\s+(?:filter|exclude-filter):\s*(.+)$/);
+    if (filter && GO_RE2_UNSUPPORTED_RE.test(scalar(filter[1]))) errors.push('过滤正则包含 Go RE2 不支持的零宽断言');
+  }
+  const builtins = new Set(['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE', 'GLOBAL']);
+  const targets = new Set([...proxies, ...groups, ...builtins]);
+  const providerKeys = (section) => new Set((sections.get(section) || []).flatMap((line) => {
+    const match = line.match(/^  ([a-zA-Z0-9_-]+):/);
+    return match ? [match[1]] : [];
+  }));
+  const rulesets = providerKeys('rule-providers');
+  const proxyProviders = providerKeys('proxy-providers');
+  let listKey = '';
+  for (const line of groupLines) {
+    const prop = line.match(/^    (proxies|use):/);
+    if (prop) listKey = prop[1];
+    else if (/^    \S/.test(line) || /^  - name:/.test(line)) listKey = '';
+    const item = line.match(/^      - (.+)$/);
+    if (item && listKey) {
+      const name = scalar(item[1]);
+      if (!(listKey === 'use' ? proxyProviders : targets).has(name)) errors.push('策略组引用未定义：' + name);
+    }
+  }
+  for (const line of sections.get('rules') || []) {
+    const match = line.match(/^  - (.+)$/);
+    if (!match) continue;
+    const rule = scalar(match[1]);
+    const fields = rule.split(',');
+    const last = fields.at(-1);
+    const target = last === 'no-resolve' ? fields.at(-2) : last;
+    if (!targets.has(target)) errors.push('规则引用未定义目标：' + target);
+    for (const reference of rule.matchAll(/RULE-SET,([^,)]+)/g)) {
+      if (!rulesets.has(reference[1])) errors.push('规则集引用未定义：' + reference[1]);
+    }
+  }
+  for (const key of ['proxy-groups', 'rules']) {
+    if (!sections.has(key)) errors.push('缺少必要配置区：' + key);
+  }
+  return { ok: errors.length === 0, errors: [...new Set(errors)], warnings };
+}
+
 export function validateExportDraft(ctxs, opts = {}) {
   const list = normalizeCtxList(ctxs);
+  const frontList = normalizeCtxList(opts.frontCtxs);
+  const frontBundle = buildFrontProxyList(frontList);
   const extraIps = opts.includeOpsChannel && opts.includeAllManagedIps ? (opts.extraManagedIps || []) : [];
-  const landingBundle = buildLandingProxyList(list, extraIps);
+  const landingBundle = buildLandingProxyList(list, extraIps, frontBundle.directIps);
   const { proxies, managedIps } = landingBundle;
-  const isYaml = (opts.format || 'all_platform_yaml') === 'all_platform_yaml';
+  const format = opts.format || 'all_platform_yaml';
+  const isYaml = format === 'all_platform_yaml';
+  const isStandalone = format === 'standalone_yaml';
   const errors = [];
   const warnings = [];
 
-  if (!list.length) {
+  if (isStandalone) {
+    if (!list.length && !frontList.length) {
+      errors.push('纯自建模式下请至少勾选 1 个前置中转节点或 1 个落地节点');
+    } else if (list.length > 0 && !frontList.length) {
+      warnings.push('未勾选自建前置中转，落地节点将改为直连单跳模式（无中转保护）');
+    }
+  } else if (!list.length) {
     errors.push('请先勾选至少 1 个落地节点');
   }
+
+  for (const fk of frontBundle.targetKeys) {
+    if (fk !== ':0' && landingBundle.targetKeys.has(fk)) {
+      errors.push(`检测到前置与落地选中了同一目标 (${fk})，已阻止生成以防路由死循环`);
+    }
+  }
+
   const customExclude = String(opts.customExclude || '').trim();
   if (customExclude) {
     try {
@@ -976,70 +1220,100 @@ export function validateExportDraft(ctxs, opts = {}) {
   if (isYaml && !String(opts.frontSubUrl || '').trim()) {
     warnings.push('前置机场订阅为空，将输出占位符（发给朋友作模板时可直接导出）');
   }
-  if (list.some((c) => !c.host || c.host === '198.51.100.10')) {
+  const allSelected = [...frontList, ...list];
+  if (allSelected.some((c) => !c.host || c.host === '198.51.100.10')) {
     warnings.push('存在未配置公网 IP 的节点');
   }
-  if (list.some((c) => String(c.proto || '').toLowerCase() === 'vless' && !String(c.publicKey || '').trim())) {
+  if (allSelected.some((c) => String(c.proto || '').toLowerCase() === 'vless' && !String(c.publicKey || '').trim())) {
     warnings.push('存在未填写 Reality PublicKey 的 VLESS 节点，将输出占位符');
   }
-  const exitFb = resolveExitFallback(list, opts);
+  const exitFb = resolveExitFallback(list, isStandalone ? { ...opts, exitFallbackMode: 'none' } : opts);
   const frontReg = resolveFrontRegion(opts);
-  if (opts.exitFallbackMode === 'custom' && !exitFb.regions.length) {
+  if (!isStandalone && opts.exitFallbackMode === 'custom' && !exitFb.regions.length) {
     warnings.push('「落地出口备选」为自定义模式但未选国家，将仅保留自建落地');
   }
-  if (opts.frontRegionMode === 'custom' && !frontReg.regions.length) {
+  if (!isStandalone && opts.frontRegionMode === 'custom' && !frontReg.regions.length) {
     warnings.push('「前置地区」为自定义模式但未选国家，将回退为全部地区');
   }
-  const appResolved = resolveAppRoutes(opts.appRoutes, list, landingBundle, opts);
+  const appResolved = resolveAppRoutes(
+    opts.appRoutes,
+    list,
+    landingBundle,
+    isStandalone ? { ...opts, exitFallbackMode: 'none' } : opts,
+  );
   errors.push(...appResolved.errors);
   warnings.push(...appResolved.warnings);
 
-  const hasNonOwnerUser = list.some((c) => c.username && !/^(me|ss2022-|admin|owner)/i.test(String(c.username)));
+  if (isStandalone && appResolved.routes.some((r) => r.targetMode === 'custom_group' && !r.landingNames.length)) {
+    warnings.push('纯自建模式下不含机场备选国家，未绑定安全自建落地的 APP 组将回退至「落地出口」');
+  }
+
+  const hasNonOwnerUser = allSelected.some((c) => c.username && !/^(me|ss2022-|admin|owner)/i.test(String(c.username)));
   if (opts.includeOpsChannel && hasNonOwnerUser) {
     warnings.push('已勾选「运维通道」，若发给他人使用建议取消勾选以防泄露运维 IP');
   }
 
+  if (opts.generatedContent !== undefined) {
+    const lint = lintGeneratedExport(opts.generatedContent, format);
+    errors.push(...lint.errors); warnings.push(...lint.warnings);
+  }
+  if (isStandalone && opts.standaloneLayout === 'dual_landing' &&
+      new Set(list.map((ctx) => String(ctx.host || '').toLowerCase())).size < 2) {
+    warnings.push('不足两台实际落地主机，已降级为标准分流');
+  }
+  const allProtectedIps = Array.from(new Set([...frontBundle.directIps, ...managedIps]));
   return {
     ok: errors.length === 0,
     errors,
     warnings,
+    frontCount: frontBundle.proxies.length,
     nodeCount: proxies.length,
-    ipCount: managedIps.length,
-    ips: managedIps,
+    ipCount: allProtectedIps.length,
+    ips: allProtectedIps,
     resolvedExitRegions: exitFb.regions,
     resolvedExitMode: exitFb.mode,
-    resolvedFrontLabel: frontReg.label,
+    resolvedFrontLabel: isStandalone
+      ? (frontBundle.proxies.length ? `纯自建前置 (${frontBundle.proxies.length})` : '直连单跳')
+      : (frontBundle.proxies.length ? `自建前置(${frontBundle.proxies.length})+${frontReg.label}` : frontReg.label),
     appRouteCount: appResolved.routes.length,
     customRuleCount: exitDomains.valid.length + directDomains.valid.length + rejectDomains.valid.length + appResolved.totalRuleEntries,
   };
 }
 
 /** 推荐导出文件名（安全无特殊符号） */
-export function suggestExportFilename(ctxs, format = 'all_platform_yaml', devicePreset = 'universal') {
+export function suggestExportFilename(ctxs, format = 'all_platform_yaml', devicePreset = 'universal', frontCtxs = []) {
   const list = normalizeCtxList(ctxs);
+  const fList = normalizeCtxList(frontCtxs);
+  const baseList = list.length ? list : fList;
   const sanitize = (s) => String(s || '')
     .trim()
     .replace(/[^\w\u4e00-\u9fa5-]+/g, '_')
     .replace(/^_+|_+$/g, '');
   let tag = 'config';
-  if (list.length === 1) {
-    tag = sanitize(`${list[0].nodeName || 'node'}-${list[0].username || 'user'}`) || 'member';
-  } else if (list.length > 1) {
-    const names = list.slice(0, 2).map((c) => sanitize(c.nodeName || c.username)).filter(Boolean);
-    tag = names.length ? `${names.join('_')}_${list.length}nodes` : `combo_${list.length}nodes`;
+  if (baseList.length === 1) {
+    tag = sanitize(`${baseList[0].nodeName || 'node'}-${baseList[0].username || 'user'}`) || 'member';
+  } else if (baseList.length > 1) {
+    const names = baseList.slice(0, 2).map((c) => sanitize(c.nodeName || c.username)).filter(Boolean);
+    tag = names.length ? `${names.join('_')}_${baseList.length}nodes` : `combo_${baseList.length}nodes`;
   }
+  const frontPrefix = fList.length && list.length ? `${sanitize(fList[0].nodeName || 'relay')}_` : '';
   if (format === 'bettbox_js') {
-    return `nodedeck-v4.3-${tag}-${devicePreset}.js`;
+    return `nodedeck-v4.6-${frontPrefix}${tag}-${devicePreset}.js`;
   }
-  return `nodedeck-all-platform-${tag}.yaml`;
+  if (format === 'standalone_yaml') {
+    return `nodedeck-standalone-${frontPrefix}${tag}.yaml`;
+  }
+  return `nodedeck-all-platform-${frontPrefix}${tag}.yaml`;
 }
 
-/** 1. 生成全平台单文件离线配置 (.yaml)（Win10/11 · iOS 蓝猫/Stash · 鸿蒙 4/7 通用） */
+/** 1. 生成全平台单文件离线配置 (.yaml)（含前置机场订阅 + 可选直连自建前置 + 链式落地） */
 export function buildAllPlatformYaml(ctxs, opts = {}) {
   // 全平台单文件内建策略组固定为「前置代理」，强制对齐 dialer-proxy 杜绝 "dialer-proxy not found" 报错
+  const frontBundle = buildFrontProxyList(opts.frontCtxs);
+  const { proxies: frontList, directIps } = frontBundle;
   const list = normalizeCtxList(ctxs).map((c) => ({ ...c, dialerProxy: '前置代理' }));
   const extraIps = opts.includeOpsChannel && opts.includeAllManagedIps ? (opts.extraManagedIps || []) : [];
-  const landingBundle = buildLandingProxyList(list, extraIps);
+  const landingBundle = buildLandingProxyList(list, extraIps, directIps);
   const { proxies: landingList, managedIps } = landingBundle;
   const frontUrl = String(opts.frontSubUrl || '').trim() || 'REPLACE_WITH_FRONT_AIRPORT_SUB_URL';
   const devicePreset = opts.devicePreset || 'universal';
@@ -1058,6 +1332,27 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
   const appResolved = resolveAppRoutes(opts.appRoutes, list, landingBundle, opts);
   const hasProcessRules = appResolved.routes.some((r) => r.processes.length > 0);
 
+
+  const mediaRegion = REGION_MAP.get(inferRegionsFromCtxs(list)[0] || 'US');
+  const mediaEnabled = opts.mediaGoogleRegionMode === 'match_landing_airport';
+  const mediaName = mediaRegion.flag + ' 机场' + mediaRegion.label;
+  const mediaSpeed = '⚡ ' + mediaRegion.label + '区测速';
+  const mediaStable = '🛡️ ' + mediaRegion.label + '区稳定';
+  const regionalFilter = '(?i)(?:' + mediaRegion.re2 + ')';
+  const regionalExclude = '(?i)(?:' + INFO_FILTER_STR + '|' + HIGH_MULT_RE2 + ')';
+  const regionalGroupsYaml = mediaEnabled ? [
+    '  - name: ' + JSON.stringify(mediaName), '    type: select', '    proxies:',
+    '      - ' + JSON.stringify(mediaStable), '      - ' + JSON.stringify(mediaSpeed), '      - "🚀 机场直出"',
+    '    use:', '      - front_airport', '    filter: ' + JSON.stringify(regionalFilter),
+    '', '  - name: ' + JSON.stringify(mediaSpeed), '    type: url-test',
+    '    use:', '      - front_airport', '    filter: ' + JSON.stringify(regionalFilter),
+    '    exclude-filter: ' + JSON.stringify(regionalExclude),
+    '    url: ' + JSON.stringify(testUrl), '    interval: 300', '    tolerance: 80', '    lazy: true',
+    '', '  - name: ' + JSON.stringify(mediaStable), '    type: fallback', '    proxies:',
+    '      - ' + JSON.stringify(mediaSpeed), '      - "🚀 机场直出"',
+    '    url: ' + JSON.stringify(testUrl), '    interval: 300', '    lazy: true',
+  ].join('\n') + '\n' : '';
+  const mediaPreferred = mediaEnabled ? '      - ' + JSON.stringify(mediaName) + '\n' : '';
   const excludeParts = [];
   if (excludeHighMult) excludeParts.push(HIGH_MULT_RE2);
   if (customExclude) excludeParts.push(customExclude);
@@ -1065,7 +1360,11 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
   const frontFilterLine = frontReg.re2 ? `\n    filter: ${JSON.stringify(frontReg.re2)}` : '';
   const excludeFilterLine = excludeFilter ? `\n    exclude-filter: ${JSON.stringify(excludeFilter)}` : '';
 
-  const proxiesYaml = landingList.map((obj) => renderProxyYamlBlock(obj, '  ')).join('\n\n');
+  const allProxies = [...frontList, ...landingList];
+  const proxiesYaml = allProxies.map((obj) => renderProxyYamlBlock(obj, '  ')).join('\n\n');
+  const frontDirectNamesYaml = frontList.length
+    ? `${frontList.map((obj) => `      - ${JSON.stringify(obj.name)}`).join('\n')}\n`
+    : '';
   const exitNamesYaml = landingList.map((obj) => `      - ${JSON.stringify(obj.name)}`).join('\n');
   const exitUseYaml = exitFb.re2
     ? `\n    use:\n      - front_airport\n    filter: ${JSON.stringify(exitFb.re2)}`
@@ -1120,18 +1419,20 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
   - name: "🔧 运维通道"
     type: select
     proxies:
-      - "前置代理"
       - DIRECT
+      - "前置代理"
 `
     : '';
 
-  const opsTarget = includeOps ? '🔧 运维通道' : '前置代理';
-  const opsRuleYaml = managedIps.length
-    ? `${managedIps.map((ip) => `  - IP-CIDR,${ip}/32,${opsTarget},no-resolve`).join('\n')}\n`
+  const directFrontRuleYaml = directIps.length
+    ? `${directIps.map((ip) => `  - IP-CIDR,${ip}/32,DIRECT,no-resolve`).join('\n')}\n`
     : '';
+  const opsTarget = includeOps ? '🔧 运维通道' : '前置代理';
+  const opsRuleYaml = `${directFrontRuleYaml}${managedIps.length ? `${managedIps.map((ip) => `  - IP-CIDR,${ip}/32,${opsTarget},no-resolve`).join('\n')}\n` : ''}`;
 
-  const skipHostYaml = managedIps.length
-    ? `${managedIps.map((ip) => `    - "${ip}/32"`).join('\n')}\n`
+  const allSkipIps = Array.from(new Set([...directIps, ...managedIps]));
+  const skipHostYaml = allSkipIps.length
+    ? `${allSkipIps.map((ip) => `    - "${ip}/32"`).join('\n')}\n`
     : '';
 
   const rp = (key, subPath, behavior = 'domain') => [
@@ -1139,22 +1440,23 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
     '    type: http',
     `    behavior: ${behavior}`,
     '    format: mrs',
-    `    url: "${MRS_MIRROR}/${subPath}"`,
+    `    url: "${resolveMrsMirror(opts)}/${subPath}"`,
     `    path: ./ruleset/${key}.mrs`,
     '    interval: 86400',
   ].join('\n');
 
   const summaryNames = landingList.map((p) => p.name).join(' / ') || '未选择落地';
+  const frontSummaryLine = frontList.length ? `\n# 直连前置：${frontList.map((p) => p.name).join(' / ')}` : '';
 
   return `# ============================================================================
-# NodeDeck 全平台离线单文件配置（Win10/11 · iOS 蓝猫 Clash / Stash · 鸿蒙 4/7 通用）
+# NodeDeck 全平台离线单文件配置（Win10/11 · iOS 蓝猫 Clash / Stash · 鸿蒙 4/7 通用）${frontSummaryLine}
 # 包含落地：${summaryNames}
 # 生成方式：纯本机离线生成（零云端托管 · 内置 50MB iOS 防崩护栏 · 7 大体检站锁落地）
 # ============================================================================
 
 mode: rule
 allow-lan: false
-ipv6: true
+ipv6: false
 log-level: error
 unified-delay: true
 tcp-concurrent: true
@@ -1181,7 +1483,7 @@ proxy-providers:
     header:
       User-Agent:
         - "clash.meta/v1.19.34"
-    exclude-filter: "(?i)剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|Expire|Traffic|Reset|Website"
+    exclude-filter: ${JSON.stringify("(?i)(?:" + INFO_FILTER_STR + ")")}
     override:
       ip-version: ipv4-prefer
     health-check:
@@ -1191,10 +1493,10 @@ proxy-providers:
       lazy: true
 
 proxy-groups:
-  - name: "前置代理"
+${regionalGroupsYaml}  - name: "前置代理"
     type: select
     proxies:
-      - "🛡️ 前置稳定"
+${frontDirectNamesYaml}      - "🛡️ 前置稳定"
       - "⚡ 前置测速"
     use:
       - front_airport
@@ -1231,14 +1533,14 @@ ${opsGroupYaml}${appGroupsYaml ? `${appGroupsYaml}\n` : ''}
   - name: "🔍 Google 服务"
     type: select
     proxies:
-      - "落地出口"
+${mediaPreferred}      - "落地出口"
       - "🚀 机场直出"
       - "前置代理"
 
   - name: "🎬 YouTube & 流媒体"
     type: select
     proxies:
-${generalProxiesYaml}
+${mediaPreferred}${generalProxiesYaml}
 
   - name: "💬 Telegram & 社交"
     type: select
@@ -1287,70 +1589,8 @@ ${[
 rules:
 ${opsRuleYaml}  - RULE-SET,private_domain,DIRECT
   - RULE-SET,private_ip,DIRECT,no-resolve
-${customRulesYaml}  - DOMAIN-SUFFIX,locationhistory-pa.googleapis.com,REJECT
-  - DOMAIN-SUFFIX,footprints-pa.googleapis.com,REJECT
-  - DOMAIN-SUFFIX,timeline.google.com,REJECT
-  - DOMAIN-SUFFIX,locationreporting-pa.googleapis.com,REJECT
-  - DOMAIN-SUFFIX,geomobileservices-pa.googleapis.com,REJECT
-  - DOMAIN-SUFFIX,stun.miwifi.com,REJECT
-  - DOMAIN-SUFFIX,stun.qq.com,REJECT
-  - DOMAIN-SUFFIX,stun.chat.bilibili.com,REJECT
-  - DOMAIN-SUFFIX,stun.hitv.com,REJECT
-  - DOMAIN-SUFFIX,stun.cdnbye.com,REJECT
-  - DOMAIN-SUFFIX,stun.l.google.com,落地出口
-  - DOMAIN-SUFFIX,stun.cloudflare.com,落地出口
-  - DOMAIN-SUFFIX,global.stun.twilio.com,落地出口
-  - DOMAIN-SUFFIX,stun.stunprotocol.org,落地出口
-  - DOMAIN-SUFFIX,stun.nextcloud.com,落地出口
-  - DOMAIN-SUFFIX,stun.sipgate.net,落地出口
-  - "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT"
-${appRulesYaml}  - DOMAIN-SUFFIX,ipinfo.io,落地出口
-  - DOMAIN-SUFFIX,ippure.com,落地出口
-  - DOMAIN-SUFFIX,ipure.dev,落地出口
-  - DOMAIN-SUFFIX,scamalytics.com,落地出口
-  - DOMAIN-SUFFIX,ipqualityscore.com,落地出口
-  - DOMAIN-SUFFIX,browserleaks.com,落地出口
-  - DOMAIN-SUFFIX,ipleak.net,落地出口
-  - DOMAIN-SUFFIX,whoer.net,落地出口
-  - DOMAIN-SUFFIX,ip.net.coffee,落地出口
-  - DOMAIN-SUFFIX,ip.sb,落地出口
-  - DOMAIN-SUFFIX,ip.skk.moe,落地出口
-  - DOMAIN-SUFFIX,ping0.cc,落地出口
-  - DOMAIN-SUFFIX,accounts.google.com,落地出口
-  - DOMAIN-SUFFIX,apis.google.com,落地出口
-  - DOMAIN-SUFFIX,aicode.googleapis.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,generativelanguage.googleapis.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,makersuite.google.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,proactivebackend-pa.googleapis.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,ai.google.dev,🤖 AI 服务
-  - DOMAIN-SUFFIX,deepmind.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,deepmind.google,🤖 AI 服务
-  - DOMAIN-SUFFIX,notebooklm.google.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,labs.google,🤖 AI 服务
-  - DOMAIN-SUFFIX,jules.google.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务
-  - DOMAIN-SUFFIX,openai.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,oaistatic.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,oaiusercontent.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,auth0.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,sora.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,livekit.cloud,🤖 AI 服务
-  - DOMAIN-SUFFIX,ai.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,anthropic.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,claude.ai,🤖 AI 服务
-  - DOMAIN-SUFFIX,claude.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,claudeusercontent.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,clau.de,🤖 AI 服务
-  - DOMAIN-SUFFIX,x.ai,🤖 AI 服务
-  - DOMAIN-SUFFIX,grok.com,🤖 AI 服务
-  - DOMAIN-SUFFIX,perplexity.ai,🤖 AI 服务
-  - DOMAIN-SUFFIX,cursor.sh,🤖 AI 服务
-  - DOMAIN-SUFFIX,cursor.com,🤖 AI 服务
-  - RULE-SET,ai_domain,🤖 AI 服务
+${customRulesYaml}${yamlRules(COMPATIBILITY_RULES)}  - "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT"
+${appRulesYaml}${yamlRules(sharedServiceRules())}  - RULE-SET,ai_domain,🤖 AI 服务
   - DOMAIN-SUFFIX,googlevideo.com,🎬 YouTube & 流媒体
   - DOMAIN-SUFFIX,youtube.com,🎬 YouTube & 流媒体
   - DOMAIN-SUFFIX,youtu.be,🎬 YouTube & 流媒体
@@ -1368,7 +1608,7 @@ ${appRulesYaml}  - DOMAIN-SUFFIX,ipinfo.io,落地出口
   - RULE-SET,apple_domain,DIRECT
   - RULE-SET,microsoft_domain,DIRECT
   - RULE-SET,proxy_domain,🐟 漏网之鱼
-  - RULE-SET,cn_domain,DIRECT
+${yamlRules(opts.includeCnFallbackDirect === false ? [] : CORE_CN_FALLBACK_DOMAINS.map((d) => "DOMAIN-SUFFIX," + d + ",DIRECT"))}  - RULE-SET,cn_domain,DIRECT
   - RULE-SET,cn_ip,DIRECT
   - MATCH,🐟 漏网之鱼
 
@@ -1409,32 +1649,162 @@ dns:
   enhanced-mode: fake-ip
   fake-ip-range: 198.18.0.1/16
   respect-rules: true
-  default-nameserver:
-    - 223.5.5.5
-    - 119.29.29.29
-  proxy-server-nameserver:
-    - https://223.5.5.5/dns-query
-    - https://1.12.12.12/dns-query
-  direct-nameserver:
-    - https://223.5.5.5/dns-query
-    - https://1.12.12.12/dns-query
-  nameserver:
-    - https://1.1.1.1/dns-query
-    - https://8.8.8.8/dns-query
+  default-nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.bootstrap)}
+  proxy-server-nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic)}
+  direct-nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic)}
+  nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.overseas)}
   nameserver-policy:
     "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain":
-      - https://223.5.5.5/dns-query
-      - https://1.12.12.12/dns-query
+      ${JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic)}
   fake-ip-filter:
 ${fakeIpList.map((d) => `    - ${JSON.stringify(d)}`).join('\n')}
 `;
 }
 
-/** 2. 生成 Bettbox / Clash Verge Rev 万能通用覆写脚本 v4.5 (.js)（支持多落地组合 + APP 专属分流 + 防风控护栏） */
+/** 1.5 生成纯自建无订阅独立配置 (.yaml)（零机场依赖，直连前置 + 链式落地直接导入 Bettbox / Mihomo） */
+export function buildStandaloneYaml(ctxs, opts = {}) {
+  const { proxies: frontList, directIps } = buildFrontProxyList(opts.frontCtxs);
+  const list = normalizeCtxList(ctxs).map((ctx) => ({ ...ctx, dialerProxy: frontList.length ? '前置代理' : '' }));
+  const extraIps = opts.includeOpsChannel && opts.includeAllManagedIps ? opts.extraManagedIps || [] : [];
+  const bundle = buildLandingProxyList(list, extraIps, directIps);
+  const { proxies: landingList, managedIps } = bundle;
+  const requestedLayout = opts.standaloneLayout || 'standard';
+  const seenLandingHosts = new Set();
+  const distinctLandings = landingList.filter((node) => {
+    const host = String(node.server).toLowerCase();
+    if (seenLandingHosts.has(host)) return false;
+    seenLandingHosts.add(host);
+    return true;
+  });
+  const dual = requestedLayout === 'dual_landing' && distinctLandings.length >= 2;
+  const minimal = requestedLayout === 'minimal';
+  const allNames = landingList.map((node) => node.name);
+  const testUrl = normalizeTestUrl(opts.testUrl).url;
+  const groups = [];
+  const select = (name, proxies) => groups.push({ name, type: 'select', proxies });
+  const frontNames = frontList.map((node) => node.name);
+  if (frontNames.length >= 2) {
+    groups.push({ name: '🛡️ 自建前置自动切换', type: 'fallback', proxies: frontNames, url: testUrl, interval: 300, lazy: true });
+  }
+  select('前置代理', [...(frontNames.length >= 2 ? ['🛡️ 自建前置自动切换'] : []), ...(frontNames.length ? frontNames : ['DIRECT'])]);
+  select('落地出口', dual ? [distinctLandings[0].name, ...allNames.filter((name) => name !== distinctLandings[0].name)] : allNames.length ? allNames : ['前置代理']);
+  if (!minimal) {
+    select('🤖 AI 服务', ['落地出口', '前置代理']);
+    select('🔍 Google 服务', ['落地出口', '前置代理']);
+    select('🌐 日常代理', dual ? [distinctLandings[1].name, '落地出口', '前置代理'] : ['落地出口', '前置代理', 'DIRECT']);
+    select('🐟 漏网之鱼', ['🌐 日常代理', '落地出口', '前置代理']);
+  }
+  if (opts.includeOpsChannel && !minimal) select('🔧 运维通道', ['DIRECT', '前置代理']);
+  const app = resolveAppRoutes(opts.appRoutes, list, bundle, { ...opts, exitFallbackMode: 'none' });
+  if (!minimal) {
+    for (const route of app.routes.filter((route) => route.targetMode === 'custom_group')) {
+      select(route.groupName, route.landingNames.length ? route.landingNames : ['落地出口']);
+    }
+  }
+  const providers = [
+    ['private_domain', 'geosite/private.mrs'], ['private_ip', 'geoip/private.mrs', 'ipcidr'],
+    ['apple_domain', 'geosite/apple.mrs'], ['microsoft_domain', 'geosite/microsoft.mrs'],
+    ['proxy_domain', 'geosite/geolocation-!cn.mrs'], ['cn_domain', 'geosite/cn.mrs'], ['cn_ip', 'geoip/cn.mrs', 'ipcidr'],
+  ];
+  if (!minimal) {
+    providers.push(
+      ['ai_domain', 'geosite/category-ai-!cn.mrs'], ['openai_domain', 'geosite/openai.mrs'],
+      ['anthropic_domain', 'geosite/anthropic.mrs'], ['gemini_domain', 'geosite/google-gemini.mrs'],
+      ['google_domain', 'geosite/google.mrs'], ['youtube_domain', 'geosite/youtube.mrs'],
+      ['github_domain', 'geosite/github.mrs'], ['telegram_domain', 'geosite/telegram.mrs'],
+      ['telegram_ip', 'geoip/telegram.mrs', 'ipcidr'],
+    );
+    providers.push(...app.ruleProviders.map((provider) => [provider.key, provider.path]));
+  }
+  const aiTarget = minimal ? '落地出口' : '🤖 AI 服务';
+  const generalTarget = minimal ? '落地出口' : '🌐 日常代理';
+  const rules = [
+    ...directIps.map((ip) => 'IP-CIDR,' + ip + '/32,DIRECT,no-resolve'),
+    ...managedIps.map((ip) => 'IP-CIDR,' + ip + '/32,' + (opts.includeOpsChannel && !minimal ? '🔧 运维通道' : '前置代理') + ',no-resolve'),
+    'RULE-SET,private_domain,DIRECT', 'RULE-SET,private_ip,DIRECT,no-resolve',
+    ...parseCustomDomainLines(opts.customRejectDomains).valid.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',REJECT'),
+    ...parseCustomDomainLines(opts.customDirectDomains).valid.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',DIRECT'),
+    ...parseCustomDomainLines(opts.customExitDomains).valid.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',落地出口'),
+    ...COMPATIBILITY_RULES,
+    'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT',
+    ...sharedServiceRules('落地出口', aiTarget),
+  ];
+  for (const route of app.routes) {
+    const target = minimal && route.targetMode === 'custom_group' ? '落地出口' :
+      route.groupTarget === '🚀 机场直出' ? generalTarget : route.groupTarget;
+    rules.push(...route.processes.map((name) => 'PROCESS-NAME,' + name + ',' + target));
+    rules.push(...route.keywords.map((keyword) => 'DOMAIN-KEYWORD,' + keyword + ',' + target));
+    rules.push(...route.domains.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',' + target));
+    if (!minimal && route.ruleSet) rules.push('RULE-SET,' + route.ruleSet.key + ',' + target);
+  }
+  if (!minimal) {
+    rules.push(
+      'RULE-SET,openai_domain,' + aiTarget, 'RULE-SET,anthropic_domain,' + aiTarget,
+      'RULE-SET,gemini_domain,' + aiTarget, 'RULE-SET,ai_domain,' + aiTarget,
+      'RULE-SET,google_domain,🔍 Google 服务',
+      'RULE-SET,youtube_domain,' + generalTarget, 'RULE-SET,github_domain,' + generalTarget,
+      'RULE-SET,telegram_domain,' + generalTarget, 'RULE-SET,telegram_ip,' + generalTarget + ',no-resolve',
+    );
+  }
+  rules.push(
+    'DOMAIN-SUFFIX,zoom.com.cn,DIRECT', 'DOMAIN-SUFFIX,amazon.cn,DIRECT', 'DOMAIN-SUFFIX,amazonaws.com.cn,DIRECT',
+    'RULE-SET,apple_domain,DIRECT', 'RULE-SET,microsoft_domain,DIRECT',
+  );
+  if (opts.includeCnFallbackDirect !== false) rules.push(...CORE_CN_FALLBACK_DOMAINS.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',DIRECT'));
+  rules.push(
+    'RULE-SET,proxy_domain,' + generalTarget,
+    'RULE-SET,cn_domain,DIRECT', 'RULE-SET,cn_ip,DIRECT',
+    'MATCH,' + (minimal ? '落地出口' : '🐟 漏网之鱼'),
+  );
+  const groupYaml = groups.map((group) => {
+    const lines = ['  - name: ' + JSON.stringify(group.name), '    type: ' + group.type,
+      '    proxies:', ...group.proxies.map((name) => '      - ' + JSON.stringify(name))];
+    if (group.url) lines.push('    url: ' + JSON.stringify(group.url), '    interval: 300', '    lazy: true');
+    return lines.join('\n');
+  }).join('\n\n');
+  const providerYaml = providers.map(([key, subPath, behavior = 'domain']) =>
+    '  ' + key + ':\n    type: http\n    behavior: ' + behavior + '\n    format: mrs\n    url: ' +
+    JSON.stringify(resolveMrsMirror(opts) + '/' + subPath) + '\n    path: ./ruleset/' + key + '.mrs\n    interval: 86400').join('\n');
+  const allSkipIps = Array.from(new Set([...directIps, ...managedIps]));
+  const skipDstYaml = [
+    ...allSkipIps.map((ip) => '    - "' + ip + '/32"'),
+    '    - "91.105.192.0/23"', '    - "91.108.4.0/22"', '    - "91.108.8.0/21"',
+    '    - "91.108.16.0/21"', '    - "91.108.56.0/22"', '    - "95.161.64.0/20"',
+    '    - "149.154.160.0/20"', '    - "185.76.151.0/24"',
+    '    - "2001:67c:4e0::/44"', '    - "2001:b28:f230::/44"', '    - "2a0a:f280::/29"',
+  ].join('\n');
+  const fakeIpList = getFakeIpList(opts.devicePreset || 'universal');
+  const warning = requestedLayout === 'dual_landing' && !dual ? '\n# 提示：不足两台落地，已降级为标准分流。' : '';
+  return '# NodeDeck 纯自建配置 · ' + requestedLayout + warning + '\n' +
+    'mode: rule\nallow-lan: false\nipv6: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\n' +
+    'find-process-mode: ' + (app.routes.some((route) => route.processes.length) ? 'strict' : 'off') + '\n' +
+    'keep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n' +
+    'profile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:\n' +
+    [...frontList, ...landingList].map((node) => renderProxyYamlBlock(node, '  ')).join('\n\n') +
+    '\n\nproxy-groups:\n' + groupYaml + '\n\nrule-providers:\n' + providerYaml +
+    '\n\nrules:\n' + yamlRules([...new Set(rules)]) +
+    '\nsniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: false\n' +
+    '  sniff:\n    HTTP:\n      ports: [80, "8080-8880"]\n      override-destination: true\n' +
+    '    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443, 8443]\n' +
+    '  force-domain:\n    - "+.v2ex.com"\n  skip-domain:\n    - "Mijia Cloud"\n    - "+.push.apple.com"\n' +
+    '  skip-dst-address:\n' + skipDstYaml + '\n' +
+    '\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  respect-rules: true\n' +
+    '  default-nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.bootstrap) + '\n' +
+    '  proxy-server-nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic) + '\n' +
+    '  direct-nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic) + '\n' +
+    '  nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.overseas) + '\n' +
+    '  nameserver-policy:\n    "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain": ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic) + '\n' +
+    '  fake-ip-filter:\n' + fakeIpList.map((domain) => '    - ' + JSON.stringify(domain)).join('\n') + '\n';
+}
+
+
+/** 2. 生成 Bettbox / Clash Verge Rev 万能通用覆写脚本 v4.6 (.js)（支持自建直连前置 + 多落地组合 + 防套娃） */
 export function buildBettboxUniversalJs(ctxs, opts = {}) {
+  const frontBundle = buildFrontProxyList(opts.frontCtxs);
+  const { proxies: frontList, directIps } = frontBundle;
   const list = normalizeCtxList(ctxs);
   const extraIps = opts.includeOpsChannel && opts.includeAllManagedIps ? (opts.extraManagedIps || []) : [];
-  const landingBundle = buildLandingProxyList(list, extraIps);
+  const landingBundle = buildLandingProxyList(list, extraIps, directIps);
   const { proxies: landingList, managedIps } = landingBundle;
   const devicePreset = opts.devicePreset || 'universal';
   const includeOps = Boolean(opts.includeOpsChannel);
@@ -1471,22 +1841,31 @@ export function buildBettboxUniversalJs(ctxs, opts = {}) {
       : '全平台通用 (Win10/11 · 鸿蒙 4/7 · 安卓)';
 
   const summaryNames = landingList.map((p) => p.name).join(' / ') || '未选择落地';
+  const frontSummaryLine = frontList.length ? `\n// 直连前置：${frontList.map((p) => p.name).join(' / ')}` : '';
   const opsGroupSnippet = includeOps
-    ? `    {\n      name: OPS_GROUP,\n      type: "select",\n      proxies: [FRONT_GROUP, "DIRECT"],\n    },\n`
+    ? `    {\n      name: OPS_GROUP,\n      type: "select",\n      proxies: ["DIRECT", FRONT_GROUP],\n    },\n`
     : '';
   const opsRuleLine = includeOps
-    ? `    ...MEMBER_CONFIG.managedServerIps.filter(Boolean).map((ip) => "IP-CIDR," + ip + "/32," + OPS_GROUP + ",no-resolve"),`
-    : `    ...MEMBER_CONFIG.managedServerIps.filter(Boolean).map((ip) => "IP-CIDR," + ip + "/32," + FRONT_GROUP + ",no-resolve"),`;
+    ? `    ...(MEMBER_CONFIG.directFrontIps || []).filter(Boolean).map((ip) => "IP-CIDR," + ip + "/32,DIRECT,no-resolve"),\n    ...MEMBER_CONFIG.managedServerIps.filter(Boolean).map((ip) => "IP-CIDR," + ip + "/32," + OPS_GROUP + ",no-resolve"),`
+    : `    ...(MEMBER_CONFIG.directFrontIps || []).filter(Boolean).map((ip) => "IP-CIDR," + ip + "/32,DIRECT,no-resolve"),\n    ...MEMBER_CONFIG.managedServerIps.filter(Boolean).map((ip) => "IP-CIDR," + ip + "/32," + FRONT_GROUP + ",no-resolve"),`;
 
   return `// ============================================================================
-// NodeDeck 万能通用覆写脚本（Bettbox / Clash Verge Rev / FlClash）
+// NodeDeck 万能通用覆写脚本（Bettbox / Clash Verge Rev / FlClash）${frontSummaryLine}
 // 包含落地：${summaryNames}
 // 预设：${presetLabel} ｜ 落地备选：${exitFb.regions.length ? exitFb.regions.join('+') : '仅自建落地'} ｜ 前置优选：${frontReg.label}${appRoutesPayload.length ? ` ｜ 专属 APP 分流：${appRoutesPayload.length} 组` : ''}
-// 版本：v4.5-DIY（纯本地离线生成 · APP 防风控分流 · 精准倍率识别 · 防崩防污染）
+// 版本：v4.6-DIY（自建前置与机场平级防套娃 · APP 防风控分流 · 精准倍率识别 · 防崩防污染）
 // ============================================================================
 
 const MEMBER_CONFIG = {
+  dnsEndpoints: ${JSON.stringify(EXPORT_DNS_ENDPOINTS)},
+  compatibilityRules: ${JSON.stringify(COMPATIBILITY_RULES)},
+  serviceRules: ${JSON.stringify(sharedServiceRules())},
+  cnFallbackDomains: ${JSON.stringify(opts.includeCnFallbackDirect === false ? [] : CORE_CN_FALLBACK_DOMAINS)},
+  mediaGoogleRegionMode: ${JSON.stringify(opts.mediaGoogleRegionMode || "default")},
+  mediaRegion: ${JSON.stringify(REGION_MAP.get(inferRegionsFromCtxs(list)[0] || "US"))},
+  directFrontIps: ${JSON.stringify(directIps, null, 4)},
   managedServerIps: ${JSON.stringify(managedIps, null, 4)},
+  frontNodes: ${JSON.stringify(frontList, null, 4)},
   landingNodes: ${JSON.stringify(landingList, null, 4)},
   defaultOutboundMode: ${JSON.stringify(defaultOutboundMode)},
   excludeHighMult: ${JSON.stringify(excludeHighMult)},
@@ -1500,8 +1879,7 @@ const MEMBER_CONFIG = {
   customDirectDomains: ${JSON.stringify(directDomains)},
   customExitDomains: ${JSON.stringify(exitDomains)},
   appRoutes: ${JSON.stringify(appRoutesPayload, null, 2)},
-  // 备用镜像: "https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo"
-  mrsMirror: "${MRS_MIRROR}",
+  mrsMirror: "${resolveMrsMirror(opts)}",
   fakeIpFilter: ${JSON.stringify(fakeIpList, null, 4)},
 };
 
@@ -1524,12 +1902,14 @@ function main(config) {
     FRONT_GROUP, FRONT_SPEED, FRONT_STABLE, EXIT_GROUP, OPS_GROUP,
     AIRPORT_GROUP, AI_GROUP, GOOGLE_GROUP, MEDIA_GROUP,
     SOCIAL_GROUP, DEV_GROUP, FALLBACK_GROUP,
+    MEMBER_CONFIG.mediaRegion.flag + " 机场" + MEMBER_CONFIG.mediaRegion.label,
+    "⚡ " + MEMBER_CONFIG.mediaRegion.label + "区测速", "🛡️ " + MEMBER_CONFIG.mediaRegion.label + "区稳定",
     ...customAppRouteList.filter((r) => r && r.targetMode === "custom_group" && r.groupName).map((r) => r.groupName),
     "DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE", "GLOBAL",
   ]);
 
-  const INFO_RE = /剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|Expire|Traffic|Reset|Website/i;
-  const INFO_FILTER_STR = "剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|Expire|Traffic|Reset|Website";
+  const INFO_FILTER_STR = ${JSON.stringify(INFO_FILTER_STR)};
+  const INFO_RE = new RegExp(INFO_FILTER_STR, "i");
   const HIGH_MULT_FILTER_STR = ${JSON.stringify(HIGH_MULT_RE2)};
   let frontRegionRe = null;
   if (MEMBER_CONFIG.frontRegionPattern) {
@@ -1554,24 +1934,7 @@ function main(config) {
     return false;
   }
 
-  function getMultiplier(name) {
-    const cleaned = String(name || "").replace(/\\b(?:x86|x64|amd64|arm64|v[246])\\b/gi, " ");
-    const patterns = [
-      /(?:^|[^\\d.])(\\d+(?:\\.\\d+)?)\\s*(?:[xX×]|倍)(?![a-zA-Z0-9])/g,
-      /倍率\\s*[:：=]?\\s*(\\d+(?:\\.\\d+)?)/g,
-      /×\\s*(\\d+(?:\\.\\d+)?)(?![a-zA-Z0-9.])/g,
-      /(?:^|[^a-zA-Z0-9])[xX]([1-9](?:\\.\\d+)?|1\\d(?:\\.\\d+)?|20|0\\.\\d+)(?![a-zA-Z0-9.])/g,
-    ];
-    const vals = [];
-    for (const re of patterns) {
-      let m;
-      while ((m = re.exec(cleaned)) !== null) {
-        const v = parseFloat(m[1]);
-        if (!Number.isNaN(v) && v > 0 && v <= 20) vals.push(v);
-      }
-    }
-    return vals.length ? Math.max(...vals) : 1;
-  }
+  const highRate = new RegExp(HIGH_MULT_FILTER_STR, "i");
 
   const isIpLiteral = (host) => /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(String(host || "").trim()) || String(host || "").includes(":");
   const isBrokenHy2 = (p) => String(p && p.type || "").toLowerCase() === "hysteria2" && Boolean(p && p.obfs) && String(p.obfs).toLowerCase() !== "salamander";
@@ -1588,14 +1951,25 @@ function main(config) {
   delete config.hosts;
   delete config["sub-rules"];
   config["geodata-mode"] = false;
+  config.ipv6 = false;
   config.profile = {
     ...(config.profile && typeof config.profile === "object" ? config.profile : {}),
     "store-selected": true,
     "store-fake-ip": true,
   };
 
-  const managedLandingNames = new Set(MEMBER_CONFIG.landingNodes.map((n) => n.name));
-  const managedLandingTargets = new Set(MEMBER_CONFIG.landingNodes.map((n) => \`\${String(n.server || "").toLowerCase()}:\${Number(n.port || 0)}\`));
+  const injectedFronts = (Array.isArray(MEMBER_CONFIG.frontNodes) ? MEMBER_CONFIG.frontNodes : []).map((n) => {
+    const clean = { ...n };
+    delete clean["dialer-proxy"];
+    delete clean.dialerProxy;
+    return clean;
+  });
+  const frontNodeNames = injectedFronts.map((n) => n.name);
+  const managedLandingNames = new Set([...frontNodeNames, ...MEMBER_CONFIG.landingNodes.map((n) => n.name)]);
+  const managedLandingTargets = new Set([
+    ...injectedFronts.map((n) => \`\${String(n.server || "").toLowerCase()}:\${Number(n.port || 0)}\`),
+    ...MEMBER_CONFIG.landingNodes.map((n) => \`\${String(n.server || "").toLowerCase()}:\${Number(n.port || 0)}\`),
+  ]);
   const rawProxies = Array.isArray(config.proxies) ? config.proxies : [];
   const extraChainedNodes = [];
   const airportProxies = [];
@@ -1632,11 +2006,11 @@ function main(config) {
   const hasProxyProviders = Boolean(config["proxy-providers"] && Object.keys(config["proxy-providers"]).length > 0);
   const providerKeys = hasProxyProviders ? Object.keys(config["proxy-providers"]) : [];
   const baseEligible = MEMBER_CONFIG.excludeHighMult
-    ? airportProxies.filter((p) => getMultiplier(p.name) <= 1)
+    ? airportProxies.filter((p) => !highRate.test(p.name))
     : airportProxies;
   const normalNodes = sortFrontPriority(baseEligible);
   const highMultNodes = sortFrontPriority(
-    MEMBER_CONFIG.excludeHighMult ? airportProxies.filter((p) => getMultiplier(p.name) > 1) : []
+    MEMBER_CONFIG.excludeHighMult ? airportProxies.filter((p) => highRate.test(p.name)) : []
   );
   const notCustomExcluded = (p) => !(customExcludeRe && customExcludeRe.test(String(p && p.name || "")));
   const preferredPool = normalNodes.filter(notCustomExcluded);
@@ -1647,11 +2021,10 @@ function main(config) {
   const cleanPreferred = preferredPool.filter((p) => !isBrokenHy2(p) && !isCfWs(p));
   const cleanNormal = normalNodes.filter((p) => !isBrokenHy2(p) && !isCfWs(p));
   const noGeckoNormal = normalNodes.filter((p) => !isBrokenHy2(p));
-  const noGeckoAll = airportProxies.filter((p) => !isBrokenHy2(p));
 
   const candidatePools = [
     apacClean.length >= 2 ? apacClean : [],
-    apacClean, apacNoGecko, cleanPreferred, cleanNormal, noGeckoNormal, noGeckoAll, normalNodes, airportProxies,
+    apacClean, apacNoGecko, cleanPreferred, cleanNormal, noGeckoNormal, normalNodes,
   ];
   const speedPool = (candidatePools.find((arr) => arr.length > 0) || []).map((p) => p.name);
 
@@ -1670,11 +2043,12 @@ function main(config) {
     ...MEMBER_CONFIG.landingNodes.map((n) => ({ ...n, "dialer-proxy": FRONT_GROUP })),
     ...extraChainedNodes,
   ];
-  config.proxies = [...injectedLandings, ...airportProxies];
+  config.proxies = [...injectedFronts, ...injectedLandings, ...airportProxies];
 
   const landingNames = injectedLandings.map((n) => n.name);
   const exitList = unique([...landingNames, ...exitFallbackNodes]);
-  const defaultGeneral = MEMBER_CONFIG.defaultOutboundMode === "landing"
+  const hasAirportNodes = speedPool.length > 0 || frontManualList.length > 0 || hasProxyProviders;
+  const defaultGeneral = MEMBER_CONFIG.defaultOutboundMode === "landing" || !hasAirportNodes
     ? [EXIT_GROUP, AIRPORT_GROUP, FRONT_GROUP, "DIRECT"]
     : [AIRPORT_GROUP, EXIT_GROUP, FRONT_GROUP, "DIRECT"];
 
@@ -1744,15 +2118,38 @@ function main(config) {
     config["find-process-mode"] = "strict";
   }
 
+  const mediaRegion = MEMBER_CONFIG.mediaRegion;
+  const mediaGroupName = mediaRegion.flag + " 机场" + mediaRegion.label;
+  const mediaSpeedName = "⚡ " + mediaRegion.label + "区测速";
+  const mediaStableName = "🛡️ " + mediaRegion.label + "区稳定";
+  const regionalGroups = [];
+  if (MEMBER_CONFIG.mediaGoogleRegionMode === "match_landing_airport") {
+    const regionRegex = new RegExp(mediaRegion.re2, "i");
+    const sameRegion = airportProxies.filter((node) => regionRegex.test(node.name));
+    const regionNames = sameRegion.filter((node) => !highRate.test(node.name)).map((node) => node.name);
+    const manualHighNames = sameRegion.filter((node) => highRate.test(node.name)).map((node) => node.name);
+    const regionalSource = hasProxyProviders
+      ? { use: providerKeys, filter: "(?i)(?:" + mediaRegion.re2 + ")", "exclude-filter": "(?i)(?:" + INFO_FILTER_STR + "|" + HIGH_MULT_FILTER_STR + ")",
+          ...(regionNames.length ? {proxies: regionNames} : {}) }
+      : { proxies: regionNames.length ? regionNames : [AIRPORT_GROUP] };
+    const stableSource = hasProxyProviders ? {proxies: [mediaSpeedName, AIRPORT_GROUP]} : regionalSource;
+    regionalGroups.push(
+      { name: mediaSpeedName, type: "url-test", url: probeUrl, interval: 300, tolerance: 80, lazy: true, ...regionalSource },
+      { name: mediaStableName, type: "fallback", url: probeUrl, interval: 300, lazy: true, ...stableSource },
+      { name: mediaGroupName, type: "select", proxies: unique([mediaStableName, mediaSpeedName, AIRPORT_GROUP, ...regionNames, ...manualHighNames]),
+        ...(hasProxyProviders ? {use: providerKeys, filter: "(?i)(?:" + mediaRegion.re2 + ")", "exclude-filter": "(?i)(?:" + INFO_FILTER_STR + ")"} : {}) }
+    );
+  }
   config["proxy-groups"] = [
-    { name: FRONT_GROUP, type: "select", proxies: unique([FRONT_SPEED, FRONT_STABLE, ...frontManualList]), ...providerManualAttach },
+    ...regionalGroups,
+    { name: FRONT_GROUP, type: "select", proxies: unique([...frontNodeNames, FRONT_SPEED, FRONT_STABLE, ...frontManualList]), ...providerManualAttach },
     { name: FRONT_SPEED, type: "url-test", url: probeUrl, interval: 300, tolerance: 80, lazy: true, ...autoPoolSource },
     { name: FRONT_STABLE, type: "fallback", url: probeUrl, interval: 300, lazy: true, ...autoPoolSource },
     { name: EXIT_GROUP, type: "select", proxies: exitList.length > 0 ? exitList : [FRONT_GROUP] },
 ${opsGroupSnippet}    ...customAppGroups,
     { name: AI_GROUP, type: "select", proxies: unique([EXIT_GROUP, AIRPORT_GROUP, FRONT_GROUP]) },
-    { name: GOOGLE_GROUP, type: "select", proxies: unique([EXIT_GROUP, AIRPORT_GROUP, FRONT_GROUP]) },
-    { name: MEDIA_GROUP, type: "select", proxies: unique(defaultGeneral) },
+    { name: GOOGLE_GROUP, type: "select", proxies: unique([...(regionalGroups.length ? [mediaGroupName] : []), EXIT_GROUP, AIRPORT_GROUP, FRONT_GROUP]) },
+    { name: MEDIA_GROUP, type: "select", proxies: unique([...(regionalGroups.length ? [mediaGroupName] : []), ...defaultGeneral]) },
     { name: SOCIAL_GROUP, type: "select", proxies: unique(defaultGeneral) },
     { name: DEV_GROUP, type: "select", proxies: unique(defaultGeneral) },
     { name: AIRPORT_GROUP, type: "select", proxies: unique([FRONT_SPEED, FRONT_STABLE, ...frontManualList, EXIT_GROUP, "DIRECT"]), ...providerManualAttach },
@@ -1795,70 +2192,10 @@ ${opsRuleLine}
     ...(MEMBER_CONFIG.customRejectDomains || []).map((d) => "DOMAIN-SUFFIX," + d + ",REJECT"),
     ...(MEMBER_CONFIG.customDirectDomains || []).map((d) => "DOMAIN-SUFFIX," + d + ",DIRECT"),
     ...(MEMBER_CONFIG.customExitDomains || []).map((d) => "DOMAIN-SUFFIX," + d + "," + EXIT_GROUP),
-    "DOMAIN-SUFFIX,locationhistory-pa.googleapis.com,REJECT",
-    "DOMAIN-SUFFIX,footprints-pa.googleapis.com,REJECT",
-    "DOMAIN-SUFFIX,timeline.google.com,REJECT",
-    "DOMAIN-SUFFIX,locationreporting-pa.googleapis.com,REJECT",
-    "DOMAIN-SUFFIX,geomobileservices-pa.googleapis.com,REJECT",
-    "DOMAIN-SUFFIX,stun.miwifi.com,REJECT",
-    "DOMAIN-SUFFIX,stun.qq.com,REJECT",
-    "DOMAIN-SUFFIX,stun.chat.bilibili.com,REJECT",
-    "DOMAIN-SUFFIX,stun.hitv.com,REJECT",
-    "DOMAIN-SUFFIX,stun.cdnbye.com,REJECT",
-    "DOMAIN-SUFFIX,stun.l.google.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,stun.cloudflare.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,global.stun.twilio.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,stun.stunprotocol.org," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,stun.nextcloud.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,stun.sipgate.net," + EXIT_GROUP,
+    ...MEMBER_CONFIG.compatibilityRules,
     "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT",
     ...customAppRules,
-    "DOMAIN-SUFFIX,ipinfo.io," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ippure.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ipure.dev," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,scamalytics.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ipqualityscore.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,browserleaks.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ipleak.net," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,whoer.net," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ip.net.coffee," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ip.sb," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ip.skk.moe," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,ping0.cc," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,accounts.google.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,apis.google.com," + EXIT_GROUP,
-    "DOMAIN-SUFFIX,aicode.googleapis.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,generativelanguage.googleapis.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,aistudio.google.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,makersuite.google.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,alkalimakersuite-pa.clients6.google.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,proactivebackend-pa.googleapis.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,robinfrontend-pa.googleapis.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,ai.google.dev," + AI_GROUP,
-    "DOMAIN-SUFFIX,deepmind.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,deepmind.google," + AI_GROUP,
-    "DOMAIN-SUFFIX,notebooklm.google.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,labs.google," + AI_GROUP,
-    "DOMAIN-SUFFIX,jules.google.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,antigravity.google," + AI_GROUP,
-    "DOMAIN-SUFFIX,openai.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,chatgpt.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,oaistatic.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,oaiusercontent.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,auth0.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,sora.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,livekit.cloud," + AI_GROUP,
-    "DOMAIN-SUFFIX,ai.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,anthropic.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,claude.ai," + AI_GROUP,
-    "DOMAIN-SUFFIX,claude.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,claudeusercontent.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,clau.de," + AI_GROUP,
-    "DOMAIN-SUFFIX,x.ai," + AI_GROUP,
-    "DOMAIN-SUFFIX,grok.com," + AI_GROUP,
-    "DOMAIN-SUFFIX,perplexity.ai," + AI_GROUP,
-    "DOMAIN-SUFFIX,cursor.sh," + AI_GROUP,
-    "DOMAIN-SUFFIX,cursor.com," + AI_GROUP,
+    ...MEMBER_CONFIG.serviceRules,
     "RULE-SET,openai_domain," + AI_GROUP,
     "RULE-SET,anthropic_domain," + AI_GROUP,
     "RULE-SET,gemini_domain," + AI_GROUP,
@@ -1880,6 +2217,7 @@ ${opsRuleLine}
     "RULE-SET,apple_domain,DIRECT",
     "RULE-SET,microsoft_domain,DIRECT",
     "RULE-SET,proxy_domain," + FALLBACK_GROUP,
+    ...(MEMBER_CONFIG.cnFallbackDomains || []).map((domain) => "DOMAIN-SUFFIX," + domain + ",DIRECT"),
     "RULE-SET,cn_domain,DIRECT",
     "RULE-SET,cn_ip,DIRECT",
     "MATCH," + FALLBACK_GROUP,
@@ -1898,6 +2236,7 @@ ${opsRuleLine}
     "force-domain": ["+.v2ex.com"],
     "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
     "skip-dst-address": unique([
+      ...(MEMBER_CONFIG.directFrontIps || []).filter(Boolean).map((ip) => ip + "/32"),
       ...MEMBER_CONFIG.managedServerIps.filter(Boolean).map((ip) => ip + "/32"),
       "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/21", "91.108.16.0/21",
       "91.108.56.0/22", "95.161.64.0/20", "149.154.160.0/20", "185.76.151.0/24",
@@ -1911,15 +2250,12 @@ ${opsRuleLine}
     "enhanced-mode": "fake-ip",
     "fake-ip-range": "198.18.0.1/16",
     "respect-rules": true,
-    "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-    "proxy-server-nameserver": ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"],
-    "direct-nameserver": ["https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"],
-    nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
+    "default-nameserver": MEMBER_CONFIG.dnsEndpoints.bootstrap,
+    "proxy-server-nameserver": MEMBER_CONFIG.dnsEndpoints.domestic,
+    "direct-nameserver": MEMBER_CONFIG.dnsEndpoints.domestic,
+    nameserver: MEMBER_CONFIG.dnsEndpoints.overseas,
     "nameserver-policy": {
-      "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain": [
-        "https://223.5.5.5/dns-query",
-        "https://1.12.12.12/dns-query",
-      ],
+      "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain": MEMBER_CONFIG.dnsEndpoints.domestic,
     },
     "fake-ip-filter": MEMBER_CONFIG.fakeIpFilter,
   };

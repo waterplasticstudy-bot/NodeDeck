@@ -2,12 +2,14 @@
  * 本机连接配置与桌面托盘行为设置页
  */
 
+import { unbindManagedNode } from './assets.js';
 import { showToast } from '../components/toast.js';
-import { DEFAULT_DIALER_PROXY, DEFAULT_MIHOMO_URL, DEFAULT_MONTHLY_QUOTA_GB } from '../constants/ui-constants.js';
+import { BILLING_CYCLE_LABELS, DEFAULT_DIALER_PROXY, DEFAULT_MIHOMO_URL, DEFAULT_MONTHLY_QUOTA_GB, MAIN_VPS_NODE_ID, TOPOLOGY_ROLE_META } from '../constants/ui-constants.js';
 import { invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import { esc } from '../utils/format.js';
 
 const $ = (id) => document.getElementById(id);
+let refreshSwitcher = () => {};
 
 export const APPEARANCE_DIY_STORAGE_KEY = 'nodedeck_appearance_diy_v1';
 
@@ -72,12 +74,22 @@ export function applyAppearancePrefs(prefs, persist = true) {
 export async function loadConfigUI(appState) {
   const { config, keyExists, resolvedKeyPath, panelDir } = await invokeCmd('get_config');
   appState.localConfig = config;
+  refreshSwitcher();
 
   const pathSep = panelDir && panelDir.includes('/') && !panelDir.includes('\\') ? '/' : '\\';
   $('cfgPathHint').textContent = `${panelDir}${pathSep}config.json`;
   $('cfgName').value = config.name || '';
   $('cfgRegion').value = config.region || 'US';
   $('cfgHost').value = config.host || '';
+  $('cfgProviderName').value = config.providerName || '';
+  $('cfgTopologyRole').innerHTML = `<option value="">未指定</option>${Object.entries(TOPOLOGY_ROLE_META).map(([id, meta]) => `<option value="${esc(id)}" ${id === config.topologyRole ? 'selected' : ''}>${esc(meta.label)}</option>`).join('')}`;
+  $('cfgPrice').value = config.priceCny || 0;
+  $('cfgBillingCycle').innerHTML = Object.entries(BILLING_CYCLE_LABELS).map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('');
+  $('cfgBillingCycle').value = config.billingCycle || 'monthly';
+  $('cfgExpires').value = config.expiresAt || '';
+  $('cfgProviderProfileId').innerHTML = `<option value="">不关联</option>${(config.providerAccounts || []).map((account) => `<option value="${esc(account.profileId)}" ${account.profileId === config.providerProfileId ? 'selected' : ''}>${esc(account.name)}</option>`).join('')}${config.providerProfileId && !(config.providerAccounts || []).some((account) => account.profileId === config.providerProfileId) ? `<option selected value="${esc(config.providerProfileId)}">${esc(config.providerProfileId)}</option>` : ''}`;
+  $('cfgBillingIncluded').checked = Boolean(config.billingIncludedInAccount);
+  $('unbindPrimaryVpsBtn').disabled = !String(config.host || '').trim();
   $('cfgSshPort').value = config.sshPort || 22;
   $('cfgUser').value = config.user || 'root';
   $('cfgKeyPath').value = config.keyPath || '';
@@ -98,8 +110,12 @@ export function initSettingsEvents(
   appState,
   { reloadOverview, reloadMihomo, switchTab, refreshNodeSwitcher, applyAppearancePrefs: applyOverride },
 ) {
+  refreshSwitcher = refreshNodeSwitcher;
   const applyPrefs = typeof applyOverride === 'function' ? applyOverride : applyAppearancePrefs;
   syncAppearanceControls(loadAppearancePrefs());
+  $('unbindPrimaryVpsBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    await unbindManagedNode(appState, MAIN_VPS_NODE_ID);
+  }));
 
   $('cfgCloseToTraySwitch').addEventListener('click', (ev) => {
     ev.currentTarget.classList.toggle('on');
@@ -141,6 +157,13 @@ export function initSettingsEvents(
       await invokeCmd('save_config_cmd', {
         input: {
           name: $('cfgName').value,
+          topologyRole: $('cfgTopologyRole').value,
+          providerName: $('cfgProviderName').value.trim(),
+          priceCny: Number($('cfgPrice').value) || 0,
+          billingCycle: $('cfgBillingCycle').value,
+          expiresAt: $('cfgExpires').value,
+          providerProfileId: $('cfgProviderProfileId').value,
+          billingIncludedInAccount: $('cfgBillingIncluded').checked,
           region: $('cfgRegion').value,
           host: $('cfgHost').value,
           sshPort: Number($('cfgSshPort').value) || 22,
@@ -164,17 +187,23 @@ export function initSettingsEvents(
     }
   }));
 
+  const primarySshForm = () => ({
+    host: $('cfgHost').value.trim(), sshPort: Number($('cfgSshPort').value),
+    user: $('cfgUser').value.trim() || 'root', keyPath: $('cfgKeyPath').value.trim() || undefined,
+  });
   $('testConnBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
-    showToast('正在测试 SSH 免密连接...');
-    await reloadOverview();
-    if ($('connDot').classList.contains('green')) {
-      showToast('✅ 免密连接成功！');
+    const target = primarySshForm();
+    try {
+      await invokeCmd('probe_ssh_quick_fill', target);
+      showToast(`已通过 SSH 连接 ${target.host}`);
+    } catch (err) {
+      showToast(err.message, true);
     }
   }));
 
   $('sshWizardBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     try {
-      const res = await invokeCmd('launch_ssh_wizard');
+      const res = await invokeCmd('launch_ssh_wizard', primarySshForm());
       showToast(res.message);
     } catch (err) {
       showToast(err.message, true);

@@ -6,11 +6,15 @@ import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
 import {
   ACCOUNT_CATEGORY_LABELS,
+  BILLING_CYCLE_LABELS,
   DEFAULT_HOST_EXIT_API_URL,
   DEFAULT_NAT_PORTAL_URL,
   DEFAULT_NAT_SINGBOX_CONFIG,
   ENGINE_CATALOG,
   HEALTH_THRESHOLDS,
+  MAIN_VPS_NODE_ID,
+  MACHINE_QUICK_PRESETS,
+  TOPOLOGY_ROLE_META,
   NODE_ROLE_LABELS,
   NODE_ROLES,
 } from '../constants/ui-constants.js';
@@ -18,7 +22,6 @@ import { invokeCmd, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
   accentColorVar,
   billingCycleLabel,
-  calcMonthlyCost,
   countryFlag,
   esc,
   fmtBytes,
@@ -27,18 +30,24 @@ import {
   getExpiryMeta,
 } from '../utils/format.js';
 
+import { calcDeduplicatedMonthlyCost, findPresetsReferencingNode, getManagedNode, normalizeNodePool, parseQuickImportText } from '../utils/node-pool.js';
+
 const $ = (id) => document.getElementById(id);
 
 let editingAccountId = null;
 let editingNatId = null;
 let machineRoleFilter = 'all';
 let machineProviderFilter = 'all';
+let nodesChanged = () => {};
+let selectedPresetId = '';
+let editorRevision = 0;
+const unbindingNodes = new Set();
 
 export function updateAssetsNavBadge(appState) {
   const cfg = appState.localConfig;
   if (!cfg) return;
   const accounts = cfg.providerAccounts || [];
-  const nats = cfg.natNodes || [];
+  const nats = normalizeNodePool(cfg);
   let urgent = 0;
   let danger = 0;
 
@@ -88,38 +97,19 @@ export function renderAssetsPage(appState) {
   const cfg = appState.localConfig;
   if (!cfg) return;
   const accounts = cfg.providerAccounts || [];
-  const nats = cfg.natNodes || [];
+  const nats = normalizeNodePool(cfg);
   const sessions = appState.accountSessions || {};
 
-  let monthlyTotal = 0;
-  let airportCost = 0;
-  let vpsCost = 0;
-  let natCost = 0;
-  let urgentCount = 0;
-  for (const acc of accounts) {
-    const mc = calcMonthlyCost(acc.priceCny, acc.billingCycle);
-    monthlyTotal += mc;
-    if (acc.category === 'vps') vpsCost += mc;
-    else if (acc.category === 'nat') natCost += mc;
-    else airportCost += mc;
-    const effectiveExpire = acc.expiresAt || acc.trafficSnapshot?.expiresAt || '';
-    if (getExpiryMeta(effectiveExpire, acc.autoRenew).urgent) urgentCount += 1;
-  }
-  for (const nat of nats) {
-    const mc = calcMonthlyCost(nat.priceCny, nat.billingCycle);
-    monthlyTotal += mc;
-    if (nat.nodeRole === NODE_ROLES.vps) vpsCost += mc;
-    else natCost += mc;
-    if (getExpiryMeta(nat.expiresAt, nat.autoRenew).urgent) urgentCount += 1;
-  }
+  const { monthlyTotal, yearlyTotal, airportCost, vpsCost, natCost, dedupedCount } = calcDeduplicatedMonthlyCost(cfg);
+  const urgentCount = [...accounts, ...nats].filter((item) => getExpiryMeta(item.expiresAt || item.trafficSnapshot?.expiresAt, item.autoRenew).urgent).length;
 
   const vpsExtraCount = nats.filter((n) => n.nodeRole === NODE_ROLES.vps).length;
   const natOnlyCount = nats.length - vpsExtraCount;
   const activeSessionProfiles = Object.values(sessions).filter(Boolean).length;
   $('assetsMonthlyCost').textContent = `¥${monthlyTotal.toFixed(1)}`;
-  $('assetsCostSub').textContent = `约 ¥${(monthlyTotal * 12).toFixed(0)}/年 · 订阅 ¥${airportCost.toFixed(0)} · VPS ¥${vpsCost.toFixed(0)} · NAT ¥${natCost.toFixed(0)}`;
+  $('assetsCostSub').textContent = `约 ¥${yearlyTotal.toFixed(0)}/年 · 订阅 ¥${airportCost.toFixed(0)} · VPS ¥${vpsCost.toFixed(0)} · NAT ¥${natCost.toFixed(0)}${dedupedCount ? ` · 已自动去重 ${dedupedCount} 项关联账单` : ''}`;
   $('assetsTotalCount').textContent = String(accounts.length + nats.length);
-  $('assetsCountSub').textContent = `${accounts.length} 个服务商账号 · ${vpsExtraCount} 台扩展 VPS · ${natOnlyCount} 台 NAT`;
+  $('assetsCountSub').textContent = `${accounts.length} 个服务商账号 · ${vpsExtraCount} 台 VPS · ${natOnlyCount} 台 NAT`;
   $('assetsUrgentCount').textContent = String(urgentCount);
   $('assetsUrgentSub').textContent = urgentCount > 0 ? '请留意下方标橙/标红卡片续费' : '当前所有资产到期充裕';
   $('assetsSessionCount').textContent = String(activeSessionProfiles);
@@ -133,6 +123,8 @@ export function renderAssetsPage(appState) {
     const hasPortal = Boolean(acc.portalUrl && acc.portalUrl.trim());
     const hasRenew = Boolean((acc.renewUrl || acc.portalUrl || '').trim());
     const hasSub = Boolean(acc.subscriptionUrl && acc.subscriptionUrl.trim());
+
+    const linkedNodes = nats.filter((node) => node.providerProfileId && node.providerProfileId === acc.profileId);
 
     return `
       <div class="asset-card ${exp.cardClass}">
@@ -161,6 +153,7 @@ export function renderAssetsPage(appState) {
           </div>
         </div>
 
+        ${linkedNodes.length ? `<div class="row-wrap">${linkedNodes.map((node) => `<button class="btn sm machine-lineage" data-action="acc-filter-machines" data-id="${esc(acc.id)}" title="查看关联机器">${node.isPrimary ? '⭐' : '🖥️'} ${esc(node.name)}</button>`).join('')}</div>` : ''}
         ${renderTrafficProgressBlock(acc.trafficSnapshot)}
         ${acc.notes ? `<div class="sub-note">${esc(acc.notes)}</div>` : ''}
 
@@ -182,11 +175,17 @@ export function renderAssetsPage(appState) {
 
   const providerSel = $('assetsMachineProviderFilter');
   const providers = [...new Set(nats.map((n) => (n.providerName || n.providerProfileId || '未分类厂家').trim()).filter(Boolean))];
+  let linkedProfile = machineProviderFilter.startsWith('profile:') ? machineProviderFilter.slice(8) : '';
+  if (linkedProfile && !nats.some((n) => n.providerProfileId === linkedProfile)) {
+    linkedProfile = '';
+    machineProviderFilter = 'all';
+  }
+  const filterOptions = linkedProfile ? [...providers, machineProviderFilter] : providers;
   if (providerSel) {
-    if (machineProviderFilter !== 'all' && !providers.includes(machineProviderFilter)) {
+    if (machineProviderFilter !== 'all' && !filterOptions.includes(machineProviderFilter)) {
       machineProviderFilter = 'all';
     }
-    providerSel.innerHTML = `<option value="all">全部厂家 (${providers.length})</option>${providers.map((p) => `<option value="${esc(p)}">${esc(p)}</option>`).join('')}`;
+    providerSel.innerHTML = `<option value="all">全部厂家 (${providers.length})</option>${filterOptions.map((p) => `<option value="${esc(p)}">${esc(p.startsWith('profile:') ? `关联账号 ${p.slice(8)}` : p)}</option>`).join('')}`;
     providerSel.value = machineProviderFilter;
   }
 
@@ -194,7 +193,7 @@ export function renderAssetsPage(appState) {
     const role = nat.nodeRole === NODE_ROLES.vps ? NODE_ROLES.vps : NODE_ROLES.nat;
     const prov = (nat.providerName || nat.providerProfileId || '未分类厂家').trim();
     if (machineRoleFilter !== 'all' && role !== machineRoleFilter) return false;
-    if (machineProviderFilter !== 'all' && prov !== machineProviderFilter) return false;
+    if (linkedProfile ? nat.providerProfileId !== linkedProfile : machineProviderFilter !== 'all' && prov !== machineProviderFilter) return false;
     return true;
   });
 
@@ -204,9 +203,10 @@ export function renderAssetsPage(appState) {
     const prov = (nat.providerName || nat.providerProfileId || '').trim();
     const engHint = nat.engineProfile?.engineHint || 'auto';
     const engMeta = ENGINE_CATALOG[engHint];
+    const topoMeta = TOPOLOGY_ROLE_META[nat.topologyRole];
     const exp = getExpiryMeta(nat.expiresAt, nat.autoRenew);
     const flag = countryFlag(nat.region);
-    const ping = appState.natPingHist[nat.id]?.last;
+    const ping = appState.natPingHist?.[nat.id]?.last;
     const pingText = ping ? (ping.reachable ? fmtPingMs(ping.ms) : '不可达') : '待测速';
     const pingTone = !ping
       ? 'gray'
@@ -226,19 +226,22 @@ export function renderAssetsPage(appState) {
           </div>
         </div>
         <div class="row-wrap">
-          <span class="pill ${isVpsRole ? 'blue' : 'purple'} xs">${esc(NODE_ROLE_LABELS[role] || '家宽 NAT')}</span>
+          <span class="pill ${isVpsRole ? 'blue' : 'purple'} xs">${nat.isPrimary ? '⭐ 主 VPS' : esc(NODE_ROLE_LABELS[role] || '家宽 NAT')}</span>
+          ${topoMeta ? `<span class="pill ${esc(topoMeta.color)} xs">${esc(topoMeta.label)}</span>` : ''}
           ${prov ? `<span class="pill gray xs">🏷️ ${esc(prov)}</span>` : ''}
           ${nat.groupName ? `<span class="pill gray xs">${esc(nat.groupName)}</span>` : ''}
           ${engMeta ? `<span class="pill ${engMeta.tone} xs">${esc(engMeta.badge)}</span>` : ''}
+          ${nat.billingIncludedInAccount ? '<span class="pill gray xs" title="费用已计入关联服务商账号账单，总月费不重复累加">已含账单</span>' : ''}
         </div>
-        <div class="sub-note">${esc(nat.plan || (isVpsRole ? '独立 VPS' : 'LXC IPv4 NAT'))} · <strong>¥${Number(nat.priceCny || 0).toFixed(1)}/月</strong> · 配额 ${nat.monthlyQuotaGB || '--'} GB</div>
-        <div class="sub-note mono">公网入口：${nat.publicIp && nat.servicePort ? `${esc(nat.publicIp)}:${nat.servicePort}` : '点编辑补全公网 IP 与端口'} · SSH ${nat.sshPort ? `:${nat.sshPort}` : '未配'} · 到期 ${esc(nat.expiresAt || '--')}</div>
-        ${renderTrafficProgressBlock(nat.trafficSnapshot)}
+        <div class="sub-note">${esc(nat.plan || (isVpsRole ? '独立 VPS' : 'LXC IPv4 NAT'))} · <strong class="asset-price">¥${Number(nat.priceCny || 0).toFixed(1)}/${esc(billingCycleLabel(nat.billingCycle))}</strong> · 配额 ${nat.monthlyQuotaGB || '--'} GB</div>
+        <div class="sub-note mono">公网入口：${nat.publicIp && nat.servicePort ? `${esc(nat.publicIp)}:${nat.servicePort}` : '点编辑补全公网 IP 与端口'} · SSH ${nat.sshPort ? `:${nat.sshPort}` : '未配'} · <span class="asset-date">到期 ${esc(nat.expiresAt || '--')}</span></div>
+        ${renderTrafficProgressBlock(nat.raw?.trafficSnapshot)}
         <div class="toolbar mt-xs">
-          <button class="btn sm primary" data-action="nat-goto-monitor" data-id="${esc(nat.id)}">${isVpsRole ? '📊 节点与协议管理' : '📊 节点与出口控制'}</button>
-          <button class="btn sm" data-action="nat-sync-traffic" data-id="${esc(nat.id)}">🪞 同步流量</button>
-          <button class="btn sm" data-action="nat-open-portal" data-id="${esc(nat.id)}" ${nat.portalUrl ? '' : 'disabled'}>🖥️ 官方后台</button>
-          <button class="btn sm" data-action="nat-edit" data-id="${esc(nat.id)}">✏️ 编辑</button>
+          <button class="btn sm primary" data-action="nat-goto-monitor" data-id="${esc(nat.id)}">${nat.isPrimary ? '📊 节点总览' : isVpsRole ? '📊 节点与协议管理' : '📊 节点与出口控制'}</button>
+          ${!nat.isPrimary && isVpsRole ? `<button class="btn sm" data-action="nat-promote" data-id="${esc(nat.id)}">⭐ 设为主 VPS</button>` : ''}
+          ${!isVpsRole ? `<button class="btn sm" data-action="nat-sync-traffic" data-id="${esc(nat.id)}">🪞 同步流量</button><button class="btn sm" data-action="nat-open-portal" data-id="${esc(nat.id)}" ${nat.portalUrl ? '' : 'disabled'}>🖥️ 官方后台</button>` : ''}
+          <button class="btn sm" data-action="nat-edit" data-id="${esc(nat.id)}">${nat.isPrimary ? '✏️ 编辑配置' : '✏️ 编辑'}</button>
+          <button class="btn sm danger" data-action="nat-unbind" data-id="${esc(nat.id)}">${nat.isPrimary ? '🔓 解绑主 VPS' : '🔓 解绑'}</button>
         </div>
       </div>
     `;
@@ -302,7 +305,98 @@ function syncNatAdapterVisibility() {
   $('natExitApiWrap')?.classList.toggle('hidden', !showApi);
 }
 
+/** 所有解绑入口共用预设引用警示、持久化与缓存清理。 */
+export async function unbindManagedNode(appState, nodeId) {
+  const node = getManagedNode(appState.localConfig, nodeId);
+  if (!node || unbindingNodes.has(nodeId)) return false;
+  unbindingNodes.add(nodeId);
+  try {
+    const refs = findPresetsReferencingNode(appState.localConfig, nodeId);
+    const ok = await confirmDialog({
+      title: `解绑「${node.name}」`,
+      message: `确认从 NodeDeck 解绑此机器？${refs.length ? `以下导出方案引用了它，解绑后需要重新选择节点：${refs.join('、')}` : ''}`,
+      confirmText: '确认解绑', danger: true,
+    });
+    if (!ok) return false;
+    const current = getManagedNode(appState.localConfig, nodeId);
+    if (!current || current.host !== node.host || current.sshPort !== node.sshPort || current.sshUser !== node.sshUser) {
+      showToast('机器配置已变化，请重新选择要解绑的机器', true);
+      return false;
+    }
+    if (node.isPrimary) {
+      const result = await invokeCmd('unbind_primary_vps');
+      appState.localConfig = result.config;
+    } else {
+      const result = await invokeCmd('save_nat_nodes', { nodes: (appState.localConfig.natNodes || []).filter((item) => item.id !== nodeId) });
+      appState.localConfig.natNodes = result.natNodes;
+    }
+    for (const key of ['nodeCapCache', 'natAlpineCache', 'natExitCache', 'natExitLatency', 'nodeKnownExits', 'natPingHist', 'vpsHistories']) {
+      if (appState[key]) delete appState[key][nodeId];
+    }
+    appState.vpsNoPythonIds?.delete(nodeId);
+    closeModal('natEditModal');
+    nodesChanged(nodeId);
+    renderAssetsPage(appState);
+    showToast('机器已解绑');
+    return true;
+  } catch (err) {
+    showToast(err.message, true);
+    return false;
+  } finally {
+    unbindingNodes.delete(nodeId);
+  }
+}
+
+function topologyOptions(value = '') {
+  return `<option value="">未指定</option>${Object.entries(TOPOLOGY_ROLE_META).map(([id, meta]) => `<option value="${esc(id)}" ${id === value ? 'selected' : ''}>${esc(meta.label)}</option>`).join('')}`;
+}
+
+function highlightQuickPreset() {
+  const role = $('natRole').value;
+  const topology = $('natTopologyRole').value;
+  if (!selectedPresetId) selectedPresetId = Object.keys(MACHINE_QUICK_PRESETS).find((id) => {
+    const preset = MACHINE_QUICK_PRESETS[id];
+    return preset.nodeRole === role && (role === NODE_ROLES.nat || preset.topologyRole === topology);
+  }) || (role === NODE_ROLES.vps ? 'landing_vps' : 'residential_nat');
+  $('natQuickPresets').querySelectorAll('[data-machine-preset]').forEach((button) => {
+    const active = button.dataset.machinePreset === selectedPresetId;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-pressed', String(active));
+  });
+}
+
+function applyQuickPreset(id, { forceDefaults = false } = {}) {
+  const preset = MACHINE_QUICK_PRESETS[id];
+  if (!preset) return;
+  const presets = Object.values(MACHINE_QUICK_PRESETS);
+  const defaultSshPorts = new Set([0, ...presets.map((p) => Number(p.sshPort))]);
+  const defaultCfgPaths = new Set(['', ...presets.map((p) => p.configPath)]);
+  const defaultQuotas = new Set([0, ...presets.map((p) => Number(p.monthlyQuotaGB))]);
+  selectedPresetId = id;
+  $('natRole').value = preset.nodeRole;
+  $('natTopologyRole').value = preset.topologyRole;
+  $('natExitAdapterType').value = preset.exitAdapterType;
+  if (forceDefaults || !$('natSshPort').value.trim() || defaultSshPorts.has(Number($('natSshPort').value))) {
+    $('natSshPort').value = preset.sshPort;
+  }
+  if (forceDefaults || defaultCfgPaths.has($('natSbCfgPath').value.trim())) {
+    $('natSbCfgPath').value = preset.configPath;
+  }
+  if (forceDefaults || !$('natQuota').value.trim() || defaultQuotas.has(Number($('natQuota').value))) {
+    $('natQuota').value = preset.monthlyQuotaGB;
+  }
+  if (preset.exitAdapterType === 'auto_host_api' && !$('natExitApiUrl').value) $('natExitApiUrl').value = DEFAULT_HOST_EXIT_API_URL;
+  highlightQuickPreset();
+  syncNatAdapterVisibility();
+}
+
+function sshFormTarget() {
+  return { host: $('natPublicIp').value.trim(), sshPort: Number($('natSshPort').value), user: $('natSshUser').value.trim() || 'root', keyPath: $('natSshKeyPath').value.trim() || undefined };
+}
+
 export function openNatEditor(appState, natId = null) {
+  editorRevision += 1;
+  selectedPresetId = '';
   const nats = appState.localConfig?.natNodes || [];
   const nat = natId ? nats.find((n) => n.id === natId) : null;
   editingNatId = nat ? nat.id : null;
@@ -312,6 +406,21 @@ export function openNatEditor(appState, natId = null) {
   const adapterType = nat?.exitAdapter?.adapterType || defaultAdapter;
 
   $('natModalTitle').textContent = nat ? `编辑机器「${nat.name}」` : '新增纳管机器 (VPS / NAT)';
+  $('natQuickImportInput').value = '';
+  $('natQuickPresets').innerHTML = Object.entries(MACHINE_QUICK_PRESETS).map(([id, preset]) => `<button type="button" class="btn machine-preset" data-machine-preset="${esc(id)}">${esc(preset.label || preset.name || id)}</button>`).join('');
+  $('natTopologyRole').innerHTML = topologyOptions(nat?.topologyRole);
+  $('natSshUser').value = nat?.sshUser || 'root';
+  $('natSshKeyPath').value = nat?.sshKeyPath || '';
+  $('natRealityPbk').value = nat?.realityPublicKey || '';
+  $('natBillingIncluded').checked = Boolean(nat?.billingIncludedInAccount);
+  $('natAccountLinkSelect').innerHTML = `<option value="">自定义沙箱 / 不关联</option>${(appState.localConfig?.providerAccounts || []).map((acc) => `<option value="${esc(acc.profileId)}">${esc(acc.name)} · ${esc(acc.profileId)}</option>`).join('')}`;
+  $('natAccountLinkSelect').value = (appState.localConfig?.providerAccounts || []).some((account) => account.profileId === nat?.providerProfileId) ? nat.providerProfileId : '';
+  $('natAdvancedDetails').open = false;
+  const defaultPath = role === NODE_ROLES.vps ? MACHINE_QUICK_PRESETS.landing_vps.configPath : DEFAULT_NAT_SINGBOX_CONFIG;
+  const hasAdvanced = nat && (nat.sshKeyPath || nat.realityPublicKey || nat.notes || nat.shareLink ||
+    nat.engineProfile?.panelUrl || (nat.sshUser && nat.sshUser !== 'root') ||
+    (nat.singboxConfigPath && nat.singboxConfigPath !== defaultPath) || adapterType !== defaultAdapter);
+  $('natAdvancedHint').textContent = hasAdvanced ? '已有高级配置' : '';
   $('natName').value = nat?.name || '';
   $('natRole').value = role;
   $('natRegion').value = nat?.region || 'JP';
@@ -322,25 +431,31 @@ export function openNatEditor(appState, natId = null) {
   $('natPortalUrl').value = nat?.portalUrl || DEFAULT_NAT_PORTAL_URL;
   $('natPublicIp').value = nat?.publicIp || '';
   $('natServicePort').value = nat?.servicePort || '';
-  $('natPrice').value = nat?.priceCny ?? 10;
+  $('natPrice').value = nat?.priceCny ?? 0;
+  $('natBillingCycle').innerHTML = Object.entries(BILLING_CYCLE_LABELS).map(([id, label]) => `<option value="${esc(id)}">${esc(label)}</option>`).join('');
+  $('natBillingCycle').value = nat?.billingCycle || 'monthly';
   $('natExpires').value = nat?.expiresAt || '';
-  $('natQuota').value = nat?.monthlyQuotaGB || 100;
+  $('natQuota').value = nat?.monthlyQuotaGB ?? MACHINE_QUICK_PRESETS.residential_nat.monthlyQuotaGB;
   $('natAutoRenew').value = String(nat ? Boolean(nat.autoRenew) : true);
-  $('natProfileId').value = nat?.providerProfileId || 'nat_main';
-  $('natSshPort').value = nat?.sshPort || (role === NODE_ROLES.vps ? 22 : 0);
+  $('natProfileId').value = nat?.providerProfileId || '';
+  $('natSshPort').value = nat?.sshPort ?? (role === NODE_ROLES.vps ? MACHINE_QUICK_PRESETS.landing_vps.sshPort : MACHINE_QUICK_PRESETS.residential_nat.sshPort);
   $('natPanelUrl').value = nat?.engineProfile?.panelUrl || '';
   $('natExitAdapterType').value = adapterType;
   $('natExitApiUrl').value = nat?.exitAdapter?.apiBaseUrl || (adapterType === 'auto_host_api' ? DEFAULT_HOST_EXIT_API_URL : '');
   $('natShareLink').value = nat?.shareLink || '';
-  $('natSbCfgPath').value = nat?.engineProfile?.configPath || nat?.singboxConfigPath || DEFAULT_NAT_SINGBOX_CONFIG;
+  $('natSbCfgPath').value = nat?.engineProfile?.configPath || nat?.singboxConfigPath || defaultPath;
   $('natNotes').value = nat?.notes || '';
 
+  if (!nat) applyQuickPreset('residential_nat', { forceDefaults: true });
+  highlightQuickPreset();
   syncNatAdapterVisibility();
+  $('natDeleteBtn').textContent = `🔓 解绑此${role === NODE_ROLES.vps ? '独立 VPS' : '家宽 NAT'}`;
   $('natDeleteBtn').classList.toggle('hidden', !nat);
   openModal('natEditModal');
 }
 
-export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
+export function initAssetsEvents(appState, { onNodesChanged, switchToNode, switchTab }) {
+  nodesChanged = onNodesChanged;
   $('addAccountBtn').addEventListener('click', () => openAccountEditor(appState, null));
   $('addNatBtn').addEventListener('click', () => openNatEditor(appState, null));
   $('accCancelBtn').addEventListener('click', () => closeModal('accountEditModal'));
@@ -350,14 +465,17 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
     if (ev.target.value === NODE_ROLES.vps) {
       $('natExitAdapterType').value = 'none';
       if (!$('natSshPort').value || Number($('natSshPort').value) === 0) {
-        $('natSshPort').value = '22';
+        $('natSshPort').value = MACHINE_QUICK_PRESETS.landing_vps.sshPort;
       }
     } else if ($('natExitAdapterType').value === 'none') {
       $('natExitAdapterType').value = 'auto_host_api';
       if (!$('natExitApiUrl').value) $('natExitApiUrl').value = DEFAULT_HOST_EXIT_API_URL;
     }
+    selectedPresetId = '';
+    highlightQuickPreset();
     syncNatAdapterVisibility();
   });
+  $('natTopologyRole').addEventListener('change', () => { selectedPresetId = ''; highlightQuickPreset(); });
   $('natExitAdapterType')?.addEventListener('change', syncNatAdapterVisibility);
 
   $('assetsMachineRoleSeg')?.addEventListener('click', (ev) => {
@@ -466,29 +584,35 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
     const list = [...(appState.localConfig?.natNodes || [])];
     const existing = editingNatId ? list.find((n) => n.id === editingNatId) : null;
     const role = $('natRole').value === NODE_ROLES.vps ? NODE_ROLES.vps : NODE_ROLES.nat;
-    const cfgPath = $('natSbCfgPath').value.trim() || DEFAULT_NAT_SINGBOX_CONFIG;
+    const cfgPath = $('natSbCfgPath').value.trim() || (role === NODE_ROLES.vps ? MACHINE_QUICK_PRESETS.landing_vps.configPath : MACHINE_QUICK_PRESETS.residential_nat.configPath);
     const adapterType = role === NODE_ROLES.vps ? 'none' : ($('natExitAdapterType').value || 'auto_host_api');
+    const servicePort = Number($('natServicePort').value);
+    const sshPort = Number($('natSshPort').value);
+    if (![servicePort, sshPort].every((port) => Number.isInteger(port) && port >= 0 && port <= 65535)) return showToast('端口须为 0 至 65535 的整数', true);
     const nextNat = {
+      ...existing,
       id: editingNatId || `${role}_${Date.now().toString(36)}`,
       name,
       region: $('natRegion').value,
       nodeRole: role,
+      topologyRole: $('natTopologyRole').value,
+      billingIncludedInAccount: $('natBillingIncluded').checked,
       providerName: $('natProviderName').value.trim(),
       groupName: $('natGroupName').value.trim(),
       plan: $('natPlan').value.trim(),
-      providerProfileId: $('natProfileId').value.trim() || 'nat_main',
-      portalUrl: $('natPortalUrl').value.trim() || DEFAULT_NAT_PORTAL_URL,
+      providerProfileId: $('natProfileId').value.trim(),
+      portalUrl: $('natPortalUrl').value.trim(),
       publicIp: $('natPublicIp').value.trim(),
       servicePort: Number($('natServicePort').value) || 0,
-      monthlyQuotaGB: Number($('natQuota').value) || 100,
-      billingCycle: existing?.billingCycle || 'monthly',
+      monthlyQuotaGB: Number($('natQuota').value) || 0,
+      billingCycle: $('natBillingCycle').value,
       priceCny: Number($('natPrice').value) || 0,
       expiresAt: $('natExpires').value.trim(),
       autoRenew: $('natAutoRenew').value === 'true',
       shareLink: $('natShareLink').value.trim(),
       sshPort: Number($('natSshPort').value) || 0,
-      sshUser: existing?.sshUser || 'root',
-      sshKeyPath: existing?.sshKeyPath || '',
+      sshUser: $('natSshUser').value.trim() || 'root',
+      sshKeyPath: $('natSshKeyPath').value.trim(),
       singboxConfigPath: cfgPath,
       engineProfile: {
         engineHint: $('natEngineHint').value || 'auto',
@@ -503,7 +627,7 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
         switchCmd: existing?.exitAdapter?.switchCmd || '',
         latencyCmd: existing?.exitAdapter?.latencyCmd || '',
       },
-      realityPublicKey: existing?.realityPublicKey || '',
+      realityPublicKey: $('natRealityPbk').value.trim(),
       trafficSnapshot: existing?.trafficSnapshot || null,
       notes: $('natNotes').value.trim(),
     };
@@ -514,6 +638,9 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
     try {
       const res = await invokeCmd('save_nat_nodes', { nodes: list });
       appState.localConfig.natNodes = res.natNodes;
+      appState.vpsNoPythonIds?.delete(nextNat.id);
+      if (appState.natAlpineCache) delete appState.natAlpineCache[nextNat.id];
+      if (appState.vpsHistories) delete appState.vpsHistories[nextNat.id];
       if (appState.nodeCapCache) delete appState.nodeCapCache[nextNat.id];
       if (appState.natExitCache) delete appState.natExitCache[nextNat.id];
       closeModal('natEditModal');
@@ -525,30 +652,58 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
     }
   }));
 
-  $('natDeleteBtn').addEventListener('click', async (ev) => {
-    const btn = ev.currentTarget;
-    if (!editingNatId) return;
-    const ok = await confirmDialog({
-      title: '删除此 NAT 节点',
-      message: '确认从 NodeDeck 移除该 NAT 卡片？（不会销毁服务器上的真实实例）',
-      confirmText: '确认删除',
-      danger: true,
-    });
-    if (!ok) return;
-    await withButtonLoading(btn, async () => {
-      try {
-        const list = (appState.localConfig?.natNodes || []).filter((n) => n.id !== editingNatId);
-        const res = await invokeCmd('save_nat_nodes', { nodes: list });
-        appState.localConfig.natNodes = res.natNodes;
-        closeModal('natEditModal');
-        showToast('已删除 NAT 节点');
-        onNodesChanged(editingNatId);
-        await loadAssets(appState);
-      } catch (err) {
-        showToast(err.message, true);
-      }
-    });
+  $('natDeleteBtn').addEventListener('click', (ev) => {
+    const button = ev.currentTarget;
+    const nodeId = editingNatId;
+    if (nodeId) withButtonLoading(button, () => unbindManagedNode(appState, nodeId));
   });
+
+  $('natQuickPresets').addEventListener('click', (ev) => {
+    const button = ev.target.closest('[data-machine-preset]');
+    if (button) applyQuickPreset(button.dataset.machinePreset);
+  });
+  $('natAccountLinkSelect').addEventListener('change', (ev) => {
+    $('natProfileId').value = ev.target.value;
+  });
+  $('natProfileId').addEventListener('input', () => {
+    const val = $('natProfileId').value;
+    const matched = Array.from($('natAccountLinkSelect').options).some((opt) => opt.value === val);
+    $('natAccountLinkSelect').value = matched ? val : '';
+  });
+  $('natQuickImportBtn').addEventListener('click', () => {
+    const parsed = parseQuickImportText($('natQuickImportInput').value);
+    if (!parsed.matched) return showToast(parsed.summary || '未识别到分享链接或 SSH 命令', true);
+    const ids = { name: 'natName', publicIp: 'natPublicIp', servicePort: 'natServicePort', sshPort: 'natSshPort', sshUser: 'natSshUser', realityPublicKey: 'natRealityPbk', shareLink: 'natShareLink' };
+    let filledAdvanced = false;
+    for (const [field, value] of Object.entries(parsed.fields)) {
+      if (ids[field] && value !== undefined && value !== '') {
+        $(ids[field]).value = value;
+        if (['sshUser', 'realityPublicKey', 'shareLink'].includes(field)) filledAdvanced = true;
+      }
+    }
+    if (filledAdvanced) $('natAdvancedHint').textContent = '已填入智能识别结果';
+    showToast(parsed.summary);
+  });
+  $('natSshWizardBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    try { const result = await invokeCmd('launch_ssh_wizard', sshFormTarget()); showToast(result.message); }
+    catch (err) { showToast(err.message, true); }
+  }));
+  $('natProbeFillBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
+    const revision = editorRevision;
+    const target = sshFormTarget();
+    try {
+      const result = await invokeCmd('probe_ssh_quick_fill', target);
+      if (revision !== editorRevision || JSON.stringify(target) !== JSON.stringify(sshFormTarget())) return;
+      const data = result.data || result;
+      if (data.servicePort) $('natServicePort').value = data.servicePort;
+      if (data.realityPublicKey) $('natRealityPbk').value = data.realityPublicKey;
+      if (data.singboxConfigPath) $('natSbCfgPath').value = data.singboxConfigPath;
+      const facts = [data.os, data.arch, data.singboxVersion && `sing-box ${data.singboxVersion}`, data.sni && `SNI ${data.sni}`].filter(Boolean).join(' · ');
+      if (facts && !$('natNotes').value.includes(facts)) $('natNotes').value = [$('natNotes').value, facts].filter(Boolean).join(' · ');
+      $('natAdvancedHint').textContent = '已填入 SSH 探测结果';
+      showToast(`SSH 探测完成${facts ? `：${facts}` : ''}`);
+    } catch (err) { showToast(err.message, true); }
+  }));
 
   $('syncAllAssetsTrafficBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const nats = appState.localConfig?.natNodes || [];
@@ -612,12 +767,12 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
   }));
 
   $('pingAllNatBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
-    const nats = (appState.localConfig?.natNodes || []).filter((n) => n.publicIp && n.servicePort);
-    if (!nats.length) {
-      showToast('请先为 NAT 节点补全公网 IP 与映射端口', true);
+    const targets = normalizeNodePool(appState.localConfig).filter((n) => n.publicIp && n.servicePort);
+    if (!targets.length) {
+      showToast('请先为机器节点补全公网 IP 与服务端口', true);
       return;
     }
-    await Promise.all(nats.map(async (nat) => {
+    await Promise.all(targets.map(async (nat) => {
       try {
         const res = await invokeCmd('tcp_ping_host', { host: nat.publicIp, port: Number(nat.servicePort) });
         if (!appState.natPingHist[nat.id]) appState.natPingHist[nat.id] = { times: [], values: [], last: null };
@@ -627,7 +782,7 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
       }
     }));
     renderAssetsPage(appState);
-    showToast('全部 NAT 端口测速完成');
+    showToast('全部机器端口测速完成');
   }));
 
   $('providerAccountsGrid').addEventListener('click', async (ev) => {
@@ -636,7 +791,13 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
     const acc = (appState.localConfig?.providerAccounts || []).find((a) => a.id === btn.dataset.id);
     if (!acc) return;
 
-    if (btn.dataset.action === 'acc-open-isolated') {
+    if (btn.dataset.action === 'acc-filter-machines') {
+      machineProviderFilter = `profile:${acc.profileId}`;
+      machineRoleFilter = 'all';
+      $('assetsMachineRoleSeg').querySelectorAll('[data-role]').forEach((button) => button.classList.toggle('active', button.dataset.role === 'all'));
+      renderAssetsPage(appState);
+      $('assetsNatGrid').scrollIntoView({ block: 'nearest' });
+    } else if (btn.dataset.action === 'acc-open-isolated') {
       await withButtonLoading(btn, async () => {
         try {
           await invokeCmd('open_account_window', {
@@ -686,11 +847,11 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
   $('assetsNatGrid').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
-    const nat = (appState.localConfig?.natNodes || []).find((n) => n.id === btn.dataset.id);
+    const nat = getManagedNode(appState.localConfig, btn.dataset.id);
     if (!nat) return;
 
     if (btn.dataset.action === 'nat-goto-monitor') {
-      switchToNode(nat.id, 'overview');
+      switchToNode(nat.id, !nat.isPrimary && nat.nodeRole === NODE_ROLES.vps ? 'singbox' : 'overview');
     } else if (btn.dataset.action === 'nat-sync-traffic') {
       await withButtonLoading(btn, async () => {
         try {
@@ -729,7 +890,31 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
         }
       });
     } else if (btn.dataset.action === 'nat-edit') {
-      openNatEditor(appState, nat.id);
+      if (nat.isPrimary) switchTab('settings');
+      else openNatEditor(appState, nat.id);
+    } else if (btn.dataset.action === 'nat-unbind') {
+      await withButtonLoading(btn, () => unbindManagedNode(appState, nat.id));
+    } else if (btn.dataset.action === 'nat-promote') {
+      const ok = await confirmDialog({ title: '设为主 VPS', message: `将「${nat.name}」设为主 VPS，当前主 VPS 将作为独立 VPS 保留。`, confirmText: '确认提升' });
+      if (!ok) return;
+      await withButtonLoading(btn, async () => {
+        try {
+          const result = await invokeCmd('promote_node_to_primary', { nodeId: nat.id });
+          appState.localConfig = result.config;
+          appState.nodeCapCache = {};
+          appState.natExitCache = {};
+            appState.natExitLatency = {};
+            appState.nodeKnownExits = {};
+          appState.natAlpineCache = {};
+          appState.natPingHist = {};
+          appState.vpsHistories = {};
+          appState.vpsNoPythonIds?.clear();
+          appState.activeNodeId = MAIN_VPS_NODE_ID;
+          onNodesChanged();
+          renderAssetsPage(appState);
+          showToast('已设为主 VPS');
+        } catch (err) { showToast(err.message, true); }
+      });
     }
   });
 }

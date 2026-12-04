@@ -2,18 +2,17 @@
 
 #[cfg(target_os = "macos")]
 use crate::constants::MAC_APP_DATA_DIR_NAME;
-#[cfg(target_os = "windows")]
-use crate::constants::{WIN_OPENSSH_BIN, WIN_OPENSSH_KEYGEN_BIN};
 use crate::constants::{
     CONFIG_FILE_NAME, DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY, DEFAULT_HOST, DEFAULT_KEY_PATH,
     DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB, DEFAULT_NAT_SINGBOX_CONFIG,
     DEFAULT_SERVER_NAME, DEFAULT_SNI, DEFAULT_SSH_PORT, DEFAULT_SSH_USER, DEFAULT_VLESS_FLOW,
     DEFAULT_VLESS_FP,
 };
+#[cfg(target_os = "windows")]
+use crate::constants::{WIN_OPENSSH_BIN, WIN_OPENSSH_KEYGEN_BIN};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-#[cfg(target_os = "windows")]
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -51,6 +50,8 @@ pub struct ExportPresetConfig {
     pub format: String,
     pub device_preset: String,
     pub node_keys: Vec<String>,
+    #[serde(default)]
+    pub front_node_keys: Vec<String>,
     pub front_sub_url: String,
     pub exclude_high_mult: bool,
     pub prefer_apac: bool,
@@ -69,6 +70,14 @@ pub struct ExportPresetConfig {
     pub custom_reject_domains: String,
     #[serde(default)]
     pub app_routes: Vec<AppRouteRuleConfig>,
+    #[serde(default)]
+    pub standalone_layout: String,
+    #[serde(default)]
+    pub media_google_region_mode: String,
+    #[serde(default)]
+    pub mrs_mirror_id: String,
+    #[serde(default)]
+    pub include_cn_fallback_direct: Option<bool>,
 }
 
 /// 本地交互终端快捷命令片段（仅保存在本机 config.json，零云端同步）
@@ -152,6 +161,10 @@ pub struct NatNodeConfig {
     pub region: String,
     pub plan: String,
     pub provider_profile_id: String,
+    #[serde(default)]
+    pub billing_included_in_account: bool,
+    #[serde(default)]
+    pub topology_role: String,
     pub portal_url: String,
     pub public_ip: String,
     pub service_port: u16,
@@ -184,6 +197,8 @@ impl Default for NatNodeConfig {
             region: "JP".to_string(),
             plan: String::new(),
             provider_profile_id: "provider_1".to_string(),
+            billing_included_in_account: false,
+            topology_role: String::new(),
             portal_url: String::new(),
             public_ip: String::new(),
             service_port: 0,
@@ -257,6 +272,30 @@ pub struct AppConfig {
     pub name: String,
     pub provider_name: String,
     pub group_name: String,
+    #[serde(default)]
+    pub topology_role: String,
+    #[serde(default)]
+    pub provider_profile_id: String,
+    #[serde(default)]
+    pub billing_included_in_account: bool,
+    #[serde(default)]
+    pub price_cny: f64,
+    #[serde(default)]
+    pub expires_at: String,
+    #[serde(default)]
+    pub auto_renew: bool,
+    #[serde(default)]
+    pub portal_url: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub service_port: u16,
+    #[serde(default)]
+    pub billing_cycle: String,
+    #[serde(default)]
+    pub primary_node_metadata: Option<NatNodeConfig>,
     pub region: String,
     pub host: String,
     pub ssh_port: u16,
@@ -291,6 +330,18 @@ impl Default for AppConfig {
             name: DEFAULT_SERVER_NAME.to_string(),
             provider_name: String::new(),
             group_name: String::new(),
+            topology_role: String::new(),
+            provider_profile_id: String::new(),
+            billing_included_in_account: false,
+            price_cny: 0.0,
+            expires_at: String::new(),
+            auto_renew: false,
+            portal_url: String::new(),
+            plan: String::new(),
+            notes: String::new(),
+            service_port: 0,
+            billing_cycle: "monthly".to_string(),
+            primary_node_metadata: None,
             region: "US".to_string(),
             host: DEFAULT_HOST.to_string(),
             ssh_port: DEFAULT_SSH_PORT,
@@ -346,11 +397,11 @@ pub fn config_file_path() -> PathBuf {
     resolve_panel_dir().join(CONFIG_FILE_NAME)
 }
 
-fn load_config_unlocked() -> AppConfig {
-    let path = config_file_path();
-    match fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str::<AppConfig>(&raw).unwrap_or_default(),
-        Err(_) => AppConfig::default(),
+fn read_config(path: &Path) -> Result<AppConfig, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str(&raw).map_err(|e| format!("配置文件无法解析：{e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppConfig::default()),
+        Err(e) => Err(format!("读取配置文件失败：{e}")),
     }
 }
 
@@ -359,23 +410,20 @@ fn save_config_unlocked(next: &AppConfig) -> Result<AppConfig, String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建配置目录失败: {e}"))?;
     }
-    let body = serde_json::to_string_pretty(next)
-        .map_err(|e| format!("序列化配置失败: {e}"))?
-        + "\n";
+    let body =
+        serde_json::to_string_pretty(next).map_err(|e| format!("序列化配置失败: {e}"))? + "\n";
     let tmp_path = path.with_extension("json.tmp");
     fs::write(&tmp_path, body.as_bytes()).map_err(|e| format!("写入临时配置文件失败: {e}"))?;
     if let Err(rename_err) = fs::rename(&tmp_path, &path) {
-        // Windows 极少数杀软占用瞬间回退覆盖写，并清理临时文件
-        fs::write(&path, body.as_bytes())
-            .map_err(|e| format!("写入配置文件失败: {e} (rename: {rename_err})"))?;
         let _ = fs::remove_file(&tmp_path);
+        return Err(format!("无法原子替换配置文件：{rename_err}"));
     }
     Ok(next.clone())
 }
 
 pub fn load_config() -> AppConfig {
     let _guard = config_lock().lock().unwrap_or_else(|e| e.into_inner());
-    load_config_unlocked()
+    read_config(&config_file_path()).unwrap_or_default()
 }
 
 /// 原子读-改-写配置事务（互斥锁 + 临时文件原子替换，消除并发覆盖与断电损坏风险）
@@ -383,10 +431,175 @@ pub fn update_config<F>(mutator: F) -> Result<AppConfig, String>
 where
     F: FnOnce(&mut AppConfig),
 {
+    try_update_config(|cfg| {
+        mutator(cfg);
+        Ok(())
+    })
+}
+
+/// 可失败的配置事务：校验或变换失败时绝不写盘。
+pub fn try_update_config<F>(mutator: F) -> Result<AppConfig, String>
+where
+    F: FnOnce(&mut AppConfig) -> Result<(), String>,
+{
     let _guard = config_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let mut cfg = load_config_unlocked();
-    mutator(&mut cfg);
+    let mut cfg = read_config(&config_file_path())?;
+    mutator(&mut cfg)?;
     save_config_unlocked(&cfg)
+}
+
+/// 清空主机绑定与账单字段，保留本机和节点池配置。
+pub fn clear_primary_binding(cfg: &mut AppConfig) {
+    cfg.host.clear();
+    cfg.reality_public_key.clear();
+    cfg.name.clear();
+    cfg.provider_name.clear();
+    cfg.group_name.clear();
+    cfg.portal_url.clear();
+    cfg.plan.clear();
+    cfg.notes.clear();
+    cfg.expires_at.clear();
+    cfg.price_cny = 0.0;
+    cfg.topology_role.clear();
+    cfg.provider_profile_id.clear();
+    cfg.billing_included_in_account = false;
+    cfg.auto_renew = false;
+    cfg.service_port = 0;
+    cfg.billing_cycle = "monthly".to_string();
+    cfg.primary_node_metadata = None;
+}
+
+/// 在同一事务内交换主副机；原主机以独立 VPS 原位置保存。
+pub fn promote_primary_binding(
+    cfg: &mut AppConfig,
+    node_id: &str,
+) -> Result<Option<String>, String> {
+    let index = cfg
+        .nat_nodes
+        .iter()
+        .position(|node| node.id == node_id)
+        .ok_or_else(|| "未找到要提升的机器".to_string())?;
+    let node = cfg.nat_nodes[index].clone();
+    if node.node_role != "vps" || node.public_ip.trim().is_empty() {
+        return Err("仅可将已绑定的独立 VPS 设为主 VPS".to_string());
+    }
+    let demoted = if !cfg.host.trim().is_empty() {
+        let mut timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let id = loop {
+            let id = format!("vps_{timestamp}");
+            if !cfg.nat_nodes.iter().any(|node| node.id == id) {
+                break id;
+            }
+            timestamp += 1;
+        };
+        cfg.nat_nodes[index] = NatNodeConfig {
+            id: id.clone(),
+            name: cfg.name.clone(),
+            node_role: "vps".to_string(),
+            provider_name: cfg.provider_name.clone(),
+            group_name: cfg.group_name.clone(),
+            region: cfg.region.clone(),
+            plan: cfg.plan.clone(),
+            provider_profile_id: cfg.provider_profile_id.clone(),
+            billing_included_in_account: cfg.billing_included_in_account,
+            topology_role: cfg.topology_role.clone(),
+            portal_url: cfg.portal_url.clone(),
+            public_ip: cfg.host.clone(),
+            service_port: cfg.service_port,
+            monthly_quota_gb: cfg.monthly_quota_gb,
+            price_cny: cfg.price_cny,
+            expires_at: cfg.expires_at.clone(),
+            auto_renew: cfg.auto_renew,
+            ssh_port: cfg.ssh_port,
+            ssh_user: cfg.user.clone(),
+            ssh_key_path: cfg.key_path.clone(),
+            singbox_config_path: cfg
+                .primary_node_metadata
+                .as_ref()
+                .map(|node| node.singbox_config_path.clone())
+                .filter(|path| !path.is_empty())
+                .unwrap_or_else(|| cfg.engine_profile.config_path.clone()),
+            reality_public_key: cfg.reality_public_key.clone(),
+            engine_profile: cfg.engine_profile.clone(),
+            notes: cfg.notes.clone(),
+            billing_cycle: cfg.billing_cycle.clone(),
+            exit_adapter: ExitAdapterConfig {
+                adapter_type: "none".to_string(),
+                ..Default::default()
+            },
+            ..cfg.primary_node_metadata.clone().unwrap_or_default()
+        };
+        Some(id)
+    } else {
+        cfg.nat_nodes.remove(index);
+        None
+    };
+    // 预设与成员配额跟随机器身份，不跟随主副槽位移动。
+    let remap = |key: &str| -> Option<String> {
+        if let Some(suffix) = key.strip_prefix(&format!("{node_id}::")) {
+            Some(format!("vps_main::{suffix}"))
+        } else if let Some(suffix) = key.strip_prefix("vps_main::") {
+            demoted.as_ref().map(|id| format!("{id}::{suffix}"))
+        } else {
+            Some(key.to_string())
+        }
+    };
+    for preset in &mut cfg.export_presets {
+        preset.node_keys = preset
+            .node_keys
+            .iter()
+            .filter_map(|key| remap(key))
+            .collect();
+        preset.front_node_keys = preset
+            .front_node_keys
+            .iter()
+            .filter_map(|key| remap(key))
+            .collect();
+        for rule in &mut preset.app_routes {
+            rule.landing_keys = rule
+                .landing_keys
+                .iter()
+                .filter_map(|key| remap(key))
+                .collect();
+        }
+    }
+    cfg.member_quotas_gb = cfg
+        .member_quotas_gb
+        .iter()
+        .filter_map(|(key, value)| remap(key).map(|key| (key, *value)))
+        .collect();
+    cfg.primary_node_metadata = Some(node.clone());
+    cfg.billing_cycle = node.billing_cycle.clone();
+    cfg.host = node.public_ip;
+    cfg.name = node.name;
+    cfg.provider_name = node.provider_name;
+    cfg.group_name = node.group_name;
+    cfg.region = node.region;
+    cfg.ssh_port = node.ssh_port;
+    cfg.user = node.ssh_user;
+    if !node.ssh_key_path.trim().is_empty() {
+        cfg.key_path = node.ssh_key_path;
+    }
+    cfg.reality_public_key = node.reality_public_key;
+    cfg.monthly_quota_gb = node.monthly_quota_gb;
+    cfg.topology_role = node.topology_role;
+    cfg.provider_profile_id = node.provider_profile_id;
+    cfg.billing_included_in_account = node.billing_included_in_account;
+    cfg.price_cny = node.price_cny;
+    cfg.expires_at = node.expires_at;
+    cfg.auto_renew = node.auto_renew;
+    cfg.portal_url = node.portal_url;
+    cfg.plan = node.plan;
+    cfg.notes = node.notes;
+    cfg.service_port = node.service_port;
+    cfg.engine_profile = node.engine_profile;
+    if cfg.engine_profile.config_path.is_empty() {
+        cfg.engine_profile.config_path = node.singbox_config_path;
+    }
+    Ok(demoted)
 }
 
 /// 解析含 %USERPROFILE% 或 ~ 前缀的私钥路径（跨 Windows / macOS 自动归一化路径分隔符）
@@ -455,7 +668,11 @@ pub fn build_vless_link(
     sni: &str,
     short_id: &str,
 ) -> String {
-    let effective_flow = if flow.is_empty() { DEFAULT_VLESS_FLOW } else { flow };
+    let effective_flow = if flow.is_empty() {
+        DEFAULT_VLESS_FLOW
+    } else {
+        flow
+    };
     let effective_sni = if sni.is_empty() { DEFAULT_SNI } else { sni };
     let query: String = form_urlencoded::Serializer::new(String::new())
         .append_pair("encryption", "none")
@@ -469,7 +686,11 @@ pub fn build_vless_link(
         .finish();
     let label_raw = format!(
         "{}-{}",
-        if cfg.name.trim().is_empty() { "VPS" } else { cfg.name.trim() },
+        if cfg.name.trim().is_empty() {
+            "VPS"
+        } else {
+            cfg.name.trim()
+        },
         if name.is_empty() { "user" } else { name }
     );
     let tag: String = url::form_urlencoded::byte_serialize(label_raw.as_bytes()).collect();
@@ -481,6 +702,167 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_machine_fields_default_without_data_loss() {
+        let node: NatNodeConfig =
+            serde_json::from_str(r#"{"id":"legacy","publicIp":"192.0.2.10"}"#).unwrap();
+        assert!(!node.billing_included_in_account);
+        assert!(node.topology_role.is_empty());
+        let cfg: AppConfig = serde_json::from_str(r#"{"host":"192.0.2.10"}"#).unwrap();
+        assert_eq!(cfg.price_cny, 0.0);
+        assert_eq!(cfg.service_port, 0);
+        assert!(cfg.primary_node_metadata.is_none());
+    }
+
+    #[test]
+    fn malformed_existing_config_cannot_be_used_as_an_empty_transaction_base() {
+        let path = std::env::temp_dir().join(format!("nodedeck-test-{}.json", uuid::Uuid::new_v4()));
+        assert!(read_config(&path).is_ok());
+        fs::write(&path, b"{").unwrap();
+        assert!(read_config(&path).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"{");
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unbind_primary_preserves_local_preferences_and_node_pool() {
+        let mut cfg = AppConfig {
+            host: "192.0.2.10".to_string(),
+            name: "Primary".to_string(),
+            key_path: "example-key".to_string(),
+            price_cny: 42.0,
+            topology_role: "front".to_string(),
+            provider_profile_id: "example-account".to_string(),
+            billing_included_in_account: true,
+            nat_nodes: vec![NatNodeConfig {
+                id: "secondary".to_string(),
+                ..Default::default()
+            }],
+            export_presets: vec![ExportPresetConfig {
+                id: "export".to_string(),
+                ..Default::default()
+            }],
+            terminal_snippets: vec![TerminalSnippet {
+                id: "snippet".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let before = cfg.clone();
+        clear_primary_binding(&mut cfg);
+        assert!(cfg.host.is_empty());
+        assert!(cfg.name.is_empty());
+        assert!(cfg.topology_role.is_empty());
+        assert!(cfg.provider_profile_id.is_empty());
+        assert!(!cfg.billing_included_in_account);
+        assert_eq!(cfg.price_cny, 0.0);
+        assert_eq!(cfg.key_path, before.key_path);
+        assert_eq!(cfg.mihomo_api_url, before.mihomo_api_url);
+        assert_eq!(cfg.close_to_tray, before.close_to_tray);
+        assert_eq!(
+            serde_json::to_value(&cfg.nat_nodes).unwrap(),
+            serde_json::to_value(&before.nat_nodes).unwrap()
+        );
+        assert_eq!(cfg.export_presets[0].id, "export");
+        assert_eq!(cfg.terminal_snippets[0].id, "snippet");
+    }
+
+    #[test]
+    fn promote_swaps_machine_fields_and_references_then_round_trips_metadata() {
+        let secondary = NatNodeConfig {
+            id: "secondary".to_string(),
+            node_role: "vps".to_string(),
+            name: "Secondary".to_string(),
+            public_ip: "198.51.100.20".to_string(),
+            ssh_port: 2222,
+            ssh_user: "operator".to_string(),
+            ssh_key_path: "secondary-key".to_string(),
+            topology_role: "landing".to_string(),
+            billing_cycle: "yearly".to_string(),
+            price_cny: 120.0,
+            share_link: "socks://example@198.51.100.20:1080".to_string(),
+            singbox_config_path: "/etc/sing-box/secondary.json".to_string(),
+            engine_profile: EngineProfileConfig {
+                config_path: "/etc/sing-box/engine.json".to_string(),
+                ..Default::default()
+            },
+            traffic_snapshot: Some(TrafficSnapshot {
+                used_bytes: 1234,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut cfg = AppConfig {
+            host: "192.0.2.10".to_string(),
+            name: "Primary".to_string(),
+            key_path: "primary-key".to_string(),
+            topology_role: "front".to_string(),
+            price_cny: 30.0,
+            billing_cycle: "quarterly".to_string(),
+            nat_nodes: vec![secondary.clone()],
+            export_presets: vec![ExportPresetConfig {
+                node_keys: vec!["secondary::user".to_string()],
+                front_node_keys: vec!["vps_main::front".to_string()],
+                ..Default::default()
+            }],
+            member_quotas_gb: HashMap::from([
+                ("secondary::user".to_string(), 25.0),
+                ("vps_main::user".to_string(), 50.0),
+            ]),
+            ..Default::default()
+        };
+        let id = promote_primary_binding(&mut cfg, "secondary")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.host, secondary.public_ip);
+        assert_eq!(cfg.billing_cycle, "yearly");
+        assert_eq!(cfg.nat_nodes[0].id, id);
+        assert_eq!(cfg.nat_nodes[0].billing_cycle, "quarterly");
+        assert_eq!(cfg.nat_nodes[0].public_ip, "192.0.2.10");
+        assert_eq!(cfg.export_presets[0].node_keys, vec!["vps_main::user"]);
+        assert_eq!(
+            cfg.export_presets[0].front_node_keys,
+            vec![format!("{id}::front")]
+        );
+        assert_eq!(cfg.member_quotas_gb["vps_main::user"], 25.0);
+        assert_eq!(cfg.member_quotas_gb[&format!("{id}::user")], 50.0);
+        promote_primary_binding(&mut cfg, &id).unwrap();
+        assert_eq!(cfg.host, "192.0.2.10");
+        let restored = &cfg.nat_nodes[0];
+        assert_eq!(restored.share_link, secondary.share_link);
+        assert_eq!(restored.traffic_snapshot.as_ref().unwrap().used_bytes, 1234);
+        assert_eq!(restored.singbox_config_path, secondary.singbox_config_path);
+        assert_eq!(
+            restored.engine_profile.config_path,
+            secondary.engine_profile.config_path
+        );
+        assert_eq!(restored.ssh_key_path, secondary.ssh_key_path);
+    }
+
+    #[test]
+    fn promote_into_empty_slot_keeps_fallback_key_and_rejects_nat() {
+        let mut cfg = AppConfig {
+            key_path: "fallback-key".to_string(),
+            nat_nodes: vec![NatNodeConfig {
+                id: "secondary".to_string(),
+                node_role: "vps".to_string(),
+                public_ip: "203.0.113.10".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(promote_primary_binding(&mut cfg, "missing").is_err());
+        cfg.nat_nodes[0].node_role = "nat".to_string();
+        assert!(promote_primary_binding(&mut cfg, "secondary").is_err());
+        cfg.nat_nodes[0].node_role = "vps".to_string();
+        assert!(promote_primary_binding(&mut cfg, "secondary")
+            .unwrap()
+            .is_none());
+        assert_eq!(cfg.host, "203.0.113.10");
+        assert_eq!(cfg.key_path, "fallback-key");
+        assert!(cfg.nat_nodes.is_empty());
+    }
+
+    #[test]
     fn export_preset_deserializes_legacy_v110_json() {
         let raw = r#"{"id":"p1","name":"Legacy","format":"yaml","nodeKeys":["a"],"excludeHighMult":true}"#;
         let parsed: ExportPresetConfig = serde_json::from_str(raw).unwrap();
@@ -489,12 +871,34 @@ mod tests {
         assert!(parsed.app_routes.is_empty());
         assert_eq!(parsed.exit_fallback_mode, "");
         assert!(!parsed.include_all_managed_ips);
+        assert_eq!(parsed.standalone_layout, "");
+        assert_eq!(parsed.media_google_region_mode, "");
+        assert_eq!(parsed.mrs_mirror_id, "");
+        assert_eq!(parsed.include_cn_fallback_direct, None);
 
         let with_apps = r#"{"id":"p2","name":"BybitSafe","appRoutes":[{"id":"r1","presetId":"bybit","name":"Bybit","icon":"🟡","domains":["bybit.com"],"keywords":["bybit"],"targetMode":"custom_group","landingKeys":["nat_jp"],"fallbackRegions":["JP","KR","TW"],"blockedRegions":["US","HK"]}]}"#;
         let parsed2: ExportPresetConfig = serde_json::from_str(with_apps).unwrap();
         assert_eq!(parsed2.app_routes.len(), 1);
         assert_eq!(parsed2.app_routes[0].name, "Bybit");
-        assert_eq!(parsed2.app_routes[0].fallback_regions, vec!["JP", "KR", "TW"]);
+        assert_eq!(
+            parsed2.app_routes[0].fallback_regions,
+            vec!["JP", "KR", "TW"]
+        );
+    }
+
+    #[test]
+    fn export_preset_preserves_new_layout_mirror_and_optional_direct_setting() {
+        let raw = r#"{"id":"new","standaloneLayout":"dual_landing","mediaGoogleRegionMode":"match_landing_airport","mrsMirrorId":"fastly","includeCnFallbackDirect":false}"#;
+        let parsed: ExportPresetConfig = serde_json::from_str(raw).unwrap();
+        let encoded = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(encoded["standaloneLayout"], "dual_landing");
+        assert_eq!(encoded["mediaGoogleRegionMode"], "match_landing_airport");
+        assert_eq!(encoded["mrsMirrorId"], "fastly");
+        assert_eq!(encoded["includeCnFallbackDirect"], false);
+        let decoded: ExportPresetConfig = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded.include_cn_fallback_direct, Some(false));
+        let enabled: ExportPresetConfig = serde_json::from_str(r#"{"includeCnFallbackDirect":true}"#).unwrap();
+        assert_eq!(enabled.include_cn_fallback_direct, Some(true));
     }
 
     #[test]
@@ -508,6 +912,9 @@ mod tests {
         let s2 = p2.to_string_lossy();
         assert!(!s2.to_ascii_lowercase().contains("%userprofile%"));
         #[cfg(not(target_os = "windows"))]
-        assert!(!s2.contains('\\'), "unix paths should normalize backslashes: {s2}");
+        assert!(
+            !s2.contains('\\'),
+            "unix paths should normalize backslashes: {s2}"
+        );
     }
 }

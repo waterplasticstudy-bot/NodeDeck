@@ -1808,3 +1808,102 @@ pre.terminal.code-preview {
   font-weight: 700;
 }
 
+
+/* 机器纳管向导、账单日期与拓扑推荐复用语义 token。 */
+.machine-preset-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-2);
+  margin-bottom: var(--space-4);
+}
+.machine-preset {
+  white-space: normal;
+  min-height: 3rem;
+}
+.machine-preset.active {
+  border-color: var(--blue);
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+.machine-preset:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
+}
+.asset-price,
+.asset-card .text-right .sub-note {
+  white-space: nowrap;
+}
+.asset-card .text-right {
+  flex-shrink: 0;
+}
+.machine-lineage {
+  color: var(--blue);
+}
+#natAdvancedDetails summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#natQuickImportInput {
+  flex: 1;
+  min-width: 0;
+}
+.export-node-item.topology-front {
+  border-color: var(--blue);
+  background: var(--blue-bg);
+}
+.export-node-item.topology-landing {
+  border-color: var(--green);
+  background: var(--green-bg);
+}
+@media (max-width: 600px) {
+  .machine-preset-grid {
+    grid-template-columns: 1fr;
+  }
+  .asset-card > .flex-between {
+    flex-wrap: wrap;
+    gap: var(--space-2);
+  }
+}
+
+.asset-date {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+/* 审计连接留存与双跳观测沿用公共卡片、胶囊和主题 token。 */
+.audit-ended {
+  color: var(--muted);
+  opacity: 0.7;
+}
+.hop-flow-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+.hop-flow-grid > section {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.hop-flow-grid h4 {
+  margin: 0 0 var(--space-2);
+}
+.hop-metric {
+  margin: var(--space-3) 0;
+  font-weight: 600;
+}
+.hop-connection-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+#auditConnWindowSeg {
+  flex-shrink: 0;
+}
+@media (max-width: 1000px) {
+  .hop-flow-grid {
+    grid-template-columns: 1fr;
+  }
+}
+.pill.teal {
+  color: var(--teal);
+  background: color-mix(in srgb, var(--teal) 12%, transparent);
+}

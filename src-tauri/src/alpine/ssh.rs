@@ -5,7 +5,7 @@ use crate::config::{get_ssh_bin, resolve_key_path, AppConfig, NatNodeConfig};
 use crate::constants::CREATE_NO_WINDOW;
 use crate::constants::{
     ALPINE_CONFIG_PATH_PATTERN, ALPINE_SSH_TIMEOUT_MS, DEFAULT_NAT_SINGBOX_CONFIG,
-    NAT_BACKUP_NAME_PATTERN, SSH_CONNECT_TIMEOUT_SECS,
+    NAT_BACKUP_NAME_PATTERN, SKIP_HOST_EXIT_API_SENTINEL, SSH_CONNECT_TIMEOUT_SECS,
 };
 use crate::ssh_client::SshError;
 use regex::Regex;
@@ -59,6 +59,9 @@ fn validate_safe_api_url(raw: &str) -> Result<Option<String>, SshError> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Ok(None);
+    }
+    if trimmed == SKIP_HOST_EXIT_API_SENTINEL {
+        return Ok(Some(trimmed.to_string()));
     }
     if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return Err(SshError::new(
@@ -509,7 +512,10 @@ pub async fn probe_node_capabilities_ssh(
     node: &NatNodeConfig,
     fallback_key_path: &str,
 ) -> Result<Value, SshError> {
-    let api_opt = if node.exit_adapter.api_base_url.trim().is_empty() {
+    let skip_host_api = node.node_role == "vps" || node.exit_adapter.adapter_type == "none";
+    let api_opt = if skip_host_api {
+        Some(SKIP_HOST_EXIT_API_SENTINEL)
+    } else if node.exit_adapter.api_base_url.trim().is_empty() {
         None
     } else {
         Some(node.exit_adapter.api_base_url.as_str())
@@ -555,7 +561,9 @@ pub async fn probe_vps_capabilities_ssh(cfg: &AppConfig) -> Result<Value, SshErr
     } else {
         cfg.user.trim()
     };
-    let remote_sh = format!("sh -s -- probe_capabilities '{safe_cfg}'");
+    let remote_sh = format!(
+        "sh -s -- probe_capabilities '{safe_cfg}' '' '{SKIP_HOST_EXIT_API_SENTINEL}'"
+    );
     let (stdout, elapsed_ms) = exec_alpine_script_once(
         &key_file,
         cfg.ssh_port,

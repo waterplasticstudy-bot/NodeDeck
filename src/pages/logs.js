@@ -1,5 +1,5 @@
 /**
- * sing-box 运维工具箱与实时日志页（支持主 VPS 与 Alpine NAT 自适应隔离 + 日志语义高亮 + 一键导出）
+ * sing-box 运维工具箱与实时日志页（统一独立 VPS 长连接、POSIX 降级与日志导出）
  */
 
 import { showToast } from '../components/toast.js';
@@ -10,6 +10,7 @@ import {
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import { countryFlag, esc } from '../utils/format.js';
+import { getManagedNode, isUnifiedVpsNode } from '../utils/node-pool.js';
 import { getActiveNatNode } from './nat-overview.js';
 import { openIpCheckSheet } from './overview.js';
 
@@ -55,8 +56,20 @@ async function openNatWebTerminal(node) {
 }
 
 export async function loadLogs(appState) {
-  const isVps = !appState || appState.activeNodeId === MAIN_VPS_NODE_ID;
+  const nodeId = appState.activeNodeId;
+  const loadSeq = appState.logsLoadSeq = (appState.logsLoadSeq || 0) + 1;
+  const current = getManagedNode(appState.localConfig, nodeId);
+  const isVps = isUnifiedVpsNode(appState.localConfig, nodeId, appState.vpsNoPythonIds);
   const lines = Number($('logLines').value) || 150;
+  appState.rawLogs = '';
+  $('logsTerminal').textContent = '正在读取当前节点日志...';
+  $('svcOutput').classList.add('hidden');
+  if (!current) {
+    $('logsContentWrap').classList.add('hidden');
+    $('logsNatUnconfigured').classList.remove('hidden');
+    $('logsNatUnconfigured').innerHTML = '<div class="card empty-state-box">请先添加或选择机器</div>';
+    return;
+  }
 
   if (isVps) {
     $('logsNatUnconfigured').classList.add('hidden');
@@ -64,15 +77,22 @@ export async function loadLogs(appState) {
     $('svcReloadBtn').classList.remove('hidden');
     $('logsIpCheckBtn').classList.remove('hidden');
     $('logsNatTerminalBtn').classList.add('hidden');
-    $('logsScopeTitle').textContent = `sing-box 运维工具箱（主 VPS · ${appState.localConfig?.name || 'Primary VPS'}）`;
+    $('logsScopeTitle').textContent = '独立 VPS · sing-box 运维工具箱（systemd / journalctl）';
     $('logsScopeSub').textContent = '常用诊断命令全部按钮化，无需手动敲 SSH 指令';
-    $('logsStreamTitle').textContent = 'sing-box 运行日志（主 VPS）';
+    $('logsStreamTitle').textContent = `${current.name} · sing-box 运行日志`;
 
     try {
-      const { logs } = await invokeCmd('get_logs', { lines });
+      const { logs } = await invokeCmd('get_logs', { lines, nodeId });
+      if (appState.activeNodeId !== nodeId || appState.logsLoadSeq !== loadSeq) return;
       appState.rawLogs = logs || '(暂无日志)';
       renderLogs(appState);
     } catch (err) {
+      if (appState.activeNodeId !== nodeId || appState.logsLoadSeq !== loadSeq) return;
+      if ((err.code === 'NO_PYTHON3' || String(err.message).includes('NO_PYTHON3')) && nodeId !== MAIN_VPS_NODE_ID) {
+        appState.vpsNoPythonIds ??= new Set();
+        appState.vpsNoPythonIds.add(nodeId);
+        return loadLogs(appState);
+      }
       $('logsTerminal').textContent = `加载失败：${err.message}`;
     }
     return;
@@ -106,16 +126,18 @@ export async function loadLogs(appState) {
   $('svcReloadBtn').classList.add('hidden');
   $('logsIpCheckBtn').classList.add('hidden');
   $('logsNatTerminalBtn').classList.remove('hidden');
-  $('logsScopeTitle').textContent = `${flag} ${node.name} · Alpine 运维工具箱`;
+  $('logsScopeTitle').textContent = `${flag} ${node.name} · POSIX 运维工具箱`;
   $('logsScopeSub').textContent = `当前已锁定操作 ${node.publicIp}:${node.sshPort}（已隔离主 VPS，绝不误触）`;
   $('logsStreamTitle').textContent = `${flag} ${node.name} · sing-box 运行日志 (/var/log/sing-box.log)`;
   $('logsTerminal').textContent = '正在经 Alpine SSH 读取最新日志...';
 
   try {
     const { logs } = await invokeCmd('get_nat_alpine_logs', { nodeId: node.id, lines });
+    if (appState.activeNodeId !== nodeId || appState.logsLoadSeq !== loadSeq) return;
     appState.rawLogs = logs || '(暂无日志)';
     renderLogs(appState);
   } catch (err) {
+    if (appState.activeNodeId !== nodeId || appState.logsLoadSeq !== loadSeq) return;
     $('logsTerminal').textContent = `读取 Alpine NAT 日志失败：${err.message}`;
   }
 }
@@ -126,7 +148,7 @@ export function initLogsEvents(appState, { reloadOverview, openNatEditor, openTe
   $('logAutoScroll').addEventListener('change', () => renderLogs(appState));
   $('refreshLogsBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, () => loadLogs(appState)));
   $('logsOpenPtyBtn')?.addEventListener('click', () => openTerminalShell());
-  $('logsIpCheckBtn').addEventListener('click', openIpCheckSheet);
+  $('logsIpCheckBtn').addEventListener('click', () => openIpCheckSheet(appState));
 
   $('logsNatTerminalBtn').addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
     const node = getActiveNatNode(appState);
@@ -181,26 +203,35 @@ export function initLogsEvents(appState, { reloadOverview, openNatEditor, openTe
 
   document.querySelectorAll('[data-svc]').forEach((btn) => btn.addEventListener('click', () => {
     const action = btn.dataset.svc;
+    const nodeId = appState.activeNodeId;
+    if (!getManagedNode(appState.localConfig, nodeId)) return showToast('请先选择机器', true);
     withButtonLoading(btn, async () => {
       const outEl = $('svcOutput');
       outEl.classList.remove('hidden');
       outEl.textContent = '执行中...';
       try {
-        const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID;
+        const isVps = isUnifiedVpsNode(appState.localConfig, nodeId, appState.vpsNoPythonIds);
         let res;
         if (isVps) {
-          res = await invokeCmd('run_service_action', { action });
+          try {
+            res = await invokeCmd('run_service_action', { action, nodeId });
+          } catch (err) {
+            if (!(err.code === 'NO_PYTHON3' || String(err.message).includes('NO_PYTHON3')) || nodeId === MAIN_VPS_NODE_ID) throw err;
+            appState.vpsNoPythonIds ??= new Set();
+            appState.vpsNoPythonIds.add(nodeId);
+            res = await invokeCmd('run_nat_alpine_action', { nodeId, action });
+          }
         } else {
-          const node = getActiveNatNode(appState);
-          if (!node) return;
-          res = await invokeCmd('run_nat_alpine_action', { nodeId: node.id, action });
+          res = await invokeCmd('run_nat_alpine_action', { nodeId, action });
         }
+        if (appState.activeNodeId !== nodeId) return;
         outEl.textContent = res.output || '执行完成';
         showToast('执行完成');
         if (action === 'restart' || action === 'reload') {
           setTimeout(reloadOverview, POST_MUTATION_REFRESH_MS);
         }
       } catch (err) {
+        if (appState.activeNodeId !== nodeId) return;
         outEl.textContent = `执行失败：${err.message}`;
         showToast(err.message, true);
       }

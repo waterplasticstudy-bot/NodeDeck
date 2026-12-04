@@ -9,9 +9,9 @@
 | 模块路径 | 职责说明 | 核心导出 / 唯一入口 |
 | :--- | :--- | :--- |
 | `/server.js` | AI Studio / 浏览器预览模式 Express 静态服务（`0.0.0.0:3000`） | `npm run dev` / `npm run start` |
-| `/src/app.js` | 前端主入口：路由调度、多机/多厂家节点池切换器、竞态防护 (`navSeq`)、命令面板 (`Ctrl+K`)、主题与定时轮询 | `bootstrap()`, `renderNodeSwitcher()`, `switchToNode()` |
+| `/src/app.js` | 切机时清空旧摘要并异步同步当前节点，审计定时器静默刷新；纯 VPS 节点池隐藏 NAT 筛选 | `bootstrap()`, `renderNodeSwitcher()`, `switchToNode()`, `loadActiveOverview()` |
 | `/src/utils/bridge.js` | Tauri v2 IPC 与演示模式透明分流桥（**全前端唯一后端调用入口**） | `invokeCmd()`, `isDemoMode()`, `setDemoMode()`, `copyToClipboard()`, `withButtonLoading()`, `openExternal()`, `onPtyData()`, `onPtyExit()` |
-| `/src/utils/demo-mock.js` | 零隐私全量内存模拟器（RFC 5737 虚构多机/多面板/多厂家集群） | `demoInvoke()`, `resetDemoState()`, `getDemoSeedHistories()` |
+| `/src/utils/demo-mock.js` | 内存演示配置、独立节点审计与日志、SSH 快填、解绑和主副互换。双 VPS 样本包含同一成员两端的来源、目的 IP 与模拟握手 | `demoInvoke()`, `resetDemoState()`, `getDemoSeedHistories()` |
 
 ---
 
@@ -19,8 +19,9 @@
 
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
-| `/src/constants/ui-constants.js` | 前端全量业务常量、健康阈值、全协议 Schema 注册表、引擎/面板能力目录、多厂家 NAT 出口适配器预设、通用地区旗帜推断词典 | `MAIN_VPS_NODE_ID`, `HEALTH_THRESHOLDS`, `PROTOCOL_REGISTRY`, `ENGINE_CATALOG`, `EXIT_ADAPTER_PRESETS`, `REGION_KEYWORD_FLAGS`, `INBOUND_PRESETS`, `COUNTRY_FLAGS` |
-| `/src-tauri/src/constants.rs` | Rust 端集中常量、超时阈值、安全校验正则（含动态出口代号正则 `EXIT_CODE_PATTERN` 与全协议白名单 `SUPPORTED_INBOUND_PROTOS`） | `EXIT_CODE_PATTERN`, `SUPPORTED_INBOUND_PROTOS`, `INBOUND_TAG_PATTERN`, `MEMBER_NAME_PATTERN` |
+| `/src/constants/ui-constants.js` | 角色快选、拓扑推荐、节点徽标，以及引擎、协议、出口和地区注册表 | `MACHINE_QUICK_PRESETS`, `TOPOLOGY_ROLES`, `TOPOLOGY_ROLE_META`, `MANAGED_NODE_ROLE_META`, `PROTOCOL_REGISTRY`, `EXPORT_FORMAT_CATALOG`, `ENGINE_CATALOG`, `EXIT_ADAPTER_PRESETS`, `REGION_KEYWORD_FLAGS` |
+| `/src/constants/ui-constants.js` | 审计留存上限和国内域名提示；三形态导出的布局、区域策略、模板、镜像与 DNS | `AUDIT_RECENT_LIMIT`, `AUDIT_RECENT_TTL_MS`, `DOMESTIC_LEAK_DOMAIN_RE`, `STANDALONE_LAYOUT_OPTIONS`, `MEDIA_GOOGLE_MODES`, `EXPORT_SCENARIO_TEMPLATES`, `MRS_MIRROR_CATALOG`, `CORE_CN_FALLBACK_DOMAINS`, `EXPORT_DNS_ENDPOINTS` |
+| `/src-tauri/src/constants.rs` | Rust 端集中常量、超时阈值、端口允许规则（含 `:443`）、独立 VPS 跳过宿主机 API 哨兵与安全校验正则 | `EXIT_CODE_PATTERN`, `SUPPORTED_INBOUND_PROTOS`, `STANDARD_TLS_PORT`, `MIN_HIGH_LISTEN_PORT`, `SKIP_HOST_EXIT_API_SENTINEL`, `INBOUND_TAG_PATTERN`, `MEMBER_NAME_PATTERN` |
 
 ---
 
@@ -28,9 +29,9 @@
 
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
-| `/src/utils/node-pool.js` | **统一多机多厂家节点池与能力归一化引擎**：旧配置自动迁移、多 VPS/多 NAT 统一查询、按角色/厂家筛选、动态 NAT 出口合并与新出口识别、按机器 OS/脚本计算可用协议矩阵 | `normalizeNodePool()`, `getManagedNode()`, `isPrimaryVps()`, `isVpsNode()`, `listProviders()`, `filterNodePool()`, `inferExitFlag()`, `normalizeDynamicExits()`, `resolveSupportedProtocols()` |
+| `/src/utils/node-pool.js` | 节点归一化、独立 VPS 长连接能力、离线粘贴解析、账单去重和导出引用扫描，以及动态出口和协议能力 | `isPrimaryBound()`, `normalizeNodePool()`, `getManagedNode()`, `isUnifiedVpsNode()`, `parseQuickImportText()`, `findPresetsReferencingNode()`, `calcDeduplicatedMonthlyCost()`, `listProviders()`, `filterNodePool()`, `normalizeDynamicExits()`, `resolveSupportedProtocols()` |
 | `/src/utils/format.js` | 纯函数格式化、账单折算、到期评估、加密随机凭据、多协议标准分享链接（支持 VLESS/VMess/Trojan/SS/Hysteria2/TUIC/AnyTLS/SOCKS/HTTP/Mixed/WireGuard） | `fmtBytes()`, `fmtPingMs()`, `fmtUptime()`, `esc()`, `countryFlag()`, `getExpiryMeta()`, `randomUuidV4()`, `randomSs2022Key()`, `randomHex()`, `buildStandardNodeLink()`, `buildMihomoYaml()` |
-| `/src/utils/client-export.js` | 纯本地离线客户端配置生成器（全平台 `.yaml` 与 Bettbox/Verge `.js`）、多协议代理块渲染、Go RE2 校验、APP 专属防风控分流 | `renderSingleProxyYaml()`, `validateExportDraft()`, `buildAllPlatformYaml()`, `buildBettboxUniversalJs()`, `APP_ROUTE_CATALOG` |
+| `/src/utils/client-export.js` | 三种离线格式共用服务域规则。纯自建支持极简、标准、双落地与多前置故障转移，订阅格式支持同区低倍率媒体组。生成内容随草稿检查 RE2 及 YAML 目标和规则集引用 | `renderSingleProxyYaml()`, `lintGeneratedExport(content, format)`, `validateExportDraft()`, `buildAllPlatformYaml()`, `buildStandaloneYaml()`, `buildBettboxUniversalJs()`, `APP_ROUTE_CATALOG` |
 | `/src/utils/qrcode.js` | 零依赖离线 ISO/IEC 18004 二维码 SVG 编码器（V1–V16，UTF-8 安全） | `renderQrSvg()` |
 
 ---
@@ -47,7 +48,7 @@
 | `/src/components/ring-card.js` | Apple Activity Ring 圆环进度与健康胶囊更新 | `setRing()`, `setHealthPill()` |
 | `/src/components/area-chart.js` | 自适应 SVG 面积折线图（含悬浮提示） | `drawAreaChart()`, `renderOverviewCharts()` |
 | `/src/components/qr-modal.js` | 离线二维码展示弹窗 | `openQrModal()`, `initQrModalEvents()` |
-| `/src/components/config-exporter.js` | 离线多节点配置文件导出交互向导 | `openConfigExporter()`, `openConfigExporterWithDomain()`, `initConfigExporter()` |
+| `/src/components/config-exporter.js` | 离线多节点向导支持四场景快填、单个成员的拓扑勾选、镜像与直连选项。预览、复制、保存共用同一生成与校验流程；协议凭证复用 `format.getExportCredentials()` | `openConfigExporter()`, `openConfigExporterWithDomain()`, `initConfigExporter()` |
 
 ---
 
@@ -55,16 +56,16 @@
 
 | 模块路径 | 页面职责 | 核心导出 |
 | :--- | :--- | :--- |
-| `/src/pages/overview.js` | 主 VPS 实时总览、系统/引擎能力画像探测条、安全体检、出口 IP 体检 | `loadOverview()`, `initOverviewEvents()`, `hideBanner()` |
-| `/src/pages/nat-overview.js` | 通用多机/多厂家节点总览（额外 VPS + 全部 NAT）：SWR 缓存、系统与面板能力画像、动态 NAT 出口自动发现/同步/切换与厂家适配器配置 | `loadNatOverview()`, `initNatOverviewEvents()`, `getActiveNatNode()`, `renderNatPingChart()` |
+| `/src/pages/overview.js` | 统一独立 VPS 实时总览（主 VPS + 任意已配 SSH 的扩展独立 VPS，按 `nodeId` 隔离趋势曲线）、引擎能力画像、安全与防入侵体检、出口 IP 体检 | `loadOverview()`, `initOverviewEvents()`, `openIpCheckSheet()`, `hideBanner()` |
+| `/src/pages/nat-overview.js` | 通用多机/多厂家轻量节点总览（全部 NAT + 无 Python 扩展 VPS 降级视图）：SWR 缓存、系统与面板能力画像、动态 NAT 出口自动发现/同步/切换与厂家适配器配置 | `loadNatOverview()`, `initNatOverviewEvents()`, `getActiveNatNode()`, `renderNatPingChart()` |
 | `/src/pages/singbox.js` | 节点引擎与协议管理中心：根据机器实测 OS 与面板（`sing-box` / `sb` / `s-ui` / `3x-ui` / `xray`）动态渲染可用协议矩阵、自适应入站表单与配置回滚 | `loadSingboxConfig()`, `initSingboxEvents()` |
-| `/src/pages/users.js` | 跨节点用户归属矩阵与凭证分发 | `loadUsers()`, `initUsersEvents()` |
-| `/src/pages/audit.js` | 按成员实时流量监控、防外泄预警与持久化流量账本 | `loadAudit()`, `initAuditEvents()` |
+| `/src/pages/users.js` | 跨节点归属矩阵、角色筛选和单机凭证管理。在搜索与筛选前计算前置及落地成员差异，目标端存在读失败时保留未知状态 | `getCredentialGaps()`, `loadUsers()`, `initUsersEvents()` |
+| `/src/pages/audit.js` | 当前机审计、来源历史及持久账本。同机静默刷新失败保留上一帧，连接明细可暂停，按节点留存最近 60 秒最多 200 条记录。双机弹窗并发采样，按成员与 IP 归属展示两端观测 | `loadAudit(appState, {silent})`, `mergeRecentConnections()`, `describeAuditConnection()`, `openHopInspector()`, `initAuditEvents()` |
 | `/src/pages/mihomo.js` | 本机 Mihomo / Clash API 全链路策略组、延迟测试、规则与连接表 | `loadMihomo()`, `initMihomoEvents()` |
-| `/src/pages/terminal.js` | 内置 xterm.js 多标签交互 SSH 终端与快捷命令抽屉 | `loadTerminal()`, `openTerminalWithCmd()`, `fitActiveTerminal()`, `initTerminalEvents()` |
-| `/src/pages/logs.js` | 运行日志高亮查看与服务运维控制 | `loadLogs()`, `initLogsEvents()` |
-| `/src/pages/assets.js` | 续费台账、多账号隔离沙箱与**统一机器（多 VPS / 多 NAT / 多厂家）增删改编辑器** | `loadAssets()`, `openNatEditor()`, `updateAssetsNavBadge()`, `initAssetsEvents()` |
-| `/src/pages/settings.js` | 主机配置、外观 DIY 与桌面托盘行为设置 | `loadConfigUI()`, `applyAppearancePrefs()`, `loadAppearancePrefs()`, `initSettingsEvents()` |
+| `/src/pages/terminal.js` | 多标签 SSH 终端与快捷命令，自动复用标签时核对主机、端口、用户及演示状态 | `loadTerminal()`, `openTerminalWithCmd()`, `fitActiveTerminal()`, `initTerminalEvents()` |
+| `/src/pages/logs.js` | 独立 VPS 的 journalctl、服务操作和出口 IP 体检，缺少 Python 时回退到同一扩展节点的 POSIX 日志 | `loadLogs()`, `initLogsEvents()` |
+| `/src/pages/assets.js` | 统一机器向导与角色预设、SSH 快填和免密、关联账号与周期价、主机入池、血缘筛选、主副互换及解绑预设警示 | `loadAssets()`, `renderAssetsPage()`, `openNatEditor()`, `unbindManagedNode()`, `updateAssetsNavBadge()`, `initAssetsEvents()` |
+| `/src/pages/settings.js` | 主 VPS 拓扑、厂家和账单、表单目标 SSH 测试与免密、解绑、主题与桌面托盘行为 | `loadConfigUI()`, `initSettingsEvents()`, `applyAppearancePrefs()`, `loadAppearancePrefs()` |
 
 ---
 
@@ -73,13 +74,16 @@
 | 模块路径 | 职责说明 |
 | :--- | :--- |
 | `/src-tauri/src/lib.rs` | Tauri 应用装配与全部 IPC 命令注册表（`#![deny(dead_code, unused_imports)]`） |
-| `/src-tauri/src/config.rs` | 本机 `config.json` 读写，包含 `AppConfig`、`NatNodeConfig`（扩展支持 `node_role` / `provider_name` / `group_name` / `engine_profile` / `exit_adapter`）、`ProviderAccountConfig` |
-| `/src-tauri/src/commands.rs` | 全量 IPC 命令处理层，含通用能力探测 `probe_node_capabilities` 与多协议/多节点调度 |
+| `/src-tauri/src/config.rs` · `ExportPresetConfig` | `standaloneLayout`、`mediaGoogleRegionMode`、`mrsMirrorId`、`includeCnFallbackDirect` 支持旧 JSON。缺省分别使用标准布局、默认策略、TestingCF 与启用国内直连；显式 false 可往返保存。 |
+| `/src-tauri/src/config.rs` | 本机配置读写和主机互换事务。`AppConfig` 与 `NatNodeConfig` 支持拓扑、账号、周期价等兼容字段。`clear_primary_binding` 保留应用偏好与资产清单，`promote_primary_binding` 迁移导出引用及配额。`billingCycle` 保留价格周期，`primaryNodeMetadata` 保留原机器的分享链接及流量快照。 |
+| `/src-tauri/src/ssh_client.rs` | 独立 VPS 持久 SSH JSON-RPC 会话、按节点隔离和按端点身份复用。`validate_ssh_target` 校验 SSH 参数，`launch_ssh_key_wizard` 安装公钥，`probe_ssh_target_quick_fill` 在 8 秒期限内执行只读探测。 |
+| `/src-tauri/src/commands.rs` | `unbind_primary_vps`、`promote_node_to_primary`、`probe_ssh_quick_fill`；`launch_ssh_wizard` 支持可选节点或显式表单目标。`get_audit`、`close_vps_conn`、`get_logs`、`run_service_action` 按 `nodeId` 路由。`manage_node_ledger` 支持轻量探针降级；`get_all_nodes_users` 返回 `nodeKind`、`nodeRole`、`topologyRole`。另提供总览、体检和 `probe_node_capabilities`。 |
 | `/src-tauri/src/alpine/exits.rs` | 动态 NAT 出口发现、延迟解析、无硬编码白名单安全切换与多厂家适配器执行 |
 | `/src-tauri/src/alpine/ssh.rs` | 轻量 POSIX SSH 脚本执行器、系统概览与跨发行版能力探测（`probe_node_capabilities_ssh`） |
 | `/src-tauri/src/alpine/config.rs` | 远端配置原子变更、备份与回滚（支持扩展协议族） |
-| `/src-tauri/assets/remote_agent_alpine.sh` | 零 Python 依赖 POSIX 远端探针（支持 `probe_capabilities`、动态出口发现/自定义 API 地址切换、原子配置与账本） |
-| `/src-tauri/assets/remote_agent.py` | 主 VPS Python 远端运维探针 |
+| `/src-tauri/assets/remote_agent_alpine.sh` | 零 Python 依赖 POSIX 远端探针（支持 `probe_capabilities` 跳过独立 VPS 宿主机 API 探测、动态出口发现/切换、原子配置及 `systemd`/`OpenRC` 双模式持久化流量账本） |
+| `/src-tauri/assets/remote_agent.py` | 独立 VPS 常驻 JSON-RPC 探针。`audit` 保留 host 并输出 destIP。`probe_tcp_hop` 以 stdlib 进行 1–5 次 TCP 握手，返回各次耗时、成功样本平均和失败率。 |
+| `/src-tauri/src/commands.rs` · `probe_hop_latency` | 校验来源、受管目标及已配置服务端口，经来源 VPS 的持久 SSH 会话调用 `probe_tcp_hop`。`constants.rs` 集中维护三次采样与调用超时。 |
 
 ---
 
@@ -87,5 +91,6 @@
 
 | 脚本路径 | 验证内容 |
 | :--- | :--- |
-| `/scripts/verify-all.mjs` | ES Import / DOM ID / Rust-Demo 命令双向覆盖 / 多机节点池 / 动态 NAT 出口 / 多协议链接与 YAML / QR 编解码 / 隐私防泄漏全链路回归 |
+| `/scripts/verify-all.mjs` | Import / DOM / IPC、原生弹窗、远端脚本 LF、隐私、离线导出与二维码；覆盖解绑空态、SSH 能力与快填、分享链接与 SSH 文本解析、月费去重、方案引用、主副互换和扩展机审计/日志隔离。 |
 | `/scripts/privacy-check.mjs` | 个人配置文件、私钥、订阅 Token 与非 RFC 5737 公网 IP 零泄漏扫描 |
+| `/scripts/verify-all.mjs` · M1–M4 | 覆盖静默刷新失败保帧、60 秒留存、双机目的与来源归属、三次握手响应、成员凭证差异、三种自建布局、五种机场输入、镜像及规则引用闭合。 |

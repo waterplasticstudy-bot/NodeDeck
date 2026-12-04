@@ -45,6 +45,11 @@ export const NODE_ROLE_LABELS = {
 
 /** 轮询与图表采样参数 */
 export const DEFAULT_POLL_MS = 10000;
+// 每台机器独立的短连接观察窗口与内存上限。
+export const AUDIT_RECENT_TTL_MS = 60_000;
+export const AUDIT_RECENT_LIMIT = 200;
+// 常见国内服务绕流提示，google.cn 的海外服务域例外。
+export const DOMESTIC_LEAK_DOMAIN_RE = /^(?!(?:.*\.)?google\.cn\.?$)(?:.*\.)?(?:(?:qq|wechat|alipay|taobao|tmall|jd|baidu|bilibili|douyin|163|126|weibo|zhihu|aliyun|aliyuncs)\.com|[^.]+\.cn)\.?$/i;
 export const MAX_HISTORY_POINTS = 28;
 export const POST_MUTATION_REFRESH_MS = 1100;
 export const TOAST_DURATION_MS = 3200;
@@ -60,6 +65,25 @@ export const DEFAULT_MIHOMO_URL = 'http://127.0.0.1:9090';
 export const DEFAULT_SNI = 'www.microsoft.com';
 export const DEFAULT_NAT_PORTAL_URL = '';
 export const DEFAULT_NAT_SINGBOX_CONFIG = '/usr/local/etc/sing-box/config.json';
+/** 角色预设决定向导初始值，拓扑提示仅用于导出时排序和展示。 */
+export const DEFAULT_VPS_SINGBOX_CONFIG = '/etc/sing-box/config.json';
+export const TOPOLOGY_ROLE_META = {
+  front: { label: '前置中转', color: 'blue', recommendation: '🚀 推荐前置' },
+  landing: { label: '落地出口', color: 'teal', recommendation: '🏠 推荐落地' },
+  standalone: { label: '通用单跳', color: 'gray', recommendation: '' },
+};
+export const TOPOLOGY_ROLES = Object.keys(TOPOLOGY_ROLE_META);
+/** 用户矩阵与筛选器的三态机器徽标。 */
+export const MANAGED_NODE_ROLE_META = {
+  primary: { label: '主 VPS', color: 'blue' },
+  vps: { label: '独立 VPS', color: 'teal' },
+  nat: { label: '家宽 NAT', color: 'purple' },
+};
+export const MACHINE_QUICK_PRESETS = {
+  front_vps: { label: '前置中转 VPS', nodeRole: 'vps', topologyRole: 'front', exitAdapterType: 'none', sshPort: 22, configPath: DEFAULT_VPS_SINGBOX_CONFIG, monthlyQuotaGB: DEFAULT_MONTHLY_QUOTA_GB },
+  landing_vps: { label: '落地独立 VPS', nodeRole: 'vps', topologyRole: 'landing', exitAdapterType: 'none', sshPort: 22, configPath: DEFAULT_VPS_SINGBOX_CONFIG, monthlyQuotaGB: DEFAULT_MONTHLY_QUOTA_GB },
+  residential_nat: { label: '家宽 / LXC NAT', nodeRole: 'nat', topologyRole: 'landing', exitAdapterType: 'auto_host_api', sshPort: 0, configPath: DEFAULT_NAT_SINGBOX_CONFIG, monthlyQuotaGB: 100 },
+};
 export const DEFAULT_HOST_EXIT_API_URL = 'http://10.10.0.1:19090/v1';
 export const THEME_STORAGE_KEY = 'nodedeck_theme';
 export const DEMO_STORAGE_KEY = 'nodedeck_demo';
@@ -423,6 +447,28 @@ export const EXIT_ADAPTER_PRESETS = {
 /** Mihomo / Clash 链式代理默认前置策略组名 */
 export const DEFAULT_DIALER_PROXY = 'Proxy';
 
+/** 离线客户端配置导出格式注册表（集中维护格式枚举、标签与默认后缀） */
+export const EXPORT_FORMAT_CATALOG = {
+  all_platform_yaml: {
+    id: 'all_platform_yaml',
+    label: '全平台单文件配置 · 含前置订阅 (.yaml)',
+    ext: '.yaml',
+    needsAirportSub: true,
+  },
+  standalone_yaml: {
+    id: 'standalone_yaml',
+    label: '纯自建无订阅独立配置 · Bettbox / Clash 本地导入 (.yaml)',
+    ext: '.yaml',
+    needsAirportSub: false,
+  },
+  bettbox_js: {
+    id: 'bettbox_js',
+    label: 'Bettbox / Clash Verge 万能覆写脚本 v4.6 (.js)',
+    ext: '.js',
+    needsAirportSub: false,
+  },
+};
+
 /** 出口地区关键字到国旗的通用推断规则（支持宿主机任意新增地区自动识别旗帜） */
 export const REGION_KEYWORD_FLAGS = [
   { regex: /(?:^|\b)(?:us|usa)\b|america|at&t|united\s*states|美国|洛杉矶|纽约|西雅图|硅谷/i, flag: '🇺🇸', region: 'US' },
@@ -472,4 +518,42 @@ export const COUNTRY_FLAGS = {
   MO: '🇲🇴',
   MY: '🇲🇾',
   CN: '🇨🇳',
+};
+
+// 离线导出规则集镜像目录，仅切换下载地址，规则路径和内容格式一致。
+export const MRS_MIRROR_CATALOG = {
+  testingcf: { label: 'TestingCF CDN（默认）', url: 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo' },
+  fastly: { label: 'Fastly CDN', url: 'https://fastly.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo' },
+  jsdelivr: { label: 'jsDelivr CDN', url: 'https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo' },
+};
+
+// 纯自建布局与机场普通服务流量策略，用于导出选项和方案持久化。
+export const STANDALONE_LAYOUT_OPTIONS = {
+  minimal: { label: '⚡ 纯自建极简双组' },
+  standard: { label: '🧩 纯自建标准分流组' },
+  dual_landing: { label: '🏠 纯自建双落地分流' },
+};
+export const MEDIA_GOOGLE_MODES = {
+  default: { label: '默认出站策略' },
+  match_landing_airport: { label: '同区机场视频 / 非 AI Google 省流' },
+};
+export const EXPORT_SCENARIO_TEMPLATES = {
+  standalone_minimal: { label: '纯自建极简包', format: 'standalone_yaml', standaloneLayout: 'minimal', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'landing' },
+  standalone_dual_landing: { label: '纯自建双落地分流包', format: 'standalone_yaml', standaloneLayout: 'dual_landing', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'landing' },
+  hybrid_8020: { label: '80/20 机场 + 自建主力版', format: 'bettbox_js', standaloneLayout: 'standard', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
+  hybrid_us_media_google: { label: '80/20 同区机场视频谷歌省流版', format: 'bettbox_js', standaloneLayout: 'standard', mediaGoogleRegionMode: 'match_landing_airport', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
+};
+
+// 国内常用服务在规则集首次下载失败时仍可直连，保持服务与带宽策略一致。
+export const CORE_CN_FALLBACK_DOMAINS = [
+  'qq.com', 'wechat.com', 'weixin.qq.com', 'alipay.com', 'taobao.com', 'tmall.com',
+  'jd.com', 'baidu.com', 'bilibili.com', 'douyin.com', '163.com', '126.com',
+  'weibo.com', 'zhihu.com', 'aliyun.com', 'aliyuncs.com',
+];
+
+// 导出器沿用的纯 IP 公共 DoH 端点集中维护（严禁使用易遭 DNS 污染的域名型 DoH）。
+export const EXPORT_DNS_ENDPOINTS = {
+  bootstrap: ['223.5.5.5', '119.29.29.29'],
+  domestic: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'],
+  overseas: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'],
 };

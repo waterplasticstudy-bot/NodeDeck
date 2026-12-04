@@ -25,7 +25,7 @@
     </div>
 
     <div class="node-switcher-wrap">
-      <div class="node-switcher-label">当前托管节点</div>
+      <div class="flex-between"><div class="node-switcher-label">当前托管节点</div><button class="btn sm" id="sidebarAddNodeBtn" title="添加机器">＋</button></div>
       <select class="node-switcher" id="nodeSwitcher" title="一键切换多机 VPS 与全部厂家 NAT 实例"></select>
     </div>
 
@@ -122,6 +122,9 @@
         <div class="quick-node-pills" id="quickNodePills"></div>
       </div>
       <div class="toolbar">
+        <button class="btn sm" id="quickAddNodeBtn">＋ 添加机器</button>
+        <button class="btn sm" id="quickEditNodeBtn">✏️ 编辑当前</button>
+        <button class="btn sm danger" id="quickUnbindNodeBtn">🔓 解绑</button>
         <button class="btn sm" id="quickOpenSbBtn" title="在内置交互终端中直接为当前节点打开代理管理脚本">⌨️ 当前节点脚本终端</button>
       </div>
     </div>
@@ -371,7 +374,7 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h3 class="card-title-lg">NAT 公网映射端口实时延迟 (ms)</h3>
+                <h3 class="card-title-lg" id="natPingCardTitle">NAT 公网映射端口实时延迟 (ms)</h3>
                 <div class="sub-note" id="natPingNote">通过 Rust 原生异步 TCP 握手直测端口存活</div>
               </div>
               <span class="pill blue num" id="natLatestPingPill">--</span>
@@ -385,7 +388,7 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h3 class="card-title-lg">Alpine 轻量深度托管（可选 SSH）</h3>
+                <h3 class="card-title-lg" id="natAlpineCardTitle">Alpine 轻量深度托管（可选 SSH）</h3>
                 <div class="sub-note" id="natAlpineSub">无需 Python / systemd，映射 SSH 端口后自动解锁</div>
               </div>
               <button class="btn sm" id="natAlpineRefreshBtn">↻ 拉取指标</button>
@@ -708,6 +711,7 @@
             <div>
               <h3 class="card-title-lg" id="auditScopeTitle">按成员实时流量与防外泄审计</h3>
               <div class="sub-note" id="auditScopeSub">同一成员并发出现 ≥3 个不同 /24 网段自动标红预警（智能识别前置同段多 IP 负载均衡）</div>
+              <button class="btn sm hidden mt-xs" id="auditHopOpenBtn">🔗 双跳链路透视</button>
             </div>
             <div class="toolbar" id="auditControls"></div>
           </div>
@@ -747,10 +751,13 @@
               </div>
               <div class="toolbar">
                 <label class="check-inline">
-                  <input type="checkbox" id="hideSelfSsh" checked /> 隐藏面板自身 SSH (:22)
+                  <input type="checkbox" id="hideSelfSsh" checked /> <span id="hideSelfSshLabel">隐藏面板自身 SSH</span>
                 </label>
                 <select id="auditUserFilter"><option value="">全部成员</option></select>
                 <input class="input w-search" id="auditSearch" placeholder="搜索域名 / IP..." />
+                <button class="btn sm" id="auditConnPauseBtn" type="button">⏸️ 暂停刷新</button>
+                <div class="seg" id="auditConnWindowSeg" aria-label="连接保留范围"><button class="active" type="button" data-audit-window="live">仅实时</button><button type="button" data-audit-window="recent">含最近60s</button></div>
+                <button class="btn sm" id="auditClearRecentBtn" type="button">清空记忆</button>
                 <button class="btn sm danger" id="closeAllConnBtn">断开全部</button>
               </div>
             </div>
@@ -1031,6 +1038,13 @@
               <option value="AU">🇦🇺 澳大利亚 (AU)</option>
             </select>
           </div>
+          <div class="field"><label>拓扑定位</label><select id="cfgTopologyRole"></select></div>
+          <div class="field"><label>服务商名称</label><input class="input" id="cfgProviderName" /></div>
+          <div class="field"><label>主 VPS 周期价 (¥)</label><input class="input mono" id="cfgPrice" type="number" min="0" step="0.1" /></div>
+<div class="field"><label>计费周期</label><select id="cfgBillingCycle"></select></div>
+          <div class="field"><label>到期日期</label><input class="input" id="cfgExpires" type="date" /></div>
+          <div class="field"><label>关联账号</label><select id="cfgProviderProfileId"></select></div>
+          <label class="check-inline"><input type="checkbox" id="cfgBillingIncluded" />费用已含在关联账号账单</label>
           <div class="field"><label>主 VPS 公网 IP</label><input class="input mono" id="cfgHost" placeholder="例如 198.51.100.10" /></div>
           <div class="field"><label>SSH 端口</label><input class="input mono" id="cfgSshPort" type="number" /></div>
           <div class="field"><label>SSH 用户名</label><input class="input mono" id="cfgUser" /></div>
@@ -1063,6 +1077,7 @@
           <button class="btn primary" id="saveCfgBtn">💾 保存配置</button>
           <button class="btn" id="testConnBtn">🔌 测试免密连接</button>
           <button class="btn" id="sshWizardBtn">🔑 一键配置 SSH 免密向导</button>
+          <button class="btn danger" id="unbindPrimaryVpsBtn">🔓 解绑主 VPS</button>
           <button class="btn" id="gotoAssetsFromSettingsBtn">💳 管理多账号与 NAT ›</button>
         </div>
 
@@ -1192,6 +1207,8 @@
   <div class="modal-bg" id="natEditModal">
     <div class="modal wide modal-scroll">
       <h3 id="natModalTitle">编辑纳管机器节点</h3>
+      <div class="machine-preset-grid" id="natQuickPresets"></div>
+      <div class="field mb-md"><label>智能粘贴分享链接或 SSH 命令</label><div class="toolbar"><input class="input mono flex-1" id="natQuickImportInput" placeholder="vless://… 或 ssh -p 35174 root@203.0.113.10" /><button class="btn" id="natQuickImportBtn">识别并填充</button></div></div>
       <div class="form-grid mb-md">
         <div class="field"><label>节点名称</label><input class="input" id="natName" placeholder="例如 Tokyo NAT / Singapore 3x-ui VPS" /></div>
         <div class="field">
@@ -1216,6 +1233,7 @@
           </select>
         </div>
         <div class="field"><label>服务商 / 厂家名称</label><input class="input" id="natProviderName" placeholder="例如 CloudB / RackC / 自有宿主机" /></div>
+        <div class="field"><label>拓扑定位</label><select id="natTopologyRole"></select></div>
         <div class="field"><label>所属分组</label><input class="input" id="natGroupName" placeholder="例如 亚太家宽 / 欧美好线 / 生产节点" /></div>
         <div class="field">
           <label>代理引擎 / 面板提示</label>
@@ -1230,9 +1248,10 @@
         </div>
         <div class="field col-span-full"><label>套餐与形态描述</label><input class="input" id="natPlan" placeholder="例如 Alpine LXC IPv4 NAT 或 Debian 12 KVM 2C2G" /></div>
         <div class="field col-span-full"><label>官方实例详情页 URL（点击直达 Web 终端 / 端口映射 / 续费）</label><input class="input mono" id="natPortalUrl" placeholder="https://panel.example.com/instances/1" /></div>
-        <div class="field"><label>公网 IPv4（用于原生 TCP 测速与 SSH）</label><input class="input mono" id="natPublicIp" placeholder="例如 203.0.113.21" /></div>
+          <div class="field"><label for="natPublicIp">公网 IP 或主机名</label><input class="input mono" id="natPublicIp" placeholder="例如 203.0.113.21" /></div>
         <div class="field"><label>主入站公网端口</label><input class="input mono" id="natServicePort" type="number" placeholder="例如 25000 或 8443" /></div>
-        <div class="field"><label>月费 / 周期价 (¥)</label><input class="input mono" id="natPrice" type="number" step="0.1" /></div>
+        <div class="field"><label>计费周期</label><select id="natBillingCycle"></select></div>
+        <div class="field"><label>周期价 (¥)</label><input class="input mono" id="natPrice" type="number" step="0.1" /></div>
         <div class="field"><label>到期日期 (YYYY-MM-DD)</label><input class="input mono" id="natExpires" type="date" /></div>
         <div class="field"><label>月流量配额 (GB)</label><input class="input mono" id="natQuota" type="number" /></div>
         <div class="field">
@@ -1242,8 +1261,16 @@
             <option value="false">手动续费</option>
           </select>
         </div>
-        <div class="field"><label>关联账号沙箱标识</label><input class="input mono" id="natProfileId" value="nat_main" /></div>
+        <div class="field"><label>关联服务商账号</label><select id="natAccountLinkSelect"></select></div>
+        <div class="field"><label>自定义沙箱标识</label><input class="input mono" id="natProfileId" value="nat_main" /></div>
         <div class="field"><label>公网 SSH 端口（独立 VPS 常为 22，填 0 免 SSH）</label><input class="input mono" id="natSshPort" type="number" placeholder="0 表示暂未映射" /></div>
+
+        <label class="check-inline col-span-full"><input type="checkbox" id="natBillingIncluded" />费用已含在关联服务商账号账单内，总月费不重复累加</label>
+      </div>
+      <details id="natAdvancedDetails" class="sub-panel mb-md"><summary>高级 SSH、密钥与代理配置 <span id="natAdvancedHint" class="sub-note"></span></summary><div class="form-grid mt-md">
+        <div class="field"><label>SSH 用户名</label><input class="input mono" id="natSshUser" value="root" /></div>
+        <div class="field"><label>独立 SSH 私钥路径</label><input class="input mono" id="natSshKeyPath" /></div>
+        <div class="field col-span-full"><label>Reality PublicKey</label><input class="input mono" id="natRealityPbk" /></div>
         <div class="field col-span-full"><label>可选：远端 s-ui / 3x-ui 面板地址（用于标注或快速访问）</label><input class="input mono" id="natPanelUrl" placeholder="例如 http://127.0.0.1:2053" /></div>
         <div class="field">
           <label>多厂家 NAT 出口发现适配器</label>
@@ -1261,9 +1288,9 @@
         <div class="field col-span-full"><label>可选：节点分享链接（便于免 SSH 一键复制）</label><input class="input mono" id="natShareLink" placeholder="socks://... 或 vless://..." /></div>
         <div class="field col-span-full"><label>可选：代理配置文件路径</label><input class="input mono" id="natSbCfgPath" value="/usr/local/etc/sing-box/config.json" /></div>
         <div class="field col-span-full"><label>备注</label><input class="input" id="natNotes" /></div>
-      </div>
+      </div></details>
       <div class="toolbar toolbar-between">
-        <button class="btn sm danger hidden" id="natDeleteBtn">🗑️ 删除此机器</button>
+        <div class="toolbar"><button class="btn sm" id="natSshWizardBtn">🔑 一键配置 SSH 免密</button><button class="btn sm" id="natProbeFillBtn">⚡ 测 SSH 并自动填充</button><button class="btn sm danger hidden" id="natDeleteBtn">🔓 解绑此机器</button></div>
         <div class="toolbar">
           <button class="btn" id="natCancelBtn">取消</button>
           <button class="btn primary" id="natSaveBtn">保存节点</button>
@@ -1400,6 +1427,12 @@
       </div>
 
       <div class="sub-panel mb-md">
+        <div class="field mb-sm"><label>场景模板</label><div class="toolbar" id="exportScenarioBar"></div></div>
+        <div class="field"><label>选择成员</label><div class="toolbar" id="exportMemberBar"></div></div>
+        <button class="btn sm mt-xs" type="button" id="exportMemberTopologyBtn">✨ 一键按拓扑选中当前成员</button>
+      </div>
+
+      <div class="sub-panel mb-md">
         <div class="form-grid" style="align-items:end;gap:10px;">
           <div class="field">
             <label>常用导出方案预设（本机保存，换 NAT 后一键复原并重生成）</label>
@@ -1421,7 +1454,20 @@
       <div class="sub-panel mb-md">
         <div class="flex-between mb-xs">
           <div class="row-inline">
-            <strong style="font-size:13px;">① 勾选要打包的落地节点（支持多节点组合，如 日本 + 韩国 NAT）</strong>
+            <strong style="font-size:13px;">①-A 可选：勾选自建直连前置中转（与机场平级放入「前置代理」，绝不套娃）</strong>
+            <span class="pill purple xs" id="exportFrontSelectedCount">已选 0 个</span>
+          </div>
+          <div class="toolbar">
+            <button class="btn sm" type="button" id="exportClearFrontBtn">清空前置</button>
+          </div>
+        </div>
+        <div class="export-node-grid" id="exportFrontChecklist"></div>
+      </div>
+
+      <div class="sub-panel mb-md">
+        <div class="flex-between mb-xs">
+          <div class="row-inline">
+            <strong style="font-size:13px;">①-B 勾选链式落地节点（通过「前置代理」出站，支持多落地组合）</strong>
             <span class="pill blue xs" id="exportSelectedCount">已选 0 个</span>
           </div>
           <div class="toolbar">
@@ -1436,8 +1482,9 @@
         <div class="field">
           <label>② 生成格式（纯离线本地文件）</label>
           <select id="exportFormatSelect">
-            <option value="all_platform_yaml">全平台单文件配置 · Win10/11 / iOS 蓝猫 / 鸿蒙 4·7 (.yaml)</option>
-            <option value="bettbox_js">Bettbox / Clash Verge 万能覆写脚本 v4.5 (.js)</option>
+            <option value="all_platform_yaml">全平台单文件配置 · 含前置订阅 · Win / iOS / 鸿蒙 (.yaml)</option>
+            <option value="standalone_yaml">纯自建无订阅独立配置 · Bettbox / Clash 直接本地导入 (.yaml)</option>
+            <option value="bettbox_js">Bettbox / Clash Verge 万能覆写脚本 v4.6 (.js)</option>
           </select>
         </div>
         <div class="field">
@@ -1450,6 +1497,12 @@
         </div>
       </div>
 
+      <div class="form-grid mb-md">
+        <div class="field" id="exportLayoutWrap"><label for="exportLayout">纯自建布局</label><select id="exportLayout"></select></div>
+        <div class="field" id="exportMediaModeWrap"><label for="exportMediaMode">视频与非 AI Google 策略</label><select id="exportMediaMode"></select></div>
+        <div class="field"><label for="exportMirror">规则集镜像源</label><select id="exportMirror"></select></div>
+        <label class="row-inline"><input type="checkbox" id="exportCnDirect" checked /> 高频国内域名兜底直连</label>
+      </div>
       <div class="form-grid mb-md" id="exportYamlOptsWrap">
         <div class="field">
           <label>从「续费与多账号」快选前置机场订阅</label>
@@ -1464,7 +1517,7 @@
       </div>
 
       <div class="form-grid mb-md">
-        <div class="field">
+        <div class="field" id="exportCustomExcludeWrap">
           <div class="flex-between mb-xs">
             <label style="margin:0;">可选：自动优选额外排除正则（只影响自动测速池，手动列表仍保留全部节点）</label>
           </div>
@@ -1481,7 +1534,7 @@
         </div>
       </div>
 
-      <div class="sub-panel mb-md">
+      <div class="sub-panel mb-md" id="exportAirportConfigSection">
         <div class="form-grid mb-sm">
           <div class="field">
             <label>③ 「落地出口」机场备选国家（防断连备选，可自由定制）</label>
@@ -1658,6 +1711,26 @@
 
   <!-- Floating Context Menu for Mihomo Connections Table -->
   <div class="ctx-menu hidden" id="mhConnCtxMenu"></div>
+
+  <div class="modal-bg" id="hopInspectorModal">
+    <div class="modal xl modal-scroll">
+      <div class="flex-between mb-md"><h3 class="card-title-lg">🔗 双跳链路透视</h3><button class="btn sm" id="hopCloseBtn" type="button">关闭</button></div>
+      <div class="form-grid mb-md">
+        <div class="field"><label for="hopFrontSelect">左机 · 前置</label><select id="hopFrontSelect"></select></div>
+        <div class="field"><label for="hopLandingSelect">右机 · 落地</label><select id="hopLandingSelect"></select></div>
+        <div class="field"><label for="hopMemberSelect">成员</label><select id="hopMemberSelect"><option value="">全部成员</option></select></div>
+      </div>
+      <div class="toolbar mb-md">
+        <button class="btn sm" id="hopRefreshBtn" type="button">↻ 刷新双机采样</button>
+        <button class="btn sm" id="hopPauseBtn" type="button">⏸️ 暂停刷新</button>
+        <button class="btn sm primary" id="hopProbeBtn" type="button">⚡ 测前置→落地延迟</button>
+        <span class="sub-note num" id="hopProbeResult" role="status"></span>
+      </div>
+      <div class="sub-note mb-md">延迟探测执行 3 次 TCP 握手，发送连接请求并立即关闭。</div>
+      <div class="hop-flow-grid" id="hopFlowBody"></div>
+      <div class="sub-note mt-md" id="hopUpdatedAt" role="status"></div>
+    </div>
+  </div>
 
   <!-- Unified Apple Confirm Modal (Always mounted last + z-index 950 so nested dialogs never get occluded) -->
   <div class="modal-bg" id="confirmModal">

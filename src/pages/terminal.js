@@ -82,6 +82,7 @@ function getActiveNodeMeta(appState) {
       nodeName: cfg.name || '主 VPS',
       flag: countryFlag(cfg.region || 'US'),
       host: cfg.host || '',
+      user: cfg.user || 'root',
       port: Number(cfg.sshPort) || 22,
       ready: Boolean(cfg.host && String(cfg.host).trim()),
       isNat: false,
@@ -96,11 +97,18 @@ function getActiveNodeMeta(appState) {
     nodeName: nat.name,
     flag: countryFlag(nat.region),
     host: nat.publicIp || '',
+    user: nat.sshUser || 'root',
     port: Number(nat.sshPort) || 0,
     ready: Boolean(nat.publicIp && Number(nat.sshPort) > 0),
     isNat: true,
     nat,
   };
+}
+
+// 主位可换机。已打开的标签仍属于其初始端点，自动选中前核对连接身份。
+function matchesTerminalTarget(tab, meta) {
+  return tab?.nodeId === meta.nodeId && tab.host === meta.host && tab.port === meta.port &&
+    tab.user === meta.user && tab.demoMode === isDemoMode();
 }
 
 function getSnippets(appState) {
@@ -391,6 +399,7 @@ async function openNewTabForNode(appState, initialCmd = null) {
     nodeId: meta.nodeId,
     nodeName: meta.nodeName,
     host: meta.host,
+    user: meta.user,
     port: meta.port,
     sessionId: null,
     status: 'connecting',
@@ -580,7 +589,7 @@ export async function loadTerminal(appState, { autoConnect = true, initialCmd = 
   applyDrawerAndFontUI();
 
   const meta = getActiveNodeMeta(appState);
-  const existingForNode = tabs.find((t) => t.nodeId === meta.nodeId && t.status !== 'closed');
+  const existingForNode = tabs.find((t) => matchesTerminalTarget(t, meta) && t.status !== 'closed');
 
   if (existingForNode) {
     activateTab(existingForNode.id);
@@ -632,7 +641,7 @@ export function initTerminalEvents(appState, { switchTab, openNatEditor }) {
   $('termRunSbBtn')?.addEventListener('click', async () => {
     const cur = getActiveTab();
     const meta = getActiveNodeMeta(appState);
-    if (cur && cur.nodeId === meta.nodeId && cur.status === 'connected') {
+    if (matchesTerminalTarget(cur, meta) && cur.status === 'connected') {
       sendToTab(cur, 'sb\r');
       cur.term.focus();
       return;

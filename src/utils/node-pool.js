@@ -6,13 +6,14 @@
 import {
   DEFAULT_HOST_EXIT_API_URL,
   DEFAULT_NAT_SINGBOX_CONFIG,
+  DEFAULT_VPS_SINGBOX_CONFIG,
   ENGINE_CATALOG,
   MAIN_VPS_NODE_ID,
   NODE_ROLES,
   PROTOCOL_REGISTRY,
   REGION_KEYWORD_FLAGS,
 } from '../constants/ui-constants.js';
-import { countryFlag } from './format.js';
+import { calcMonthlyCost, countryFlag } from './format.js';
 
 const SAFE_EXIT_CODE_RE = /^[a-zA-Z0-9_-]{1,32}$/;
 
@@ -48,10 +49,39 @@ export function isValidExitCode(code) {
   return SAFE_EXIT_CODE_RE.test(String(code || '').trim());
 }
 
+export function isPrimaryBound(config) {
+  return Boolean(String(config?.host || '').trim());
+}
+
+/** 所有页面共用长连接能力判定；无 Python 的扩展 VPS 使用轻量探针。 */
+export function isUnifiedVpsNode(config, nodeId, noPythonIds = null) {
+  if (nodeId === MAIN_VPS_NODE_ID) return isPrimaryBound(config);
+  const node = config?.natNodes?.find((n) => n.id === nodeId);
+  return Boolean(node?.nodeRole === NODE_ROLES.vps && node.publicIp?.trim() &&
+    Number(node.sshPort) > 0 && !noPythonIds?.has(nodeId));
+}
+
+function assetFields(raw) {
+  return {
+    topologyRole: raw.topologyRole || '',
+    billingIncludedInAccount: raw.billingIncludedInAccount === true,
+    providerProfileId: raw.providerProfileId || '',
+    priceCny: Number(raw.priceCny) || 0,
+    billingCycle: raw.billingCycle || 'monthly',
+    monthlyQuotaGB: Number(raw.monthlyQuotaGB) || 0,
+    expiresAt: raw.expiresAt || '',
+    autoRenew: raw.autoRenew === true,
+    plan: raw.plan || '',
+    portalUrl: raw.portalUrl || '',
+    notes: raw.notes || '',
+  };
+}
+
 /** 将 config 中的主 VPS 与全部附加节点 (VPS/NAT) 归一化为统一 ManagedNode 数组 */
 export function normalizeNodePool(config) {
   if (!config) return [];
   const primary = {
+    ...assetFields(config),
     id: MAIN_VPS_NODE_ID,
     isPrimary: true,
     nodeRole: NODE_ROLES.vps,
@@ -62,10 +92,10 @@ export function normalizeNodePool(config) {
     host: config.host || '',
     publicIp: config.host || '',
     sshPort: Number(config.sshPort) || 22,
-    servicePort: 8443,
+    servicePort: Number(config.servicePort) || 8443,
     sshUser: config.user || 'root',
     engineHint: config.engineProfile?.engineHint || 'auto',
-    engineProfile: config.engineProfile || { engineHint: 'auto', configPath: '/etc/sing-box/config.json', panelUrl: '', panelToken: '' },
+    engineProfile: config.engineProfile || { engineHint: 'auto', configPath: DEFAULT_VPS_SINGBOX_CONFIG, panelUrl: '', panelToken: '' },
     exitAdapter: { adapterType: 'none', apiBaseUrl: '', statusCmd: '', switchCmd: '', latencyCmd: '' },
     raw: config,
   };
@@ -75,6 +105,7 @@ export function normalizeNodePool(config) {
     const defaultAdapterType = role === NODE_ROLES.nat ? 'auto_host_api' : 'none';
     const adapter = n.exitAdapter || {};
     return {
+      ...assetFields(n),
       id: n.id,
       isPrimary: false,
       nodeRole: role,
@@ -105,7 +136,103 @@ export function normalizeNodePool(config) {
     };
   });
 
-  return [primary, ...extraNodes];
+  return isPrimaryBound(config) ? [primary, ...extraNodes] : extraNodes;
+}
+
+/** 粘贴解析只读取端点及公开元数据；SSH 文本只接受目标、用户与端口。 */
+export function parseQuickImportText(rawText) {
+  const raw = String(rawText || '').trim();
+  const missed = { matched: false, kind: '', fields: {}, summary: '未识别有效的分享链接或 SSH 地址' };
+  if (!raw || /[\r\n\0]/.test(raw)) return missed;
+
+  const scheme = raw.match(/^(vless|trojan|ss|socks5?|hy2|hysteria2):\/\//i)?.[1].toLowerCase();
+  if (scheme) {
+    try {
+      let input = raw;
+      // 兼容旧版 Shadowsocks 将 method:password@host:port 整段 Base64 编码的格式。
+      if (scheme === 'ss' && !raw.split(/[?#]/, 1)[0].includes('@')) {
+        const [, encoded, suffix] = raw.match(/^ss:\/\/([^?#]+)(.*)$/i) || [];
+        const decoded = atob(decodeURIComponent(encoded).replace(/-/g, '+').replace(/_/g, '/'));
+        const at = decoded.lastIndexOf('@');
+        if (at < 1) return missed;
+        input = 'ss://' + decoded.slice(at + 1) + suffix;
+      }
+      const url = new URL(input);
+      const publicIp = url.hostname.replace(/^\[|\]$/g, '');
+      const servicePort = Number(url.port);
+      if (!publicIp || !servicePort || !validImportHost(publicIp)) return missed;
+      const fields = { publicIp, servicePort, shareLink: raw };
+      const name = decodeURIComponent(url.hash.slice(1));
+      if (name) fields.name = name;
+      const publicKey = url.searchParams.get('pbk');
+      if (publicKey) fields.realityPublicKey = publicKey;
+      return { matched: true, kind: scheme, fields, summary: '已识别 ' + scheme.toUpperCase() + ' 分享链接' };
+    } catch {
+      return missed;
+    }
+  }
+
+  const tokens = raw.split(/\s+/);
+  const command = tokens[0] === 'ssh';
+  if (command) tokens.shift();
+  if (!command && tokens.length !== 1) return missed;
+  let destination = '';
+  let port;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (command && /^-p(?:\d+)?$/.test(token) && port === undefined) {
+      port = token.slice(2) || tokens[++i] || '';
+    } else if (!destination && !token.startsWith('-')) {
+      destination = token;
+    } else {
+      return missed;
+    }
+  }
+  const match = destination.match(/^(?:([a-zA-Z0-9._-]{1,32})@)?(\[[a-fA-F0-9:.]+\]|[a-zA-Z0-9.-]+)(?::(\d+))?$/);
+  if (!match || (!command && !match[1]) || (port !== undefined && match[3])) return missed;
+  const publicIp = match[2].replace(/^\[|\]$/g, '');
+  const portText = port ?? match[3] ?? '22';
+  const sshPort = Number(portText);
+  if (!validImportHost(publicIp) || !/^\d{1,5}$/.test(portText) || sshPort < 1 || sshPort > 65535) return missed;
+  return { matched: true, kind: 'ssh', fields: { sshUser: match[1] || 'root', publicIp, sshPort }, summary: '已识别 SSH 地址、用户名和端口' };
+}
+
+function validImportHost(host) {
+  if (!host || host.length > 253) return false;
+  if (host.includes(':')) {
+    try { return Boolean(new URL('http://[' + host + ']').hostname); } catch { return false; }
+  }
+  if (/^[\d.]+$/.test(host)) {
+    const octets = host.split('.');
+    return octets.length === 4 && octets.every((s) => /^(0|[1-9]\d{0,2})$/.test(s) && Number(s) <= 255);
+  }
+  return host.replace(/\.$/, '').split('.').every((s) => /^[a-z\d](?:[a-z\d-]{0,61}[a-z\d])?$/i.test(s));
+}
+
+export function findPresetsReferencingNode(config, nodeId) {
+  if (!nodeId) return [];
+  const prefix = nodeId + '::';
+  return (config?.exportPresets || []).filter((p) => {
+    const groups = [p.nodeKeys, p.frontNodeKeys, ...(p.appRoutes || []).map((r) => r?.landingKeys)];
+    return groups.some((keys) => keys?.some((k) => typeof k === 'string' && k.startsWith(prefix)));
+  }).map((p) => p.name || p.id || '未命名方案');
+}
+
+export function calcDeduplicatedMonthlyCost(config) {
+  const totals = { airportCost: 0, vpsCost: 0, natCost: 0, dedupedCount: 0 };
+  for (const account of config?.providerAccounts || []) {
+    const key = account.category === 'vps' ? 'vpsCost' : account.category === 'nat' ? 'natCost' : 'airportCost';
+    totals[key] += calcMonthlyCost(account.priceCny, account.billingCycle);
+  }
+  for (const node of normalizeNodePool(config)) {
+    if (node.billingIncludedInAccount) {
+      if (!node.isPrimary || node.priceCny) totals.dedupedCount++;
+    } else {
+      totals[node.nodeRole === NODE_ROLES.vps ? 'vpsCost' : 'natCost'] += calcMonthlyCost(node.priceCny, node.billingCycle);
+    }
+  }
+  const monthlyTotal = totals.airportCost + totals.vpsCost + totals.natCost;
+  return { ...totals, monthlyTotal, yearlyTotal: monthlyTotal * 12 };
 }
 
 export function getManagedNode(config, nodeId) {

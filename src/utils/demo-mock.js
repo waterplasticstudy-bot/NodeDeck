@@ -3,9 +3,9 @@
  * 全部使用 RFC 5737 国际文档保留 IP（198.51.100.x / 203.0.113.x）与虚构示例数据，绝不读取本机 config.json
  */
 
-import { ENGINE_CATALOG, PROTOCOL_REGISTRY } from '../constants/ui-constants.js';
+import { DEFAULT_VPS_SINGBOX_CONFIG, ENGINE_CATALOG, MAIN_VPS_NODE_ID, PROTOCOL_REGISTRY } from '../constants/ui-constants.js';
 import { randomHex, randomSs2022Key, randomUuidV4 } from './format.js';
-import { isValidExitCode } from './node-pool.js';
+import { getManagedNode, isPrimaryBound, isUnifiedVpsNode, isValidExitCode, parseQuickImportText } from './node-pool.js';
 
 function futureDate(offsetDays) {
   const d = new Date(Date.now() + offsetDays * 86400000);
@@ -23,6 +23,7 @@ function createInitialDemoState() {
       name: 'Demo US VPS · 洛杉矶',
       providerName: 'CloudVPS',
       groupName: '美洲主力',
+      topologyRole: 'front',
       region: 'US',
       host: '198.51.100.10',
       sshPort: 22,
@@ -48,6 +49,7 @@ function createInitialDemoState() {
           name: 'Demo JP VPS · 东京 3x-ui',
           nodeRole: 'vps',
           providerName: 'TokyoCloud',
+          topologyRole: 'front',
           groupName: '亚太自建',
           region: 'JP',
           plan: 'Debian 12 · 2C2G (3x-ui / Xray)',
@@ -91,6 +93,7 @@ function createInitialDemoState() {
           name: 'Demo SG VPS · 新加坡 s-ui',
           nodeRole: 'vps',
           providerName: 'LionHost',
+          topologyRole: 'landing',
           groupName: '亚太自建',
           region: 'SG',
           plan: 'Debian 12 · 1C1G (s-ui / sing-box)',
@@ -159,13 +162,15 @@ function createInitialDemoState() {
         },
         {
           id: 'nat_demo_jp',
+          topologyRole: 'landing',
+          billingIncludedInAccount: true,
           name: 'Demo Tokyo NAT',
           nodeRole: 'nat',
           providerName: 'RelayCloud',
           groupName: '东京家宽',
           region: 'JP',
           plan: '东京 SoftBank 家宽 mini (LXC NAT)',
-          providerProfileId: 'relay_main',
+          providerProfileId: 'relay_alt',
           portalUrl: 'https://panel.example.com/instances/102',
           publicIp: '203.0.113.21',
           servicePort: 25000,
@@ -320,6 +325,16 @@ function createInitialDemoState() {
     antiChinaEnabled: true,
     clashApiEnabled: true,
     auditLogLevel: 'warn',
+    extraVpsRuntime: {
+      vps_demo_sui: {
+        clashApiEnabled: true, antiChinaEnabled: false, auditLogLevel: 'info',
+        vpsConnections: [
+          { id: 'sg1', user: 'Alice', sourceIP: '198.51.100.10', destIP: '192.0.2.61', host: 'gemini.google.com', port: '443', network: 'tcp', upload: 1048576, download: 9437184, suspicious: false },
+          { id: 'sg2', user: 'Alice', sourceIP: '198.51.100.10', destIP: '192.0.2.62', host: 'weixin.qq.com', port: '443', network: 'tcp', upload: 32768, download: 65536, suspicious: false },
+          { id: 'sg3', user: 'Alice', sourceIP: '203.0.113.105', destIP: '192.0.2.63', host: 'video.example.com', port: '443', network: 'tcp', upload: 65536, download: 1048576, suspicious: false },
+        ],
+      },
+    },
     natAuditEnabled: { nat_demo_global: true, nat_demo_jp: false },
     ledgerActive: { vps_main: true, nat_demo_global: true, nat_demo_jp: false },
     ledgerUsers: {
@@ -622,10 +637,10 @@ function createInitialDemoState() {
       ],
     },
     vpsConnections: [
-      { id: 'vc1', user: 'Alice', sourceIP: '198.51.100.81', host: 'generativelanguage.googleapis.com', port: '443', network: 'tcp', upload: 3145728, download: 48234496, suspicious: false },
-      { id: 'vc2', user: 'Alice', sourceIP: '198.51.100.82', host: 'api.anthropic.com', port: '443', network: 'tcp', upload: 1468006, download: 19922944, suspicious: false },
-      { id: 'vc3', user: 'Bob', sourceIP: '203.0.113.105', host: 'chatgpt.com', port: '443', network: 'tcp', upload: 2097152, download: 29360128, suspicious: false },
-      { id: 'vc4', user: 'Charlie', sourceIP: '192.0.2.44', host: 'github.com', port: '443', network: 'tcp', upload: 622592, download: 11534336, suspicious: false },
+      { id: 'vc1', user: 'Alice', sourceIP: '198.51.100.81', destIP: '198.51.100.45', host: 'www.microsoft.com', port: '8443', network: 'tcp', upload: 3145728, download: 48234496, suspicious: false },
+      { id: 'vc2', user: 'Alice', sourceIP: '198.51.100.82', destIP: '192.0.2.60', host: 'api.anthropic.com', port: '443', network: 'tcp', upload: 1468006, download: 19922944, suspicious: false },
+      { id: 'vc3', user: 'Bob', sourceIP: '203.0.113.105', destIP: '198.51.100.45', host: 'www.microsoft.com', port: '8443', network: 'tcp', upload: 2097152, download: 29360128, suspicious: false },
+      { id: 'vc4', user: 'Charlie', sourceIP: '192.0.2.44', destIP: '192.0.2.64', host: 'github.com', port: '443', network: 'tcp', upload: 622592, download: 11534336, suspicious: false },
     ],
     sessions: {
       cloudnet_main: true,
@@ -681,19 +696,31 @@ function buildVpsInbounds() {
     isPrimary: true,
     sni: 'www.microsoft.com',
     shortId: 'a1b2c3d4',
+    ...state.primaryInbound,
     userCount: state.vpsUsers.length,
     users: state.vpsUsers.map((u) => u.name),
     usersDetail: state.vpsUsers.map((u) => ({ name: u.name, uuid: u.uuid, flow: u.flow })),
   };
-  return [primary, ...state.vpsExtraInbounds];
+  return state.primaryInbound === null ? state.vpsExtraInbounds : [primary, ...state.vpsExtraInbounds];
 }
 
-function buildVpsAuditPayload() {
+function demoVps(nodeId) {
+  if (!isUnifiedVpsNode(state.config, nodeId)) throw new Error('当前节点未配置独立 VPS SSH');
+  if (nodeId === MAIN_VPS_NODE_ID) return state;
+  return state.extraVpsRuntime[nodeId] ??= {
+    clashApiEnabled: true, antiChinaEnabled: false, auditLogLevel: 'warn', vpsConnections: [],
+  };
+}
+
+function buildVpsAuditPayload(nodeId = MAIN_VPS_NODE_ID) {
+  const runtime = demoVps(nodeId);
+  const users = nodeId === MAIN_VPS_NODE_ID ? state.vpsUsers.map((u) => u.name)
+    : [...new Set((state.natInbounds[nodeId] || []).flatMap((i) => i.users || []))];
   const userSummary = {};
-  for (const u of state.vpsUsers) {
-    userSummary[u.name] = { activeConnections: 0, upload: 0, download: 0, sourceIPs: [], suspiciousHosts: [] };
+  for (const user of users) {
+    userSummary[user] = { activeConnections: 0, upload: 0, download: 0, sourceIPs: [], suspiciousHosts: [] };
   }
-  for (const c of state.vpsConnections) {
+  for (const c of runtime.vpsConnections) {
     if (!userSummary[c.user]) {
       userSummary[c.user] = { activeConnections: 0, upload: 0, download: 0, sourceIPs: [], suspiciousHosts: [] };
     }
@@ -704,30 +731,30 @@ function buildVpsAuditPayload() {
     if (!row.sourceIPs.includes(c.sourceIP)) row.sourceIPs.push(c.sourceIP);
     if (c.suspicious && !row.suspiciousHosts.includes(c.host)) row.suspiciousHosts.push(c.host);
   }
-  const uploadTotal = state.vpsConnections.reduce((acc, c) => acc + c.upload, 0) + 1288490188;
-  const downloadTotal = state.vpsConnections.reduce((acc, c) => acc + c.download, 0) + 9663676416;
+  const uploadTotal = runtime.vpsConnections.reduce((acc, c) => acc + c.upload, 0);
+  const downloadTotal = runtime.vpsConnections.reduce((acc, c) => acc + c.download, 0);
   return {
-    enabled: state.clashApiEnabled,
+    enabled: runtime.clashApiEnabled,
     controller: `127.0.0.1:${state.config.clashApiPort}`,
-    logLevel: state.auditLogLevel,
+    logLevel: runtime.auditLogLevel,
     uploadTotal,
     downloadTotal,
-    configuredUsers: state.vpsUsers.map((u) => u.name),
+    configuredUsers: users,
     userSummary,
-    connections: state.vpsConnections,
+    connections: structuredClone(runtime.vpsConnections),
     ledger: {
-      installed: Boolean(state.ledgerActive.vps_main),
-      active: Boolean(state.ledgerActive.vps_main),
+      installed: Boolean(state.ledgerActive[nodeId]),
+      active: Boolean(state.ledgerActive[nodeId]),
       day: new Date().toISOString().slice(0, 10),
       month: new Date().toISOString().slice(0, 7),
       updatedAt: Math.floor(Date.now() / 1000),
-      users: structuredClone(state.ledgerUsers.vps_main || {}),
+      users: structuredClone(state.ledgerUsers[nodeId] || {}),
     },
-    recentLogSummary: {
+    recentLogSummary: runtime.recentLogSummary ?? (nodeId === MAIN_VPS_NODE_ID ? {
       Alice: { count: 42, sourceIPs: ['198.51.100.81', '198.51.100.82'], suspiciousHosts: [] },
       Bob: { count: 29, sourceIPs: ['203.0.113.105'], suspiciousHosts: [] },
       Charlie: { count: 14, sourceIPs: ['192.0.2.44'], suspiciousHosts: [] },
-    },
+    } : {}),
   };
 }
 
@@ -746,8 +773,99 @@ function buildVlessDemoLink(u) {
   return `vless://${u.uuid}@${c.host}:8443?${q.toString()}#${encodeURIComponent(`${c.name}-${u.name}`)}`;
 }
 
+// 与持久配置相同，只有机器所属字段随主位切换。应用偏好与账号留在配置根部。
+const machineDefaults = {
+  name: '', providerName: '', groupName: '', region: '', plan: '', notes: '',
+  topologyRole: '', providerProfileId: '', billingIncludedInAccount: false,
+  priceCny: 0, billingCycle: 'monthly', expiresAt: '', autoRenew: false, portalUrl: '',
+  servicePort: 0, monthlyQuotaGB: 0, realityPublicKey: '', engineProfile: {},
+};
+
+function demoMachineFields(record) {
+  return Object.fromEntries(Object.entries(machineDefaults).map(([key, fallback]) => [key, record[key] ?? fallback]));
+}
+
+function remapDemoReferences(config, from, demoted) {
+  const replace = (key) => {
+    const cut = key.indexOf('::');
+    const id = key.slice(0, cut);
+    if (cut < 0) return key;
+    if (id === from) return MAIN_VPS_NODE_ID + key.slice(cut);
+    if (id === MAIN_VPS_NODE_ID) return demoted ? demoted + key.slice(cut) : null;
+    return key;
+  };
+  for (const preset of config.exportPresets || []) {
+    for (const field of ['nodeKeys', 'frontNodeKeys']) {
+      if (preset[field]) preset[field] = preset[field].map(replace).filter(Boolean);
+    }
+    for (const route of preset.appRoutes || []) {
+      if (route.landingKeys) route.landingKeys = route.landingKeys.map(replace).filter(Boolean);
+    }
+  }
+  config.memberQuotasGb = Object.fromEntries(Object.entries(config.memberQuotasGb || {})
+    .map(([key, value]) => [replace(key), value]).filter(([key]) => key !== null));
+}
+
+function promoteDemoNode(id) {
+  const cfg = state.config;
+  const index = cfg.natNodes.findIndex((n) => n.id === id && n.nodeRole === 'vps');
+  if (index < 0) throw new Error('请选择已托管的扩展独立 VPS');
+  const target = cfg.natNodes[index];
+  if (!target.publicIp?.trim()) throw new Error('请先填写目标 VPS 主机地址');
+  const bound = isPrimaryBound(cfg);
+  let timestamp = Date.now();
+  while (cfg.natNodes.some((n) => n.id === 'vps_' + timestamp)) timestamp++;
+  const demotedNodeId = bound ? 'vps_' + timestamp : null;
+  const runtimeKeys = ['antiChinaEnabled', 'clashApiEnabled', 'auditLogLevel', 'vpsConnections', 'vpsDisabledUsers', 'recentLogSummary'];
+  const nextRuntime = state.extraVpsRuntime[id] || {};
+  if (bound) {
+    cfg.natNodes[index] = {
+      ...cfg.primaryNodeMetadata, ...demoMachineFields(cfg),
+      id: demotedNodeId, nodeRole: 'vps', publicIp: cfg.host, sshPort: cfg.sshPort,
+      sshUser: cfg.user, sshKeyPath: cfg.keyPath,
+      singboxConfigPath: cfg.engineProfile?.configPath || DEFAULT_VPS_SINGBOX_CONFIG,
+      exitAdapter: { adapterType: 'none' },
+    };
+    state.natInbounds[demotedNodeId] = buildVpsInbounds();
+    state.extraVpsRuntime[demotedNodeId] = Object.fromEntries(runtimeKeys.map((key) => [key, state[key]]));
+  } else {
+    cfg.natNodes.splice(index, 1);
+  }
+  Object.assign(cfg, demoMachineFields(target), {
+    host: target.publicIp, sshPort: target.sshPort, user: target.sshUser || 'root',
+    keyPath: target.sshKeyPath || cfg.keyPath, primaryNodeMetadata: structuredClone(target),
+  });
+  const inbounds = state.natInbounds[id] || [];
+  state.primaryInbound = inbounds.find((i) => i.type === 'vless') || null;
+  state.vpsUsers = state.primaryInbound?.usersDetail || [];
+  state.vpsExtraInbounds = inbounds.filter((i) => i !== state.primaryInbound);
+  Object.assign(state, { antiChinaEnabled: false, clashApiEnabled: true, auditLogLevel: 'warn',
+    vpsConnections: [], vpsDisabledUsers: [], recentLogSummary: {} }, nextRuntime);
+  delete state.extraVpsRuntime[id];
+  delete state.natInbounds[id];
+  for (const map of [state.ledgerActive, state.ledgerUsers]) {
+    if (bound) map[demotedNodeId] = map[MAIN_VPS_NODE_ID];
+    map[MAIN_VPS_NODE_ID] = map[id];
+    delete map[id];
+  }
+  remapDemoReferences(cfg, id, demotedNodeId);
+  return { ok: true, config: structuredClone(cfg), demotedNodeId };
+}
+
+function demoSshEndpoint(args) {
+  const node = getManagedNode(state.config, args.nodeId ?? MAIN_VPS_NODE_ID);
+  const host = args.host ?? node?.host ?? '';
+  const user = args.user ?? node?.sshUser ?? 'root';
+  const port = args.sshPort ?? node?.sshPort ?? 22;
+  const address = host.includes(':') && !host.startsWith('[') ? '[' + host + ']' : host;
+  if (!/^[a-zA-Z0-9._-]{1,32}$/.test(user) || !Number.isInteger(port) ||
+      !parseQuickImportText(user + '@' + address + ':' + port).matched) throw new Error('无效的 SSH 主机、用户或端口');
+  return host;
+}
+
 export async function demoInvoke(cmd, args = {}) {
   state.tick += 1;
+  const nodeId = args.nodeId ?? MAIN_VPS_NODE_ID;
   const jitter = (base, amp) => Number((base + Math.sin(state.tick * 0.9) * amp).toFixed(1));
 
   switch (cmd) {
@@ -775,20 +893,61 @@ export async function demoInvoke(cmd, args = {}) {
       return { ok: true, providerAccounts: structuredClone(state.config.providerAccounts) };
 
     case 'launch_ssh_wizard':
+      demoSshEndpoint(args);
       return { ok: true, message: '[演示模式] 已模拟启动 SSH 免密配置向导' };
 
+    case 'probe_ssh_quick_fill': {
+      const host = demoSshEndpoint(args);
+      const node = state.config.natNodes.find((n) => n.publicIp === host);
+      return { ok: true, data: {
+        os: 'Debian GNU/Linux 12', arch: 'x86_64', singboxVersion: '1.11.4',
+        servicePort: node?.servicePort || 8443, sni: 'cdn.example.com',
+        singboxConfigPath: node?.engineProfile?.configPath || DEFAULT_VPS_SINGBOX_CONFIG,
+        realityPublicKey: node?.realityPublicKey || 'DemoPublicKeyPlaceholder',
+      } };
+    }
+
+    case 'unbind_primary_vps':
+      Object.assign(state.config, { ...machineDefaults, monthlyQuotaGB: state.config.monthlyQuotaGB,
+        region: state.config.region, engineProfile: state.config.engineProfile, host: '', primaryNodeMetadata: null });
+      state.vpsConnections = [];
+      state.vpsExtraInbounds = [];
+      state.vpsUsers = [];
+      state.vpsDisabledUsers = [];
+      state.primaryInbound = null;
+      state.recentLogSummary = {};
+      delete state.ledgerActive[MAIN_VPS_NODE_ID];
+      delete state.ledgerUsers[MAIN_VPS_NODE_ID];
+      return { ok: true, config: structuredClone(state.config) };
+
+    case 'promote_node_to_primary':
+      return promoteDemoNode(args.nodeId);
+
     case 'get_overview': {
-      const audit = buildVpsAuditPayload();
+      const targetId = args.nodeId || 'vps_main';
+      const extraVps = targetId !== 'vps_main'
+        ? (state.config.natNodes || []).find((n) => n.id === targetId)
+        : null;
+      const runtime = demoVps(targetId);
+      const audit = buildVpsAuditPayload(targetId);
+      const targetHost = extraVps?.publicIp || state.config.host;
+      const targetName = extraVps?.name || state.config.name;
+      const targetSshPort = extraVps?.sshPort || state.config.sshPort || 22;
+      const targetSvcPort = (extraVps || state.config).servicePort || 8443;
+      const targetQuota = extraVps?.monthlyQuotaGB || state.config.monthlyQuotaGB;
       return {
         ok: true,
         data: {
-          serverName: state.config.name,
-          host: state.config.host,
-          os: 'Ubuntu 24.04.2 LTS',
-          kernel: '6.8.0-49-generic',
+          nodeId: targetId,
+          serverName: targetName,
+          host: targetHost,
+          sshPort: targetSshPort,
+          servicePort: targetSvcPort,
+          os: extraVps ? 'Debian GNU/Linux 13 (trixie)' : 'Ubuntu 24.04.2 LTS',
+          kernel: extraVps ? '6.12.41-cloud-amd64' : '6.8.0-49-generic',
           uptimeSec: 18 * 86400 + 6 * 3600 + 24 * 60,
           sshLatencyMs: Math.round(jitter(146, 8)),
-          monthlyQuotaGB: state.config.monthlyQuotaGB,
+          monthlyQuotaGB: targetQuota,
           cpu: { cores: 2, percent: jitter(13.2, 2.4), load: ['0.18', '0.22', '0.19'] },
           memory: { total: 2147483648, used: 736000000, percent: jitter(34.3, 0.8) },
           disk: { total: 42949672960, used: 11274289152, free: 31675383808, percent: 26.3 },
@@ -802,19 +961,19 @@ export async function demoInvoke(cmd, args = {}) {
           singbox: {
             active: true,
             status: 'active',
-            version: 'sing-box version 1.11.4',
+            version: 'sing-box version 1.14.7',
             memoryBytes: 48234496,
             config: {
-              listenPort: 8443,
+              listenPort: targetSvcPort,
               sni: 'www.microsoft.com',
-              userCount: state.vpsUsers.length,
-              antiChinaEnabled: state.antiChinaEnabled,
-              clashApiEnabled: state.clashApiEnabled,
+              userCount: audit.configuredUsers.length,
+              antiChinaEnabled: runtime.antiChinaEnabled,
+              clashApiEnabled: audit.enabled,
             },
           },
-          memberLive: state.clashApiEnabled
+          memberLive: audit.enabled
             ? {
-                totalConnections: state.vpsConnections.length,
+                totalConnections: audit.connections.length,
                 uploadTotal: audit.uploadTotal,
                 downloadTotal: audit.downloadTotal,
                 members: audit.userSummary,
@@ -826,7 +985,7 @@ export async function demoInvoke(cmd, args = {}) {
             fail2banCurrent: 5,
             fail2banTotal: 142,
             failedSsh24h: 38,
-            ufwRules: ['22/tcp LIMIT Anywhere', '8443/tcp ALLOW Anywhere', '9444/tcp ALLOW Anywhere'],
+            ufwRules: [`${targetSshPort}/tcp LIMIT Anywhere`, `${targetSvcPort}/tcp ALLOW Anywhere`],
             recentLogins: [
               'root     pts/0        198.51.100.200   Thu Nov 26 08:15   still logged in',
               'root     pts/0        198.51.100.200   Wed Nov 25 21:04 - 22:18  (01:14)',
@@ -886,41 +1045,60 @@ export async function demoInvoke(cmd, args = {}) {
       return { ok: true, message: '[演示模式] 已移除该成员' };
 
     case 'toggle_antichina':
-      state.antiChinaEnabled = Boolean(args.enable);
-      return { ok: true, message: `[演示模式] 防定位泄露拦截已${state.antiChinaEnabled ? '开启' : '关闭'}` };
+      demoVps(nodeId).antiChinaEnabled = Boolean(args.enable);
+      return { ok: true, message: `[演示模式] 防定位泄露拦截已${args.enable ? '开启' : '关闭'}` };
 
     case 'get_audit':
-      return { ok: true, data: buildVpsAuditPayload() };
+      return { ok: true, data: buildVpsAuditPayload(nodeId) };
+
+    case 'probe_hop_latency': {
+      const from = getManagedNode(state.config, args.fromNodeId);
+      const to = (state.config.natNodes || []).map((node) => getManagedNode(state.config, node.id))
+        .concat(getManagedNode(state.config, MAIN_VPS_NODE_ID)).find((node) => node?.id !== from?.id &&
+          node?.nodeRole === 'vps' && node.host === args.targetHost && (node.servicePort || 8443) === args.targetPort);
+      if (!from || !isUnifiedVpsNode(state.config, from.id) || !to || from.host === to.host) {
+        throw new Error('仅可诊断另一台受管独立 VPS 的已配置服务端口');
+      }
+      return { ok: true, host: args.targetHost, port: args.targetPort, samplesMs: [0.4, 0.5, 0.6], avgMs: 0.5, lossPct: 0, error: '' };
+    }
 
     case 'configure_audit':
-      state.clashApiEnabled = Boolean(args.enable);
-      if (args.logLevel) state.auditLogLevel = args.logLevel;
-      return { ok: true, message: `[演示模式] 本地统计接口已${state.clashApiEnabled ? '开启' : '关闭'}` };
+      demoVps(nodeId).clashApiEnabled = Boolean(args.enable);
+      if (args.logLevel) demoVps(nodeId).auditLogLevel = args.logLevel;
+      return { ok: true, message: `[演示模式] 本地统计接口已${args.enable ? '开启' : '关闭'}` };
 
-    case 'close_vps_conn':
-      state.vpsConnections = args.id === '__ALL__' ? [] : state.vpsConnections.filter((c) => c.id !== args.id);
+    case 'close_vps_conn': {
+      const runtime = demoVps(nodeId);
+      runtime.vpsConnections = args.id === '__ALL__' ? [] : runtime.vpsConnections.filter((c) => c.id !== args.id);
       return { ok: true };
+    }
 
     case 'get_logs':
+      demoVps(nodeId);
       return {
         ok: true,
         logs: [
-          'INFO[0000] sing-box started (v1.11.4, Demo Mode)',
+          `INFO[0000] sing-box started (${getManagedNode(state.config, nodeId).host}, Demo Mode)`,
           'INFO[0012] [Alice] inbound/vless[vless-reality-in]: accepted tcp -> generativelanguage.googleapis.com:443',
           'INFO[0028] [Bob] inbound/vless[vless-reality-in]: accepted tcp -> chatgpt.com:443',
           'INFO[0045] [Charlie] inbound/vless[vless-reality-in]: accepted tcp -> github.com:443',
           'WARN[0102] route/reject: blocked locationhistory-pa.googleapis.com:443 (anti-location-leak)',
-        ].join('\n'),
+        ].slice(-Math.max(1, Number(args.lines) || 100)).join('\n'),
       };
 
     case 'run_service_action':
-      return { ok: true, output: `[演示模式] sing-box ${args.action} 执行成功 (0 errors)` };
+      demoVps(nodeId);
+      return { ok: true, output: `[演示模式] ${getManagedNode(state.config, nodeId).name} · sing-box ${args.action} 执行成功 (0 errors)` };
 
-    case 'check_vps_ip':
+    case 'check_vps_ip': {
+      const targetId = args.nodeId || 'vps_main';
+      const extraVps = targetId !== 'vps_main'
+        ? (state.config.natNodes || []).find((n) => n.id === targetId)
+        : null;
       return {
         ok: true,
         data: {
-          ip: state.config.host,
+          ip: extraVps?.publicIp || state.config.host,
           country: 'United States',
           countryCode: 'US',
           region: 'California',
@@ -934,6 +1112,7 @@ export async function demoInvoke(cmd, args = {}) {
           proxy: false,
         },
       };
+    }
 
     case 'get_singbox_config': {
       const inbounds = buildVpsInbounds();
@@ -1100,9 +1279,11 @@ export async function demoInvoke(cmd, args = {}) {
       return {
         ok: true,
         nodes: [
-          {
+          ...(isPrimaryBound(state.config) ? [{
             nodeId: 'vps_main',
             nodeKind: 'vps',
+            nodeRole: 'vps',
+            topologyRole: state.config.topologyRole || '',
             name: state.config.name,
             providerName: state.config.providerName || 'CloudVPS',
             region: state.config.region || 'US',
@@ -1110,10 +1291,12 @@ export async function demoInvoke(cmd, args = {}) {
             publicKey: state.config.realityPublicKey,
             ok: true,
             inbounds: buildVpsInbounds(),
-          },
+          }] : []),
           ...state.config.natNodes.map((n) => ({
             nodeId: n.id,
-            nodeKind: n.nodeRole === 'vps' ? 'vps' : 'nat',
+            nodeKind: 'nat',
+            nodeRole: n.nodeRole === 'vps' ? 'vps' : 'nat',
+            topologyRole: n.topologyRole || '',
             name: n.name,
             providerName: n.providerName || '',
             region: n.region,

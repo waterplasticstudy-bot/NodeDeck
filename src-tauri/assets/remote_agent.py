@@ -3,6 +3,7 @@
 import base64
 import datetime
 import json
+import ipaddress
 import os
 import re
 import secrets
@@ -25,13 +26,19 @@ MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份�
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
 SECURITY_CACHE_TTL_SEC = 60                      # 安全体检（UFW/fail2ban/last）缓存秒数
 MAX_AUDIT_CONNECTIONS = 200                      # 审计接口返回的最大实时连接条数
+HOP_CONNECT_TIMEOUT_SEC = 3                     # 每次 TCP 握手连接超时
+HOP_MAX_SAMPLE_COUNT = 5                        # 每次诊断允许的最多握手次数
 DEFAULT_LISTEN_PORT = 8443                       # 默认主入站端口
+STANDARD_TLS_PORT = 443                          # 允许的标准 HTTPS/TLS 入站端口
+MIN_HIGH_LISTEN_PORT = 1024                      # 常规高位监听端口下限
 DEFAULT_SNI = "www.microsoft.com"                # 默认 Reality 伪装域名
 DEFAULT_VLESS_FLOW = "xtls-rprx-vision"          # 默认 VLESS 流控
 SS2022_METHOD = "2022-blake3-aes-128-gcm"        # 新增 Shadowsocks-2022 加密套件
 LEDGER_DIR = "/var/lib/nodedeck"                 # 持久化成员流量账本目录
 LEDGER_JSON_PATH = "/var/lib/nodedeck/traffic_ledger.json"  # 持久化流量账本文件
-LEDGER_BIN_PATH = "/usr/local/bin/nodedeck-ledger.py"       # 账本后台守护脚本
+LEDGER_FALLBACK_JSON_PATH = "/etc/sing-box/traffic_ledger.json"  # POSIX 账本兼容路径
+LEDGER_BIN_PATH = "/usr/local/bin/nodedeck-ledger.py"       # Python 账本后台守护脚本
+LEDGER_SH_BIN_PATH = "/usr/local/bin/nodedeck-ledger.sh"    # POSIX sh 账本后台守护脚本
 LEDGER_SERVICE_PATH = "/etc/systemd/system/nodedeck-ledger.service"  # systemd 服务单元
 IPINFO_URL = "https://ipinfo.io/json"            # 出口 IP 主查询接口
 IPAPI_URL = (
@@ -576,13 +583,20 @@ def handle_mutate(args):
 
 
 def _read_vps_ledger_status():
-    installed = os.path.exists(LEDGER_BIN_PATH) and os.path.exists(LEDGER_SERVICE_PATH)
+    installed = (
+        os.path.exists(LEDGER_BIN_PATH) or os.path.exists(LEDGER_SH_BIN_PATH)
+    ) and os.path.exists(LEDGER_SERVICE_PATH)
     act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-ledger"], timeout=3)
     active = act_rc == 0 and act_out.strip() == "active"
     data = {}
-    if os.path.exists(LEDGER_JSON_PATH):
+    ledger_file = (
+        LEDGER_JSON_PATH
+        if os.path.exists(LEDGER_JSON_PATH)
+        else (LEDGER_FALLBACK_JSON_PATH if os.path.exists(LEDGER_FALLBACK_JSON_PATH) else "")
+    )
+    if ledger_file:
         try:
-            with open(LEDGER_JSON_PATH, "r", encoding="utf-8") as lf:
+            with open(ledger_file, "r", encoding="utf-8") as lf:
                 data = json.load(lf)
         except Exception:
             data = {}
@@ -670,6 +684,7 @@ def handle_audit(_params):
                         "id": conn.get("id", ""),
                         "user": uname,
                         "sourceIP": src_ip,
+                        "destIP": meta.get("destinationIP") or "",
                         "host": host,
                         "port": dport,
                         "network": meta.get("network", ""),
@@ -1027,8 +1042,8 @@ def handle_sb_inbound_mutate(args):
         proto = args.get("proto", "vless")
         port = int(args["port"])
         tag = args["tag"].strip()
-        if port < 1024 or port > 65535:
-            raise ValueError("端口必须在 1024-65535 之间")
+        if (port != STANDARD_TLS_PORT and port < MIN_HIGH_LISTEN_PORT) or port > 65535:
+            raise ValueError("端口必须为 443 或 1024-65535 之间")
         if any(i.get("listen_port") == port for i in inbs):
             raise ValueError(f"端口 {port} 已被现有节点占用")
         if any(i.get("tag") == tag for i in inbs):
@@ -1049,8 +1064,8 @@ def handle_sb_inbound_mutate(args):
         proto = (args.get("proto") or cur.get("type") or "vless").strip()
         port = int(args.get("port") or cur.get("listen_port"))
         tag = (args.get("tag") or orig_tag).strip()
-        if port < 1024 or port > 65535:
-            raise ValueError("端口必须在 1024-65535 之间")
+        if (port != STANDARD_TLS_PORT and port < MIN_HIGH_LISTEN_PORT) or port > 65535:
+            raise ValueError("端口必须为 443 或 1024-65535 之间")
         if any(i != idx and x.get("listen_port") == port for i, x in enumerate(inbs)):
             raise ValueError(f"端口 {port} 已被其他节点占用")
         if any(i != idx and x.get("tag") == tag for i, x in enumerate(inbs)):
@@ -1431,7 +1446,7 @@ def handle_ledger_manage(params):
         with open(CONFIG_PATH, "r", encoding="utf-8") as f:
             sc = json.load(f)
         if not sc.get("experimental", {}).get("clash_api", {}).get("external_controller"):
-            raise RuntimeError("请先开启主 VPS 的 127.0.0.1 本地统计接口")
+            raise RuntimeError("请先开启当前 VPS 的 127.0.0.1 本地统计接口")
         os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
         with open(LEDGER_BIN_PATH, "w", encoding="utf-8") as f:
             f.write(VPS_LEDGER_SCRIPT)
@@ -1458,11 +1473,11 @@ def handle_ledger_manage(params):
         if rc != 0:
             raise RuntimeError(f"启动 nodedeck-ledger 失败: {err or out}")
         run_cmd(["systemctl", "restart", "nodedeck-ledger"], timeout=8)
-        return {"ok": True, "message": "已开启主 VPS 持久化流量账本（重启不丢失，~8 MB 内存）"}
+        return {"ok": True, "message": "已开启当前 VPS 持久化流量账本（重启不丢失，~8 MB 内存）"}
 
     if action == "disable":
         run_cmd(["systemctl", "disable", "--now", "nodedeck-ledger"], timeout=10)
-        return {"ok": True, "message": "已停用主 VPS 持久化流量账本（历史统计数据已保留）"}
+        return {"ok": True, "message": "已停用当前 VPS 持久化流量账本（历史统计数据已保留）"}
 
     if action == "reset_user":
         uname = (params.get("username") or "__ALL__").strip()
@@ -1512,6 +1527,46 @@ def handle_ledger_manage(params):
     raise ValueError(f"不支持的账本操作: {action}")
 
 
+def handle_probe_tcp_hop(params):
+    """对已由桌面端校验的受管目标做有限 TCP 连接，不发送应用层内容。"""
+    host = params.get("host")
+    port = params.get("port")
+    count = params.get("count", 3)
+    if not isinstance(host, str) or not host or len(host) > 253:
+        raise ValueError("目标主机地址无效")
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        labels = host.split(".")
+        if (re.fullmatch(r"[0-9.]+", host)
+                or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                           for label in labels)):
+            raise ValueError("目标必须是合法 IP 或主机名")
+    if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+        raise ValueError("目标端口必须在 1–65535 之间")
+    if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= HOP_MAX_SAMPLE_COUNT:
+        raise ValueError("TCP 诊断次数必须在 1–5 之间")
+    samples, errors = [], []
+    for _ in range(count):
+        started = time.monotonic()
+        try:
+            with socket.create_connection((host, port), timeout=HOP_CONNECT_TIMEOUT_SEC):
+                samples.append(round((time.monotonic() - started) * 1000, 2))
+        except OSError as exc:
+            samples.append(None)
+            errors.append(str(exc))
+    successful = [sample for sample in samples if sample is not None]
+    return {
+        "ok": bool(successful),
+        "host": host,
+        "port": port,
+        "samplesMs": samples,
+        "avgMs": round(sum(successful) / len(successful), 2) if successful else None,
+        "lossPct": round((count - len(successful)) * 100 / count, 2),
+        "error": "；".join(dict.fromkeys(errors)),
+    }
+
+
 HANDLERS = {
     "ping": lambda _: {"pong": True},
     "overview": handle_overview,
@@ -1526,6 +1581,7 @@ HANDLERS = {
     "service": handle_service,
     "clash_info": handle_clash_info,
     "ledger_manage": handle_ledger_manage,
+    "probe_tcp_hop": handle_probe_tcp_hop,
 }
 
 sys.stdout.write(json.dumps({"ready": True}) + "\n")
