@@ -30,6 +30,7 @@ const DEFAULT_APAC_REGIONS = ['HK', 'TW', 'JP', 'SG', 'KR'];
 
 let exportCandidates = [];
 let exportMember = '';
+let memberLocked = false;
 let exportFrontKeys = new Set();
 let exportSelectedKeys = new Set();
 let selectedExitRegions = new Set();
@@ -224,6 +225,7 @@ function collectExportCandidates(appState) {
           topologyRole: machine.topologyRole,
           region: n.region || '',
           nodeName: n.name || 'Node',
+          inboundTag: inb.tag,
           host: n.host || '',
           proto,
           port: inb.listenPort,
@@ -233,7 +235,7 @@ function collectExportCandidates(appState) {
           method: inb.method || '',
           username: uname,
           ...getExportCredentials(inb, u),
-          flow: u.flow || 'xtls-rprx-vision',
+          flow: u.flow || '',
           dialerProxy: dialer,
         });
       }
@@ -250,9 +252,15 @@ function visibleCandidates() {
   return exportCandidates.filter((item) => !exportMember || item.username === exportMember);
 }
 
+function selectTopologyCandidates() {
+  const candidates = visibleCandidates();
+  exportFrontKeys = new Set(candidates.filter((item) => item.topologyRole === 'front').map((item) => item.key));
+  exportSelectedKeys = new Set(candidates.filter((item) => item.topologyRole === 'landing').map((item) => item.key));
+}
+
 function renderMemberBar() {
-  const members = [...new Set(exportCandidates.map((item) => item.username).filter(Boolean))];
-  $('exportMemberBar').innerHTML = ['', ...members].map((name) =>
+  const members = memberLocked ? [exportMember] : ['', ...new Set(exportCandidates.map((item) => item.username).filter(Boolean))];
+  $('exportMemberBar').innerHTML = members.map((name) =>
     `<button type="button" class="region-chip${name === exportMember ? ' active' : ''}" data-export-member="${esc(name)}">${esc(name || '全部成员')}</button>`
   ).join('');
   $('exportMemberTopologyBtn').disabled = !exportMember;
@@ -470,27 +478,36 @@ export async function openConfigExporter(appState, seedCtx = null) {
     }
   }
 
-  exportCandidates = collectExportCandidates(appState);
   exportMember = seedCtx?.username || '';
-  exportFrontKeys = new Set();
-  exportSelectedKeys = new Set();
+  memberLocked = Boolean(seedCtx);
+  exportCandidates = collectExportCandidates(appState).filter((item) => !memberLocked || item.username === exportMember);
 
+  let seedItem = null;
   if (seedCtx) {
-    const match = exportCandidates.find(
+    seedItem = exportCandidates.find(
       (c) => c.host === (seedCtx.host || '')
         && Number(c.port) === Number(seedCtx.port)
-        && c.username === (seedCtx.username || ''),
+        && c.username === (seedCtx.username || '')
+        && (!seedCtx.proto || c.proto === String(seedCtx.proto).toLowerCase())
+        && (!seedCtx.nodeId || c.nodeId === seedCtx.nodeId)
+        && (!seedCtx.inboundTag || c.inboundTag === seedCtx.inboundTag),
     );
-    if (match) {
-      exportSelectedKeys.add(match.key);
-    } else {
-      const fallbackKey = `seed::${seedCtx.nodeName || 'node'}::${seedCtx.username || 'user'}`;
-      const machine = normalizeNodePool(appState.localConfig).find((n) => n.host === seedCtx.host && n.name === seedCtx.nodeName);
-      exportCandidates.unshift({ ...seedCtx, key: fallbackKey, nodeId: machine?.id, nodeRole: machine?.nodeRole,
-        topologyRole: machine?.topologyRole, region: machine?.region || '' });
-      exportSelectedKeys.add(fallbackKey);
+    if (!seedItem) {
+      const machines = normalizeNodePool(appState.localConfig).filter((node) => node.host === seedCtx.host);
+      const machine = machines.find((node) => seedCtx.nodeId ? node.id === seedCtx.nodeId : node.name === seedCtx.nodeName)
+        || (!seedCtx.nodeId && machines.length === 1 ? machines[0] : null);
+      seedItem = { ...seedCtx, key: `seed::${seedCtx.nodeId || seedCtx.host}::${seedCtx.inboundTag || seedCtx.port}::${seedCtx.proto}::${seedCtx.username}`,
+        nodeId: machine?.id || seedCtx.nodeId, nodeRole: machine?.nodeRole || seedCtx.nodeRole,
+        topologyRole: machine?.topologyRole || seedCtx.topologyRole, region: machine?.region || seedCtx.region || '' };
+      exportCandidates.unshift(seedItem);
     }
-  } else {
+  }
+
+  selectTopologyCandidates();
+  if (seedItem && !exportFrontKeys.has(seedItem.key)) {
+    // 未标注角色的入口节点仍作为落地保留，前置和落地始终互斥。
+    exportSelectedKeys.add(seedItem.key);
+  } else if (!seedCtx && !exportFrontKeys.size && !exportSelectedKeys.size) {
     const natItems = exportCandidates.filter((c) => c.nodeRole === 'nat');
     const defaults = natItems.length ? natItems : exportCandidates;
     defaults.forEach((c) => exportSelectedKeys.add(c.key));
@@ -624,7 +641,7 @@ export function initConfigExporter(appState) {
   };
   $('exportMemberBar').addEventListener('click', (event) => {
     const button = event.target.closest('[data-export-member]');
-    if (!button) return;
+    if (!button || memberLocked) return;
     exportMember = button.dataset.exportMember;
     const visible = visibleCandidates();
     exportFrontKeys = new Set(visible.filter((item) => exportFrontKeys.has(item.key)).map((item) => item.key));
@@ -633,9 +650,7 @@ export function initConfigExporter(appState) {
   });
   $('exportMemberTopologyBtn').addEventListener('click', () => {
     if (!exportMember) return;
-    const visible = visibleCandidates();
-    exportFrontKeys = new Set(visible.filter((item) => item.topologyRole === 'front').map((item) => item.key));
-    exportSelectedKeys = new Set(visible.filter((item) => item.topologyRole === 'landing').map((item) => item.key));
+    selectTopologyCandidates();
     refreshSelection();
   });
   $('closeExportConfigBtn')?.addEventListener('click', () => closeModal('clientExportModal'));
@@ -707,7 +722,7 @@ export function initConfigExporter(appState) {
     if (!pid) return;
     const preset = (appState.localConfig?.exportPresets || []).find((p) => p.id === pid);
     if (!preset) return;
-    exportMember = '';
+    if (!memberLocked) exportMember = '';
     renderMemberBar();
     setRoutingOptions(preset);
     exportFrontKeys = new Set(

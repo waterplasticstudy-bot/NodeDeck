@@ -6,7 +6,10 @@
  *   3. bettbox_js        -> Bettbox / Clash Verge Rev 万能通用覆写脚本 v4.6 (.js)（前置与机场平级、杜绝 3 跳套娃）
  */
 
-import { CORE_CN_FALLBACK_DOMAINS, DEFAULT_DIALER_PROXY, DEFAULT_SNI, EXPORT_DNS_ENDPOINTS, MRS_MIRROR_CATALOG } from '../constants/ui-constants.js';
+import {
+  CORE_CN_FALLBACK_DOMAINS, DEFAULT_DIALER_PROXY, DEFAULT_SNI, EXPORT_DNS_ENDPOINTS,
+  EXPORT_QUIC_BLOCK_RULE, EXPORT_SNIFFER_SKIP_CIDRS, MRS_MIRROR_CATALOG,
+} from '../constants/ui-constants.js';
 
 const INFO_FILTER_STR = '剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|邀请|返利|工单|Expire|Traffic|Reset|Website';
 const resolveMrsMirror = (opts) => (MRS_MIRROR_CATALOG[opts.mrsMirrorId] || MRS_MIRROR_CATALOG.testingcf).url;
@@ -111,6 +114,18 @@ const SERVICE_RULES = [
 function sharedServiceRules(exitGroup = '落地出口', aiGroup = '🤖 AI 服务') {
   return SERVICE_RULES.map((rule) => rule.replace(/,落地出口$/, ',' + exitGroup).replace(/,🤖 AI 服务$/, ',' + aiGroup));
 }
+
+function buildTailRules(opts, proxyTarget = '🐟 漏网之鱼', matchTarget = proxyTarget) {
+  const directDomains = opts.includeCnFallbackDirect === false ? [] : CORE_CN_FALLBACK_DOMAINS;
+  return [
+    'DOMAIN-SUFFIX,zoom.com.cn,DIRECT', 'DOMAIN-SUFFIX,amazon.cn,DIRECT', 'DOMAIN-SUFFIX,amazonaws.com.cn,DIRECT',
+    'RULE-SET,apple_domain,DIRECT', 'RULE-SET,microsoft_domain,DIRECT',
+    ...directDomains.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',DIRECT'),
+    'RULE-SET,proxy_domain,' + proxyTarget,
+    'RULE-SET,cn_domain,DIRECT', 'RULE-SET,cn_ip,DIRECT', 'MATCH,' + matchTarget,
+  ];
+}
+
 function yamlRules(rules) { return rules.map((rule) => '  - ' + JSON.stringify(rule)).join('\n') + '\n'; }
 
 const REGION_MAP = new Map(EXPORT_REGIONS.map((r) => [r.code, r]));
@@ -627,6 +642,54 @@ function getFakeIpList(preset = 'universal') {
   return Array.from(new Set(arr));
 }
 
+// 两种 YAML 和 Bettbox 覆写脚本均从这里取得完整网络配置。
+function buildExportNetworkConfig(opts, directIps, managedIps) {
+  const ipv6 = false;
+  const { bootstrap, domestic, overseas } = EXPORT_DNS_ENDPOINTS;
+  const hosts = [...new Set([...directIps, ...managedIps])];
+  return {
+    ipv6,
+    sniffer: {
+      enable: true,
+      'force-dns-mapping': true,
+      'parse-pure-ip': true,
+      'override-destination': false,
+      sniff: {
+        HTTP: { ports: [80, '8080-8880'], 'override-destination': true },
+        TLS: { ports: [443, 8443] },
+        QUIC: { ports: [443, 8443] },
+      },
+      'force-domain': ['+.v2ex.com'],
+      'skip-domain': ['Mijia Cloud', '+.push.apple.com'],
+      'skip-dst-address': [...hosts.map((ip) => ip + '/32'), ...EXPORT_SNIFFER_SKIP_CIDRS],
+    },
+    dns: {
+      enable: true,
+      ipv6,
+      'enhanced-mode': 'fake-ip',
+      'fake-ip-range': '198.18.0.1/16',
+      'respect-rules': true,
+      'default-nameserver': bootstrap,
+      'proxy-server-nameserver': domestic,
+      'direct-nameserver': domestic,
+      nameserver: overseas,
+      'nameserver-policy': { 'rule-set:private_domain,apple_domain,microsoft_domain,cn_domain': domestic },
+      'fake-ip-filter': getFakeIpList(opts.devicePreset),
+    },
+  };
+}
+
+// 网络配置使用块映射；数组和标量使用 YAML 兼容的 JSON 转义。
+function renderNetworkYaml(mapping, indent = '') {
+  return Object.entries(mapping).map(([key, value]) => {
+    const label = indent + (/^[\w-]+$/.test(key) ? key : JSON.stringify(key)) + ':';
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      return label + '\n' + renderNetworkYaml(value, indent + '  ');
+    }
+    return label + ' ' + JSON.stringify(value);
+  }).join('\n');
+}
+
 function normalizeCtxList(ctxs) {
   const arr = Array.isArray(ctxs) ? ctxs.filter(Boolean) : ctxs ? [ctxs] : [];
   return arr;
@@ -1068,13 +1131,25 @@ export function renderSingleProxyYaml(ctx) {
   return proxies.length ? renderProxyYamlBlock(proxies[0], '') : '';
 }
 
-/** 导出前离线静态校验（防套娃自环、正则/Go RE2 兼容、域名清洗、测速 URL、隐私防误发预警） */
+function checkFallbackOrder(rules, opts, errors) {
+  if (opts.includeCnFallbackDirect === false) return;
+  const proxyIndex = rules.findIndex((rule) => rule.startsWith('RULE-SET,proxy_domain,'));
+  if (proxyIndex < 0) {
+    errors.push('缺少 RULE-SET,proxy_domain，无法确认国内直连兜底规则顺序');
+    return;
+  }
+  const misplaced = CORE_CN_FALLBACK_DOMAINS.filter((domain) => {
+    const index = rules.lastIndexOf('DOMAIN-SUFFIX,' + domain + ',DIRECT');
+    return index < 0 || index >= proxyIndex;
+  });
+  if (misplaced.length) errors.push('国内直连兜底规则缺失或晚于 proxy_domain：' + misplaced.join('、'));
+}
 
 /** 对本模块生成的 YAML / JavaScript 做离线结构检查，不执行订阅代码或网络请求。 */
-export function lintGeneratedExport(content, format = 'all_platform_yaml') {
+export function lintGeneratedExport(content, format = 'all_platform_yaml', opts = {}) {
   const errors = [];
   const warnings = [];
-  const source = String(content || '');
+  const source = String(content || '').replace(/\r\n/g, '\n');
   if (!source.trim()) errors.push('配置内容为空');
   if (/^\t|^ +\t/m.test(source)) errors.push('禁止使用 Tab 缩进');
   if (format === 'bettbox_js') {
@@ -1087,16 +1162,38 @@ export function lintGeneratedExport(content, format = 'all_platform_yaml') {
         if (GO_RE2_UNSUPPORTED_RE.test(JSON.parse(raw[1]))) errors.push('订阅过滤正则包含 Go RE2 不支持的零宽断言');
       } catch { errors.push('订阅过滤正则无法解析'); }
     }
+    // 只检查生成器实际赋给 config 的值，不把注释、订阅字段或代理节点上的同名属性算作配置。
+    const body = source.split(/^function main\(config\) \{/m)[1] || '';
+    const ipv6Assignments = [...body.matchAll(/^  config\.ipv6\s*=\s*(.*?);[ \t]*$/gm)];
+    if (ipv6Assignments.length !== 1 || ipv6Assignments[0][1] !== 'false') errors.push('顶层 ipv6 必须显式为 false');
+    const dnsAssignments = [...body.matchAll(/^  config\.dns\s*=\s*(.*?);[ \t]*$/gm)];
+    let dns;
+    if (dnsAssignments.length === 1) {
+      try { dns = JSON.parse(dnsAssignments[0][1]); } catch { errors.push('覆写脚本的 DNS 配置无法解析'); }
+    }
+    if (dns?.ipv6 !== false) errors.push('dns.ipv6 必须显式为 false');
+    const ruleArray = body.match(/^  config\.rules = \[\n([\s\S]*?)^  \];/m);
+    const rules = [];
+    for (const literal of (ruleArray?.[1] || '').matchAll(/^    ("(?:\\.|[^"\\])*"),[ \t]*$/gm)) {
+      try { rules.push(JSON.parse(literal[1])); } catch { errors.push('覆写脚本的路由规则字符串无效'); }
+    }
+    checkFallbackOrder(rules, opts, errors);
     return { ok: errors.length === 0, errors, warnings };
   }
   const sections = new Map();
   let current = '';
   for (const line of source.split(/\r?\n/)) {
-    const top = line.match(/^([a-z][a-z-]*):/);
+    const top = line.match(/^([a-z][a-z0-9-]*):/);
     if (top) {
       current = top[1];
-      if (!sections.has(current)) sections.set(current, []);
+      if (sections.has(current)) errors.push('YAML 顶层字段重复：' + current);
+      sections.set(current, []);
     } else if (current) sections.get(current).push(line);
+  }
+  if (!/^ipv6:[ \t]+false(?:[ \t]+#.*)?[ \t]*$/m.test(source)) errors.push('顶层 ipv6 必须显式为 false');
+  const dnsFlags = (sections.get('dns') || []).filter((line) => /^  ipv6:/.test(line));
+  if (dnsFlags.length !== 1 || !/^  ipv6:[ \t]+false(?:[ \t]+#.*)?[ \t]*$/.test(dnsFlags[0])) {
+    errors.push('dns.ipv6 必须显式为 false');
   }
   const scalar = (value) => {
     const text = value.trim();
@@ -1145,10 +1242,12 @@ export function lintGeneratedExport(content, format = 'all_platform_yaml') {
       if (!(listKey === 'use' ? proxyProviders : targets).has(name)) errors.push('策略组引用未定义：' + name);
     }
   }
+  const rules = [];
   for (const line of sections.get('rules') || []) {
     const match = line.match(/^  - (.+)$/);
     if (!match) continue;
     const rule = scalar(match[1]);
+    rules.push(rule);
     const fields = rule.split(',');
     const last = fields.at(-1);
     const target = last === 'no-resolve' ? fields.at(-2) : last;
@@ -1157,6 +1256,7 @@ export function lintGeneratedExport(content, format = 'all_platform_yaml') {
       if (!rulesets.has(reference[1])) errors.push('规则集引用未定义：' + reference[1]);
     }
   }
+  checkFallbackOrder(rules, opts, errors);
   for (const key of ['proxy-groups', 'rules']) {
     if (!sections.has(key)) errors.push('缺少必要配置区：' + key);
   }
@@ -1221,6 +1321,17 @@ export function validateExportDraft(ctxs, opts = {}) {
     warnings.push('前置机场订阅为空，将输出占位符（发给朋友作模板时可直接导出）');
   }
   const allSelected = [...frontList, ...list];
+  if (frontList.length && list.length) {
+    // 风险提示读取入站上报的 flow，客户端模板的默认值无法证明服务端已启用 Vision。
+    if (frontList.some((ctx) => String(ctx.proto || 'vless').toLowerCase() === 'vless' && ctx.flow !== 'xtls-rprx-vision')) {
+      warnings.push('链式前置的 VLESS 入站未声明 Vision 流控，外层连接可能暴露 TLS-in-TLS 特征。');
+    }
+    const serverNames = [...frontBundle.proxies, ...proxies].map((proxy) =>
+      String(proxy.servername || proxy.sni || '').trim().toLowerCase().replace(/\.$/, ''));
+    if (serverNames[0] && serverNames.every((name) => name === serverNames[0])) {
+      warnings.push('自建前置与落地全部使用相同的 SNI。');
+    }
+  }
   if (allSelected.some((c) => !c.host || c.host === '198.51.100.10')) {
     warnings.push('存在未配置公网 IP 的节点');
   }
@@ -1254,7 +1365,7 @@ export function validateExportDraft(ctxs, opts = {}) {
   }
 
   if (opts.generatedContent !== undefined) {
-    const lint = lintGeneratedExport(opts.generatedContent, format);
+    const lint = lintGeneratedExport(opts.generatedContent, format, opts);
     errors.push(...lint.errors); warnings.push(...lint.warnings);
   }
   if (isStandalone && opts.standaloneLayout === 'dual_landing' &&
@@ -1316,13 +1427,12 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
   const landingBundle = buildLandingProxyList(list, extraIps, directIps);
   const { proxies: landingList, managedIps } = landingBundle;
   const frontUrl = String(opts.frontSubUrl || '').trim() || 'REPLACE_WITH_FRONT_AIRPORT_SUB_URL';
-  const devicePreset = opts.devicePreset || 'universal';
   const includeOps = Boolean(opts.includeOpsChannel);
   const excludeHighMult = opts.excludeHighMult !== false;
   const customExclude = String(opts.customExclude || '').trim();
   const defaultOutboundMode = opts.defaultOutboundMode === 'airport' ? 'airport' : 'landing';
   const testUrl = normalizeTestUrl(opts.testUrl).url;
-  const fakeIpList = getFakeIpList(devicePreset);
+  const network = buildExportNetworkConfig(opts, directIps, managedIps);
 
   const frontReg = resolveFrontRegion(opts);
   const exitFb = resolveExitFallback(list, opts);
@@ -1430,11 +1540,6 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
   const opsTarget = includeOps ? '🔧 运维通道' : '前置代理';
   const opsRuleYaml = `${directFrontRuleYaml}${managedIps.length ? `${managedIps.map((ip) => `  - IP-CIDR,${ip}/32,${opsTarget},no-resolve`).join('\n')}\n` : ''}`;
 
-  const allSkipIps = Array.from(new Set([...directIps, ...managedIps]));
-  const skipHostYaml = allSkipIps.length
-    ? `${allSkipIps.map((ip) => `    - "${ip}/32"`).join('\n')}\n`
-    : '';
-
   const rp = (key, subPath, behavior = 'domain') => [
     `  ${key}:`,
     '    type: http',
@@ -1456,7 +1561,6 @@ export function buildAllPlatformYaml(ctxs, opts = {}) {
 
 mode: rule
 allow-lan: false
-ipv6: false
 log-level: error
 unified-delay: true
 tcp-concurrent: true
@@ -1589,8 +1693,7 @@ ${[
 rules:
 ${opsRuleYaml}  - RULE-SET,private_domain,DIRECT
   - RULE-SET,private_ip,DIRECT,no-resolve
-${customRulesYaml}${yamlRules(COMPATIBILITY_RULES)}  - "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT"
-${appRulesYaml}${yamlRules(sharedServiceRules())}  - RULE-SET,ai_domain,🤖 AI 服务
+${customRulesYaml}${yamlRules([...COMPATIBILITY_RULES, EXPORT_QUIC_BLOCK_RULE])}${appRulesYaml}${yamlRules(sharedServiceRules())}  - RULE-SET,ai_domain,🤖 AI 服务
   - DOMAIN-SUFFIX,googlevideo.com,🎬 YouTube & 流媒体
   - DOMAIN-SUFFIX,youtube.com,🎬 YouTube & 流媒体
   - DOMAIN-SUFFIX,youtu.be,🎬 YouTube & 流媒体
@@ -1602,62 +1705,8 @@ ${appRulesYaml}${yamlRules(sharedServiceRules())}  - RULE-SET,ai_domain,🤖 AI 
   - RULE-SET,github_domain,💻 GitHub & 开发
   - RULE-SET,telegram_domain,💬 Telegram & 社交
   - RULE-SET,telegram_ip,💬 Telegram & 社交,no-resolve
-  - DOMAIN-SUFFIX,zoom.com.cn,DIRECT
-  - DOMAIN-SUFFIX,amazon.cn,DIRECT
-  - DOMAIN-SUFFIX,amazonaws.com.cn,DIRECT
-  - RULE-SET,apple_domain,DIRECT
-  - RULE-SET,microsoft_domain,DIRECT
-  - RULE-SET,proxy_domain,🐟 漏网之鱼
-${yamlRules(opts.includeCnFallbackDirect === false ? [] : CORE_CN_FALLBACK_DOMAINS.map((d) => "DOMAIN-SUFFIX," + d + ",DIRECT"))}  - RULE-SET,cn_domain,DIRECT
-  - RULE-SET,cn_ip,DIRECT
-  - MATCH,🐟 漏网之鱼
-
-sniffer:
-  enable: true
-  force-dns-mapping: true
-  parse-pure-ip: true
-  override-destination: false
-  sniff:
-    HTTP:
-      ports: [80, "8080-8880"]
-      override-destination: true
-    TLS:
-      ports: [443, 8443]
-    QUIC:
-      ports: [443, 8443]
-  force-domain:
-    - "+.v2ex.com"
-  skip-domain:
-    - "Mijia Cloud"
-    - "+.push.apple.com"
-  skip-dst-address:
-${skipHostYaml}    - "91.105.192.0/23"
-    - "91.108.4.0/22"
-    - "91.108.8.0/21"
-    - "91.108.16.0/21"
-    - "91.108.56.0/22"
-    - "95.161.64.0/20"
-    - "149.154.160.0/20"
-    - "185.76.151.0/24"
-    - "2001:67c:4e0::/44"
-    - "2001:b28:f230::/44"
-    - "2a0a:f280::/29"
-
-dns:
-  enable: true
-  ipv6: false
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.18.0.1/16
-  respect-rules: true
-  default-nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.bootstrap)}
-  proxy-server-nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic)}
-  direct-nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic)}
-  nameserver: ${JSON.stringify(EXPORT_DNS_ENDPOINTS.overseas)}
-  nameserver-policy:
-    "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain":
-      ${JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic)}
-  fake-ip-filter:
-${fakeIpList.map((d) => `    - ${JSON.stringify(d)}`).join('\n')}
+${yamlRules(buildTailRules(opts))}
+${renderNetworkYaml(network)}
 `;
 }
 
@@ -1726,7 +1775,7 @@ export function buildStandaloneYaml(ctxs, opts = {}) {
     ...parseCustomDomainLines(opts.customDirectDomains).valid.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',DIRECT'),
     ...parseCustomDomainLines(opts.customExitDomains).valid.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',落地出口'),
     ...COMPATIBILITY_RULES,
-    'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT',
+    EXPORT_QUIC_BLOCK_RULE,
     ...sharedServiceRules('落地出口', aiTarget),
   ];
   for (const route of app.routes) {
@@ -1746,16 +1795,7 @@ export function buildStandaloneYaml(ctxs, opts = {}) {
       'RULE-SET,telegram_domain,' + generalTarget, 'RULE-SET,telegram_ip,' + generalTarget + ',no-resolve',
     );
   }
-  rules.push(
-    'DOMAIN-SUFFIX,zoom.com.cn,DIRECT', 'DOMAIN-SUFFIX,amazon.cn,DIRECT', 'DOMAIN-SUFFIX,amazonaws.com.cn,DIRECT',
-    'RULE-SET,apple_domain,DIRECT', 'RULE-SET,microsoft_domain,DIRECT',
-  );
-  if (opts.includeCnFallbackDirect !== false) rules.push(...CORE_CN_FALLBACK_DOMAINS.map((domain) => 'DOMAIN-SUFFIX,' + domain + ',DIRECT'));
-  rules.push(
-    'RULE-SET,proxy_domain,' + generalTarget,
-    'RULE-SET,cn_domain,DIRECT', 'RULE-SET,cn_ip,DIRECT',
-    'MATCH,' + (minimal ? '落地出口' : '🐟 漏网之鱼'),
-  );
+  rules.push(...buildTailRules(opts, generalTarget, minimal ? '落地出口' : '🐟 漏网之鱼'));
   const groupYaml = groups.map((group) => {
     const lines = ['  - name: ' + JSON.stringify(group.name), '    type: ' + group.type,
       '    proxies:', ...group.proxies.map((name) => '      - ' + JSON.stringify(name))];
@@ -1765,36 +1805,17 @@ export function buildStandaloneYaml(ctxs, opts = {}) {
   const providerYaml = providers.map(([key, subPath, behavior = 'domain']) =>
     '  ' + key + ':\n    type: http\n    behavior: ' + behavior + '\n    format: mrs\n    url: ' +
     JSON.stringify(resolveMrsMirror(opts) + '/' + subPath) + '\n    path: ./ruleset/' + key + '.mrs\n    interval: 86400').join('\n');
-  const allSkipIps = Array.from(new Set([...directIps, ...managedIps]));
-  const skipDstYaml = [
-    ...allSkipIps.map((ip) => '    - "' + ip + '/32"'),
-    '    - "91.105.192.0/23"', '    - "91.108.4.0/22"', '    - "91.108.8.0/21"',
-    '    - "91.108.16.0/21"', '    - "91.108.56.0/22"', '    - "95.161.64.0/20"',
-    '    - "149.154.160.0/20"', '    - "185.76.151.0/24"',
-    '    - "2001:67c:4e0::/44"', '    - "2001:b28:f230::/44"', '    - "2a0a:f280::/29"',
-  ].join('\n');
-  const fakeIpList = getFakeIpList(opts.devicePreset || 'universal');
+  const network = buildExportNetworkConfig(opts, directIps, managedIps);
   const warning = requestedLayout === 'dual_landing' && !dual ? '\n# 提示：不足两台落地，已降级为标准分流。' : '';
   return '# NodeDeck 纯自建配置 · ' + requestedLayout + warning + '\n' +
-    'mode: rule\nallow-lan: false\nipv6: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\n' +
+    'mode: rule\nallow-lan: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\n' +
     'find-process-mode: ' + (app.routes.some((route) => route.processes.length) ? 'strict' : 'off') + '\n' +
     'keep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n' +
     'profile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:\n' +
     [...frontList, ...landingList].map((node) => renderProxyYamlBlock(node, '  ')).join('\n\n') +
     '\n\nproxy-groups:\n' + groupYaml + '\n\nrule-providers:\n' + providerYaml +
     '\n\nrules:\n' + yamlRules([...new Set(rules)]) +
-    '\nsniffer:\n  enable: true\n  force-dns-mapping: true\n  parse-pure-ip: true\n  override-destination: false\n' +
-    '  sniff:\n    HTTP:\n      ports: [80, "8080-8880"]\n      override-destination: true\n' +
-    '    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443, 8443]\n' +
-    '  force-domain:\n    - "+.v2ex.com"\n  skip-domain:\n    - "Mijia Cloud"\n    - "+.push.apple.com"\n' +
-    '  skip-dst-address:\n' + skipDstYaml + '\n' +
-    '\ndns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n  fake-ip-range: 198.18.0.1/16\n  respect-rules: true\n' +
-    '  default-nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.bootstrap) + '\n' +
-    '  proxy-server-nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic) + '\n' +
-    '  direct-nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic) + '\n' +
-    '  nameserver: ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.overseas) + '\n' +
-    '  nameserver-policy:\n    "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain": ' + JSON.stringify(EXPORT_DNS_ENDPOINTS.domestic) + '\n' +
-    '  fake-ip-filter:\n' + fakeIpList.map((domain) => '    - ' + JSON.stringify(domain)).join('\n') + '\n';
+    '\n' + renderNetworkYaml(network) + '\n';
 }
 
 
@@ -1812,7 +1833,7 @@ export function buildBettboxUniversalJs(ctxs, opts = {}) {
   const customExclude = String(opts.customExclude || '').trim();
   const defaultOutboundMode = opts.defaultOutboundMode === 'airport' ? 'airport' : 'landing';
   const testUrl = normalizeTestUrl(opts.testUrl).url;
-  const fakeIpList = getFakeIpList(devicePreset);
+  const network = buildExportNetworkConfig(opts, directIps, managedIps);
 
   const frontReg = resolveFrontRegion(opts);
   const exitFb = resolveExitFallback(list, opts);
@@ -1857,10 +1878,8 @@ export function buildBettboxUniversalJs(ctxs, opts = {}) {
 // ============================================================================
 
 const MEMBER_CONFIG = {
-  dnsEndpoints: ${JSON.stringify(EXPORT_DNS_ENDPOINTS)},
   compatibilityRules: ${JSON.stringify(COMPATIBILITY_RULES)},
   serviceRules: ${JSON.stringify(sharedServiceRules())},
-  cnFallbackDomains: ${JSON.stringify(opts.includeCnFallbackDirect === false ? [] : CORE_CN_FALLBACK_DOMAINS)},
   mediaGoogleRegionMode: ${JSON.stringify(opts.mediaGoogleRegionMode || "default")},
   mediaRegion: ${JSON.stringify(REGION_MAP.get(inferRegionsFromCtxs(list)[0] || "US"))},
   directFrontIps: ${JSON.stringify(directIps, null, 4)},
@@ -1880,7 +1899,6 @@ const MEMBER_CONFIG = {
   customExitDomains: ${JSON.stringify(exitDomains)},
   appRoutes: ${JSON.stringify(appRoutesPayload, null, 2)},
   mrsMirror: "${resolveMrsMirror(opts)}",
-  fakeIpFilter: ${JSON.stringify(fakeIpList, null, 4)},
 };
 
 function main(config) {
@@ -1951,7 +1969,7 @@ function main(config) {
   delete config.hosts;
   delete config["sub-rules"];
   config["geodata-mode"] = false;
-  config.ipv6 = false;
+  config.ipv6 = ${network.ipv6};
   config.profile = {
     ...(config.profile && typeof config.profile === "object" ? config.profile : {}),
     "store-selected": true,
@@ -2193,7 +2211,7 @@ ${opsRuleLine}
     ...(MEMBER_CONFIG.customDirectDomains || []).map((d) => "DOMAIN-SUFFIX," + d + ",DIRECT"),
     ...(MEMBER_CONFIG.customExitDomains || []).map((d) => "DOMAIN-SUFFIX," + d + "," + EXIT_GROUP),
     ...MEMBER_CONFIG.compatibilityRules,
-    "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT",
+    ${JSON.stringify(EXPORT_QUIC_BLOCK_RULE)},
     ...customAppRules,
     ...MEMBER_CONFIG.serviceRules,
     "RULE-SET,openai_domain," + AI_GROUP,
@@ -2211,54 +2229,11 @@ ${opsRuleLine}
     "RULE-SET,github_domain," + DEV_GROUP,
     "RULE-SET,telegram_domain," + SOCIAL_GROUP,
     "RULE-SET,telegram_ip," + SOCIAL_GROUP + ",no-resolve",
-    "DOMAIN-SUFFIX,zoom.com.cn,DIRECT",
-    "DOMAIN-SUFFIX,amazon.cn,DIRECT",
-    "DOMAIN-SUFFIX,amazonaws.com.cn,DIRECT",
-    "RULE-SET,apple_domain,DIRECT",
-    "RULE-SET,microsoft_domain,DIRECT",
-    "RULE-SET,proxy_domain," + FALLBACK_GROUP,
-    ...(MEMBER_CONFIG.cnFallbackDomains || []).map((domain) => "DOMAIN-SUFFIX," + domain + ",DIRECT"),
-    "RULE-SET,cn_domain,DIRECT",
-    "RULE-SET,cn_ip,DIRECT",
-    "MATCH," + FALLBACK_GROUP,
+${buildTailRules(opts).map((rule) => "    " + JSON.stringify(rule) + ",").join("\n")}
   ];
 
-  config.sniffer = {
-    enable: true,
-    "force-dns-mapping": true,
-    "parse-pure-ip": true,
-    "override-destination": false,
-    sniff: {
-      HTTP: { ports: [80, "8080-8880"], "override-destination": true },
-      TLS: { ports: [443, 8443] },
-      QUIC: { ports: [443, 8443] },
-    },
-    "force-domain": ["+.v2ex.com"],
-    "skip-domain": ["Mijia Cloud", "+.push.apple.com"],
-    "skip-dst-address": unique([
-      ...(MEMBER_CONFIG.directFrontIps || []).filter(Boolean).map((ip) => ip + "/32"),
-      ...MEMBER_CONFIG.managedServerIps.filter(Boolean).map((ip) => ip + "/32"),
-      "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/21", "91.108.16.0/21",
-      "91.108.56.0/22", "95.161.64.0/20", "149.154.160.0/20", "185.76.151.0/24",
-      "2001:67c:4e0::/44", "2001:b28:f230::/44", "2a0a:f280::/29",
-    ]),
-  };
-
-  config.dns = {
-    enable: true,
-    ipv6: false,
-    "enhanced-mode": "fake-ip",
-    "fake-ip-range": "198.18.0.1/16",
-    "respect-rules": true,
-    "default-nameserver": MEMBER_CONFIG.dnsEndpoints.bootstrap,
-    "proxy-server-nameserver": MEMBER_CONFIG.dnsEndpoints.domestic,
-    "direct-nameserver": MEMBER_CONFIG.dnsEndpoints.domestic,
-    nameserver: MEMBER_CONFIG.dnsEndpoints.overseas,
-    "nameserver-policy": {
-      "rule-set:private_domain,apple_domain,microsoft_domain,cn_domain": MEMBER_CONFIG.dnsEndpoints.domestic,
-    },
-    "fake-ip-filter": MEMBER_CONFIG.fakeIpFilter,
-  };
+  config.sniffer = ${JSON.stringify(network.sniffer)};
+  config.dns = ${JSON.stringify(network.dns)};
 
   return config;
 }

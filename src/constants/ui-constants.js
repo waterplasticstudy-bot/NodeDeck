@@ -551,6 +551,16 @@ export const CORE_CN_FALLBACK_DOMAINS = [
   'weibo.com', 'zhihu.com', 'aliyun.com', 'aliyuncs.com',
 ];
 
+// 三种导出统一阻断未命中直连例外的 UDP/443，保留内网、国内及系统服务的 QUIC 流量。
+export const EXPORT_QUIC_BLOCK_RULE = 'AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT';
+
+// 三种导出的嗅探器共用 Telegram 官方网段例外，避免改写这些连接的目的地址。
+export const EXPORT_SNIFFER_SKIP_CIDRS = [
+  '91.105.192.0/23', '91.108.4.0/22', '91.108.8.0/21', '91.108.16.0/21',
+  '91.108.56.0/22', '95.161.64.0/20', '149.154.160.0/20', '185.76.151.0/24',
+  '2001:67c:4e0::/44', '2001:b28:f230::/44', '2a0a:f280::/29',
+];
+
 // 导出器沿用的纯 IP 公共 DoH 端点集中维护（严禁使用易遭 DNS 污染的域名型 DoH）。
 export const EXPORT_DNS_ENDPOINTS = {
   bootstrap: ['223.5.5.5', '119.29.29.29'],

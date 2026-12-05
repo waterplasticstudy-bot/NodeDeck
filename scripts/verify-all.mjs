@@ -174,6 +174,7 @@ console.log('\n=== [2/4] 导出引擎、倍率过滤与 Demo Mock 回归 ===');
 const clientExport = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'client-export.js')).href);
 const formatMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'format.js')).href);
 const demoMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'demo-mock.js')).href);
+const { CORE_CN_FALLBACK_DOMAINS, EXPORT_QUIC_BLOCK_RULE } = await import('../src/constants/ui-constants.js');
 
 const sampleLandingJp = {
   nodeName: 'JP-Demo-NAT',
@@ -1245,16 +1246,56 @@ check('Bettbox VM 连续覆写两次保持代理、策略组、规则与提供�
   assert.equal(JSON.stringify(run(result)), snapshot);
 });
 
-check('三形态共享 IPv4、服务规则顺序、规则集镜像与国内直连开关', () => {
-  for (const [format, build] of [['standalone_yaml', clientExport.buildStandaloneYaml],
-    ['all_platform_yaml', clientExport.buildAllPlatformYaml], ['bettbox_js', clientExport.buildBettboxUniversalJs]]) {
+const exportBuilders = [['standalone_yaml', clientExport.buildStandaloneYaml],
+  ['all_platform_yaml', clientExport.buildAllPlatformYaml], ['bettbox_js', clientExport.buildBettboxUniversalJs]];
+
+check('两种 YAML 的 DNS 与 Sniffer 全字段均与 Bettbox VM 成品一致', () => {
+  for (const devicePreset of ['universal', 'vivo_win', 'harmony']) {
+    const options = { ...routing, devicePreset };
+    const js = clientExport.buildBettboxUniversalJs([usLanding], options);
+    const config = vm.runInNewContext(js + '\nmain({});', {});
+    for (const build of [clientExport.buildAllPlatformYaml, clientExport.buildStandaloneYaml]) {
+      const content = build([usLanding], options);
+      for (const section of ['dns', 'sniffer']) {
+        const lines = yamlSection(content, section).trimEnd().split('\n');
+        let index = 0;
+        // 逐项消费网络段的块映射，只用 JSON.parse 验证生成器的标量和行内数组。
+        const assertMapping = (mapping, indent = '  ') => {
+          for (const [key, value] of Object.entries(mapping)) {
+            const line = lines[index++];
+            const label = /^[\w-]+$/.test(key) ? key : JSON.stringify(key);
+            const prefix = indent + label + ':';
+            assert.ok(line?.startsWith(prefix), section + ' 缺少或错位字段 ' + key);
+            if (value && typeof value === 'object' && !Array.isArray(value)) {
+              assert.equal(line, prefix);
+              assertMapping(value, indent + '  ');
+            } else {
+              assert.deepEqual(JSON.parse(line.slice(prefix.length)), JSON.parse(JSON.stringify(value)), section + ' ' + key);
+            }
+          }
+        };
+        assertMapping(config[section]);
+        assert.equal(index, lines.length, section + ' 不应有额外字段');
+      }
+    }
+  }
+});
+
+check('三形态共享双层 IPv4、QUIC 与国内直连优先顺序、规则集镜像和关闭开关', () => {
+  for (const [format, build] of exportBuilders) {
     for (const includeCnFallbackDirect of [true, false]) {
       const options = { ...routing, includeCnFallbackDirect, format };
       const content = build([usLanding], options);
       const config = format === 'bettbox_js' ? vm.runInNewContext(content + '\nmain({});', {}) : null;
       const rules = config ? config.rules.join('\n') : yamlSection(content, 'rules');
-      if (config) assert.equal(config.ipv6, false);
-      else assert.match(content, /^ipv6: false$/m);
+      if (config) {
+        assert.equal(config.ipv6, false);
+        assert.equal(config.dns.ipv6, false);
+      } else {
+        assert.match(content, /^ipv6: false$/m);
+        assert.match(yamlSection(content, 'dns'), /^  ipv6: false$/m);
+      }
+      assert.ok(rules.includes(EXPORT_QUIC_BLOCK_RULE), format + ' QUIC 阻断');
       assert.doesNotMatch(content, /^tun:/m);
       const rulesets = config ? Object.values(config['rule-providers']).map((p) => p.url) :
         [...yamlSection(content, 'rule-providers').matchAll(/https:\/\/[^"\s,}]+/g)].map((m) => m[0]);
@@ -1267,12 +1308,101 @@ check('三形态共享 IPv4、服务规则顺序、规则集镜像与国内直�
         assert.ok(rules.includes(domain + ','), format + ' ' + domain);
       }
       assert.ok(!rules.includes('auth0.com'));
-      const cn = rules.indexOf('DOMAIN-SUFFIX,qq.com,DIRECT');
-      assert.equal(cn >= 0, includeCnFallbackDirect);
-      if (includeCnFallbackDirect) assert.ok(cn < rules.indexOf('RULE-SET,cn_domain,DIRECT'));
+      const proxyIndex = rules.indexOf('RULE-SET,proxy_domain,');
+      assert.ok(proxyIndex >= 0, format + ' proxy_domain 规则');
+      for (const domain of CORE_CN_FALLBACK_DOMAINS) {
+        const cn = rules.indexOf('DOMAIN-SUFFIX,' + domain + ',DIRECT');
+        assert.equal(cn >= 0, includeCnFallbackDirect, format + ' ' + domain);
+        if (includeCnFallbackDirect) assert.ok(cn < proxyIndex, format + ' ' + domain + ' 必须先于 proxy_domain');
+      }
+      assert.equal(clientExport.lintGeneratedExport(content, format, options).ok, true);
       assert.equal(clientExport.validateExportDraft([usLanding], { ...options, generatedContent: content }).ok, true);
     }
   }
+});
+
+check('三形态默认开启全部国内兜底规则，Bettbox 覆写强制关闭输入配置的双层 IPv6', () => {
+  for (const [format, build] of exportBuilders) {
+    const content = build([usLanding], { frontCtxs: [front] });
+    const config = format === 'bettbox_js'
+      ? vm.runInNewContext(content + '\nmain({ipv6:true,dns:{ipv6:true}});', {}) : null;
+    const rules = config ? config.rules.join('\n') : yamlSection(content, 'rules');
+    for (const domain of CORE_CN_FALLBACK_DOMAINS) {
+      const index = rules.indexOf('DOMAIN-SUFFIX,' + domain + ',DIRECT');
+      assert.ok(index >= 0 && index < rules.indexOf('RULE-SET,proxy_domain,'), format + ' ' + domain);
+    }
+    if (config) {
+      assert.equal(config.ipv6, false);
+      assert.equal(config.dns.ipv6, false);
+    }
+    assert.equal(clientExport.lintGeneratedExport(content, format).ok, true);
+  }
+});
+
+check('三形态护栏分别阻止双层 IPv6 的缺失或开启，以及国内兜底缺失或落后于 proxy_domain', () => {
+  for (const [format, build] of exportBuilders) {
+    const content = build([usLanding], { ...routing, format });
+    const isJs = format === 'bettbox_js';
+    const topIpv6 = isJs ? /config\.ipv6 = false;/ : /^ipv6: false$/m;
+    const dnsIpv6 = isJs ? /("ipv6"\s*:\s*)false/ : /^(  ipv6:) false$/m;
+    const mutations = [
+      content.replace(topIpv6, isJs ? 'config.ipv6 = true;' : 'ipv6: true'),
+      content.replace(topIpv6, ''),
+      content.replace(dnsIpv6, '$1 true'),
+      content.replace(dnsIpv6, isJs ? '"removed-ipv6": false' : '  removed-ipv6: false'),
+    ];
+    const domainRule = 'DOMAIN-SUFFIX,' + CORE_CN_FALLBACK_DOMAINS[0] + ',DIRECT';
+    const lines = content.split('\n');
+    const domainIndex = lines.findIndex((line) => line.includes(domainRule));
+    assert.ok(domainIndex >= 0, format + ' 用于负例的国内域名规则');
+    mutations.push(lines.filter((_, index) => index !== domainIndex).join('\n'));
+    const reordered = [...lines];
+    const [domainLine] = reordered.splice(domainIndex, 1);
+    const proxyIndex = reordered.findIndex((line) => line.includes('RULE-SET,proxy_domain,'));
+    assert.ok(proxyIndex >= 0, format + ' 用于负例的 proxy_domain');
+    reordered.splice(proxyIndex + 1, 0, domainLine);
+    mutations.push(reordered.join('\n'));
+    mutations.push(lines.filter((line) => !line.includes('RULE-SET,proxy_domain,')).join('\n'));
+    for (const bad of mutations) {
+      assert.notEqual(bad, content, format + ' 负例必须实际修改产物');
+      const lint = clientExport.lintGeneratedExport(bad, format, routing);
+      assert.ok(!lint.ok && lint.errors.length > 0, format + ' 护栏必须阻止损坏产物');
+      assert.equal(clientExport.validateExportDraft([usLanding], {
+        ...routing, format, generatedContent: bad,
+      }).ok, false, format + ' 草稿必须传播成品校验错误');
+    }
+    const disabled = build([usLanding], { ...routing, format, includeCnFallbackDirect: false });
+    assert.equal(clientExport.lintGeneratedExport(disabled, format, { includeCnFallbackDirect: false }).ok, true);
+    assert.equal(clientExport.lintGeneratedExport(disabled, format, { includeCnFallbackDirect: true }).ok, false);
+  }
+});
+
+check('链式组合缺失 Vision 或全链同 SNI 仅告警，并覆盖单跳、非 VLESS 与混合 SNI 边界', () => {
+  const landing = { ...usLanding, sni: 'landing.example.com' };
+  const relay = { ...front, sni: 'front.example.com', flow: 'xtls-rprx-vision' };
+  const validate = (landings, fronts) => clientExport.validateExportDraft(landings, {
+    format: 'standalone_yaml', frontCtxs: fronts,
+  });
+  const hasVisionWarning = (draft) => draft.warnings.some((message) => /Vision|TLS-in-TLS/.test(message));
+  const hasSniWarning = (draft) => draft.warnings.some((message) => /SNI/i.test(message));
+  const missingVision = validate([landing], [{ ...relay, flow: '' }]);
+  assert.equal(missingVision.ok, true);
+  assert.equal(missingVision.errors.length, 0);
+  assert.ok(hasVisionWarning(missingVision));
+  assert.ok(!hasVisionWarning(validate([landing], [relay])));
+  assert.ok(!hasVisionWarning(validate([{ ...landing, flow: '' }], [relay])));
+  assert.ok(!hasVisionWarning(validate([landing], [{ ...relay, proto: 'trojan', flow: '' }])));
+  assert.ok(!hasVisionWarning(validate([landing], [])));
+  assert.ok(!hasVisionWarning(validate([], [{ ...relay, flow: '' }])));
+  const sameSni = validate([landing], [{ ...relay, sni: landing.sni }]);
+  assert.equal(sameSni.ok, true);
+  assert.equal(sameSni.errors.length, 0);
+  assert.ok(hasSniWarning(sameSni));
+  assert.ok(!hasSniWarning(validate([landing], [relay])));
+  assert.ok(!hasSniWarning(validate([landing, { ...sampleLandingKr, host: '203.0.113.44', sni: 'other.example.com' }],
+    [{ ...relay, sni: landing.sni }])));
+  assert.ok(!hasSniWarning(validate([landing], [])));
+  assert.ok(!hasSniWarning(validate([], [relay])));
 });
 
 check('导出结构校验阻止 Tab、RE2 零宽断言和悬空目标或规则集引用', () => {

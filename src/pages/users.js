@@ -528,6 +528,8 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
     if (action === 'mx-export' && node && inb) {
       const proto = String(inb.type || '').toLowerCase();
       await openConfigExporter(appState, {
+        nodeId,
+        inboundTag: inb.tag,
         nodeName: node.name,
         host: node.host || '',
         proto,
@@ -537,8 +539,8 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
         publicKey: node.publicKey || '',
         method: inb.method || '',
         username: uname,
-          ...getExportCredentials(inb, user || {}),
-        flow: user?.flow || 'xtls-rprx-vision',
+        ...getExportCredentials(inb, user || {}),
+        flow: user?.flow || '',
         dialerProxy: appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
       });
       return;
@@ -651,6 +653,8 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
       if (!inb) return;
       const proto = String(inb.type || '').toLowerCase();
       await openConfigExporter(appState, {
+        nodeId: node.id,
+        inboundTag: inb.tag,
         nodeName: snap.name || node.name,
         host: snap.host || '',
         proto,
@@ -660,8 +664,8 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
         publicKey: snap.publicKey || '',
         method: inb.method || '',
         username: btn.dataset.user,
-          ...getExportCredentials(inb, u || {}),
-        flow: u?.flow || 'xtls-rprx-vision',
+        ...getExportCredentials(inb, u || {}),
+        flow: u?.flow || '',
         dialerProxy: appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
       });
       return;
@@ -793,6 +797,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
 
     if (action === 'export-vps-u') {
       await openConfigExporter(appState, {
+        nodeId: MAIN_VPS_NODE_ID,
         nodeName: appState.localConfig?.name || 'Primary VPS',
         host: appState.localConfig?.host || '',
         proto: 'vless',
@@ -802,7 +807,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
         publicKey: appState.localConfig?.realityPublicKey || '',
         username: name,
         credential: uuid,
-        flow: 'xtls-rprx-vision',
+        flow: vpsUsersCache?.activeUsers?.find((user) => user.uuid === uuid)?.flow || '',
         dialerProxy: appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
       });
       return;
