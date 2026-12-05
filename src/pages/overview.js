@@ -296,7 +296,7 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
       const windowText = hasWindow ? `（窗口 ${retrans.deltaPct.toFixed(2)}%）` : '';
       const rate = hasWindow ? retrans.deltaPct : retrans.totalPct;
       setHealthPill(retransPill, `TCP 重传 累计 ${retrans.totalPct.toFixed(2)}%${windowText}`,
-        rate >= HEALTH_THRESHOLDS.tcpRetransWarnPct ? 'orange' : 'gray');
+        rate >= HEALTH_THRESHOLDS.tcpRetransWarnPct ? 'orange num' : 'gray num');
     } else {
       retransPill.textContent = '';
       retransPill.classList.add('hidden');

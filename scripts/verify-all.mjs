@@ -226,6 +226,36 @@ await checkAsync('终端粘贴保留原文，换行和长文本需确认，取�
   assert.deepEqual(writes, [single, 'a\r\nb']);
 });
 
+check('Python 探针区分窗口零重传与计数器回退', () => {
+  const candidates = process.env.PYTHON ? [[process.env.PYTHON]] : [
+    ...(process.platform === 'win32' ? [['py', '-3']] : []), ['python3'], ['python'],
+  ];
+  const python = candidates.find(([exe, ...args]) =>
+    spawnSync(exe, [...args, '--version'], { encoding: 'utf8' }).stdout?.startsWith('Python 3.'));
+  assert.ok(python, '运行 TCP 重传回归需要 Python 3，请安装或用 PYTHON 指定解释器路径');
+  const fixture = String.raw`
+import io, json, runpy, sys
+from contextlib import redirect_stdout
+from unittest.mock import mock_open, patch
+
+# 探针启动时输出 ready 并读取 stdin；回归只调用其真实采样函数。
+with redirect_stdout(io.StringIO()), patch("sys.stdin", io.StringIO()):
+    sample = runpy.run_path(sys.argv[1])["get_tcp_retrans"]
+
+deltas = []
+for out, retrans in [(100, 5), (120, 5), (140, 4), (90, 5)]:
+    snmp = f"Tcp: OutSegs RetransSegs\nTcp: {out} {retrans}\n"
+    with patch("builtins.open", mock_open(read_data=snmp)):
+        deltas.append(sample()["deltaPct"])
+print(json.dumps(deltas))
+`;
+  const [exe, ...args] = python;
+  const result = spawnSync(exe, [...args, '-I', '-B', '-', path.join(ROOT, 'src-tauri', 'assets', 'remote_agent.py')],
+    { input: fixture, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.error?.message || result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), [null, 0, null, null]);
+});
+
 await checkAsync('Demo 主机和扩展 VPS 的总览包含 SSH 鉴权及双层 TCP 重传率', async () => {
   const { config } = await demoMod.demoInvoke('get_config');
   const extra = config.natNodes.find((node) => node.nodeRole === 'vps');

@@ -289,7 +289,7 @@ def get_tcp_retrans():
         delta_pct = None
         if prev is not None:
             out_delta, retrans_delta = now[0] - prev[0], now[1] - prev[1]
-            if out_delta > 0 and retrans_delta > 0:
+            if out_delta > 0 and retrans_delta >= 0:
                 delta_pct = round(100.0 * retrans_delta / out_delta, 2)
         return {
             "totalPct": round(100.0 * now[1] / now[0], 2) if now[0] > 0 else None,
