@@ -25,9 +25,10 @@ import {
   randomHex,
   randomSs2022Key,
   randomUuidV4,
+  resolveSingleNodeDialer,
 } from '../utils/format.js';
 import { getActiveNatNode } from './nat-overview.js';
-import { getManagedNode, isUnifiedVpsNode } from '../utils/node-pool.js';
+import { getManagedNode, isMonitorOnlyNode, isUnifiedVpsNode } from '../utils/node-pool.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -82,7 +83,7 @@ export function getCredentialGaps(nodes) {
   const endpoints = new Map();
   const gaps = new Map();
   for (const role of ['front', 'landing']) {
-    const machines = nodes.filter((node) => node.nodeRole === 'vps' && node.topologyRole === role);
+    const machines = nodes.filter((node) => node.nodeRole === 'vps' && node.topologyRole === role && node.installed !== false);
     if (!machines.length) return gaps;
     const names = new Set();
     for (const machine of machines.filter((node) => node.ok)) {
@@ -132,6 +133,26 @@ function renderMatrixView(appState) {
               <span class="pill orange">未就绪</span>
             </div>
             <div class="notice-box">${esc(n.error || '无法读取该节点配置')}</div>
+          </div>
+        `;
+      }
+
+      const managedNode = getManagedNode(appState.localConfig, n.nodeId);
+      if (n.installed === false || isMonitorOnlyNode(managedNode)) {
+        if (kw) return '';
+        visibleNodes += 1;
+        return `
+          <div class="card mb-md">
+            <div class="card-head">
+              <div class="row-inline">
+                <strong class="user-name-lg">${flag} ${esc(n.name)}</strong>
+                <span class="pill ${nodeRoleMeta(n).color}">${nodeRoleMeta(n).label}</span>
+                <span class="pill teal">🛡️ 纯监控 / 隧道出口</span>
+                <span class="pill gray mono">${esc(n.host || '--')}</span>
+              </div>
+              <button class="btn sm" data-action="mx-goto-node" data-node="${esc(n.nodeId)}">🧩 查看状态</button>
+            </div>
+            <div class="sub-note">该节点未安装代理内核（例如 WireGuard 全隧道家宽出口），成员凭证与连接门禁统一由前置线路机托管。</div>
           </div>
         `;
       }
@@ -253,8 +274,34 @@ async function loadCurrentNatUsers(appState, node) {
 
   pane.innerHTML = `<div class="card"><div class="sub-note">正在读取${unifiedVps ? '独立 VPS' : '当前节点'}的用户与凭证清单...</div></div>`;
   try {
-    const data = await invokeCmd('get_nat_alpine_config', { nodeId: node.id });
+    let data;
+    if (unifiedVps) {
+      try {
+        const res = await invokeCmd('get_singbox_config', { nodeId: node.id });
+        data = res.data || res;
+      } catch (err) {
+        if (err.code === 'NO_PYTHON3' || String(err.message).includes('NO_PYTHON3')) {
+          appState.vpsNoPythonIds ??= new Set();
+          appState.vpsNoPythonIds.add(node.id);
+          data = await invokeCmd('get_nat_alpine_config', { nodeId: node.id });
+        } else {
+          throw err;
+        }
+      }
+    } else {
+      data = await invokeCmd('get_nat_alpine_config', { nodeId: node.id });
+    }
     if (appState.activeNodeId !== node.id || appState.usersLoadSeq !== loadSeq) return;
+    if (data?.installed === false || isMonitorOnlyNode(node)) {
+      pane.innerHTML = `
+        <div class="card empty-state-box">
+          <div class="empty-state-icon">🛡️</div>
+          <h3 class="card-title-lg mb-sm">${flag} ${esc(node.name)} · 纯系统 / 隧道监控节点</h3>
+          <p class="sub-note empty-state-desc">该机器未安装 <code>sing-box</code> 代理内核，成员 UUID 与凭证请切换至前置线路机统一管理。</p>
+        </div>
+      `;
+      return;
+    }
     const inbs = data.inbounds || [];
     pane.innerHTML = inbs.map((inb) => {
       const proto = String(inb.type || '').toLowerCase();
@@ -332,7 +379,10 @@ async function loadCurrentVpsUsers(appState) {
     const vpsHost = appState.localConfig?.host || '';
     const vpsPbk = appState.localConfig?.realityPublicKey || '';
     const vpsName = appState.localConfig?.name || 'Primary VPS';
-    const dialer = appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY;
+    const dialer = resolveSingleNodeDialer(
+      getManagedNode(appState.localConfig, MAIN_VPS_NODE_ID),
+      appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
+    );
 
     $('activeUsersGrid').innerHTML = res.activeUsers.map((u, idx) => {
       const lm = liveMap[u.name] || { activeConnections: 0, upload: 0, download: 0, sourceIPs: [] };
@@ -555,7 +605,10 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
     }
     if ((action === 'mx-copy-link' || action === 'mx-copy-yaml') && node && inb) {
       const protoTag = String(inb.type || '').toUpperCase();
-      const dialer = appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY;
+      const dialer = resolveSingleNodeDialer(
+        getManagedNode(appState.localConfig, nodeId) || node,
+        appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
+      );
       const text = action === 'mx-copy-link'
         ? buildStandardNodeLink(inb, node.host || '', node.publicKey || '', node.name, user)
         : buildMihomoYaml(inb, node.host || '', node.publicKey || '', node.name, user, dialer);
@@ -563,7 +616,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
         await copyToClipboard(text);
         showToast(action === 'mx-copy-link'
           ? `已按 ${protoTag} 协议复制「${node.name}-${uname}」分享链接`
-          : `已按 ${protoTag} 协议复制「${node.name}-${uname}」Mihomo YAML`);
+          : `已按 ${protoTag} 协议复制「${node.name}-${uname}」${dialer ? '链式' : '直连'} Mihomo YAML`);
       } catch (err) {
         showToast(err.message, true);
       }
@@ -687,13 +740,13 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
       const inb = (snap.inbounds || []).find((i) => i.tag === btn.dataset.tag);
       const u = (inb?.usersDetail || []).find((x) => (x.username || x.name || inb.tag) === btn.dataset.user);
       if (!inb) return;
-      const dialer = appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY;
+      const dialer = resolveSingleNodeDialer(node, appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY);
       const text = act === 'nat-u-link'
         ? buildStandardNodeLink(inb, snap.host || '', snap.publicKey || '', snap.name || node.name, u)
         : buildMihomoYaml(inb, snap.host || '', snap.publicKey || '', snap.name || node.name, u, dialer);
       try {
         await copyToClipboard(text);
-        showToast(act === 'nat-u-link' ? '已复制标准节点链接' : '已复制 Mihomo / Clash 链式 YAML');
+        showToast(act === 'nat-u-link' ? '已复制标准节点链接' : `已复制${dialer ? '链式' : '直连'} Mihomo / Clash YAML`);
       } catch (err) {
         showToast(err.message, true);
       }
@@ -788,7 +841,7 @@ export function initUsersEvents(appState, { reloadOverview, switchToNode }) {
     if (action === 'copy-yaml') {
       try {
         await copyToClipboard(yaml);
-        showToast(`已复制「${name}」Mihomo / Clash 链式 YAML`);
+        showToast(`已复制「${name}」Mihomo / Clash YAML`);
       } catch (err) {
         showToast(err.message, true);
       }

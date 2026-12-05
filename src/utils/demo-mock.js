@@ -696,6 +696,8 @@ function buildVpsInbounds() {
     isPrimary: true,
     sni: 'www.microsoft.com',
     shortId: 'a1b2c3d4',
+    handshakeBindInterface: 'eth0',
+    maxTimeDifference: '1m',
     ...state.primaryInbound,
     userCount: state.vpsUsers.length,
     users: state.vpsUsers.map((u) => u.name),
@@ -734,7 +736,9 @@ function buildVpsAuditPayload(nodeId = MAIN_VPS_NODE_ID) {
   const uploadTotal = runtime.vpsConnections.reduce((acc, c) => acc + c.upload, 0);
   const downloadTotal = runtime.vpsConnections.reduce((acc, c) => acc + c.download, 0);
   return {
+    installed: true,
     enabled: runtime.clashApiEnabled,
+    wgTunnel: null,
     controller: `127.0.0.1:${state.config.clashApiPort}`,
     logLevel: runtime.auditLogLevel,
     uploadTotal,
@@ -778,7 +782,7 @@ const machineDefaults = {
   name: '', providerName: '', groupName: '', region: '', plan: '', notes: '',
   topologyRole: '', providerProfileId: '', billingIncludedInAccount: false,
   priceCny: 0, billingCycle: 'monthly', expiresAt: '', autoRenew: false, portalUrl: '',
-  servicePort: 0, monthlyQuotaGB: 0, realityPublicKey: '', engineProfile: {},
+  servicePort: 0, monthlyQuotaGB: 0, trafficBillingMode: '', portBandwidthMbps: 0, realityPublicKey: '', engineProfile: {},
 };
 
 function demoMachineFields(record) {
@@ -948,6 +952,9 @@ export async function demoInvoke(cmd, args = {}) {
           uptimeSec: 18 * 86400 + 6 * 3600 + 24 * 60,
           sshLatencyMs: Math.round(jitter(146, 8)),
           monthlyQuotaGB: targetQuota,
+          trafficBillingMode: (extraVps || state.config).trafficBillingMode || 'bidirectional',
+          portBandwidthMbps: Number((extraVps || state.config).portBandwidthMbps) || 0,
+          wgTunnel: null,
           cpu: { cores: 2, percent: jitter(13.2, 2.4), load: ['0.18', '0.22', '0.19'] },
           memory: { total: 2147483648, used: 736000000, percent: jitter(34.3, 0.8) },
           disk: { total: 42949672960, used: 11274289152, free: 31675383808, percent: 26.3 },
@@ -958,8 +965,14 @@ export async function demoInvoke(cmd, args = {}) {
             rxBps: Math.round(jitter(3100000, 900000)),
             txBps: Math.round(jitter(2800000, 800000)),
             tcpRetrans: extraVps ? { totalPct: 0.92, deltaPct: 1.24 } : { totalPct: 0.18, deltaPct: 0.06 },
+            nicDrops: extraVps
+              ? { rxPackets: 842000, txPackets: 790000, rxDrops: 128, txDrops: 0, rxErrs: 0, txErrs: 0, rxDropDelta: 6, txDropDelta: 0, rxErrDelta: 0, txErrDelta: 0, rxDropPct: 0.25, txDropPct: 0 }
+              : { rxPackets: 1250000, txPackets: 1180000, rxDrops: 0, txDrops: 0, rxErrs: 0, txErrs: 0, rxDropDelta: 0, txDropDelta: 0, rxErrDelta: 0, txErrDelta: 0, rxDropPct: 0, txDropPct: 0 },
+            udpStats: { inDatagrams: 42000, noPorts: 12, inErrors: 0, rcvbufErrors: 0 },
+            tcpStates: { established: 28, synRecv: 1, timeWait: 11, total: 48 },
           },
           singbox: {
+            installed: true,
             active: true,
             status: 'active',
             version: 'sing-box version 1.14.7',
@@ -1079,6 +1092,8 @@ export async function demoInvoke(cmd, args = {}) {
       demoVps(nodeId);
       return {
         ok: true,
+        source: 'sing-box',
+        installed: true,
         logs: [
           `INFO[0000] sing-box started (${getManagedNode(state.config, nodeId).host}, Demo Mode)`,
           'INFO[0012] [Alice] inbound/vless[vless-reality-in]: accepted tcp -> generativelanguage.googleapis.com:443',
@@ -1117,20 +1132,28 @@ export async function demoInvoke(cmd, args = {}) {
     }
 
     case 'get_singbox_config': {
-      const inbounds = buildVpsInbounds();
+      const targetId = args.nodeId || MAIN_VPS_NODE_ID;
+      const isMain = targetId === MAIN_VPS_NODE_ID;
+      const extraVps = isMain ? null : state.config.natNodes.find((n) => n.id === targetId);
+      const inbounds = isMain ? buildVpsInbounds() : structuredClone(state.natInbounds[targetId] || []);
+      const host = extraVps?.publicIp || state.config.host;
+      const publicKey = extraVps ? (extraVps.realityPublicKey || '') : state.config.realityPublicKey;
+      const userNames = isMain ? state.vpsUsers.map((u) => u.name) : [...new Set(inbounds.flatMap((i) => i.users || []))];
       return {
         ok: true,
         data: {
-          host: state.config.host,
-          publicKey: state.config.realityPublicKey,
+          installed: true,
+          wgTunnel: null,
+          host,
+          publicKey,
           inbounds,
           dns: { servers: [{ tag: 'cf', type: 'https', server: '1.1.1.1' }], strategy: 'ipv4_only' },
           log: { level: state.auditLogLevel },
           rules: [
             { action: 'sniff' },
             { protocol: 'quic', action: 'reject' },
-            ...(state.antiChinaEnabled ? [{ domain_suffix: ['locationhistory-pa.googleapis.com', 'geomobileservices-pa.googleapis.com'], action: 'reject' }] : []),
-            { auth_user: state.vpsUsers.map((u) => u.name), outbound: 'direct' },
+            ...(isMain && state.antiChinaEnabled ? [{ domain_suffix: ['locationhistory-pa.googleapis.com', 'geomobileservices-pa.googleapis.com'], action: 'reject' }] : []),
+            ...(userNames.length ? [{ auth_user: userNames, outbound: 'direct' }] : []),
           ],
           backups: ['config.json.bak.20261126_051000', 'config.json.bak.20261124_220512'],
           rawJson: JSON.stringify({ log: { level: state.auditLogLevel }, inbounds: inbounds.map((i) => ({ tag: i.tag, type: i.type, listen_port: i.listenPort })) }, null, 2),
@@ -1292,11 +1315,12 @@ export async function demoInvoke(cmd, args = {}) {
             host: state.config.host,
             publicKey: state.config.realityPublicKey,
             ok: true,
+            installed: true,
             inbounds: buildVpsInbounds(),
           }] : []),
           ...state.config.natNodes.map((n) => ({
             nodeId: n.id,
-            nodeKind: 'nat',
+            nodeKind: n.nodeRole === 'vps' ? 'vps' : 'nat',
             nodeRole: n.nodeRole === 'vps' ? 'vps' : 'nat',
             topologyRole: n.topologyRole || '',
             name: n.name,
@@ -1305,6 +1329,7 @@ export async function demoInvoke(cmd, args = {}) {
             host: n.publicIp,
             publicKey: n.realityPublicKey || '',
             ok: true,
+            installed: true,
             inbounds: structuredClone(state.natInbounds[n.id] || []),
           })),
         ],

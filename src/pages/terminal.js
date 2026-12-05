@@ -758,8 +758,7 @@ export function initTerminalEvents(appState, { switchTab, openNatEditor }) {
     if (act === 'open-sb') openNewTabForNode(appState, 'sb');
     else if (act === 'open-shell') openNewTabForNode(appState, null);
     else if (act === 'edit') {
-      if (appState.activeNodeId === MAIN_VPS_NODE_ID) switchTab('settings');
-      else openNatEditor(appState.activeNodeId);
+      if (appState.activeNodeId) openNatEditor(appState.activeNodeId);
     }
   });
 

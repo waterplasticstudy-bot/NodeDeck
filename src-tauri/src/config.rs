@@ -78,6 +78,10 @@ pub struct ExportPresetConfig {
     pub mrs_mirror_id: String,
     #[serde(default)]
     pub include_cn_fallback_direct: Option<bool>,
+    #[serde(default)]
+    pub landing_access_mode: String,
+    #[serde(default)]
+    pub allow_group_airport_select: bool,
 }
 
 /// 本地交互终端快捷命令片段（仅保存在本机 config.json，零云端同步）
@@ -170,6 +174,10 @@ pub struct NatNodeConfig {
     pub service_port: u16,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: u64,
+    #[serde(default)]
+    pub traffic_billing_mode: String,
+    #[serde(default)]
+    pub port_bandwidth_mbps: u64,
     pub billing_cycle: String,
     pub price_cny: f64,
     pub expires_at: String,
@@ -203,6 +211,8 @@ impl Default for NatNodeConfig {
             public_ip: String::new(),
             service_port: 0,
             monthly_quota_gb: 100,
+            traffic_billing_mode: String::new(),
+            port_bandwidth_mbps: 0,
             billing_cycle: "monthly".to_string(),
             price_cny: 0.0,
             expires_at: String::new(),
@@ -305,6 +315,10 @@ pub struct AppConfig {
     pub engine_profile: EngineProfileConfig,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: u64,
+    #[serde(default)]
+    pub traffic_billing_mode: String,
+    #[serde(default)]
+    pub port_bandwidth_mbps: u64,
     pub clash_api_port: u16,
     #[serde(alias = "bettboxApiUrl")]
     pub mihomo_api_url: String,
@@ -350,6 +364,8 @@ impl Default for AppConfig {
             reality_public_key: String::new(),
             engine_profile: EngineProfileConfig::default(),
             monthly_quota_gb: DEFAULT_MONTHLY_QUOTA_GB,
+            traffic_billing_mode: String::new(),
+            port_bandwidth_mbps: 0,
             clash_api_port: DEFAULT_CLASH_API_PORT,
             mihomo_api_url: DEFAULT_MIHOMO_API_URL.to_string(),
             mihomo_secret: String::new(),
@@ -465,8 +481,35 @@ pub fn clear_primary_binding(cfg: &mut AppConfig) {
     cfg.billing_included_in_account = false;
     cfg.auto_renew = false;
     cfg.service_port = 0;
+    cfg.traffic_billing_mode.clear();
+    cfg.port_bandwidth_mbps = 0;
     cfg.billing_cycle = "monthly".to_string();
     cfg.primary_node_metadata = None;
+}
+
+/// 当主 VPS 更换全局私钥路径或主副互换时，将旧密钥固化到仍依赖空值继承的扩展机，防止鉴权断连。
+pub fn preserve_inherited_ssh_keys(
+    cfg: &mut AppConfig,
+    old_key: &str,
+    new_key: &str,
+    skip_node_id: Option<&str>,
+) -> usize {
+    let prev = old_key.trim();
+    let next = new_key.trim();
+    if prev.is_empty() || next.is_empty() || prev == next {
+        return 0;
+    }
+    let mut updated = 0;
+    for node in &mut cfg.nat_nodes {
+        if skip_node_id.is_some_and(|id| node.id == id) {
+            continue;
+        }
+        if node.ssh_key_path.trim().is_empty() {
+            node.ssh_key_path = prev.to_string();
+            updated += 1;
+        }
+    }
+    updated
 }
 
 /// 在同一事务内交换主副机；原主机以独立 VPS 原位置保存。
@@ -510,6 +553,8 @@ pub fn promote_primary_binding(
             public_ip: cfg.host.clone(),
             service_port: cfg.service_port,
             monthly_quota_gb: cfg.monthly_quota_gb,
+            traffic_billing_mode: cfg.traffic_billing_mode.clone(),
+            port_bandwidth_mbps: cfg.port_bandwidth_mbps,
             price_cny: cfg.price_cny,
             expires_at: cfg.expires_at.clone(),
             auto_renew: cfg.auto_renew,
@@ -581,10 +626,14 @@ pub fn promote_primary_binding(
     cfg.ssh_port = node.ssh_port;
     cfg.user = node.ssh_user;
     if !node.ssh_key_path.trim().is_empty() {
+        let prev_key = cfg.key_path.clone();
+        preserve_inherited_ssh_keys(cfg, &prev_key, &node.ssh_key_path, demoted.as_deref());
         cfg.key_path = node.ssh_key_path;
     }
     cfg.reality_public_key = node.reality_public_key;
     cfg.monthly_quota_gb = node.monthly_quota_gb;
+    cfg.traffic_billing_mode = node.traffic_billing_mode;
+    cfg.port_bandwidth_mbps = node.port_bandwidth_mbps;
     cfg.topology_role = node.topology_role;
     cfg.provider_profile_id = node.provider_profile_id;
     cfg.billing_included_in_account = node.billing_included_in_account;
@@ -658,6 +707,20 @@ pub fn get_ssh_keygen_bin() -> String {
     "ssh-keygen".to_string()
 }
 
+/// RFC 3986 片段百分号编码（空格编为 %20 而非 +，与前端 encodeURIComponent 保持一致）
+fn percent_encode_fragment(raw: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(*byte as char);
+        } else {
+            let _ = write!(&mut out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
 /// 拼接标准 VLESS + Reality 分享链接
 pub fn build_vless_link(
     cfg: &AppConfig,
@@ -693,8 +756,19 @@ pub fn build_vless_link(
         },
         if name.is_empty() { "user" } else { name }
     );
-    let tag: String = url::form_urlencoded::byte_serialize(label_raw.as_bytes()).collect();
+    let tag = percent_encode_fragment(&label_raw);
     format!("vless://{uuid}@{}:{port}?{query}#{tag}", cfg.host)
+}
+
+/// 更新主 VPS 引擎配置时同步刷新 primary_node_metadata，避免后续降级回填旧 configPath
+pub fn apply_primary_engine_profile(current: &mut AppConfig, ep: EngineProfileConfig) {
+    if let Some(meta) = current.primary_node_metadata.as_mut() {
+        if !ep.config_path.trim().is_empty() {
+            meta.singbox_config_path = ep.config_path.clone();
+        }
+        meta.engine_profile = ep.clone();
+    }
+    current.engine_profile = ep;
 }
 
 #[cfg(test)]
@@ -888,17 +962,39 @@ mod tests {
 
     #[test]
     fn export_preset_preserves_new_layout_mirror_and_optional_direct_setting() {
-        let raw = r#"{"id":"new","standaloneLayout":"dual_landing","mediaGoogleRegionMode":"match_landing_airport","mrsMirrorId":"fastly","includeCnFallbackDirect":false}"#;
+        let raw = r#"{"id":"new","standaloneLayout":"dual_landing","mediaGoogleRegionMode":"media_only_airport","mrsMirrorId":"fastly","includeCnFallbackDirect":false,"landingAccessMode":"direct_with_chain_backup","allowGroupAirportSelect":true}"#;
         let parsed: ExportPresetConfig = serde_json::from_str(raw).unwrap();
         let encoded = serde_json::to_value(&parsed).unwrap();
         assert_eq!(encoded["standaloneLayout"], "dual_landing");
-        assert_eq!(encoded["mediaGoogleRegionMode"], "match_landing_airport");
+        assert_eq!(encoded["mediaGoogleRegionMode"], "media_only_airport");
         assert_eq!(encoded["mrsMirrorId"], "fastly");
         assert_eq!(encoded["includeCnFallbackDirect"], false);
+        assert_eq!(encoded["landingAccessMode"], "direct_with_chain_backup");
+        assert_eq!(encoded["allowGroupAirportSelect"], true);
         let decoded: ExportPresetConfig = serde_json::from_value(encoded).unwrap();
         assert_eq!(decoded.include_cn_fallback_direct, Some(false));
+        assert_eq!(decoded.landing_access_mode, "direct_with_chain_backup");
+        assert!(decoded.allow_group_airport_select);
         let enabled: ExportPresetConfig = serde_json::from_str(r#"{"includeCnFallbackDirect":true}"#).unwrap();
         assert_eq!(enabled.include_cn_fallback_direct, Some(true));
+        assert_eq!(enabled.landing_access_mode, "");
+        assert!(!enabled.allow_group_airport_select);
+    }
+
+    #[test]
+    fn billing_mode_and_bandwidth_round_trip_and_default_on_legacy() {
+        let legacy = r#"{"id":"n1","name":"LegacyNode","publicIp":"198.51.100.12"}"#;
+        let parsed: NatNodeConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.traffic_billing_mode, "");
+        assert_eq!(parsed.port_bandwidth_mbps, 0);
+
+        let modern = r#"{"id":"n2","name":"UniNode","publicIp":"198.51.100.13","trafficBillingMode":"unidirectional","portBandwidthMbps":80}"#;
+        let parsed2: NatNodeConfig = serde_json::from_str(modern).unwrap();
+        assert_eq!(parsed2.traffic_billing_mode, "unidirectional");
+        assert_eq!(parsed2.port_bandwidth_mbps, 80);
+        let encoded = serde_json::to_value(&parsed2).unwrap();
+        assert_eq!(encoded["trafficBillingMode"], "unidirectional");
+        assert_eq!(encoded["portBandwidthMbps"], 80);
     }
 
     #[test]
@@ -916,5 +1012,125 @@ mod tests {
             !s2.contains('\\'),
             "unix paths should normalize backslashes: {s2}"
         );
+    }
+
+    #[test]
+    fn updating_primary_engine_profile_syncs_metadata_across_demotion() {
+        let mut cfg = AppConfig {
+            host: "192.0.2.10".to_string(),
+            name: "Primary".to_string(),
+            primary_node_metadata: Some(NatNodeConfig {
+                id: "old_id".to_string(),
+                node_role: "vps".to_string(),
+                singbox_config_path: "/old/sing-box.json".to_string(),
+                engine_profile: EngineProfileConfig {
+                    engine_hint: "sing-box".to_string(),
+                    config_path: "/old/sing-box.json".to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            nat_nodes: vec![NatNodeConfig {
+                id: "secondary".to_string(),
+                node_role: "vps".to_string(),
+                public_ip: "198.51.100.20".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        apply_primary_engine_profile(
+            &mut cfg,
+            EngineProfileConfig {
+                engine_hint: "monitor_only".to_string(),
+                config_path: "/etc/sing-box/custom.json".to_string(),
+                panel_url: "http://127.0.0.1:2053".to_string(),
+                panel_token: String::new(),
+            },
+        );
+        assert_eq!(cfg.engine_profile.engine_hint, "monitor_only");
+        assert_eq!(
+            cfg.primary_node_metadata.as_ref().unwrap().singbox_config_path,
+            "/etc/sing-box/custom.json"
+        );
+        let demoted_id = promote_primary_binding(&mut cfg, "secondary")
+            .unwrap()
+            .unwrap();
+        let demoted = cfg.nat_nodes.iter().find(|n| n.id == demoted_id).unwrap();
+        assert_eq!(demoted.engine_profile.engine_hint, "monitor_only");
+        assert_eq!(demoted.singbox_config_path, "/etc/sing-box/custom.json");
+    }
+
+    #[test]
+    fn promote_primary_materializes_old_key_for_siblings_inheriting_empty_key() {
+        let mut cfg = AppConfig {
+            host: "192.0.2.10".to_string(),
+            name: "Primary".to_string(),
+            key_path: "old-primary-key".to_string(),
+            nat_nodes: vec![
+                NatNodeConfig {
+                    id: "target_vps".to_string(),
+                    node_role: "vps".to_string(),
+                    public_ip: "198.51.100.20".to_string(),
+                    ssh_key_path: "new-target-key".to_string(),
+                    ..Default::default()
+                },
+                NatNodeConfig {
+                    id: "sibling_inheriting".to_string(),
+                    node_role: "vps".to_string(),
+                    public_ip: "203.0.113.30".to_string(),
+                    ssh_key_path: String::new(),
+                    ..Default::default()
+                },
+                NatNodeConfig {
+                    id: "sibling_explicit".to_string(),
+                    node_role: "vps".to_string(),
+                    public_ip: "203.0.113.40".to_string(),
+                    ssh_key_path: "explicit-key".to_string(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let demoted_id = promote_primary_binding(&mut cfg, "target_vps")
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.key_path, "new-target-key");
+        let inherited = cfg
+            .nat_nodes
+            .iter()
+            .find(|n| n.id == "sibling_inheriting")
+            .unwrap();
+        assert_eq!(inherited.ssh_key_path, "old-primary-key");
+        let explicit = cfg
+            .nat_nodes
+            .iter()
+            .find(|n| n.id == "sibling_explicit")
+            .unwrap();
+        assert_eq!(explicit.ssh_key_path, "explicit-key");
+        let demoted = cfg.nat_nodes.iter().find(|n| n.id == demoted_id).unwrap();
+        assert_eq!(demoted.ssh_key_path, "old-primary-key");
+    }
+
+    #[test]
+    fn build_vless_link_percent_encodes_spaces_in_fragment() {
+        let cfg = AppConfig {
+            name: "Relay #4638 US".to_string(),
+            host: "198.51.100.10".to_string(),
+            reality_public_key: "DemoPublicKey".to_string(),
+            ..Default::default()
+        };
+        let link = build_vless_link(
+            &cfg,
+            "me",
+            "11111111-1111-4111-8111-111111111111",
+            "xtls-rprx-vision",
+            443,
+            "swdist.apple.com",
+            "a1b2c3d4",
+        );
+        let (_, fragment) = link.split_once('#').expect("fragment expected");
+        assert!(fragment.contains("%20"), "spaces must encode as %20: {fragment}");
+        assert!(!fragment.contains('+'), "fragment must not contain + for spaces: {fragment}");
+        assert!(fragment.contains("%234638"), "# in name must percent-encode: {fragment}");
     }
 }

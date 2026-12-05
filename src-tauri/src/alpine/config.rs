@@ -43,6 +43,8 @@ pub struct InboundMutateInput {
     pub username: Option<String>,
     pub password: Option<String>,
     pub orig_name: Option<String>,
+    #[serde(default)]
+    pub skip_ufw: Option<bool>,
 }
 
 fn sanitize_singbox_json(val: &mut Value) {

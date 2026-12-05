@@ -1908,3 +1908,110 @@ pre.terminal.code-preview {
   color: var(--teal);
   background: color-mix(in srgb, var(--teal) 12%, transparent);
 }
+
+/* ==========================================================================
+   Assets Center v2 — 防 5 列挤压账号栅格、按服务商分组与内联建号表单
+   ========================================================================== */
+
+.assets-section-head {
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.assets-account-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
+  gap: var(--space-4);
+}
+
+@media (min-width: 1440px) {
+  .assets-account-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 780px) {
+  .assets-account-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.assets-card-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  margin-top: auto;
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--border);
+}
+
+.assets-card-actions .btn {
+  white-space: nowrap;
+}
+
+.btn-push-end {
+  margin-left: auto;
+}
+
+.assets-unlinked-chip {
+  border-color: var(--orange-border);
+  background: var(--orange-bg);
+  color: var(--orange);
+  font-weight: 600;
+}
+
+.assets-unlinked-chip:hover:not(:disabled) {
+  border-color: var(--orange);
+  background: var(--orange-bg);
+  filter: brightness(0.96);
+}
+
+.assets-group-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-4);
+}
+
+.assets-group-box {
+  background: var(--bg-sub);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: var(--space-4);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.assets-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.assets-group-title {
+  font-size: var(--text-base);
+  font-weight: 700;
+  color: var(--text);
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.assets-inline-subform {
+  background: var(--bg-sub);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  padding: var(--space-3) var(--space-4);
+}
+
+.assets-inline-new-account {
+  background: var(--bg-elev);
+  border: 1px dashed var(--blue);
+  border-radius: var(--radius-sm);
+  padding: var(--space-3);
+}

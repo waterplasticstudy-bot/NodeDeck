@@ -439,6 +439,7 @@ function renderAlpineCard(node, cache) {
 }
 
 export async function loadNodeCapabilities(appState, node, force = false) {
+  const seq = appState.navSeq;
   const cache = getCapCache(appState, node.id);
   renderNodeCapabilityCard(appState, node);
   if (!node.sshPort || !node.publicIp) return;
@@ -458,7 +459,7 @@ export async function loadNodeCapabilities(appState, node, force = false) {
     cache.fetchedAt = Date.now();
   } finally {
     inFlightCap.delete(node.id);
-    if (appState.activeNodeId === node.id) {
+    if (appState.activeNodeId === node.id && appState.navSeq === seq) {
       renderNatHeaderAndCards(appState, node);
       renderNodeCapabilityCard(appState, node);
     }
@@ -466,6 +467,7 @@ export async function loadNodeCapabilities(appState, node, force = false) {
 }
 
 async function loadAlpineMetrics(appState, node, force = false) {
+  const seq = appState.navSeq;
   const cache = getAlpineCache(appState, node.id);
   renderAlpineCard(node, cache);
   if (!node.sshPort || !node.publicIp) return;
@@ -488,7 +490,7 @@ async function loadAlpineMetrics(appState, node, force = false) {
     cache.fetchedAt = Date.now();
   } finally {
     inFlightAlpine.delete(node.id);
-    if (appState.activeNodeId === node.id) {
+    if (appState.activeNodeId === node.id && appState.navSeq === seq) {
       renderNatHeaderAndCards(appState, node);
       renderAlpineCard(node, cache);
     }
@@ -496,6 +498,7 @@ async function loadAlpineMetrics(appState, node, force = false) {
 }
 
 async function loadExitStatus(appState, node, force = false, discoverNew = false) {
+  const seq = appState.navSeq;
   const adapterType = node.exitAdapter?.adapterType || (node.nodeRole === NODE_ROLES.vps ? 'none' : 'auto_host_api');
   const cache = getExitCache(appState, node.id);
   renderExitControlCard(appState, node);
@@ -553,7 +556,7 @@ async function loadExitStatus(appState, node, force = false, discoverNew = false
             if (!syncRes.needsWindowReady && syncRes.config) {
               appState.localConfig = syncRes.config;
               const fresh = getActiveNatNode(appState);
-              if (fresh && fresh.id === node.id) renderNatHeaderAndCards(appState, fresh);
+              if (fresh && fresh.id === node.id && appState.navSeq === seq) renderNatHeaderAndCards(appState, fresh);
             }
           })
           .catch(() => {})
@@ -565,7 +568,7 @@ async function loadExitStatus(appState, node, force = false, discoverNew = false
     cache.fetchedAt = Date.now();
   } finally {
     inFlightExit.delete(node.id);
-    if (appState.activeNodeId === node.id) {
+    if (appState.activeNodeId === node.id && appState.navSeq === seq) {
       renderNatHeaderAndCards(appState, node);
       renderExitControlCard(appState, node);
     }
@@ -573,6 +576,7 @@ async function loadExitStatus(appState, node, force = false, discoverNew = false
 }
 
 export async function pingActiveNat(appState, node) {
+  const seq = appState.navSeq;
   if (!node.publicIp || !node.servicePort) {
     $('natPingNote').textContent = '尚未填写公网 IP 与服务端口，点「编辑」补充后自动开启实时 TCP 测速';
     renderNatHeaderAndCards(appState, node);
@@ -593,7 +597,7 @@ export async function pingActiveNat(appState, node) {
         store.values.shift();
       }
     }
-    if (appState.activeNodeId === node.id) {
+    if (appState.activeNodeId === node.id && appState.navSeq === seq) {
       const tunHint = res.reachable && res.ms < 2 ? '（本机 TUN 代理快速接管握手）' : '';
       $('natPingNote').textContent = res.reachable
         ? `实测 ${node.publicIp}:${node.servicePort} TCP 通畅（最新 ${fmtPingMs(res.ms)}）${tunHint}`

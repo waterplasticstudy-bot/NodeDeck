@@ -10,7 +10,7 @@ import {
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import { countryFlag, esc } from '../utils/format.js';
-import { getManagedNode, isUnifiedVpsNode } from '../utils/node-pool.js';
+import { getManagedNode, isMonitorOnlyNode, isUnifiedVpsNode } from '../utils/node-pool.js';
 import { getActiveNatNode } from './nat-overview.js';
 import { openIpCheckSheet } from './overview.js';
 
@@ -82,8 +82,16 @@ export async function loadLogs(appState) {
     $('logsStreamTitle').textContent = `${current.name} · sing-box 运行日志`;
 
     try {
-      const { logs } = await invokeCmd('get_logs', { lines, nodeId });
+      const { logs, source, installed } = await invokeCmd('get_logs', { lines, nodeId });
       if (appState.activeNodeId !== nodeId || appState.logsLoadSeq !== loadSeq) return;
+      const monitorOnly = installed === false || isMonitorOnlyNode(current);
+      if (monitorOnly) {
+        $('svcReloadBtn').classList.add('hidden');
+        $('logsScopeTitle').textContent = `${current.name} · 隧道与系统运维（systemd / journalctl）`;
+        $('logsStreamTitle').textContent = `${current.name} · ${source || '系统'} 运行日志`;
+      } else {
+        $('svcReloadBtn').classList.remove('hidden');
+      }
       appState.rawLogs = logs || '(暂无日志)';
       renderLogs(appState);
     } catch (err) {

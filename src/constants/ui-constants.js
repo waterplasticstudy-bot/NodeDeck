@@ -191,6 +191,20 @@ export const HEALTH_THRESHOLDS = {
   /** 到期续费预警天数阈值 */
   expiryDangerDays: 3,
   expiryWarnDays: 7,
+  /** WireGuard 对端握手超时预警阈值 (秒) */
+  wgHandshakeWarnSec: 180,
+  /** NAT conntrack 表占用率预警与高危阈值 (%) */
+  conntrackWarnPct: 70,
+  conntrackDangerPct: 85,
+  /** 单采样窗口物理网卡丢包增量与丢包率预警阈值（识别外部 UDP 泛洪/队列溢出） */
+  nicDropWarnDelta: 5,
+  nicDropDangerDelta: 50,
+  nicDropWarnPct: 0.2,
+  /** TCP SYN_RECV 半开连接预警阈值 */
+  synRecvWarnCount: 30,
+  /** 物理口疑似外部无效泛洪判定阈值：入站速率 >= 200 KB/s 且超过 WG 隧道总速率 3 倍并伴随丢包 */
+  floodMinRxBps: 200_000,
+  floodRatioWarn: 3,
 };
 
 /** 计费周期中文标签与折算月均除数 */
@@ -199,6 +213,12 @@ export const BILLING_CYCLE_LABELS = {
   quarterly: '季付',
   yearly: '年付',
   onetime: '按量/不限时',
+};
+
+/** 机器流量计费口径（控制总览流量卡片按双向合计还是单向较高方向折算配额） */
+export const TRAFFIC_BILLING_MODES = {
+  bidirectional: { label: '双向计费 (入+出)' },
+  unidirectional: { label: '单向计费 (取较高方向)' },
 };
 
 export const BILLING_MONTHLY_DIVISOR = {
@@ -476,6 +496,16 @@ export const ENGINE_CATALOG = {
     writeMode: 'read-write',
     desc: '直接解析与维护 Xray-core config.json 配置',
   },
+  monitor_only: {
+    id: 'monitor_only',
+    name: '纯系统 / WireGuard 隧道监控',
+    badge: '纯监控',
+    tone: 'teal',
+    cliCmd: 'wg show',
+    defaultProtocols: [],
+    writeMode: 'read-only',
+    desc: '不安装代理内核（如 WireGuard 全隧道家宽落地机），仅保留系统指标、隧道状态与 SSH 终端管理',
+  },
   unknown: {
     id: 'unknown',
     name: '待探测 / 通用 Linux',
@@ -609,23 +639,88 @@ export const MRS_MIRROR_CATALOG = {
 
 // 纯自建布局与机场普通服务流量策略，用于导出选项和方案持久化。
 export const STANDALONE_LAYOUT_OPTIONS = {
-  minimal: { label: '⚡ 纯自建极简双组' },
+  minimal: { label: '⚡ 纯自建极简组（单跳1组 / 链式2组）' },
   standard: { label: '🧩 纯自建标准分流组' },
   dual_landing: { label: '🏠 纯自建双落地分流' },
 };
+/** 订阅混合模式下自建落地节点的接入方式（支持 WG/CN2 直连家宽与机场链式应急并存） */
+export const LANDING_ACCESS_MODES = {
+  chained: { label: '机场前置链式（传统 NAT / 非优化落地）' },
+  direct: { label: '自建落地直连（CN2 / WG 隧道家宽，不经机场）' },
+  direct_with_chain_backup: { label: '直连主用 + 附带机场链式应急副本（推荐）' },
+};
 export const MEDIA_GOOGLE_MODES = {
-  default: { label: '默认出站策略' },
+  default: { label: 'AI / Google 锁家宽 · 其他走默认出站' },
+  media_only_airport: { label: 'AI / Google 锁家宽 · 仅视频流媒体走同区机场' },
   match_landing_airport: { label: '同区机场视频 / 非 AI Google 省流' },
 };
 export const EXPORT_SCENARIO_TEMPLATES = {
-  standalone_minimal: { label: '纯自建极简包', format: 'standalone_yaml', standaloneLayout: 'minimal', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'landing' },
-  standalone_dual_landing: { label: '纯自建双落地分流包', format: 'standalone_yaml', standaloneLayout: 'dual_landing', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'landing' },
-  hybrid_8020: { label: '80/20 机场 + 自建主力版', format: 'bettbox_js', standaloneLayout: 'standard', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
-  hybrid_us_media_google: { label: '80/20 同区机场视频谷歌省流版', format: 'bettbox_js', standaloneLayout: 'standard', mediaGoogleRegionMode: 'match_landing_airport', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
+  standalone_minimal: { label: '纯自建极简包', format: 'standalone_yaml', standaloneLayout: 'minimal', landingAccessMode: 'direct', allowGroupAirportSelect: false, mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'landing' },
+  standalone_dual_landing: { label: '纯自建双落地分流包', format: 'standalone_yaml', standaloneLayout: 'dual_landing', landingAccessMode: 'direct', allowGroupAirportSelect: false, mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'landing' },
+  hybrid_dual_direct_residential: { label: '双直连家宽 + 机场分流主力版', format: 'all_platform_yaml', standaloneLayout: 'standard', landingAccessMode: 'direct_with_chain_backup', allowGroupAirportSelect: true, exitFallbackMode: 'none', mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
+  hybrid_8020: { label: '80/20 机场 + 自建主力版', format: 'bettbox_js', standaloneLayout: 'standard', landingAccessMode: 'chained', allowGroupAirportSelect: false, mediaGoogleRegionMode: 'default', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
+  hybrid_us_media_google: { label: '80/20 同区机场视频谷歌省流版', format: 'bettbox_js', standaloneLayout: 'standard', landingAccessMode: 'chained', allowGroupAirportSelect: false, mediaGoogleRegionMode: 'match_landing_airport', mrsMirrorId: 'testingcf', includeCnFallbackDirect: true, defaultOutboundMode: 'airport' },
 };
+
+// 三种导出共用防送中/防定位上报域名清单（5 个 Google 位置历史域 + 8 个 Android/Apple/Mozilla A-GPS 定位域，与远端探针严格对齐）。
+export const EXPORT_ANTI_LOCATION_DOMAINS = [
+  'locationhistory-pa.googleapis.com',
+  'footprints-pa.googleapis.com',
+  'timeline.google.com',
+  'locationreporting-pa.googleapis.com',
+  'geomobileservices-pa.googleapis.com',
+  'gls.android.com',
+  'supl.google.com',
+  'gllto.glpals.com',
+  'gllto1.glpals.com',
+  'gllto2.glpals.com',
+  'location.services.mozilla.com',
+  'gs-loc.apple.com',
+  'gs-loc-cn.apple.com',
+];
+
+// 三种导出统一挂载的 AI 规则集清单（保证 all_platform_yaml / standalone_yaml / bettbox_js 覆盖范围一致）。
+export const EXPORT_AI_RULE_PROVIDERS = [
+  ['openai_domain', 'geosite/openai.mrs'],
+  ['anthropic_domain', 'geosite/anthropic.mrs'],
+  ['gemini_domain', 'geosite/google-gemini.mrs'],
+  ['ai_domain', 'geosite/category-ai-!cn.mrs'],
+];
+
+// 亚太低延迟前置优选正则（Go RE2 + JS 双引擎兼容；两字母地区码带词边界，防误匹配 Moscow/Ukraine/Network）。
+export const EXPORT_APAC_FILTER_RE2 = '(?i)(?:香港|台湾|日本|东京|大阪|新加坡|韩国|澳门|Hong\\s*Kong|Taiwan|Japan|Tokyo|Osaka|Singapore|Korea|Macau|(?:^|[^a-zA-Z])(?:HK|TW|JP|SG|KR|MO)(?:$|[^a-zA-Z]))';
+
+// 导出向导自动优选排除快捷按钮正则（1\s*💎 兼容空格，完整匹配悦通云 "1 💎" 与无空格 "1💎" 混淆节点）。
+export const EXPORT_CUSTOM_EXCLUDE_PRESETS = {
+  gecko: '1\\s*💎|[^0-9]1$',
+  special: '移动优化\\s*v6|下载推荐',
+};
+
+// WireGuard 单节点导出默认本端隧道地址占位（当入站元数据未携带客户端地址时保证链接与 Mihomo YAML 合法）。
+export const DEFAULT_WG_CLIENT_ADDRESS = '10.0.0.2/32';
+export const DEFAULT_WG_CLIENT_IP = '10.0.0.2';
+
+// 离线配置 fallback 故障转移组探测周期（秒）与超时（毫秒），加快线路拥塞/泛洪切换同时靠 lazy: true 保持空闲零消耗。
+export const EXPORT_FALLBACK_INTERVAL_SEC = 120;
+export const EXPORT_FALLBACK_TIMEOUT_MS = 3000;
+
+// 国内易受 Fake-IP 影响的教育/应用补充直连域名（同时写入直连兜底、国内 DoH 策略与 fake-ip-filter 黑名单）。
+export const EXPORT_CN_EXTRA_DIRECT_DOMAINS = [
+  'fenbi.com', 'fbcontent.cn', 'fbstatic.cn', 'yuanfudao.com',
+];
+
+// 三形态共享的国内/内网 Fake-IP 黑名单前置条目（确保国内 App 拿到真实国内 IP 而非 198.18.x.x）。
+export const EXPORT_FAKE_IP_CN_FILTERS = [
+  'rule-set:private_domain',
+  'rule-set:cn_domain',
+  '*.cn',
+  '+.cn',
+  ...EXPORT_CN_EXTRA_DIRECT_DOMAINS.map((domain) => '+.' + domain),
+];
 
 // 国内常用服务在规则集首次下载失败时仍可直连，保持服务与带宽策略一致。
 export const CORE_CN_FALLBACK_DOMAINS = [
+  ...EXPORT_CN_EXTRA_DIRECT_DOMAINS,
   'qq.com', 'wechat.com', 'weixin.qq.com', 'alipay.com', 'taobao.com', 'tmall.com',
   'jd.com', 'baidu.com', 'bilibili.com', 'douyin.com', '163.com', '126.com',
   'weibo.com', 'zhihu.com', 'aliyun.com', 'aliyuncs.com',
@@ -646,4 +741,30 @@ export const EXPORT_DNS_ENDPOINTS = {
   bootstrap: ['223.5.5.5', '119.29.29.29'],
   domestic: ['https://223.5.5.5/dns-query', 'https://1.12.12.12/dns-query'],
   overseas: ['https://1.1.1.1/dns-query', 'https://8.8.8.8/dns-query'],
+};
+
+/** 续费与多机资产中心交互常量（内联建号哨兵、视图模式偏好键与隔离沙箱 ID 校验正则） */
+export const ASSETS_INLINE_NEW_ACCOUNT = '__new__';
+export const ASSETS_MACHINE_VIEW_MODES = {
+  grouped: 'grouped',
+  grid: 'grid',
+};
+export const ASSETS_MACHINE_VIEW_STORAGE_KEY = 'nodedeck_assets_machine_view';
+export const PROFILE_ID_REGEX = /^[a-zA-Z0-9_-]{1,36}$/;
+
+/** 顶部全局状态条与侧栏徽标在切机/空态/断连时的统一复位文案 */
+export const TOP_STATUS_DEFAULTS = {
+  syncingConn: '等待当前节点状态',
+  syncingSb: '状态同步中...',
+  emptyConn: '暂无托管节点',
+  emptySb: '未绑定节点',
+  errorConn: '未连接',
+  errorSb: 'SSH 连接异常',
+  noHostSb: '未绑定主 VPS',
+  latPlaceholder: '往返 --',
+  upPlaceholder: '已运行 --',
+  syncWaiting: '等待同步',
+  syncEmpty: '等待绑定',
+  syncFailed: '同步失败',
+  badgePlaceholder: '--',
 };

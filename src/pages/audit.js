@@ -16,8 +16,8 @@ import {
   POST_MUTATION_REFRESH_MS,
 } from '../constants/ui-constants.js';
 import { invokeCmd, withButtonLoading } from '../utils/bridge.js';
-import { annotateHost, countSubnets24, countryFlag, esc, fmtBytes, nowTimeStr } from '../utils/format.js';
-import { getManagedNode, isUnifiedVpsNode, normalizeNodePool } from '../utils/node-pool.js';
+import { annotateHost, countSubnets24, countryFlag, esc, fmtBytes, fmtRate, nowTimeStr } from '../utils/format.js';
+import { getManagedNode, isMonitorOnlyNode, isUnifiedVpsNode, normalizeNodePool } from '../utils/node-pool.js';
 import { getActiveNatNode } from './nat-overview.js';
 
 const $ = (id) => document.getElementById(id);
@@ -50,15 +50,19 @@ function localInfrastructure(connection, current) {
 }
 
 /** 仅根据当前连接观测与受管主机地址标注链路，不从 SNI 推断真实目的 IP。 */
-export function describeAuditConnection(config, currentId, connection) {
+export function describeAuditConnection(config, currentId, connection, wgTunnel = null) {
   const pool = normalizeNodePool(config);
   const current = pool.find((node) => node.id === currentId);
   const destination = pool.find((node) => node.id !== currentId && node.nodeRole === 'vps' && targetsMachine(connection, node));
   const source = pool.find((node) => node.nodeRole === 'vps' && normalizeAddress(node.host) === normalizeAddress(connection.sourceIP));
   const result = { sourceLabel: '', sourceTone: 'gray', targetLabel: '', targetTone: 'gray', directEgress: false, domesticLeak: false };
+  const wgFullTunnel = Boolean(wgTunnel?.active && wgTunnel.role === 'client_full_tunnel');
   if (current?.topologyRole === 'front') {
     if (destination?.topologyRole === 'landing') {
       result.targetLabel = `➡️ 转发至 落地·${destination.name} (${connection.destIP || destination.host}:${connection.port})`;
+      result.targetTone = 'teal';
+    } else if (wgFullTunnel && !localInfrastructure(connection, current)) {
+      result.targetLabel = `🛡️ 经 WG 全隧道 (${wgTunnel.interface}) 出站`;
       result.targetTone = 'teal';
     } else if (!destination && !localInfrastructure(connection, current)) {
       result.targetLabel = '⚠️ 前置直出公网';
@@ -75,6 +79,52 @@ export function describeAuditConnection(config, currentId, connection) {
       result.targetTone = 'orange';
     }
   }
+  return result;
+}
+
+/** 基于按连接 ID 增量差值计算全机与各成员实时上下行速率（字节/秒），连接断开不会产生负数或倒退。 */
+export function computeAuditRates(appState, nodeId, data, now = Date.now()) {
+  appState.auditRatePrev ??= new Map();
+  const prev = appState.auditRatePrev.get(nodeId) || null;
+  const currConns = new Map();
+  for (const c of data?.connections || []) {
+    const cid = String(c.id || '');
+    if (!cid) continue;
+    currConns.set(cid, {
+      user: c.user || '未标注',
+      upload: Number(c.upload || 0),
+      download: Number(c.download || 0),
+    });
+  }
+  const uploadTotal = Number(data?.uploadTotal || 0);
+  const downloadTotal = Number(data?.downloadTotal || 0);
+  const result = { hasSample: false, totalUpBps: 0, totalDownBps: 0, users: {} };
+
+  if (prev && now > prev.ts) {
+    const dt = (now - prev.ts) / 1000;
+    if (dt >= 0.4) {
+      result.hasSample = true;
+      if (uploadTotal >= prev.uploadTotal) {
+        result.totalUpBps = Math.round((uploadTotal - prev.uploadTotal) / dt);
+      }
+      if (downloadTotal >= prev.downloadTotal) {
+        result.totalDownBps = Math.round((downloadTotal - prev.downloadTotal) / dt);
+      }
+      for (const [cid, curr] of currConns) {
+        const old = prev.conns.get(cid);
+        const du = old ? (curr.upload >= old.upload ? curr.upload - old.upload : curr.upload) : curr.upload;
+        const dd = old ? (curr.download >= old.download ? curr.download - old.download : curr.download) : curr.download;
+        const slot = result.users[curr.user] || (result.users[curr.user] = { upBps: 0, downBps: 0 });
+        slot.upBps += du / dt;
+        slot.downBps += dd / dt;
+      }
+      for (const slot of Object.values(result.users)) {
+        slot.upBps = Math.round(slot.upBps);
+        slot.downBps = Math.round(slot.downBps);
+      }
+    }
+  }
+  appState.auditRatePrev.set(nodeId, { ts: now, uploadTotal, downloadTotal, conns: currConns });
   return result;
 }
 
@@ -134,7 +184,7 @@ export function renderConnectionsTable(appState) {
   $('connTableBody').innerHTML = list.map((c) => {
     const isOwnSsh = Number(c.port) === Number(current?.sshPort) && targetsMachine(c, current);
     const tag = isOwnSsh ? { label: '本机面板 SSH', cls: 'gray' } : annotateHost(c.host, 0);
-    const route = describeAuditConnection(appState.localConfig, appState.activeNodeId, c);
+    const route = describeAuditConnection(appState.localConfig, appState.activeNodeId, c, data.wgTunnel || null);
     return `
       <tr class="${c.suspicious ? 'suspicious' : ''} ${c.ended ? 'audit-ended' : ''}">
         <td><strong>${esc(c.user)}</strong></td>
@@ -166,7 +216,12 @@ export async function loadAudit(appState, { silent = false } = {}) {
   const sameNodeSilent = silent && keepFrame;
   if (!keepFrame) {
     appState.auditData = null;
+    appState.auditRenderedNodeId = '';
     $('auditOnBox').classList.add('hidden');
+    $('auditOffBox')?.classList.add('hidden');
+    if ($('auditControls')) $('auditControls').innerHTML = '';
+    if ($('auditUserCards')) $('auditUserCards').innerHTML = '';
+    if ($('connTableBody')) $('connTableBody').innerHTML = '';
   }
   if (previousNodeId !== nodeId) {
     appState.auditConnPaused = false;
@@ -237,9 +292,29 @@ export async function loadAudit(appState, { silent = false } = {}) {
       $('connText').textContent = `${current.name} (${current.host})`;
       $('connDot').className = 'dot green';
     }
+    if (data.installed === false || isMonitorOnlyNode(current)) {
+      const wg = data.wgTunnel || null;
+      $('navConnBadge').textContent = '--';
+      $('auditOffBox').classList.remove('hidden');
+      $('auditOnBox').classList.add('hidden');
+      $('enableAuditBtn')?.classList.add('hidden');
+      $('auditControls').innerHTML = wg?.active
+        ? `<span class="pill green">🛡️ WireGuard 隧道 (${esc(wg.interface)}${wg.listenPort ? ` · UDP :${esc(wg.listenPort)}` : ''})</span>
+           <span class="pill blue num">隧道累计 ↑${fmtBytes(wg.txBytes)} / ↓${fmtBytes(wg.rxBytes)}</span>`
+        : '<span class="pill teal">🛡️ 纯系统监控模式</span>';
+      $('auditOffTitle').textContent = wg?.active
+        ? 'WireGuard 隧道出口机（未安装 sing-box）'
+        : '纯系统监控节点（未安装代理内核）';
+      $('auditOffDesc').innerHTML = wg?.active
+        ? `当前机器通过三层 WireGuard 隧道（<code>${esc(wg.interface)}</code>${wg.handshakeAgeSec != null ? ` · 最近握手 ${wg.handshakeAgeSec}s 前` : ''}）承载全部出口流量，无需在落地端安装 <code>sing-box</code>；按成员 UUID 统计、连接明细与防外泄审计请切换至前置线路机查看。`
+        : '当前机器未检测到 <code>/etc/sing-box/config.json</code>，处于纯系统监控模式，无需开启代理审计接口。';
+      return;
+    }
+
     if (!data.enabled) {
       $('auditOffBox').classList.remove('hidden');
       $('auditOnBox').classList.add('hidden');
+      $('enableAuditBtn')?.classList.remove('hidden');
       $('auditControls').innerHTML = '';
       return;
     }
@@ -251,10 +326,12 @@ export async function loadAudit(appState, { silent = false } = {}) {
     const ledgerUsers = ledger.users || {};
     const quotasMap = appState.localConfig?.memberQuotasGb || {};
     const curNodeId = nodeId;
+    const liveRates = computeAuditRates(appState, nodeId, data);
 
     $('auditControls').innerHTML = `
       <span class="pill green">● 本地统计 (${esc(data.controller)})</span>
       <span class="pill blue num">进程累计 ↑${fmtBytes(data.uploadTotal)} / ↓${fmtBytes(data.downloadTotal)}</span>
+      ${liveRates.hasSample ? `<span class="pill teal num">实时 ↑${fmtRate(liveRates.totalUpBps)} / ↓${fmtRate(liveRates.totalDownBps)}</span>` : ''}
       <button class="btn sm primary" data-action="open-remote-panel">📊 远端 sing-box 面板</button>
       ${ledger.active
         ? '<span class="pill purple">📈 持久账本运行中</span><button class="btn sm" data-action="disable-ledger">停用账本</button>'
@@ -326,7 +403,7 @@ export async function loadAudit(appState, { silent = false } = {}) {
                   : '<span class="pill gray">空闲</span>'}
           </div>
           <div class="sub-note">状态评估：<strong>${verdict}</strong></div>
-          <div class="sub-note num">当前活跃：<strong>↑ ${fmtBytes(st.upload)}</strong> · <strong>↓ ${fmtBytes(st.download)}</strong></div>
+          <div class="sub-note num">当前活跃：<strong>↑ ${fmtBytes(st.upload)}</strong> · <strong>↓ ${fmtBytes(st.download)}</strong>${liveRates.hasSample ? ` · 实时 <strong>↑ ${fmtRate(liveRates.users[u]?.upBps || 0)}</strong> / <strong>↓ ${fmtRate(liveRates.users[u]?.downBps || 0)}</strong>` : ''}</div>
           ${(ledger.active || lu) ? `
             <div class="ledger-strip num">
               <div class="ledger-cell" title="今日上传 ${fmtBytes(todayUp)} / 下载 ${fmtBytes(todayDown)}">
@@ -406,14 +483,23 @@ export async function loadAudit(appState, { silent = false } = {}) {
     if (appState.activeNodeId !== nodeId || appState.auditLoadSeq !== loadSeq || appState.navSeq !== navSeq) return;
     showToast(err.message, true);
     if (sameNodeSilent) return;
+    appState.auditRenderedNodeId = '';
+    $('auditOnBox').classList.add('hidden');
+    if ($('auditControls')) $('auditControls').innerHTML = '';
+    if ($('auditOffBox')) {
+      $('auditOffBox').classList.remove('hidden');
+      $('auditOffTitle').textContent = '读取当前节点审计失败';
+      $('auditOffDesc').textContent = err.message || '请检查 SSH 连通性或节点配置后重试';
+      $('enableAuditBtn')?.classList.add('hidden');
+    }
   }
 }
 
-function hopConnectionList(connections, currentId, config) {
+function hopConnectionList(connections, currentId, config, wgTunnel = null) {
   if (!connections.length) return '<div class="sub-note">本次采样暂无匹配连接</div>';
   return '<div class="hop-connection-list">' + connections.map((connection) => {
     const tag = annotateHost(connection.host, 0);
-    const route = describeAuditConnection(config, currentId, connection);
+    const route = describeAuditConnection(config, currentId, connection, wgTunnel);
     return `<div class="ios-row"><div>
       <div class="ios-row-title mono">${esc(connection.host || connection.destIP)}:${esc(connection.port)}</div>
       <div class="ios-row-desc mono">${esc(connection.sourceIP)} → ${esc(connection.destIP || connection.host)}</div>
@@ -432,36 +518,65 @@ function renderHopSnapshots(appState) {
   const filterMember = (row) => !member || row.user === member;
   const leftConnections = (left.data?.connections || []).filter(filterMember);
   const rightConnections = (right.data?.connections || []).filter(filterMember);
+  const leftWg = left.data?.wgTunnel || null;
+  const rightWg = right.data?.wgTunnel || null;
+  const wgTunnelMatched = Boolean(
+    leftWg?.active
+    && leftWg.role === 'client_full_tunnel'
+    && normalizeAddress(leftWg.endpointHost) === normalizeAddress(landing.host),
+  );
   const forwarded = leftConnections.filter((connection) => targetsMachine(connection, landing));
-  const direct = leftConnections.filter((connection) => !targetsMachine(connection, landing) &&
-    !localInfrastructure(connection, front) &&
-    !normalizeNodePool(appState.localConfig).some((machine) => machine.id !== front.id && targetsMachine(connection, machine)));
+  const direct = wgTunnelMatched
+    ? []
+    : leftConnections.filter((connection) => !targetsMachine(connection, landing)
+      && !localInfrastructure(connection, front)
+      && !normalizeNodePool(appState.localConfig).some((machine) => machine.id !== front.id && targetsMachine(connection, machine)));
   const fromFront = rightConnections.filter((connection) => normalizeAddress(connection.sourceIP) === normalizeAddress(front.host));
   const otherSources = rightConnections.filter((connection) => normalizeAddress(connection.sourceIP) !== normalizeAddress(front.host));
   const ips = [...new Set(leftConnections.map((connection) => connection.sourceIP).filter(Boolean))];
   const volume = leftConnections.reduce((sum, connection) => sum + Number(connection.upload || 0) + Number(connection.download || 0), 0);
   const leftValid = !left.error && left.data?.enabled;
-  const rightValid = !right.error && right.data?.enabled;
+  const rightInstalled = right.data?.installed !== false && !isMonitorOnlyNode(landing);
+  const rightValid = !right.error && rightInstalled && right.data?.enabled;
   const failure = (snapshot) => snapshot.error
     ? `<div class="notice-box">${esc(snapshot.error)}</div>`
-    : snapshot.data?.enabled === false ? '<div class="notice-box">该机尚未开启本地统计，本次采样不可用于链路判断</div>' : '';
+    : snapshot.data?.installed === false
+      ? ''
+      : snapshot.data?.enabled === false ? '<div class="notice-box">该机尚未开启本地统计，本次采样不可用于链路判断</div>' : '';
+
+  const col2Body = wgTunnelMatched
+    ? `${failure(left)}<div class="hop-metric num">${leftValid ? `${leftConnections.length} 条连接经内核全隧道出站` : '等待有效的前置采样'}</div>
+      <span class="pill green">🛡️ WireGuard 全隧道直通 (${esc(leftWg.interface)} → ${esc(leftWg.endpoint)})</span>
+      <div class="sub-note mt-xs num">隧道累计 ↑ ${fmtBytes(leftWg.txBytes)} · ↓ ${fmtBytes(leftWg.rxBytes)}${leftWg.handshakeAgeSec != null ? ` · 最近握手 ${leftWg.handshakeAgeSec}s 前` : ''}</div>
+      ${hopConnectionList(leftConnections, front.id, appState.localConfig, leftWg)}`
+    : `${failure(left)}<div class="hop-metric num">${leftValid ? `${forwarded.length}/${leftConnections.length} 条连接转发至所选落地` : '等待有效的前置采样'}</div>
+      ${leftValid ? direct.length ? `<span class="pill orange">⚠️ 前置直出公网 ${direct.length} 条</span>` : '<span class="pill gray">本次采样未见未匹配受管目标的连接</span>' : ''}
+      ${direct.length ? `<details open class="mt-xs"><summary>⚠️ 前置直出公网明细 (${direct.length})</summary>${hopConnectionList(direct, front.id, appState.localConfig)}</details>` : ''}
+      ${hopConnectionList(forwarded, front.id, appState.localConfig)}`;
+
+  const col3Body = !right.error && !rightInstalled
+    ? `<div class="hop-metric num">${wgTunnelMatched ? '✅ 内核 WireGuard 隧道接管出站' : '纯系统 / WireGuard 监控机'}</div>
+      <span class="pill teal">${rightWg?.active ? `🛡️ ${esc(rightWg.interface)} · UDP :${esc(rightWg.listenPort || '--')}` : '未安装 sing-box 代理'}</span>
+      ${rightWg?.active ? `<div class="sub-note mt-xs num">隧道累计 ↑ ${fmtBytes(rightWg.txBytes)} · ↓ ${fmtBytes(rightWg.rxBytes)}${rightWg.handshakeAgeSec != null ? ` · 最近握手 ${rightWg.handshakeAgeSec}s 前` : ''}</div>` : ''}
+      <div class="notice-box mt-xs">落地端由三层 WireGuard 内核直接 NAT 转发，无需安装 <code>sing-box</code> 避免二次加解密开销；按成员统计与防外泄审计全部在前置机完成。</div>`
+    : `${failure(right)}<div class="hop-metric num">${rightValid ? `来自所选前置 ${fromFront.length} 条 · 其他来源 ${otherSources.length} 条` : '本次落地采样不可用'}</div>
+      ${hopConnectionList(fromFront, landing.id, appState.localConfig)}
+      ${otherSources.length ? `<details><summary>其他来源连接 (${otherSources.length})</summary>${hopConnectionList(otherSources, landing.id, appState.localConfig)}</details>` : ''}`;
+
   $('hopFlowBody').innerHTML = `
     <section class="sub-panel"><h4>① 进前置来源</h4><div class="sub-note">客户端 → ${esc(front.name)}</div>
       ${failure(left)}<div class="hop-metric num">${leftValid ? `${leftConnections.length} 条连接 · ${fmtBytes(volume)}` : '本次采样不可用'}</div>
       <div class="uuid-box mono">${ips.length ? ips.map(esc).join(' , ') : '本次采样暂无来源 IP'}</div>
     </section>
     <section class="sub-panel"><h4>② 前置转发校验</h4><div class="sub-note">${esc(front.name)} → ${esc(landing.name)}</div>
-      ${failure(left)}<div class="hop-metric num">${leftValid ? `${forwarded.length}/${leftConnections.length} 条连接转发至所选落地` : '等待有效的前置采样'}</div>
-      ${leftValid ? direct.length ? `<span class="pill orange">⚠️ 前置直出公网 ${direct.length} 条</span>` : '<span class="pill gray">本次采样未见未匹配受管目标的连接</span>' : ''}
-      ${direct.length ? `<details open class="mt-xs"><summary>⚠️ 前置直出公网明细 (${direct.length})</summary>${hopConnectionList(direct, front.id, appState.localConfig)}</details>` : ''}
-      ${hopConnectionList(forwarded, front.id, appState.localConfig)}
+      ${col2Body}
     </section>
     <section class="sub-panel"><h4>③ 落地实际出口</h4><div class="sub-note">${esc(landing.name)} → 目标站点</div>
-      ${failure(right)}<div class="hop-metric num">${rightValid ? `来自所选前置 ${fromFront.length} 条 · 其他来源 ${otherSources.length} 条` : '本次落地采样不可用'}</div>
-      ${hopConnectionList(fromFront, landing.id, appState.localConfig)}
-      ${otherSources.length ? `<details><summary>其他来源连接 (${otherSources.length})</summary>${hopConnectionList(otherSources, landing.id, appState.localConfig)}</details>` : ''}
+      ${col3Body}
     </section>`;
-  $('hopUpdatedAt').textContent = `采样于 ${refreshedAt} · 按同名成员与观测 IP 展示，主机名与 SNAT 可能影响匹配`;
+  $('hopUpdatedAt').textContent = wgTunnelMatched
+    ? `采样于 ${refreshedAt} · 已识别 WireGuard 全隧道 (${leftWg.interface} → ${leftWg.endpoint})`
+    : `采样于 ${refreshedAt} · 按同名成员与观测 IP 展示，主机名与 SNAT 可能影响匹配`;
 }
 
 async function refreshHopSnapshots(appState) {
@@ -589,7 +704,18 @@ export function initAuditEvents(appState, { reloadOverview, switchToNode }) {
     const nodes = availableHopNodes(appState);
     const front = nodes.find((node) => node.id === $('hopFrontSelect').value);
     const landing = nodes.find((node) => node.id === $('hopLandingSelect').value);
-    if (!front || !landing || front.id === landing.id || !landing.servicePort) return showToast('请选择两台不同 VPS，并配置落地服务端口', true);
+    if (!front || !landing || front.id === landing.id) return showToast('请选择两台不同 VPS', true);
+    const leftWg = hopSnapshots?.left?.data?.wgTunnel || null;
+    const rightInstalled = hopSnapshots?.right?.data?.installed !== false && !isMonitorOnlyNode(landing);
+    if (!rightInstalled && leftWg?.active && normalizeAddress(leftWg.endpointHost) === normalizeAddress(landing.host)) {
+      await refreshHopSnapshots(appState);
+      const freshWg = hopSnapshots?.left?.data?.wgTunnel || leftWg;
+      const age = freshWg.handshakeAgeSec;
+      const ageText = age === null || age === undefined ? '未知' : `${age}s 前`;
+      $('hopProbeResult').textContent = `WG 隧道正常 (${freshWg.interface} → ${freshWg.endpoint} · 最近握手 ${ageText} · 纯三层 UDP 隧道无需 TCP 探测)`;
+      return;
+    }
+    if (!landing.servicePort) return showToast('请先为落地机配置服务端口', true);
     const fromId = front.id;
     const landingId = landing.id;
     $('hopProbeResult').textContent = '正在进行 3 次 TCP 握手...';

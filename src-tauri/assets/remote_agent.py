@@ -18,7 +18,17 @@ import urllib.request
 import uuid
 
 # ---------- 集中常量定义（铁律 #2） ----------
-SINGBOX_BIN = "/usr/local/bin/sing-box"          # VPS sing-box 可执行文件路径
+SINGBOX_BIN = "/usr/local/bin/sing-box"          # VPS sing-box 默认可执行文件路径
+SINGBOX_BIN_CANDIDATES = (
+    "/usr/local/bin/sing-box",
+    "/usr/bin/sing-box",
+)                                                # sing-box 二进制回退路径（兼容官方 APT 与手装）
+PROTO_UFW_TRANSPORTS = {
+    "hysteria2": ("udp",),
+    "tuic": ("udp",),
+    "wireguard": ("udp",),
+    "shadowsocks": ("tcp", "udp"),
+}                                                # 协议对应 UFW 放行传输层映射（未命中默认 tcp）
 SINGBOX_DIR = "/etc/sing-box"                    # sing-box 配置目录
 CONFIG_PATH = "/etc/sing-box/config.json"        # sing-box 主配置文件
 TMP_CONFIG_PATH = "/etc/sing-box/.config.json.tmp"  # 原子写入校验临时文件
@@ -27,8 +37,21 @@ BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
 SECURITY_CACHE_TTL_SEC = 60                      # 安全体检（UFW/fail2ban/last）缓存秒数
-# TCP 累计计数来自内核 SNMP，窗口仅比较同一探针进程内连续有效采样；重启或计数回退不推算窗口。
-TCP_SNMP_PATH = "/proc/net/snmp"                 # 只读 TCP 分段与重传计数，不触发网络请求
+# TCP/UDP 累计计数来自内核 SNMP，窗口仅比较同一探针进程内连续有效采样；重启或计数回退不推算窗口。
+TCP_SNMP_PATH = "/proc/net/snmp"                 # 只读 TCP/UDP 协议栈计数，不触发网络请求
+TCP_PROC_PATHS = ("/proc/net/tcp", "/proc/net/tcp6")  # 只读 TCP 连接状态表（ESTABLISHED/SYN_RECV/TIME_WAIT）
+VIRTUAL_IFACE_PREFIXES = (
+    "lo",
+    "wg",
+    "usvpswg",
+    "tun",
+    "tap",
+    "docker",
+    "veth",
+    "br-",
+    "virbr",
+    "tailscale",
+)                                                # 识别物理主网卡时排除的虚拟/隧道接口前缀
 SSH_CONFIG_PATH = "/etc/ssh/sshd_config"          # sshd -T 不可用时的只读鉴权策略来源
 SSH_CONFIG_DROPIN_GLOB = "/etc/ssh/sshd_config.d/*.conf"  # 兼容发行版拆分的 SSH 配置
 MAX_AUDIT_CONNECTIONS = 200                      # 审计接口返回的最大实时连接条数
@@ -52,16 +75,25 @@ IPAPI_URL = (
     "isp,org,as,timezone,lat,lon,mobile,proxy,hosting,query"
 )                                                # 出口 IP 风险属性交叉校验接口
 
-# 位置历史上报域名过滤规则（VPS 侧可选路由规则）
+# 位置历史上报与 A-GPS/设备定位域名过滤规则（VPS 侧防送中规则，与客户端导出常量严格对齐）
 ANTI_CHINA_DOMAINS = [
     "locationhistory-pa.googleapis.com",
     "footprints-pa.googleapis.com",
     "timeline.google.com",
     "locationreporting-pa.googleapis.com",
     "geomobileservices-pa.googleapis.com",
+    "gls.android.com",
+    "supl.google.com",
+    "gllto.glpals.com",
+    "gllto1.glpals.com",
+    "gllto2.glpals.com",
+    "location.services.mozilla.com",
+    "gs-loc.apple.com",
+    "gs-loc-cn.apple.com",
 ]
 SUSPICIOUS_LOCATION_RE = re.compile(
-    r"(locationhistory|geolocation|geomobileservices|footprints-pa|timeline\.google|locationreporting)",
+    r"(locationhistory|geolocation|geomobileservices|footprints-pa|timeline\.google|locationreporting"
+    r"|gls\.android\.com|supl\.google\.com|glpals\.com|location\.services\.mozilla\.com|gs-loc(?:-cn)?\.apple\.com)",
     re.I,
 )
 
@@ -70,6 +102,8 @@ STATE = {
     "tcp_prev": None,
     "sec_cache": None,
     "sec_ts": 0.0,
+    "vnstat_ts": 0.0,
+    "vnstat_data": None,
     "os_name": None,
     "sb_ver": None,
     "iface": None,
@@ -118,19 +152,190 @@ def get_os_name():
     return name
 
 
+def resolve_singbox_bin():
+    found = shutil.which("sing-box")
+    if found:
+        return found
+    for candidate in SINGBOX_BIN_CANDIDATES:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return SINGBOX_BIN
+
+
 def get_sb_ver():
     if STATE["sb_ver"]:
         return STATE["sb_ver"]
-    out, _, _ = run_cmd([SINGBOX_BIN, "version"])
+    out, _, _ = run_cmd([resolve_singbox_bin(), "version"])
     STATE["sb_ver"] = out.splitlines()[0] if out else "unknown"
     return STATE["sb_ver"]
 
 
+def get_wg_tunnel_info():
+    """只读采集本机 WireGuard 接口与 Peer 运行摘要（绝不读取或回传私钥）。"""
+    if not shutil.which("wg"):
+        return None
+    out, _, rc = run_cmd(["wg", "show", "all", "dump"], timeout=3)
+    if rc != 0 or not out:
+        return None
+    now_sec = int(time.time())
+    ifaces = {}
+    order = []
+    for raw in out.splitlines():
+        cols = raw.split("\t")
+        if len(cols) == 5:
+            # iface, private_key(丢弃), public_key, listen_port, fwmark
+            name = cols[0].strip()
+            if not name:
+                continue
+            try:
+                listen_port = int(cols[3]) if cols[3].isdigit() else 0
+            except Exception:
+                listen_port = 0
+            ifaces[name] = {
+                "name": name,
+                "listenPort": listen_port,
+                "peers": [],
+            }
+            order.append(name)
+        elif len(cols) >= 9:
+            # iface, peer_pub, psk(丢弃), endpoint, allowed_ips, latest_handshake, rx, tx, keepalive
+            name = cols[0].strip()
+            if name not in ifaces:
+                continue
+            endpoint = "" if cols[3] in ("", "(none)") else cols[3].strip()
+            ep_host, ep_port = "", 0
+            if endpoint:
+                m = re.match(r"^\[?([^\]\s]+)\]?:(\d+)$", endpoint)
+                if m:
+                    ep_host, ep_port = m.group(1), int(m.group(2))
+            allowed_ips = [x.strip() for x in cols[4].split(",") if x.strip()]
+            hs = int(cols[5]) if cols[5].isdigit() else 0
+            rx = int(cols[6]) if cols[6].isdigit() else 0
+            tx = int(cols[7]) if cols[7].isdigit() else 0
+            ifaces[name]["peers"].append(
+                {
+                    "publicKeyPrefix": cols[1][:8],
+                    "endpoint": endpoint,
+                    "endpointHost": ep_host,
+                    "endpointPort": ep_port,
+                    "allowedIps": allowed_ips,
+                    "latestHandshake": hs,
+                    "handshakeAgeSec": max(0, now_sec - hs) if hs > 0 else None,
+                    "rxBytes": rx,
+                    "txBytes": tx,
+                }
+            )
+    if not order:
+        return None
+    iface_list = [ifaces[n] for n in order]
+    all_peers = [p for iface in iface_list for p in iface["peers"]]
+    is_client_full = any("0.0.0.0/0" in p["allowedIps"] for p in all_peers)
+    role = (
+        "client_full_tunnel"
+        if is_client_full
+        else ("server" if any(i["listenPort"] > 0 for i in iface_list) else "peer")
+    )
+    primary = iface_list[0]
+    first_peer = primary["peers"][0] if primary["peers"] else None
+    return {
+        "active": True,
+        "role": role,
+        "interface": primary["name"],
+        "listenPort": primary["listenPort"],
+        "endpoint": first_peer["endpoint"] if first_peer else "",
+        "endpointHost": first_peer["endpointHost"] if first_peer else "",
+        "endpointPort": first_peer["endpointPort"] if first_peer else 0,
+        "handshakeAgeSec": first_peer["handshakeAgeSec"] if first_peer else None,
+        "rxBytes": sum(p["rxBytes"] for p in all_peers),
+        "txBytes": sum(p["txBytes"] for p in all_peers),
+        "peerCount": len(all_peers),
+        "interfaces": iface_list,
+    }
+
+
+def get_conntrack_info():
+    """只读采集 Linux NAT conntrack 当前活跃条目数与表上限，无模块时静默返回 None。"""
+    try:
+        with open("/proc/sys/net/netfilter/nf_conntrack_count", "r", encoding="utf-8") as f:
+            count = int(f.read().strip())
+        with open("/proc/sys/net/netfilter/nf_conntrack_max", "r", encoding="utf-8") as f:
+            max_cnt = int(f.read().strip())
+        if max_cnt <= 0:
+            return None
+        return {
+            "count": count,
+            "max": max_cnt,
+            "percent": round(100.0 * count / max_cnt, 1),
+        }
+    except Exception:
+        return None
+
+
+def get_vnstat_monthly(iface):
+    """可选调用 vnstat 采集跨重启本月网卡累计流量（60 秒缓存，未装或无样本时返回 None）。"""
+    if not iface or not shutil.which("vnstat"):
+        return None
+    now = time.time()
+    if STATE["vnstat_data"] is not None and (now - STATE["vnstat_ts"]) < 60:
+        return STATE["vnstat_data"]
+    out, _, rc = run_cmd(["vnstat", "-i", iface, "--json", "m", "1"], timeout=3)
+    result = None
+    if rc == 0 and out:
+        try:
+            payload = json.loads(out)
+            ifaces = payload.get("interfaces") or []
+            months = ((ifaces[0].get("traffic") or {}).get("month") or []) if ifaces else []
+            if months:
+                cur = months[-1]
+                rx = int(cur.get("rx", 0) or 0)
+                tx = int(cur.get("tx", 0) or 0)
+                if rx > 0 or tx > 0:
+                    dt = cur.get("date") or {}
+                    result = {
+                        "rxBytes": rx,
+                        "txBytes": tx,
+                        "year": int(dt.get("year", 0) or 0),
+                        "month": int(dt.get("month", 0) or 0),
+                        "source": "vnstat",
+                    }
+        except Exception:
+            result = None
+    STATE["vnstat_ts"] = now
+    STATE["vnstat_data"] = result
+    return result
+
+
+def _is_virtual_iface(name):
+    return not name or any(name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES)
+
+
 def get_iface():
+    """优先定位表 main 默认路由的物理主网卡，防止 WireGuard 全隧道场景误读隧道口。"""
     if STATE["iface"]:
         return STATE["iface"]
-    out, _, _ = run_cmd(["ip", "route", "get", "1.1.1.1"])
-    match = re.search(r"dev\s+(\S+)", out)
+    out, _, rc = run_cmd(["ip", "-4", "route", "show", "table", "main", "default"], timeout=3)
+    if rc == 0 and out:
+        for line in out.splitlines():
+            match = re.search(r"\bdev\s+(\S+)", line)
+            if match and not _is_virtual_iface(match.group(1)):
+                STATE["iface"] = match.group(1)
+                return STATE["iface"]
+    out, _, _ = run_cmd(["ip", "route", "get", "1.1.1.1"], timeout=3)
+    match = re.search(r"\bdev\s+(\S+)", out)
+    if match and not _is_virtual_iface(match.group(1)):
+        STATE["iface"] = match.group(1)
+        return STATE["iface"]
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8") as f:
+            for line in f.readlines()[2:]:
+                if ":" not in line:
+                    continue
+                cand = line.split(":", 1)[0].strip()
+                if not _is_virtual_iface(cand):
+                    STATE["iface"] = cand
+                    return STATE["iface"]
+    except Exception:
+        pass
     if match:
         STATE["iface"] = match.group(1)
     return STATE["iface"] or ""
@@ -156,7 +361,19 @@ def load_disabled_users():
         return []
 
 
-def atomic_apply_config(sc, disabled_users=None, ufw_port_add=None, ufw_port_del=None):
+def _ufw_transports_for(proto):
+    return PROTO_UFW_TRANSPORTS.get(str(proto or "").strip().lower(), ("tcp",))
+
+
+def atomic_apply_config(
+    sc,
+    disabled_users=None,
+    ufw_port_add=None,
+    ufw_port_del=None,
+    ufw_proto_add="tcp",
+    ufw_proto_del="tcp",
+    skip_ufw=False,
+):
     """备份 → 临时写入 → sing-box check 语法校验 → 原子替换 → 延迟平滑重启与失败自动回滚。"""
     ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     bak_path = f"{CONFIG_PATH}.bak.{ts}"
@@ -167,7 +384,7 @@ def atomic_apply_config(sc, disabled_users=None, ufw_port_add=None, ufw_port_del
         f.write("\n")
     os.chmod(TMP_CONFIG_PATH, 0o600)
 
-    out, err, rc = run_cmd([SINGBOX_BIN, "check", "-c", TMP_CONFIG_PATH], timeout=10)
+    out, err, rc = run_cmd([resolve_singbox_bin(), "check", "-c", TMP_CONFIG_PATH], timeout=10)
     if rc != 0:
         try:
             os.remove(TMP_CONFIG_PATH)
@@ -184,10 +401,13 @@ def atomic_apply_config(sc, disabled_users=None, ufw_port_add=None, ufw_port_del
             f.write("\n")
         os.chmod(DISABLED_USERS_PATH, 0o600)
 
-    if ufw_port_add:
-        run_cmd(["ufw", "allow", f"{ufw_port_add}/tcp"], timeout=5)
-    if ufw_port_del:
-        run_cmd(["ufw", "delete", "allow", f"{ufw_port_del}/tcp"], timeout=5)
+    if not skip_ufw:
+        if ufw_port_add:
+            for tr in _ufw_transports_for(ufw_proto_add):
+                run_cmd(["ufw", "allow", f"{ufw_port_add}/{tr}"], timeout=5)
+        if ufw_port_del:
+            for tr in _ufw_transports_for(ufw_proto_del):
+                run_cmd(["ufw", "delete", "allow", f"{ufw_port_del}/{tr}"], timeout=5)
 
     # 延迟 0.3s 独立重启，保证当前 SSH JSON 响应先完整写回本机
     subprocess.Popen(
@@ -300,6 +520,62 @@ def get_tcp_retrans():
         return None
 
 
+def get_udp_stats():
+    """只读采集内核 UDP 统计（接收/无端口/错误/缓冲溢出丢包），零额外进程开销。"""
+    try:
+        with open(TCP_SNMP_PATH, "r", encoding="utf-8") as snmp_file:
+            udp_lines = [line.split()[1:] for line in snmp_file if line.startswith("Udp:")]
+        if len(udp_lines) != 2 or len(udp_lines[0]) != len(udp_lines[1]):
+            return None
+        counters = dict(zip(udp_lines[0], udp_lines[1]))
+        return {
+            "inDatagrams": max(0, int(counters.get("InDatagrams", 0))),
+            "noPorts": max(0, int(counters.get("NoPorts", 0))),
+            "inErrors": max(0, int(counters.get("InErrors", 0))),
+            "rcvbufErrors": max(0, int(counters.get("RcvbufErrors", 0))),
+        }
+    except Exception:
+        return None
+
+
+def get_tcp_states():
+    """只读汇总 /proc/net/tcp(6) 的核心连接状态（ESTABLISHED / SYN_RECV / TIME_WAIT）。"""
+    established = 0
+    syn_recv = 0
+    time_wait = 0
+    total = 0
+    found_any = False
+    for proc_path in TCP_PROC_PATHS:
+        if not os.path.isfile(proc_path):
+            continue
+        try:
+            with open(proc_path, "r", encoding="utf-8") as f:
+                lines = f.readlines()[1:]
+            found_any = True
+            for line in lines:
+                cols = line.split()
+                if len(cols) < 4:
+                    continue
+                total += 1
+                st = cols[3].upper()
+                if st == "01":
+                    established += 1
+                elif st == "03":
+                    syn_recv += 1
+                elif st == "06":
+                    time_wait += 1
+        except Exception:
+            continue
+    if not found_any:
+        return None
+    return {
+        "established": established,
+        "synRecv": syn_recv,
+        "timeWait": time_wait,
+        "total": total,
+    }
+
+
 def get_security_info(force=False):
     now = time.time()
     if not force and STATE["sec_cache"] and (now - STATE["sec_ts"] < SECURITY_CACHE_TTL_SEC):
@@ -376,6 +652,8 @@ def handle_overview(params):
 
     iface = get_iface()
     rx_bytes, tx_bytes = 0, 0
+    rx_packets, tx_packets = 0, 0
+    rx_errs, rx_drops, tx_errs, tx_drops = 0, 0, 0, 0
     with open("/proc/net/dev", "r", encoding="utf-8") as f:
         for line in f.readlines()[2:]:
             if ":" not in line:
@@ -386,8 +664,15 @@ def handle_overview(params):
                 iface = name
             if name == iface:
                 cols = rest.split()
-                rx_bytes = int(cols[0])
-                tx_bytes = int(cols[8])
+                if len(cols) >= 12:
+                    rx_bytes = int(cols[0])
+                    rx_packets = int(cols[1])
+                    rx_errs = int(cols[2])
+                    rx_drops = int(cols[3])
+                    tx_bytes = int(cols[8])
+                    tx_packets = int(cols[9])
+                    tx_errs = int(cols[10])
+                    tx_drops = int(cols[11])
                 break
 
     sb_show, _, _ = run_cmd(
@@ -452,6 +737,8 @@ def handle_overview(params):
         except Exception:
             member_live = None
 
+    wg_tunnel = get_wg_tunnel_info()
+    config_exists = os.path.isfile(CONFIG_PATH)
     return {
         "hostname": socket.gethostname(),
         "os": get_os_name(),
@@ -481,11 +768,24 @@ def handle_overview(params):
             "txBytes": tx_bytes,
             "timestamp": time.time(),
             "tcpRetrans": get_tcp_retrans(),
+            "nicDrops": {
+                "rxPackets": rx_packets,
+                "txPackets": tx_packets,
+                "rxDrops": rx_drops,
+                "txDrops": tx_drops,
+                "rxErrs": rx_errs,
+                "txErrs": tx_errs,
+            },
+            "udpStats": get_udp_stats(),
+            "tcpStates": get_tcp_states(),
+            "conntrack": get_conntrack_info(),
+            "monthlyBilled": get_vnstat_monthly(iface),
         },
         "singbox": {
+            "installed": config_exists,
             "active": sb_active == "active",
-            "status": sb_active,
-            "version": get_sb_ver(),
+            "status": sb_active if config_exists else "not_installed",
+            "version": get_sb_ver() if config_exists else "none",
             "pid": sb_meta.get("MainPID", ""),
             "memoryBytes": int(sb_meta["MemoryCurrent"])
             if sb_meta.get("MemoryCurrent", "").isdigit()
@@ -493,6 +793,7 @@ def handle_overview(params):
             "startedAt": sb_meta.get("ActiveEnterTimestamp", ""),
             "config": cfg_summary,
         },
+        "wgTunnel": wg_tunnel,
         "memberLive": member_live,
         "security": get_security_info(force=bool(params.get("forceSecurity"))),
     }
@@ -625,20 +926,23 @@ def handle_mutate(args):
     elif action == "toggle_antichina":
         enable = bool(args["enable"])
         rules = sc.setdefault("route", {}).setdefault("rules", [])
+        anti_set = set(ANTI_CHINA_DOMAINS)
         rules[:] = [
             r
             for r in rules
             if not (
-                isinstance(r.get("domain_suffix"), list)
-                and ANTI_CHINA_DOMAINS[0] in r["domain_suffix"]
+                r.get("action") == "reject"
+                and isinstance(r.get("domain_suffix"), list)
+                and r["domain_suffix"]
+                and all(d in anti_set for d in r["domain_suffix"])
             )
         ]
         if enable:
             insert_pos = 1 if (rules and rules[0].get("action") == "sniff") else 0
             rules.insert(
-                insert_pos, {"domain_suffix": ANTI_CHINA_DOMAINS, "action": "reject"}
+                insert_pos, {"domain_suffix": list(ANTI_CHINA_DOMAINS), "action": "reject"}
             )
-            result_msg = "已开启 VPS 侧位置历史上报域名过滤规则"
+            result_msg = f"已开启 VPS 侧防定位拦截规则（共 {len(ANTI_CHINA_DOMAINS)} 个定位域名）"
         else:
             result_msg = "已关闭 VPS 侧定位上报拦截规则"
     elif action == "configure_audit":
@@ -703,6 +1007,22 @@ def _read_vps_ledger_status():
 
 
 def handle_audit(_params):
+    wg_tunnel = get_wg_tunnel_info()
+    if not os.path.isfile(CONFIG_PATH):
+        return {
+            "installed": False,
+            "enabled": False,
+            "controller": "",
+            "logLevel": "warn",
+            "configuredUsers": [],
+            "uploadTotal": 0,
+            "downloadTotal": 0,
+            "connections": [],
+            "userSummary": {},
+            "recentLogSummary": {},
+            "ledger": _read_vps_ledger_status(),
+            "wgTunnel": wg_tunnel,
+        }
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         sc = json.load(f)
     log_level = sc.get("log", {}).get("level", "warn")
@@ -716,6 +1036,7 @@ def handle_audit(_params):
     controller = ca.get("external_controller", "")
     secret = ca.get("secret", "")
     out = {
+        "installed": True,
         "enabled": bool(controller),
         "controller": controller,
         "logLevel": log_level,
@@ -726,6 +1047,7 @@ def handle_audit(_params):
         "userSummary": {},
         "recentLogSummary": {},
         "ledger": _read_vps_ledger_status(),
+        "wgTunnel": wg_tunnel,
     }
     for uname in users_list:
         out["userSummary"][uname] = {
@@ -873,11 +1195,33 @@ def handle_close_conn(params):
 
 def handle_logs(params):
     lines = min(400, max(20, int(params.get("lines", 100))))
+    if not os.path.isfile(CONFIG_PATH):
+        wg = get_wg_tunnel_info()
+        if wg and wg.get("interface"):
+            unit = f"wg-quick@{wg['interface']}"
+            out, _, _ = run_cmd(
+                ["journalctl", "-u", unit, "-n", str(lines), "--no-pager", "-o", "short-iso"],
+                timeout=6,
+            )
+            return {
+                "logs": out or f"(当前为 WireGuard 隧道节点 {unit}，暂无异常日志)",
+                "source": unit,
+                "installed": False,
+            }
+        out, _, _ = run_cmd(
+            ["journalctl", "-u", "ssh", "-n", str(lines), "--no-pager", "-o", "short-iso"],
+            timeout=6,
+        )
+        return {
+            "logs": out or "(当前为纯系统监控节点，未安装 sing-box)",
+            "source": "ssh",
+            "installed": False,
+        }
     out, _, _ = run_cmd(
         ["journalctl", "-u", "sing-box", "-n", str(lines), "--no-pager", "-o", "short-iso"],
         timeout=6,
     )
-    return {"logs": out}
+    return {"logs": out, "source": "sing-box", "installed": True}
 
 
 def handle_ipcheck(_params):
@@ -973,6 +1317,19 @@ def _extract_users_detail(raw_inb):
 
 
 def handle_sb_config(_params):
+    wg_tunnel = get_wg_tunnel_info()
+    if not os.path.isfile(CONFIG_PATH):
+        return {
+            "installed": False,
+            "inbounds": [],
+            "outbounds": [],
+            "rules": [],
+            "dns": {},
+            "log": {},
+            "backups": [],
+            "rawJson": "",
+            "wgTunnel": wg_tunnel,
+        }
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         sc = json.load(f)
     sanitized = json.loads(json.dumps(sc))
@@ -981,7 +1338,9 @@ def handle_sb_config(_params):
         if inb.get("tls", {}).get("reality", {}).get("private_key"):
             inb["tls"]["reality"]["private_key"] = "***已隐藏（仅保存在VPS）***"
         raw_inb = sc["inbounds"][idx]
-        sids = raw_inb.get("tls", {}).get("reality", {}).get("short_id", [])
+        reality_raw = raw_inb.get("tls", {}).get("reality", {})
+        handshake_raw = reality_raw.get("handshake", {}) if isinstance(reality_raw, dict) else {}
+        sids = reality_raw.get("short_id", []) if isinstance(reality_raw, dict) else []
         sid = (
             sids[0]
             if isinstance(sids, list) and sids
@@ -996,6 +1355,9 @@ def handle_sb_config(_params):
                 "listenPort": raw_inb.get("listen_port"),
                 "sni": raw_inb.get("tls", {}).get("server_name", ""),
                 "shortId": sid,
+                "handshakeBindInterface": handshake_raw.get("bind_interface", "") if isinstance(handshake_raw, dict) else "",
+                "handshakeInet4Bind": handshake_raw.get("inet4_bind_address", "") if isinstance(handshake_raw, dict) else "",
+                "maxTimeDifference": reality_raw.get("max_time_difference", "") if isinstance(reality_raw, dict) else "",
                 "method": raw_inb.get("method", ""),
                 "password": raw_inb.get("password", ""),
                 "userCount": len(users_detail),
@@ -1018,6 +1380,7 @@ def handle_sb_config(_params):
         reverse=True,
     )
     return {
+        "installed": True,
         "inbounds": inbounds_view,
         "outbounds": sanitized.get("outbounds", []),
         "rules": sanitized.get("route", {}).get("rules", []),
@@ -1025,6 +1388,7 @@ def handle_sb_config(_params):
         "log": sanitized.get("log", {}),
         "backups": backups[:MAX_BACKUP_VIEW],
         "rawJson": json.dumps(sanitized, indent=2, ensure_ascii=False),
+        "wgTunnel": wg_tunnel,
     }
 
 
@@ -1032,9 +1396,17 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
     if proto == "vless":
         sni = (args.get("sni") or (existing or {}).get("tls", {}).get("server_name") or DEFAULT_SNI).strip()
         ref = existing if (existing and existing.get("type") == "vless") else (base_vless or {})
-        priv_key = ref.get("tls", {}).get("reality", {}).get("private_key", "")
-        sids = ref.get("tls", {}).get("reality", {}).get("short_id", [])
-        sid = sids[0] if isinstance(sids, list) and sids else secrets.token_hex(8)
+        ref_tls = ref.get("tls", {}) if isinstance(ref.get("tls"), dict) else {}
+        ref_reality = ref_tls.get("reality", {}) if isinstance(ref_tls.get("reality"), dict) else {}
+        ref_handshake = ref_reality.get("handshake", {}) if isinstance(ref_reality.get("handshake"), dict) else {}
+        priv_key = ref_reality.get("private_key", "")
+        sids = ref_reality.get("short_id", [])
+        if isinstance(sids, list) and sids:
+            short_ids = list(sids)
+        elif isinstance(sids, str) and sids:
+            short_ids = [sids]
+        else:
+            short_ids = [secrets.token_hex(8)]
         if existing and existing.get("type") == "vless" and existing.get("users"):
             users_copy = json.loads(json.dumps(existing["users"]))
         elif base_vless and base_vless.get("users"):
@@ -1043,23 +1415,35 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
             uname = (args.get("username") or "me").strip()
             uid = (args.get("password") or "").strip() or str(uuid.uuid4())
             users_copy = [{"name": uname, "uuid": uid, "flow": DEFAULT_VLESS_FLOW}]
-        return {
-            "type": "vless",
-            "tag": tag,
-            "listen": "0.0.0.0",
-            "listen_port": port,
-            "users": users_copy,
-            "tls": {
-                "enabled": True,
-                "server_name": sni,
-                "reality": {
-                    "enabled": True,
-                    "handshake": {"server": sni, "server_port": 443},
-                    "private_key": priv_key,
-                    "short_id": [sid],
-                },
-            },
-        }
+        # 深拷贝已有 Reality/TLS 配置以无损保留 bind_interface、inet4_bind_address、max_time_difference 等高级字段
+        handshake_cfg = json.loads(json.dumps(ref_handshake)) if ref_handshake else {}
+        handshake_cfg["server"] = sni
+        handshake_cfg.setdefault("server_port", 443)
+        reality_cfg = json.loads(json.dumps(ref_reality)) if ref_reality else {}
+        reality_cfg["enabled"] = True
+        reality_cfg["handshake"] = handshake_cfg
+        reality_cfg["private_key"] = priv_key
+        reality_cfg["short_id"] = short_ids
+        tls_cfg = json.loads(json.dumps(ref_tls)) if ref_tls else {}
+        tls_cfg["enabled"] = True
+        tls_cfg["server_name"] = sni
+        tls_cfg["reality"] = reality_cfg
+        inb_base = (
+            json.loads(json.dumps(existing))
+            if (existing and existing.get("type") == "vless")
+            else {}
+        )
+        inb_base.update(
+            {
+                "type": "vless",
+                "tag": tag,
+                "listen": inb_base.get("listen") or "0.0.0.0",
+                "listen_port": port,
+                "users": users_copy,
+                "tls": tls_cfg,
+            }
+        )
+        return inb_base
     if proto == "shadowsocks":
         method = (
             args.get("method")
@@ -1127,6 +1511,9 @@ def handle_sb_inbound_mutate(args):
     inbs = sc.setdefault("inbounds", [])
     ufw_port_add = None
     ufw_port_del = None
+    ufw_proto_add = "tcp"
+    ufw_proto_del = "tcp"
+    skip_ufw = bool(args.get("skipUfw"))
     extra = {}
     base_vless = next((i for i in inbs if i.get("type") == "vless"), inbs[0] if inbs else None)
 
@@ -1144,9 +1531,11 @@ def handle_sb_inbound_mutate(args):
         new_inb = _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=base_vless)
         inbs.append(new_inb)
         ufw_port_add = port
+        ufw_proto_add = proto
         if proto == "shadowsocks":
             extra = {"method": new_inb["method"], "password": new_inb["password"], "port": port}
-        msg = f"已新增 {proto.upper()} 节点「{tag}」(端口 {port})，请同步在云服务商网页安全组放行 TCP {port}"
+        tr_label = "/".join(t.upper() for t in _ufw_transports_for(proto))
+        msg = f"已新增 {proto.upper()} 节点「{tag}」(端口 {port})，请同步核查安全组放行 {tr_label} {port}"
     elif op == "edit":
         orig_tag = (args.get("origTag") or "").strip()
         idx = next((i for i, x in enumerate(inbs) if x.get("tag") == orig_tag), -1)
@@ -1171,7 +1560,9 @@ def handle_sb_inbound_mutate(args):
         inbs[idx] = _build_vps_inbound(proto, tag, port, args_edit, existing=cur, base_vless=base_vless)
         if old_port != port:
             ufw_port_add = port
+            ufw_proto_add = proto
             ufw_port_del = old_port
+            ufw_proto_del = cur.get("type") or "tcp"
         msg = f"已更新节点「{tag}」({proto.upper()} :{port})"
     elif op == "upsert_user":
         tag = (args.get("tag") or "").strip()
@@ -1274,6 +1665,7 @@ def handle_sb_inbound_mutate(args):
             raise ValueError("主节点受保护，禁止直接删除（避免所有成员断连）")
         removed = inbs.pop(idx)
         ufw_port_del = removed.get("listen_port")
+        ufw_proto_del = removed.get("type") or "tcp"
         msg = f"已删除入站节点「{tag}」(端口 {ufw_port_del})"
     elif op == "restore":
         bak_name = os.path.basename(args["backup"])
@@ -1288,7 +1680,14 @@ def handle_sb_inbound_mutate(args):
     else:
         raise ValueError("未知操作")
 
-    atomic_apply_config(sc, ufw_port_add=ufw_port_add, ufw_port_del=ufw_port_del)
+    atomic_apply_config(
+        sc,
+        ufw_port_add=ufw_port_add,
+        ufw_port_del=ufw_port_del,
+        ufw_proto_add=ufw_proto_add,
+        ufw_proto_del=ufw_proto_del,
+        skip_ufw=skip_ufw,
+    )
     return {"ok": True, "message": msg, "restarting": True, **extra}
 
 
@@ -1303,7 +1702,7 @@ def handle_service(params):
         )
         return {"output": "sing-box 正在平滑重启，2 秒后自动恢复连接", "restarting": True}
     if act == "reload":
-        out, err, rc = run_cmd([SINGBOX_BIN, "check", "-c", CONFIG_PATH], timeout=8)
+        out, err, rc = run_cmd([resolve_singbox_bin(), "check", "-c", CONFIG_PATH], timeout=8)
         if rc != 0:
             raise RuntimeError(err or out)
         subprocess.Popen(
@@ -1314,7 +1713,7 @@ def handle_service(params):
         )
         return {"output": "配置语法校验通过，sing-box 正在重新加载", "restarting": True}
     if act == "check":
-        out, err, rc = run_cmd([SINGBOX_BIN, "check", "-c", CONFIG_PATH], timeout=8)
+        out, err, rc = run_cmd([resolve_singbox_bin(), "check", "-c", CONFIG_PATH], timeout=8)
         if rc != 0:
             raise RuntimeError(err or out)
         return {"output": "配置语法 100% 校验通过"}

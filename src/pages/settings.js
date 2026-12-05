@@ -4,7 +4,7 @@
 
 import { unbindManagedNode } from './assets.js';
 import { showToast } from '../components/toast.js';
-import { BILLING_CYCLE_LABELS, DEFAULT_DIALER_PROXY, DEFAULT_MIHOMO_URL, DEFAULT_MONTHLY_QUOTA_GB, MAIN_VPS_NODE_ID, TOPOLOGY_ROLE_META } from '../constants/ui-constants.js';
+import { BILLING_CYCLE_LABELS, DEFAULT_DIALER_PROXY, DEFAULT_MIHOMO_URL, DEFAULT_MONTHLY_QUOTA_GB, MAIN_VPS_NODE_ID, TOPOLOGY_ROLE_META, TRAFFIC_BILLING_MODES } from '../constants/ui-constants.js';
 import { invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import { esc } from '../utils/format.js';
 
@@ -95,6 +95,9 @@ export async function loadConfigUI(appState) {
   $('cfgKeyPath').value = config.keyPath || '';
   $('cfgPbk').value = config.realityPublicKey || '';
   $('cfgQuota').value = config.monthlyQuotaGB || DEFAULT_MONTHLY_QUOTA_GB;
+  $('cfgTrafficBillingMode').innerHTML = Object.entries(TRAFFIC_BILLING_MODES).map(([id, meta]) => `<option value="${esc(id)}">${esc(meta.label)}</option>`).join('');
+  $('cfgTrafficBillingMode').value = config.trafficBillingMode || 'bidirectional';
+  $('cfgPortBandwidthMbps').value = config.portBandwidthMbps || '';
   $('cfgClashPort').value = config.clashApiPort || 19090;
   $('cfgMhUrl').value = config.mihomoApiUrl || DEFAULT_MIHOMO_URL;
   $('cfgMhSecret').value = config.mihomoSecret || '';
@@ -171,6 +174,8 @@ export function initSettingsEvents(
           keyPath: $('cfgKeyPath').value,
           realityPublicKey: $('cfgPbk').value,
           monthlyQuotaGB: Number($('cfgQuota').value) || DEFAULT_MONTHLY_QUOTA_GB,
+          trafficBillingMode: $('cfgTrafficBillingMode').value || 'bidirectional',
+          portBandwidthMbps: Number($('cfgPortBandwidthMbps').value) || 0,
           clashApiPort: Number($('cfgClashPort').value) || 19090,
           mihomoApiUrl: $('cfgMhUrl').value,
           mihomoSecret: $('cfgMhSecret').value,

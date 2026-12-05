@@ -10,6 +10,7 @@ import {
   ENGINE_CATALOG,
   MAIN_VPS_NODE_ID,
   NODE_ROLES,
+  PROFILE_ID_REGEX,
   PROTOCOL_REGISTRY,
   REGION_KEYWORD_FLAGS,
 } from '../constants/ui-constants.js';
@@ -61,6 +62,11 @@ export function isUnifiedVpsNode(config, nodeId, noPythonIds = null) {
     Number(node.sshPort) > 0 && !noPythonIds?.has(nodeId));
 }
 
+/** 判断节点是否显式标记为纯系统/WireGuard 隧道监控（未安装代理内核） */
+export function isMonitorOnlyNode(node) {
+  return (node?.engineProfile?.engineHint || node?.engineHint) === 'monitor_only';
+}
+
 function assetFields(raw) {
   return {
     topologyRole: raw.topologyRole || '',
@@ -69,6 +75,8 @@ function assetFields(raw) {
     priceCny: Number(raw.priceCny) || 0,
     billingCycle: raw.billingCycle || 'monthly',
     monthlyQuotaGB: Number(raw.monthlyQuotaGB) || 0,
+    trafficBillingMode: raw.trafficBillingMode || '',
+    portBandwidthMbps: Number(raw.portBandwidthMbps) || 0,
     expiresAt: raw.expiresAt || '',
     autoRenew: raw.autoRenew === true,
     plan: raw.plan || '',
@@ -271,6 +279,146 @@ export function filterNodePool(nodes, { role = 'all', provider = 'all', query = 
   });
 }
 
+function extractPortalOrigin(rawUrl = '') {
+  const trimmed = String(rawUrl || '').trim();
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}/`;
+    }
+  } catch { /* ignore */ }
+  return '';
+}
+
+/** 为服务商名称生成符合后端白名单的隔离沙箱标识 (1-36 位 ASCII 字母数字下划线短横线) */
+export function suggestProfileSlug(rawName = '', existingIds = []) {
+  const used = new Set((existingIds || []).map((id) => String(id || '').trim().toLowerCase()).filter(Boolean));
+  const raw = String(rawName || '').trim();
+  if (PROFILE_ID_REGEX.test(raw) && !used.has(raw.toLowerCase())) return raw;
+  const ascii = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '_')
+    .replace(/^[_-]+|[_-]+$/g, '')
+    .slice(0, 24);
+  const base = ascii || 'provider';
+  if (!used.has(base) && PROFILE_ID_REGEX.test(base)) return base;
+  for (let i = 1; i < 1000; i += 1) {
+    const candidate = `${base.slice(0, 30)}_${i}`;
+    if (!used.has(candidate.toLowerCase()) && PROFILE_ID_REGEX.test(candidate)) return candidate;
+  }
+  return `acc_${Date.now().toString(36).slice(-6)}`;
+}
+
+/** 识别节点池中尚未在 providerAccounts 建立台账的服务商（如已有干杯机器但未建干杯账号卡） */
+export function findUnlinkedProviders(config) {
+  const accounts = config?.providerAccounts || [];
+  const accountProfileIds = new Set(accounts.map((a) => String(a.profileId || '').trim()).filter(Boolean));
+  const usedSlugs = new Set([...accountProfileIds]);
+  const map = new Map();
+
+  for (const node of normalizeNodePool(config)) {
+    const pid = String(node.providerProfileId || '').trim();
+    if (pid && accountProfileIds.has(pid)) continue;
+    const rawProv = String(node.providerName || '').trim();
+    const meaningfulProv = rawProv && rawProv !== '未分类厂家' && rawProv !== '默认主 VPS' ? rawProv : '';
+    if (!pid && !meaningfulProv) continue;
+    const key = pid ? `pid:${pid}` : `name:${meaningfulProv}`;
+    if (!map.has(key)) {
+      const suggestedPid = pid && PROFILE_ID_REGEX.test(pid)
+        ? pid
+        : suggestProfileSlug(meaningfulProv || pid, [...usedSlugs]);
+      usedSlugs.add(suggestedPid);
+      map.set(key, {
+        key,
+        providerName: meaningfulProv || pid,
+        profileId: suggestedPid,
+        category: node.nodeRole === NODE_ROLES.nat ? 'nat' : 'vps',
+        portalUrl: extractPortalOrigin(node.portalUrl) || node.portalUrl || '',
+        nodes: [],
+        monthlySubtotal: 0,
+      });
+    }
+    const entry = map.get(key);
+    entry.nodes.push(node);
+    if (!entry.portalUrl && node.portalUrl) {
+      entry.portalUrl = extractPortalOrigin(node.portalUrl) || node.portalUrl;
+    }
+    if (node.nodeRole === NODE_ROLES.vps) entry.category = 'vps';
+    if (!node.billingIncludedInAccount) {
+      entry.monthlySubtotal += calcMonthlyCost(node.priceCny, node.billingCycle);
+    }
+  }
+  return [...map.values()];
+}
+
+/** 按服务商账号 / 厂家聚合机器清单，汇总去重月费并与账号台账联动 */
+export function groupNodesByProvider(nodes = [], accounts = []) {
+  const accountByProfile = new Map(
+    (accounts || [])
+      .filter((a) => a && String(a.profileId || '').trim())
+      .map((a) => [String(a.profileId).trim(), a]),
+  );
+  const groups = new Map();
+
+  for (const node of nodes || []) {
+    const pid = String(node.providerProfileId || '').trim();
+    const linkedAccount = pid ? (accountByProfile.get(pid) || null) : null;
+    const rawProv = String(node.providerName || '').trim();
+    const cleanProv = rawProv && rawProv !== '默认主 VPS' ? rawProv : '';
+
+    let key;
+    let title;
+    if (linkedAccount) {
+      key = `acc:${linkedAccount.profileId}`;
+      title = linkedAccount.name;
+    } else if (pid) {
+      key = `pid:${pid}`;
+      title = cleanProv || pid;
+    } else {
+      title = cleanProv || '未分类厂家';
+      key = `name:${title}`;
+    }
+
+    if (!groups.has(key)) {
+      const accountMonthlyCost = linkedAccount ? calcMonthlyCost(linkedAccount.priceCny, linkedAccount.billingCycle) : 0;
+      groups.set(key, {
+        key,
+        title,
+        providerName: cleanProv || linkedAccount?.name || title,
+        profileId: linkedAccount?.profileId || pid,
+        account: linkedAccount,
+        portalUrl: linkedAccount?.portalUrl || extractPortalOrigin(node.portalUrl) || node.portalUrl || '',
+        nodes: [],
+        nodesMonthlyCost: 0,
+        accountMonthlyCost,
+        monthlySubtotal: accountMonthlyCost,
+        dedupedCount: 0,
+        hasPrimary: false,
+      });
+    }
+    const grp = groups.get(key);
+    grp.nodes.push(node);
+    if (node.isPrimary) grp.hasPrimary = true;
+    if (!grp.portalUrl && node.portalUrl) {
+      grp.portalUrl = extractPortalOrigin(node.portalUrl) || node.portalUrl;
+    }
+    if (node.billingIncludedInAccount) {
+      grp.dedupedCount += 1;
+    } else {
+      const cost = calcMonthlyCost(node.priceCny, node.billingCycle);
+      grp.nodesMonthlyCost += cost;
+      grp.monthlySubtotal += cost;
+    }
+  }
+
+  return [...groups.values()].sort((a, b) => (
+    Number(b.hasPrimary) - Number(a.hasPrimary)
+    || b.nodes.length - a.nodes.length
+    || a.title.localeCompare(b.title, 'zh-CN')
+  ));
+}
+
 /**
  * 动态合并宿主机返回的所有可用出口（彻底摆脱固定 10 出口硬编码）
  * 合并来源：exitStatus.exits[] + exitStatus.breakdown[] + latencyItems[] + currentExit
@@ -352,7 +500,7 @@ export function resolveSupportedProtocols(capabilities, existingInbounds = []) {
     const id = String(inb.type || '').toLowerCase();
     if (PROTOCOL_REGISTRY[id]) set.add(id);
   }
-  if (!set.size) {
+  if (!set.size && engineId !== 'monitor_only') {
     ['vless', 'shadowsocks', 'socks'].forEach((id) => set.add(id));
   }
 

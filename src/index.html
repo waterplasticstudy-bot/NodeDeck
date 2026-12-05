@@ -239,7 +239,14 @@
               <div>
                 <h3 class="card-title-lg">实时网络吞吐 (Mbps)</h3>
                 <div class="sub-note num" id="netPeakNote">端口上限 -- Mbps · 本次观测峰值 --</div>
-                <span class="pill gray num hidden" id="tcpRetransPill"></span>
+                <div class="toolbar row-wrap mt-xs">
+                  <span class="pill gray num hidden" id="tcpRetransPill"></span>
+                  <span class="pill gray num hidden" id="nicDropsPill"></span>
+                  <span class="pill gray num hidden" id="tcpStatesPill"></span>
+                  <span class="pill gray num hidden" id="conntrackPill"></span>
+                  <span class="pill teal num hidden" id="wgRatePill"></span>
+                  <span class="pill red num hidden" id="floodWarnPill"></span>
+                </div>
               </div>
               <div class="chart-legend num">
                 <span class="legend-item"><span class="legend-dot rx"></span>下行 RX <strong id="legRx">--</strong></span>
@@ -256,8 +263,8 @@
         <div class="card mb-lg">
           <div class="card-head">
             <div>
-              <h3 class="card-title-lg">成员实时在线与流量分布</h3>
-              <div class="sub-note">独立 UUID 门禁 · 点击任意成员卡片直达详细连接审计</div>
+              <h3 class="card-title-lg" id="overviewMemberTitle">成员实时在线与流量分布</h3>
+              <div class="sub-note" id="overviewMemberSub">独立 UUID 门禁 · 点击任意成员卡片直达详细连接审计</div>
             </div>
             <div class="toolbar">
               <span class="pill blue num" id="liveTotalPill">活跃连接 --</span>
@@ -999,12 +1006,20 @@
         </div>
       </div>
 
-      <div class="card-label mb-sm">服务商 / 订阅多账号（独立 WebView2 Profile 会话隔离）</div>
-      <div class="grid-3" id="providerAccountsGrid"></div>
+      <div class="flex-between mb-sm assets-section-head">
+        <div class="card-label" style="margin:0;">服务商 / 订阅多账号（独立 WebView2 Profile 会话隔离）</div>
+        <div class="toolbar" id="unlinkedProvidersBar"></div>
+      </div>
+      <div class="assets-account-grid" id="providerAccountsGrid"></div>
 
-      <div class="flex-between mt-lg mb-sm">
+      <div class="flex-between mt-lg mb-sm assets-section-head">
         <div class="card-label" style="margin:0;">多机节点池（独立 VPS + 多厂家 NAT · 与顶部节点切换器实时联动）</div>
         <div class="node-filter-bar">
+          <input class="input sm-search w-search" id="assetsMachineSearch" placeholder="搜名称 / IP / 厂家 / 分组..." />
+          <div class="seg" id="assetsMachineViewSeg">
+            <button type="button" data-view="grouped" class="active">🗂️ 按厂家分组</button>
+            <button type="button" data-view="grid">⊞ 平铺网格</button>
+          </div>
           <div class="seg" id="assetsMachineRoleSeg">
             <button type="button" data-role="all" class="active">全部机器</button>
             <button type="button" data-role="vps">独立 VPS</button>
@@ -1015,7 +1030,7 @@
           </select>
         </div>
       </div>
-      <div class="grid-2" id="assetsNatGrid"></div>
+      <div class="assets-group-stack" id="assetsNatGrid"></div>
     </section>
 
     <!-- ==================== TAB: SETTINGS ==================== -->
@@ -1055,6 +1070,8 @@
           <div class="field"><label>SSH 端口</label><input class="input mono" id="cfgSshPort" type="number" /></div>
           <div class="field"><label>SSH 用户名</label><input class="input mono" id="cfgUser" /></div>
           <div class="field"><label>月流量参考配额 (GB)</label><input class="input mono" id="cfgQuota" type="number" /></div>
+          <div class="field"><label>流量计费口径</label><select id="cfgTrafficBillingMode"></select></div>
+          <div class="field"><label>端口带宽参考上限 (Mbps)</label><input class="input mono" id="cfgPortBandwidthMbps" type="number" min="0" placeholder="留空默认 300" /></div>
           <div class="field col-span-full"><label>SSH 私钥路径</label><input class="input mono" id="cfgKeyPath" /></div>
           <div class="field col-span-full"><label>Reality PublicKey（用于自动拼接 VLESS 分享链接）</label><input class="input mono" id="cfgPbk" /></div>
           <div class="field"><label>VPS 本地统计端口 (仅 127.0.0.1)</label><input class="input mono" id="cfgClashPort" type="number" /></div>
@@ -1209,14 +1226,16 @@
     </div>
   </div>
 
-  <!-- Modal: Edit / Create Managed Machine (VPS or Multi-Vendor NAT) -->
+  <!-- Modal: Edit / Create Managed Machine (Unified Primary VPS, Extra VPS & Multi-Vendor NAT) -->
   <div class="modal-bg" id="natEditModal">
     <div class="modal wide modal-scroll">
       <h3 id="natModalTitle">编辑纳管机器节点</h3>
+      <div class="sub-note mb-md hidden" id="natPrimarySlotHint">⭐ 当前编辑为主 VPS 槽位（全部机器参数已与扩展机对齐；桌面托盘 / Mihomo 偏好仍在「本机配置」页）</div>
       <div class="machine-preset-grid" id="natQuickPresets"></div>
       <div class="field mb-md"><label>智能粘贴分享链接或 SSH 命令</label><div class="toolbar"><input class="input mono flex-1" id="natQuickImportInput" placeholder="vless://… 或 ssh -p 35174 root@203.0.113.10" /><button class="btn" id="natQuickImportBtn">识别并填充</button></div></div>
+
       <div class="form-grid mb-md">
-        <div class="field"><label>节点名称</label><input class="input" id="natName" placeholder="例如 Tokyo NAT / Singapore 3x-ui VPS" /></div>
+        <div class="field"><label>节点名称</label><input class="input" id="natName" placeholder="例如 Tokyo NAT / US CN2 VPS" /></div>
         <div class="field">
           <label>节点角色</label>
           <select id="natRole">
@@ -1238,9 +1257,55 @@
             <option value="DE">🇩🇪 德国 (DE)</option>
           </select>
         </div>
-        <div class="field"><label>服务商 / 厂家名称</label><input class="input" id="natProviderName" placeholder="例如 CloudB / RackC / 自有宿主机" /></div>
         <div class="field"><label>拓扑定位</label><select id="natTopologyRole"></select></div>
-        <div class="field"><label>所属分组</label><input class="input" id="natGroupName" placeholder="例如 亚太家宽 / 欧美好线 / 生产节点" /></div>
+
+        <div class="field"><label for="natPublicIp">公网 IP 或主机名</label><input class="input mono" id="natPublicIp" placeholder="例如 203.0.113.21" /></div>
+        <div class="field"><label>主入站公网端口</label><input class="input mono" id="natServicePort" type="number" placeholder="例如 443 / 8443 / 25000" /></div>
+        <div class="field"><label>SSH 端口（填 0 表示免 SSH）</label><input class="input mono" id="natSshPort" type="number" placeholder="22" /></div>
+        <div class="field"><label>SSH 用户名</label><input class="input mono" id="natSshUser" value="root" /></div>
+        <div class="field col-span-full">
+          <label>独立 SSH 私钥路径（留空则沿用系统默认私钥）</label>
+          <input class="input mono" id="natSshKeyPath" placeholder="例如 ~/.ssh/id_ed25519" />
+        </div>
+        <div class="toolbar col-span-full">
+          <button class="btn sm" type="button" id="natSshWizardBtn">🔑 一键配置 SSH 免密</button>
+          <button class="btn sm" type="button" id="natProbeFillBtn">⚡ 测 SSH 并自动填充</button>
+        </div>
+      </div>
+
+      <div class="assets-inline-subform mb-md">
+        <div class="form-grid">
+          <div class="field"><label>关联服务商账号</label><select id="natAccountLinkSelect"></select></div>
+          <div class="field"><label>服务商 / 厂家名称</label><input class="input" id="natProviderName" placeholder="例如 CloudB / 干杯Cloud / 自有宿主机" /></div>
+
+          <div class="assets-inline-new-account col-span-full hidden" id="natInlineAccountWrap">
+            <div class="card-label mb-xs">＋ 同步创建服务商账号台账并自动关联本机</div>
+            <div class="form-grid">
+              <div class="field"><label>新账号显示名</label><input class="input" id="natInlineAccName" placeholder="例如 干杯Cloud" /></div>
+              <div class="field"><label>隔离沙箱标识 (ASCII)</label><input class="input mono" id="natInlineAccProfileId" placeholder="例如 ganbei_1" /></div>
+              <div class="field">
+                <label>账号资产分类</label>
+                <select id="natInlineAccCategory">
+                  <option value="vps">独享 VPS</option>
+                  <option value="nat">家宽 NAT</option>
+                  <option value="airport">代理订阅</option>
+                </select>
+              </div>
+              <div class="field"><label>账号周期价 (¥ · 按机分别计费可填 0)</label><input class="input mono" id="natInlineAccPrice" type="number" min="0" step="0.1" value="0" /></div>
+              <div class="field col-span-full"><label>官网控制台地址（选填，供独立窗口与识别流量）</label><input class="input mono" id="natInlineAccPortalUrl" placeholder="https://example.com/dashboard" /></div>
+            </div>
+          </div>
+
+          <div class="field"><label>计费周期</label><select id="natBillingCycle"></select></div>
+          <div class="field"><label>周期价 (¥)</label><input class="input mono" id="natPrice" type="number" min="0" step="0.1" /></div>
+          <div class="field"><label>到期日期 (YYYY-MM-DD)</label><input class="input mono" id="natExpires" type="date" /></div>
+          <div class="field"><label>月流量配额 (GB)</label><input class="input mono" id="natQuota" type="number" min="0" /></div>
+          <label class="check-inline col-span-full"><input type="checkbox" id="natBillingIncluded" />费用已含在关联服务商账号账单内，总月费不重复累加</label>
+          <label class="check-inline col-span-full hidden" id="natSetAsPrimaryWrap"><input type="checkbox" id="natSetAsPrimary" />⭐ 保存后直接设为主 VPS（原主 VPS 自动保留到多机池）</label>
+        </div>
+      </div>
+
+      <details id="natAdvancedDetails" class="sub-panel mb-md"><summary>高级引擎、流量口径与面板配置 <span id="natAdvancedHint" class="sub-note"></span></summary><div class="form-grid mt-md">
         <div class="field">
           <label>代理引擎 / 面板提示</label>
           <select id="natEngineHint">
@@ -1250,16 +1315,12 @@
             <option value="s-ui">s-ui 面板 (sing-box)</option>
             <option value="3x-ui">3x-ui 面板 (Xray-core)</option>
             <option value="xray-raw">Xray-core 原生</option>
+            <option value="monitor_only">🛡️ 纯系统 / WireGuard 隧道监控（无代理内核）</option>
           </select>
         </div>
-        <div class="field col-span-full"><label>套餐与形态描述</label><input class="input" id="natPlan" placeholder="例如 Alpine LXC IPv4 NAT 或 Debian 12 KVM 2C2G" /></div>
-        <div class="field col-span-full"><label>官方实例详情页 URL（点击直达 Web 终端 / 端口映射 / 续费）</label><input class="input mono" id="natPortalUrl" placeholder="https://panel.example.com/instances/1" /></div>
-          <div class="field"><label for="natPublicIp">公网 IP 或主机名</label><input class="input mono" id="natPublicIp" placeholder="例如 203.0.113.21" /></div>
-        <div class="field"><label>主入站公网端口</label><input class="input mono" id="natServicePort" type="number" placeholder="例如 25000 或 8443" /></div>
-        <div class="field"><label>计费周期</label><select id="natBillingCycle"></select></div>
-        <div class="field"><label>周期价 (¥)</label><input class="input mono" id="natPrice" type="number" step="0.1" /></div>
-        <div class="field"><label>到期日期 (YYYY-MM-DD)</label><input class="input mono" id="natExpires" type="date" /></div>
-        <div class="field"><label>月流量配额 (GB)</label><input class="input mono" id="natQuota" type="number" /></div>
+        <div class="field"><label>所属分组</label><input class="input" id="natGroupName" placeholder="例如 亚太家宽 / 欧美好线 / 生产节点" /></div>
+        <div class="field"><label>流量计费口径</label><select id="natTrafficBillingMode"></select></div>
+        <div class="field"><label>端口带宽参考上限 (Mbps)</label><input class="input mono" id="natPortBandwidthMbps" type="number" min="0" placeholder="留空默认 300" /></div>
         <div class="field">
           <label>自动续费</label>
           <select id="natAutoRenew">
@@ -1267,15 +1328,9 @@
             <option value="false">手动续费</option>
           </select>
         </div>
-        <div class="field"><label>关联服务商账号</label><select id="natAccountLinkSelect"></select></div>
         <div class="field"><label>自定义沙箱标识</label><input class="input mono" id="natProfileId" value="nat_main" /></div>
-        <div class="field"><label>公网 SSH 端口（独立 VPS 常为 22，填 0 免 SSH）</label><input class="input mono" id="natSshPort" type="number" placeholder="0 表示暂未映射" /></div>
-
-        <label class="check-inline col-span-full"><input type="checkbox" id="natBillingIncluded" />费用已含在关联服务商账号账单内，总月费不重复累加</label>
-      </div>
-      <details id="natAdvancedDetails" class="sub-panel mb-md"><summary>高级 SSH、密钥与代理配置 <span id="natAdvancedHint" class="sub-note"></span></summary><div class="form-grid mt-md">
-        <div class="field"><label>SSH 用户名</label><input class="input mono" id="natSshUser" value="root" /></div>
-        <div class="field"><label>独立 SSH 私钥路径</label><input class="input mono" id="natSshKeyPath" /></div>
+        <div class="field col-span-full"><label>套餐与形态描述</label><input class="input" id="natPlan" placeholder="例如 Alpine LXC IPv4 NAT 或 Debian 12 KVM 2C2G" /></div>
+        <div class="field col-span-full"><label>官方实例详情页 URL（点击直达 Web 终端 / 端口映射 / 续费）</label><input class="input mono" id="natPortalUrl" placeholder="https://panel.example.com/instances/1" /></div>
         <div class="field col-span-full"><label>Reality PublicKey</label><input class="input mono" id="natRealityPbk" /></div>
         <div class="field col-span-full"><label>可选：远端 s-ui / 3x-ui 面板地址（用于标注或快速访问）</label><input class="input mono" id="natPanelUrl" placeholder="例如 http://127.0.0.1:2053" /></div>
         <div class="field">
@@ -1296,7 +1351,7 @@
         <div class="field col-span-full"><label>备注</label><input class="input" id="natNotes" /></div>
       </div></details>
       <div class="toolbar toolbar-between">
-        <div class="toolbar"><button class="btn sm" id="natSshWizardBtn">🔑 一键配置 SSH 免密</button><button class="btn sm" id="natProbeFillBtn">⚡ 测 SSH 并自动填充</button><button class="btn sm danger hidden" id="natDeleteBtn">🔓 解绑此机器</button></div>
+        <div class="toolbar"><button class="btn sm danger hidden" id="natDeleteBtn">🔓 解绑此机器</button></div>
         <div class="toolbar">
           <button class="btn" id="natCancelBtn">取消</button>
           <button class="btn primary" id="natSaveBtn">保存节点</button>
@@ -1344,6 +1399,9 @@
           <button class="btn sm" type="button" id="genInbPassBtn">🎲 随机生成</button>
         </div>
       </div>
+      <label class="check-inline mb-md" id="sbSkipUfwWrap">
+        <input type="checkbox" id="sbSkipUfw" /> 跳过自动修改 UFW 防火墙（保留已有 IP 白名单或手动放行规则）
+      </label>
       <div class="notice-box mb-lg" id="inbModalHint">
         ⚠️ 每次保存前自动创建历史备份并执行 <code>sing-box check</code> 语法校验；NAT 新增非映射端口时需同步在服务商后台添加端口映射。
       </div>
@@ -1473,7 +1531,7 @@
       <div class="sub-panel mb-md">
         <div class="flex-between mb-xs">
           <div class="row-inline">
-            <strong style="font-size:13px;">①-B 勾选链式落地节点（通过「前置代理」出站，支持多落地组合）</strong>
+            <strong style="font-size:13px;">①-B 勾选自建落地节点（支持 WG/CN2 直连家宽或机场前置链式，支持多节点自动故障转移）</strong>
             <span class="pill blue xs" id="exportSelectedCount">已选 0 个</span>
           </div>
           <div class="toolbar">
@@ -1505,9 +1563,11 @@
 
       <div class="form-grid mb-md">
         <div class="field" id="exportLayoutWrap"><label for="exportLayout">纯自建布局</label><select id="exportLayout"></select></div>
-        <div class="field" id="exportMediaModeWrap"><label for="exportMediaMode">视频与非 AI Google 策略</label><select id="exportMediaMode"></select></div>
+        <div class="field" id="exportLandingAccessWrap"><label for="exportLandingAccessMode">自建落地接入方式</label><select id="exportLandingAccessMode"></select></div>
+        <div class="field" id="exportMediaModeWrap"><label for="exportMediaMode">视频与 Google 策略</label><select id="exportMediaMode"></select></div>
         <div class="field"><label for="exportMirror">规则集镜像源</label><select id="exportMirror"></select></div>
         <label class="row-inline"><input type="checkbox" id="exportCnDirect" checked /> 高频国内域名兜底直连</label>
+        <label class="row-inline" id="exportGroupAirportWrap"><input type="checkbox" id="exportAllowGroupAirport" /> 各分流组内允许直选机场节点</label>
       </div>
       <div class="form-grid mb-md" id="exportYamlOptsWrap">
         <div class="field">
@@ -1528,8 +1588,8 @@
             <label style="margin:0;">可选：自动优选额外排除正则（只影响自动测速池，手动列表仍保留全部节点）</label>
           </div>
           <div class="input-group-inline">
-            <input class="input mono" id="exportCustomExclude" placeholder="留空兼容所有机场；如 1💎|[^0-9]1$ 或 下载推荐|移动优化\s*v6" />
-            <button class="btn sm" type="button" id="exportPresetGeckoBtn" title="排除 1💎 / 非数字1结尾 的失效混淆节点">＋1💎混淆</button>
+            <input class="input mono" id="exportCustomExclude" placeholder="留空兼容所有机场；如 1\s*💎|[^0-9]1$ 或 移动优化\s*v6|下载推荐" />
+            <button class="btn sm" type="button" id="exportPresetGeckoBtn" title="排除 1 💎 / 1💎 / 非数字1结尾 的混淆节点（兼容带空格命名）">＋1💎混淆</button>
             <button class="btn sm" type="button" id="exportPresetSpecialBtn" title="排除仅 IPv6 或下载推荐节点">＋纯v6/下载</button>
             <button class="btn sm" type="button" id="exportPresetClearBtn">清空</button>
           </div>

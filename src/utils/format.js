@@ -9,6 +9,8 @@ import {
   COUNTRY_FLAGS,
   DEFAULT_DIALER_PROXY,
   DEFAULT_SNI,
+  DEFAULT_WG_CLIENT_ADDRESS,
+  DEFAULT_WG_CLIENT_IP,
   HEALTH_THRESHOLDS,
   HOST_TAG_RULES,
   PORT_ANNOTATIONS,
@@ -34,6 +36,12 @@ export function fmtMbpsNum(bps) {
 export function fmtMbps(bps) {
   const val = fmtMbpsNum(bps);
   return `${val.toFixed(val >= 10 ? 1 : 2)} Mbps`;
+}
+
+/** 格式化实时传输速率（字节/秒 -> KB/s 或 MB/s） */
+export function fmtRate(bytesPerSec) {
+  if (!bytesPerSec || bytesPerSec <= 0) return '0 B/s';
+  return `${fmtBytes(bytesPerSec)}/s`;
 }
 
 /** 统一格式化毫秒延迟（<1 ms 避免显示 0 ms） */
@@ -75,6 +83,9 @@ export function annotatePort(ruleLine, ctx = {}) {
   const portNum = Number(port.split('/')[0]);
   if (ctx.sshPort && portNum === Number(ctx.sshPort)) {
     return { port, desc: 'SSH 管理 · 防爆限速', tone: 'blue' };
+  }
+  if (ctx.wgPort && portNum === Number(ctx.wgPort)) {
+    return { port, desc: 'WireGuard 隧道', tone: 'teal' };
   }
   if (ctx.servicePort && portNum === Number(ctx.servicePort)) {
     return { port, desc: '代理主力入站', tone: 'green' };
@@ -122,6 +133,12 @@ export function describeSingboxRule(rule) {
   }
   if (rule.protocol === 'quic') {
     return { title: '禁用 QUIC 协议 (reject)', desc: '强制回退 TCP 443，防止 UDP 断流与泄露', tone: 'green' };
+  }
+  if (rule.protocol === 'bittorrent') {
+    return { title: '阻断 BitTorrent / P2P (reject)', desc: '保护家宽与线路 IP，避免 DMCA 投诉或封禁', tone: 'green' };
+  }
+  if (rule.action === 'resolve') {
+    return { title: `DNS 解析策略 (${rule.strategy || 'default'})`, desc: '按指定协议栈解析出站目标域名', tone: 'blue' };
   }
   if (rule.network === 'udp' && Array.isArray(rule.port) && rule.port.includes(443)) {
     return { title: '拦截 UDP 443 (reject)', desc: '双重禁用 HTTP/3 QUIC', tone: 'green' };
@@ -203,16 +220,26 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
 
   if (type === 'vless') {
     const uid = u.uuid || '';
-    const q = new URLSearchParams({
-      encryption: 'none',
-      flow: u.flow || 'xtls-rprx-vision',
-      security: 'reality',
-      sni,
-      fp: 'chrome',
-      pbk: publicKey || '',
-      sid: inb.shortId || '',
-      type: 'tcp',
-    });
+    const hasFlowProp = Object.hasOwn(u, 'flow');
+    const effectiveFlow = hasFlowProp ? String(u.flow || '').trim() : 'xtls-rprx-vision';
+    const isReality = inb.reality !== false && Boolean(publicKey || inb.shortId || inb.reality === true);
+    const params = { encryption: 'none' };
+    if (effectiveFlow) params.flow = effectiveFlow;
+    if (isReality) {
+      params.security = 'reality';
+      params.sni = sni;
+      params.fp = 'chrome';
+      params.pbk = publicKey || '';
+      params.sid = inb.shortId || '';
+    } else if (inb.tls !== false) {
+      params.security = 'tls';
+      params.sni = sni;
+      params.fp = 'chrome';
+    } else {
+      params.security = 'none';
+    }
+    params.type = inb.transport || 'tcp';
+    const q = new URLSearchParams(params);
     return `vless://${uid}@${host}:${port}?${q.toString()}#${hash}`;
   }
   if (type === 'vmess') {
@@ -265,6 +292,7 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
   if (type === 'wireguard') {
     const q = new URLSearchParams({
       publickey: publicKey || inb.publicKey || '',
+      address: inb.clientAddress || DEFAULT_WG_CLIENT_ADDRESS,
       mtu: String(inb.mtu || 1420),
     });
     return `wireguard://${encodeURIComponent(rawPass)}@${host}:${port}/?${q.toString()}#${hash}`;
@@ -285,8 +313,7 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
     if (!rawUser && !rawPass) {
       return `http://${host}:${port}#${hash}`;
     }
-    const b64 = toBase64RawUtf8(`${rawUser}:${rawPass}`);
-    return `http://${b64}@${host}:${port}#${hash}`;
+    return `http://${encodeURIComponent(rawUser)}:${encodeURIComponent(rawPass)}@${host}:${port}#${hash}`;
   }
   return `${host}:${port}`;
 }
@@ -298,7 +325,17 @@ export function getExportCredentials(inb, user = {}) {
   return { credential: usesUuid ? (user.uuid || '') : password, password };
 }
 
-/** 一键构造 Mihomo / Clash 链式落地节点 YAML 片段（自带 dialer-proxy，复用统一渲染引擎） */
+/** 根据节点拓扑角色决定单节点 YAML 是否默认附加 dialer-proxy（仅明确的链式落地机附带，前置/直连单跳节点不加） */
+export function resolveSingleNodeDialer(node, defaultDialer = DEFAULT_DIALER_PROXY) {
+  const role = String(node?.topologyRole || '').trim().toLowerCase();
+  if (role === 'front' || role === 'standalone') return '';
+  if (role === 'landing') return defaultDialer || DEFAULT_DIALER_PROXY;
+  // 未标注拓扑角色时，NAT 默认按链式落地，独立 VPS 默认直连
+  const nodeKind = String(node?.nodeRole || node?.nodeKind || '').trim().toLowerCase();
+  return nodeKind === 'nat' ? (defaultDialer || DEFAULT_DIALER_PROXY) : '';
+}
+
+/** 一键构造 Mihomo / Clash 节点 YAML 片段（支持链式落地与直连单跳，复用统一渲染引擎） */
 export function buildMihomoYaml(
   inb,
   host,
@@ -310,6 +347,7 @@ export function buildMihomoYaml(
   const proto = String(inb.type || '').toLowerCase();
   const u = user || (Array.isArray(inb.usersDetail) && inb.usersDetail[0]) || {};
   const displayName = buildNodeRemark(nodeName, inb.tag, u.name || u.username);
+  const hasFlowProp = Object.hasOwn(u, 'flow');
   return renderSingleProxyYaml({
     nodeName,
     landingName: displayName,
@@ -320,10 +358,12 @@ export function buildMihomoYaml(
     shortId: inb.shortId || '',
     publicKey,
     method: inb.method || '',
+    clientIp: inb.clientIp || DEFAULT_WG_CLIENT_IP,
     username: u.username || u.name || '',
     ...getExportCredentials(inb, u),
-    flow: u.flow || 'xtls-rprx-vision',
+    ...(hasFlowProp ? { flow: u.flow } : {}),
     dialerProxy,
+    _directLanding: dialerProxy === '',
   });
 }
 

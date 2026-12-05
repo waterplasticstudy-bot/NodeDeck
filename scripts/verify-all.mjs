@@ -1263,7 +1263,7 @@ const standalone = (layout, items = [usLanding], opts = {}) =>
 check('独立 YAML 三布局按实际主机分流、多前置故障转移与单落地降级', () => {
   const minimal = standalone('minimal');
   assert.equal((yamlSection(minimal, 'proxy-groups').match(/^  - name:/gm) || []).length, 2);
-  assert.equal((yamlSection(minimal, 'rule-providers').match(/^  [a-z_]+:$/gm) || []).length, 7);
+  assert.equal((yamlSection(minimal, 'rule-providers').match(/^  [a-z_]+:$/gm) || []).length, 11);
   assert.match(minimal, /MATCH,落地出口/);
   assert.match(minimal, /AND,\(\(NETWORK,UDP\),\(DST-PORT,443\)/);
   assert.match(minimal, /^sniffer:/m);
@@ -1299,11 +1299,15 @@ for (const [label, airports, expected] of [
     const region = groups.get('🇺🇸 机场美国');
     assert.ok(region);
     for (const name of ['🎬 YouTube & 流媒体', '🔍 Google 服务']) assert.equal(groups.get(name).proxies[0], region.name);
-    for (const group of region.proxies.map((name) => groups.get(name)).filter((g) => g && ['fallback', 'url-test'].includes(g.type))) {
-      assert.deepEqual([...group.proxies], expected);
+    const regionalAuto = region.proxies.map((name) => groups.get(name)).filter((g) => g && ['fallback', 'url-test'].includes(g.type));
+    assert.equal(regionalAuto.length, 2);
+    const regionalSpeed = regionalAuto.find((g) => g.type === 'url-test');
+    const regionalFallback = regionalAuto.find((g) => g.type === 'fallback');
+    assert.deepEqual([...regionalSpeed.proxies], expected);
+    assert.deepEqual([...regionalFallback.proxies], [regionalSpeed.name, '🚀 机场直出']);
+    for (const group of regionalAuto) {
       assert.ok(group.proxies.every((name) => !/落地-|前置-/.test(name)));
     }
-    assert.equal(region.proxies.filter((name) => ['url-test', 'fallback'].includes(groups.get(name)?.type)).length, 2);
     if (label === '同区仅高倍率') assert.equal(region.proxies.at(-1), '美国 3x');
     assert.equal(groups.get('🤖 AI 服务').proxies[0], '落地出口');
   });
@@ -1508,7 +1512,7 @@ check('导出结构校验阻止 Tab、RE2 零宽断言和悬空目标或规则�
   }
 });
 
-const { describeAuditConnection, loadAudit, mergeRecentConnections } = await import('../src/pages/audit.js');
+const { computeAuditRates, describeAuditConnection, loadAudit, mergeRecentConnections } = await import('../src/pages/audit.js');
 const { getCredentialGaps } = await import('../src/pages/users.js');
 await checkAsync('双机 Demo 观测 destIP、真实来源归属、国内绕流与三次握手结构', async () => {
   demoMod.resetDemoState();
@@ -1584,8 +1588,737 @@ check('多机凭证提醒识别单端成员，读取失败保留未知状态；T
   assert.equal(gaps.get('landingOnly'), '缺前置凭证');
   assert.ok(!getCredentialGaps([frontNode, {...landing, ok:false}]).has('frontOnly'));
   assert.equal(getCredentialGaps([frontNode]).size, 0);
+  // 纯 WireGuard 隧道监控机 (installed: false) 不应触发缺落地凭证误报
+  assert.equal(getCredentialGaps([frontNode, { nodeRole: 'vps', topologyRole: 'landing', ok: true, installed: false, inbounds: [] }]).size, 0);
   const credentials = formatMod.getExportCredentials({type:'tuic'}, {uuid:sampleLandingKr.credential, password:'demo-only'});
   assert.deepEqual(credentials, {credential:sampleLandingKr.credential, password:'demo-only'});
+});
+
+const { isMonitorOnlyNode, resolveSupportedProtocols } = await import('../src/utils/node-pool.js');
+const { ENGINE_CATALOG, TRAFFIC_BILLING_MODES } = await import('../src/constants/ui-constants.js');
+
+check('单跳直连独立 YAML 仅生成真实落地组、(直连) 命名、无虚拟前置组且 standalone 零误报', () => {
+  const singleHub = { ...usLanding, host: '198.51.100.77', nodeName: 'TunnelHub', topologyRole: 'standalone' };
+  const minimalDirect = clientExport.buildStandaloneYaml([singleHub], { frontCtxs: [], standaloneLayout: 'minimal' });
+  assert.equal((yamlSection(minimalDirect, 'proxy-groups').match(/^  - name:/gm) || []).length, 1);
+  assert.doesNotMatch(minimalDirect, /前置代理/);
+  assert.doesNotMatch(minimalDirect, /dialer-proxy/);
+  assert.match(minimalDirect, /落地-TunnelHub\(直连\)/);
+  assert.match(minimalDirect, /IP-CIDR,198\.51\.100\.77\/32,DIRECT,no-resolve/);
+  assert.equal(clientExport.lintGeneratedExport(minimalDirect, 'standalone_yaml').ok, true);
+
+  const stdDirect = clientExport.buildStandaloneYaml([singleHub], { frontCtxs: [], standaloneLayout: 'standard', includeOpsChannel: false });
+  assert.equal((yamlSection(stdDirect, 'proxy-groups').match(/^  - name:/gm) || []).length, 5);
+  assert.doesNotMatch(stdDirect, /前置代理/);
+  assert.equal(clientExport.lintGeneratedExport(stdDirect, 'standalone_yaml').ok, true);
+
+  const stdOpsDirect = clientExport.buildStandaloneYaml([singleHub], { frontCtxs: [], standaloneLayout: 'standard', includeOpsChannel: true });
+  assert.equal((yamlSection(stdOpsDirect, 'proxy-groups').match(/^  - name:/gm) || []).length, 6);
+  assert.doesNotMatch(stdOpsDirect, /前置代理/);
+  assert.match(stdOpsDirect, /🔧 运维通道/);
+  assert.equal(clientExport.lintGeneratedExport(stdOpsDirect, 'standalone_yaml').ok, true);
+
+  const draftStandalone = clientExport.validateExportDraft([singleHub], {
+    format: 'standalone_yaml', frontCtxs: [], standaloneLayout: 'minimal', generatedContent: minimalDirect,
+  });
+  assert.equal(draftStandalone.ok, true);
+  assert.ok(!draftStandalone.warnings.some((w) => /无中转保护/.test(w)));
+  const draftLandingDirect = clientExport.validateExportDraft([{ ...singleHub, topologyRole: 'landing' }], {
+    format: 'standalone_yaml', frontCtxs: [],
+  });
+  assert.ok(draftLandingDirect.warnings.some((w) => /无中转保护/.test(w)));
+});
+
+await checkAsync('审计切机清空旧机控制栏、兼容纯 WG 隧道监控机且不误报前置直出公网', async () => {
+  const { config } = await demoMod.demoInvoke('get_config');
+  const wgExitId = 'vps_demo_wg_exit';
+  const extCfg = {
+    ...config,
+    natNodes: [
+      ...config.natNodes,
+      {
+        id: wgExitId,
+        name: 'Demo WG Exit',
+        nodeRole: 'vps',
+        topologyRole: 'landing',
+        publicIp: '198.51.100.88',
+        sshPort: 22,
+        engineProfile: { engineHint: 'monitor_only', configPath: '/etc/sing-box/config.json' },
+      },
+    ],
+  };
+  assert.equal(isMonitorOnlyNode({ engineProfile: { engineHint: 'monitor_only' } }), true);
+  assert.equal(ENGINE_CATALOG.monitor_only.writeMode, 'read-only');
+  assert.deepEqual(resolveSupportedProtocols({ primaryEngine: 'monitor_only' }, []), []);
+  assert.ok(TRAFFIC_BILLING_MODES.unidirectional && TRAFFIC_BILLING_MODES.bidirectional);
+  const wgPortTag = formatMod.annotatePort('20460/udp ALLOW Anywhere', { wgPort: 20460 });
+  assert.equal(wgPortTag.desc, 'WireGuard 隧道');
+  assert.equal(wgPortTag.tone, 'teal');
+
+  const wgRoute = describeAuditConnection(
+    extCfg,
+    'vps_main',
+    { host: 'example.com', destIP: '192.0.2.50', port: '443', sourceIP: '192.0.2.10' },
+    { active: true, role: 'client_full_tunnel', interface: 'wg0', endpointHost: '198.51.100.88' },
+  );
+  assert.equal(wgRoute.directEgress, false);
+  assert.match(wgRoute.targetLabel, /WG 全隧道/);
+
+  const state = {
+    activeNodeId: wgExitId,
+    auditRenderedNodeId: 'vps_main',
+    auditData: { enabled: true, connections: [{ id: 'stale' }] },
+    localConfig: extCfg,
+  };
+  const nodes = new Map();
+  function element(id) {
+    if (!nodes.has(id)) {
+      const classes = new Set();
+      nodes.set(id, {
+        innerHTML: '',
+        textContent: '',
+        classList: {
+          add: (k) => classes.add(k),
+          remove: (k) => classes.delete(k),
+          contains: (k) => classes.has(k),
+          toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)),
+        },
+      });
+    }
+    return nodes.get(id);
+  }
+  element('auditControls').innerHTML = '<span>stale-controls-from-vps-main</span>';
+  element('auditUserCards').innerHTML = '<div>stale-cards</div>';
+  const previous = ['document', 'window', 'localStorage'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  try {
+    const invoke = async () => ({
+      data: {
+        installed: false,
+        enabled: false,
+        connections: [],
+        wgTunnel: { active: true, role: 'server', interface: 'usvpswg0', listenPort: 20460, txBytes: 1024, rxBytes: 2048, handshakeAgeSec: 12 },
+      },
+    });
+    Object.defineProperty(globalThis, 'window', { value: { __TAURI__: { core: { invoke } } }, configurable: true });
+    Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => null }, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: { getElementById: element }, configurable: true });
+    await loadAudit(state);
+    assert.ok(!element('auditControls').innerHTML.includes('stale-controls-from-vps-main'));
+    assert.equal(element('auditUserCards').innerHTML, '');
+    assert.ok(element('auditControls').innerHTML.includes('usvpswg0'));
+    assert.ok(element('auditOnBox').classList.contains('hidden'));
+    assert.ok(!element('auditOffBox').classList.contains('hidden'));
+    assert.ok(element('enableAuditBtn').classList.contains('hidden'));
+    assert.equal(element('toast').textContent, '');
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
+const { findUnlinkedProviders, groupNodesByProvider, suggestProfileSlug } = await import('../src/utils/node-pool.js');
+const { TOP_STATUS_DEFAULTS, PROFILE_ID_REGEX } = await import('../src/constants/ui-constants.js');
+const { loadOverview } = await import('../src/pages/overview.js');
+
+check('多机资产分组、未建账服务商发现与 ASCII 沙箱标识推导回归', () => {
+  assert.equal(suggestProfileSlug('cloud_1', []), 'cloud_1');
+  assert.equal(suggestProfileSlug('cloud_1', ['cloud_1']), 'cloud_1_1');
+  assert.equal(suggestProfileSlug('中文厂家', []), 'provider');
+  assert.equal(suggestProfileSlug('中文厂家', ['provider']), 'provider_1');
+  assert.ok(PROFILE_ID_REGEX.test(suggestProfileSlug('中文 / Test @ #1', [])));
+
+  const sampleCfg = {
+    host: '192.0.2.10',
+    name: 'Demo Primary Exit',
+    providerName: 'AlphaCloud',
+    providerProfileId: 'alpha_1',
+    priceCny: 70,
+    billingCycle: 'monthly',
+    portalUrl: 'https://alpha.example.com/instances/4762',
+    providerAccounts: [
+      {
+        id: 'acc_beta',
+        profileId: 'beta_1',
+        name: 'BetaCloud 主号',
+        category: 'vps',
+        priceCny: 30,
+        billingCycle: 'monthly',
+        portalUrl: 'https://beta.example.com/',
+      },
+    ],
+    natNodes: [
+      {
+        id: 'vps_alpha_2',
+        name: 'Demo Alpha Relay',
+        nodeRole: 'vps',
+        publicIp: '198.51.100.11',
+        providerName: 'AlphaCloud',
+        providerProfileId: 'alpha_1',
+        priceCny: 128,
+        billingCycle: 'monthly',
+      },
+      {
+        id: 'vps_beta_1',
+        name: 'Demo Beta Included',
+        nodeRole: 'vps',
+        publicIp: '198.51.100.12',
+        providerName: 'BetaCloud',
+        providerProfileId: 'beta_1',
+        priceCny: 99,
+        billingCycle: 'monthly',
+        billingIncludedInAccount: true,
+      },
+      {
+        id: 'nat_gamma_1',
+        name: 'Demo Gamma NAT',
+        nodeRole: 'nat',
+        publicIp: '203.0.113.13',
+        providerName: '中文未关联厂家',
+        providerProfileId: '',
+        priceCny: 20,
+        billingCycle: 'monthly',
+      },
+    ],
+  };
+
+  const unlinked = findUnlinkedProviders(sampleCfg);
+  assert.equal(unlinked.length, 2);
+  const alphaUnlinked = unlinked.find((u) => u.profileId === 'alpha_1');
+  assert.ok(alphaUnlinked);
+  assert.equal(alphaUnlinked.nodes.length, 2);
+  assert.equal(alphaUnlinked.monthlySubtotal, 198);
+  assert.equal(alphaUnlinked.portalUrl, 'https://alpha.example.com/');
+
+  const gammaUnlinked = unlinked.find((u) => u.providerName === '中文未关联厂家');
+  assert.ok(gammaUnlinked && PROFILE_ID_REGEX.test(gammaUnlinked.profileId));
+
+  const groups = groupNodesByProvider([
+    { id: 'vps_main', isPrimary: true, nodeRole: 'vps', providerName: 'AlphaCloud', providerProfileId: 'alpha_1', priceCny: 70, billingCycle: 'monthly', billingIncludedInAccount: false, portalUrl: 'https://alpha.example.com/a' },
+    { id: 'vps_alpha_2', isPrimary: false, nodeRole: 'vps', providerName: 'AlphaCloud', providerProfileId: 'alpha_1', priceCny: 128, billingCycle: 'monthly', billingIncludedInAccount: false },
+    { id: 'vps_beta_1', isPrimary: false, nodeRole: 'vps', providerName: 'BetaCloud', providerProfileId: 'beta_1', priceCny: 99, billingCycle: 'monthly', billingIncludedInAccount: true },
+  ], sampleCfg.providerAccounts);
+
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].profileId, 'alpha_1', '含主 VPS 的分组应排在首位');
+  assert.equal(groups[0].nodes.length, 2);
+  assert.equal(groups[0].monthlySubtotal, 198);
+  assert.equal(groups[0].account, null);
+
+  assert.equal(groups[1].profileId, 'beta_1');
+  assert.equal(groups[1].account?.id, 'acc_beta');
+  assert.equal(groups[1].dedupedCount, 1);
+  assert.equal(groups[1].monthlySubtotal, 30, '已勾选费用含在账号账单的机器不重复累加');
+});
+
+await checkAsync('资产页统一编辑、快速删号入口与切机顶栏同步防错回归', async () => {
+  for (const id of [
+    'unlinkedProvidersBar', 'assetsMachineSearch', 'assetsMachineViewSeg',
+    'natPrimarySlotHint', 'natInlineAccountWrap', 'natInlineAccName',
+    'natInlineAccProfileId', 'natSetAsPrimaryWrap', 'natSetAsPrimary',
+  ]) {
+    assert.equal(htmlText.split('id="' + id + '"').length - 1, 1, `HTML 必须包含唯一 #${id}`);
+  }
+
+  const appSrc = fs.readFileSync(path.join(SRC_DIR, 'app.js'), 'utf8');
+  assert.match(appSrc, /function resetTopStatusStrip\(/);
+  assert.match(appSrc, /navInbBadge/);
+  assert.match(appSrc, /onNodesChanged:\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,650}resetTopStatusStrip\(/);
+  assert.match(appSrc, /onNodesChanged:\s*\([^)]*\)\s*=>\s*\{[\s\S]{0,950}appState\.tab === 'assets'[\s\S]{0,120}void loadActiveOverview\(true\)/);
+
+  const assetsSrc = fs.readFileSync(path.join(SRC_DIR, 'pages', 'assets.js'), 'utf8');
+  assert.match(assetsSrc, /data-action="acc-delete"/);
+  assert.match(assetsSrc, /data-action="create-unlinked-account"/);
+  assert.match(assetsSrc, /data-action="grp-create-account"/);
+  assert.doesNotMatch(assetsSrc, /if\s*\(\s*nat\.isPrimary\s*\)\s*switchTab\(\s*['"]settings['"]\s*\)/);
+
+  // 验证 overview.js 出错分支不再将顶栏残留为「状态同步中...」或旧机状态
+  const nodes = new Map();
+  function element(id) {
+    if (!nodes.has(id)) {
+      const classes = new Set();
+      nodes.set(id, {
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        style: {},
+        classList: {
+          add: (k) => classes.add(k),
+          remove: (k) => classes.delete(k),
+          contains: (k) => classes.has(k),
+          toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)),
+        },
+      });
+    }
+    return nodes.get(id);
+  }
+  element('sbText').textContent = 'sing-box 正常 · 3 成员 · WG usvpswg0';
+  element('latChip').textContent = '往返 110ms';
+  element('upChip').textContent = '已运行 12 天';
+  const previous = ['document', 'window', 'localStorage'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  try {
+    const invoke = async () => { throw new Error('demo ssh connect refused'); };
+    Object.defineProperty(globalThis, 'window', { value: { __TAURI__: { core: { invoke } } }, configurable: true });
+    Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => null }, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: { getElementById: element }, configurable: true });
+    const st = {
+      activeNodeId: 'vps_main',
+      navSeq: 1,
+      localConfig: { host: '192.0.2.99', name: 'Broken Primary', sshPort: 22 },
+      vpsHistories: {},
+    };
+    await loadOverview(st, true);
+    assert.equal(element('sbText').textContent, TOP_STATUS_DEFAULTS.errorSb);
+    assert.equal(element('latChip').textContent, TOP_STATUS_DEFAULTS.latPlaceholder);
+    assert.equal(element('upChip').textContent, TOP_STATUS_DEFAULTS.upPlaceholder);
+    assert.equal(element('syncChip').textContent, TOP_STATUS_DEFAULTS.syncFailed);
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
+check('双直连家宽 + 机场混合分流、链式应急、组内直选机场与 Telegram/WhatsApp 应用分流回归', () => {
+  const relayA = { ...usLanding, host: '198.51.100.41', port: 443, nodeName: 'CN2家宽入口', topologyRole: 'standalone', sni: 'swdist.example.com' };
+  const relayB = { ...usLanding, host: '198.51.100.42', port: 443, nodeName: '备用家宽入口', topologyRole: 'standalone', sni: 'www.example.com' };
+  const tgRoute = clientExport.createAppRouteFromPreset('telegram', [relayA, relayB]);
+  const waRoute = clientExport.createAppRouteFromPreset('whatsapp', [relayA, relayB]);
+  assert.equal(tgRoute.targetMode, 'exit');
+  assert.equal(waRoute.targetMode, 'exit');
+
+  const hybridOpts = {
+    format: 'all_platform_yaml',
+    frontSubUrl: 'https://example.com/sub?token=demo_hybrid',
+    landingAccessMode: 'direct_with_chain_backup',
+    allowGroupAirportSelect: true,
+    exitFallbackMode: 'none',
+    mediaGoogleRegionMode: 'media_only_airport',
+    defaultOutboundMode: 'airport',
+    includeOpsChannel: false,
+    appRoutes: [tgRoute, waRoute],
+  };
+
+  const yaml = clientExport.buildAllPlatformYaml([relayA, relayB], hybridOpts);
+  assert.equal(clientExport.lintGeneratedExport(yaml, 'all_platform_yaml', hybridOpts).ok, true);
+  assert.equal(clientExport.validateExportDraft([relayA, relayB], { ...hybridOpts, generatedContent: yaml }).ok, true);
+  // 1) 直连双家宽无 dialer-proxy，应急副本带 dialer-proxy，且首行 DIRECT 防回环
+  assert.match(yaml, /name:\s*"落地-CN2家宽入口\(直连\)"/);
+  assert.match(yaml, /name:\s*"落地-备用家宽入口\(直连\)"/);
+  assert.match(yaml, /name:\s*"落地-CN2家宽入口\(经机场应急\)"[\s\S]*?dialer-proxy:\s*"前置代理"/);
+  assert.match(yaml, /IP-CIDR,198\.51\.100\.41\/32,DIRECT,no-resolve/);
+  assert.match(yaml, /IP-CIDR,198\.51\.100\.42\/32,DIRECT,no-resolve/);
+  // 2) 自动故障转移组存在且位于落地出口首位
+  assert.match(yaml, /name:\s*"🛡️ 家宽自动切换"\s+type:\s*fallback/);
+  assert.match(yaml, /name:\s*"落地出口"\s+type:\s*select\s+proxies:\s+- "🛡️ 家宽自动切换"/);
+  // 3) media_only_airport：Google 锁家宽，YouTube 优先同区机场；各组直挂 front_airport
+  assert.match(yaml, /name:\s*"🔍 Google 服务"\s+type:\s*select\s+proxies:\s+- "落地出口"/);
+  assert.match(yaml, /name:\s*"🎬 YouTube & 流媒体"\s+type:\s*select\s+proxies:\s+- "🇺🇸 机场美国"/);
+  assert.match(yaml, /name:\s*"🐟 漏网之鱼"[\s\S]*?use:\s*\n\s+- front_airport/);
+  // 4) Telegram 域名+IP段 与 WhatsApp 均路由至落地出口，无重复 RULE-SET 且自动裁剪死组 💬 Telegram & 社交
+  assert.match(yaml, /RULE-SET,telegram_domain,落地出口/);
+  assert.match(yaml, /RULE-SET,telegram_ip,落地出口,no-resolve/);
+  assert.match(yaml, /RULE-SET,app_whatsapp,落地出口/);
+  assert.equal((yaml.match(/^  telegram_domain:$/gm) || []).length, 1);
+  assert.equal((yaml.match(/RULE-SET,telegram_domain,/g) || []).length, 1);
+  assert.doesNotMatch(yaml, /name:\s*"💬 Telegram & 社交"/, 'Telegram 已被 APP 分流接管时应自动省略死组');
+
+  // 5) Bettbox JS VM 沙箱实跑并校验两次覆写幂等性
+  const jsOpts = { ...hybridOpts, format: 'bettbox_js' };
+  const js = clientExport.buildBettboxUniversalJs([relayA, relayB], jsOpts);
+  assert.equal(clientExport.lintGeneratedExport(js, 'bettbox_js', jsOpts).ok, true);
+  const fn = vm.runInNewContext(js + '\nmain;', {});
+  const out = fn({ proxies: ['香港 01', '美国 0.5x', '新加坡 01'].map(airportNode) });
+  const pDirect = out.proxies.find((p) => p.name === '落地-CN2家宽入口(直连)');
+  const pBackup = out.proxies.find((p) => p.name === '落地-CN2家宽入口(经机场应急)');
+  assert.ok(pDirect && !pDirect['dialer-proxy'], '直连家宽不得带 dialer-proxy');
+  assert.equal(pBackup?.['dialer-proxy'], '前置代理');
+  const gMap = groupsByName(out);
+  assert.equal(gMap.get('落地出口').proxies[0], '🛡️ 家宽自动切换');
+  assert.equal(gMap.get('前置代理').proxies[0], '🛡️ 前置稳定');
+  assert.equal(gMap.get('🚀 机场直出').proxies[0], '🛡️ 前置稳定');
+  assert.equal(gMap.get('🔍 Google 服务').proxies[0], '落地出口');
+  assert.equal(gMap.get('🎬 YouTube & 流媒体').proxies[0], '🇺🇸 机场美国');
+  assert.equal(gMap.has('💬 Telegram & 社交'), false, 'JS 覆写同样应自动省略无可达规则的社交死组');
+  assert.ok(gMap.get('🐟 漏网之鱼').proxies.includes('香港 01'), '分流组内应可直接点选机场节点');
+  assert.equal(JSON.stringify(fn(out)), JSON.stringify(out), '混合直连覆写两次必须幂等');
+});
+
+check('规则遮蔽/死组防线、APAC 词边界、gecko/空格正则、JS proxy-providers、13 域防送中与单节点链接修复回归', async () => {
+  const uiConst = await import(pathToFileURL(path.join(SRC_DIR, 'constants', 'ui-constants.js')).href);
+  const relayA = { ...usLanding, key: 'r1::in::me', host: '198.51.100.41', port: 443, nodeName: 'RelayA', topologyRole: 'standalone', sni: 'a.example.com' };
+  const relayB = { ...usLanding, key: 'r2::in::me', host: '198.51.100.42', port: 443, nodeName: 'RelayB', topologyRole: 'standalone', sni: 'b.example.com' };
+
+  // 1) APAC 词边界不误伤 Moscow / Ukraine / Network / Mobile；gecko 默认放行，未知 obfs 才判坏，1\s*💎 兼容空格
+  const apacRe = new RegExp(uiConst.EXPORT_APAC_FILTER_RE2.replace(/^\(\?i\)/, ''), 'i');
+  for (const okName of ['🇭🇰 HK 01', 'JP Tokyo', 'TW-Hinet', 'SG 01', 'KR Seoul', 'MO 01', '香港专线']) {
+    assert.ok(apacRe.test(okName), `亚太正则应匹配: ${okName}`);
+  }
+  for (const badName of ['🇷🇺 Moscow 1x', '🇺🇦 Ukraine 1x', '🇺🇸 Network 1x', '🇬🇧 Mobile 1x']) {
+    assert.ok(!apacRe.test(badName), `亚太正则不得误匹配非亚太节点: ${badName}`);
+  }
+  const geckoRe = new RegExp(uiConst.EXPORT_CUSTOM_EXCLUDE_PRESETS.gecko, 'i');
+  for (const hit of ['Yue · 🇭🇰 Hong Kong Residential 1 💎', '🇯🇵 日本家宽1💎', 'Yue · 🇺🇸 USA 1']) {
+    assert.ok(geckoRe.test(hit), `gecko 快捷排除应命中: ${hit}`);
+  }
+  for (const keep of ['Yue · 🇭🇰 Hong Kong Residential 2 💎', 'Yue · 🇺🇸 USA 11', 'Yue · 🇭🇰 Hong Kong 2']) {
+    assert.ok(!geckoRe.test(keep), `gecko 快捷排除应放行: ${keep}`);
+  }
+
+  // 2) Bettbox JS：放行 gecko、拦截未知 obfs、proxy-providers 模式带 (?i) 与亚太 filter 及 customExclude
+  const jsCode = clientExport.buildBettboxUniversalJs([relayA], {
+    landingAccessMode: 'direct',
+    excludeHighMult: true,
+    customExclude: '特殊排除',
+  });
+  const jsMain = vm.runInNewContext(jsCode + '\nmain;', {});
+  const jsFlat = jsMain({
+    proxies: [
+      { name: '🇭🇰 Hong Kong 1 💎', type: 'hysteria2', obfs: 'gecko', server: 'hk1.example.com', port: 443 },
+      { name: '🇯🇵 Japan 2 💎', type: 'vless', server: 'jp1.example.com', port: 443 },
+      { name: '🇸🇬 BadObfs', type: 'hysteria2', obfs: 'unknown_obfs', server: 'sg1.example.com', port: 443 },
+      { name: '🇷🇺 Moscow 1x', type: 'vless', server: 'ru1.example.com', port: 443 },
+      { name: '🇺🇦 Ukraine 1x', type: 'vless', server: 'ua1.example.com', port: 443 },
+    ],
+  });
+  const speedList = groupsByName(jsFlat).get('⚡ 前置测速').proxies;
+  assert.ok(speedList.includes('🇭🇰 Hong Kong 1 💎'), 'Mihomo v1.19.27+ 原生支持 gecko，不应误判损坏');
+  assert.ok(speedList.includes('🇯🇵 Japan 2 💎'));
+  assert.ok(!speedList.includes('🇸🇬 BadObfs'), '未知非法 obfs 应继续剔出自动测速池');
+  assert.ok(!speedList.includes('🇷🇺 Moscow 1x') && !speedList.includes('🇺🇦 Ukraine 1x'));
+  assert.ok(groupsByName(jsFlat).has('💬 Telegram & 社交'), '未配置 Telegram APP 分流时应保留社交组');
+
+  const jsPpOnly = jsMain({ 'proxy-providers': { sub1: { type: 'http', url: 'https://example.com' } } });
+  const ppSpeed = groupsByName(jsPpOnly).get('⚡ 前置测速');
+  assert.match(ppSpeed.filter, /^\(\?i\)\(\?:/, 'proxy-providers 模式必须保留亚太地区过滤');
+  assert.match(ppSpeed['exclude-filter'], /^\(\?i\)\(\?:/, 'proxy-providers 模式必须带 (?i)');
+  assert.ok(ppSpeed['exclude-filter'].includes('特殊排除'), 'proxy-providers 模式必须保留 customExclude');
+
+  // 3) 纯自建 APP 规则优先于 SERVICE_RULES，且 minimal 保留 APP 规则集，(含运维) 纳入直连落地 IP
+  const claudeRoute = { ...clientExport.createAppRouteFromPreset('claude', [relayA, relayB]), landingKeys: [relayB.key] };
+  const tgRoute = clientExport.createAppRouteFromPreset('telegram', [relayA, relayB]);
+  const standStd = clientExport.buildStandaloneYaml([relayA, relayB], {
+    standaloneLayout: 'standard',
+    includeOpsChannel: true,
+    appRoutes: [claudeRoute, tgRoute],
+  });
+  assert.equal(clientExport.lintGeneratedExport(standStd, 'standalone_yaml').ok, true);
+  assert.match(standStd, /DOMAIN-SUFFIX,claude\.ai,🧠 Claude/, '纯自建中 Claude APP 分流必须优先于内置 AI 服务');
+  assert.doesNotMatch(standStd, /DOMAIN-SUFFIX,claude\.ai,🤖 AI 服务/, '重复的 claude.ai 内置规则应被去重');
+  assert.equal((standStd.match(/RULE-SET,telegram_domain,/g) || []).length, 1);
+  assert.match(standStd, /IP-CIDR,198\.51\.100\.41\/32,🔧 运维通道,no-resolve/, '含运维模式下直连落地 IP 应纳入运维通道');
+
+  const standMin = clientExport.buildStandaloneYaml([relayA], { standaloneLayout: 'minimal', appRoutes: [tgRoute] });
+  assert.equal(clientExport.lintGeneratedExport(standMin, 'standalone_yaml').ok, true);
+  assert.match(standMin, /telegram_ip:/, 'minimal 布局含 Telegram APP 规则时必须挂载 telegram_ip 规则集');
+  assert.match(standMin, /RULE-SET,telegram_ip,落地出口,no-resolve/);
+
+  // 4) 三形态 13 域防送中 + 4 份 AI 规则集对齐（含 all_platform_yaml 与 remote_agent.py）
+  const hybridAll = clientExport.buildAllPlatformYaml([relayA, relayB], {
+    frontSubUrl: 'https://example.com/sub',
+    landingAccessMode: 'direct_with_chain_backup',
+    includeOpsChannel: true,
+  });
+  assert.equal(clientExport.lintGeneratedExport(hybridAll, 'all_platform_yaml').ok, true);
+  for (const dom of ['gls.android.com', 'supl.google.com', 'gllto.glpals.com', 'location.services.mozilla.com', 'gs-loc.apple.com', 'gs-loc-cn.apple.com']) {
+    assert.ok(hybridAll.includes(`DOMAIN-SUFFIX,${dom},REJECT`), `all_platform_yaml 缺少防送中域: ${dom}`);
+    assert.ok(standStd.includes(`DOMAIN-SUFFIX,${dom},REJECT`), `standalone_yaml 缺少防送中域: ${dom}`);
+    assert.ok(jsCode.includes(`DOMAIN-SUFFIX,${dom},REJECT`), `bettbox_js 缺少防送中域: ${dom}`);
+  }
+  for (const [aiKey] of uiConst.EXPORT_AI_RULE_PROVIDERS) {
+    assert.ok(hybridAll.includes(`  ${aiKey}:`), `all_platform_yaml 缺少 AI 规则集: ${aiKey}`);
+    assert.ok(hybridAll.includes(`RULE-SET,${aiKey},🤖 AI 服务`), `all_platform_yaml 缺少 AI 路由: ${aiKey}`);
+  }
+  const remotePyText = fs.readFileSync(path.join(ROOT, 'src-tauri', 'assets', 'remote_agent.py'), 'utf8');
+  assert.ok(remotePyText.includes('gs-loc.apple.com') && remotePyText.includes('supl.google.com'));
+
+  // 5) lintGeneratedExport 拦截死策略组与重复遮蔽规则
+  const withDeadGroup = hybridAll.replace(
+    '  - name: "🐟 漏网之鱼"',
+    '  - name: "👻 死组"\n    type: select\n    proxies:\n      - DIRECT\n\n  - name: "🐟 漏网之鱼"',
+  );
+  assert.equal(clientExport.lintGeneratedExport(withDeadGroup, 'all_platform_yaml').ok, false);
+  const withDupRule = hybridAll.replace(
+    '  - "MATCH,🐟 漏网之鱼"',
+    '  - "RULE-SET,google_domain,🐟 漏网之鱼"\n  - "MATCH,🐟 漏网之鱼"',
+  );
+  assert.equal(clientExport.lintGeneratedExport(withDupRule, 'all_platform_yaml').ok, false);
+
+  // 6) 单节点链接与单节点 YAML 修复（空 flow、http:// 标准编码、wireguard ip/address、按拓扑角色决定 dialer）
+  const vlessNoFlow = formatMod.buildStandardNodeLink(
+    { tag: 'v-noflow', type: 'vless', listenPort: 443, sni: 'example.com', reality: false },
+    '198.51.100.1', '', 'PlainVless', { name: 'u1', uuid: '11111111-4444-4aaa-8bbb-000000000099', flow: '' },
+  );
+  assert.ok(!vlessNoFlow.includes('flow='), '显式空 flow 不得伪造 xtls-rprx-vision');
+  assert.ok(vlessNoFlow.includes('security=tls') && !vlessNoFlow.includes('security=reality'));
+  const httpLink = formatMod.buildStandardNodeLink(
+    { tag: 'h1', type: 'http', listenPort: 8080 }, '198.51.100.1', '', 'HttpNode', { username: 'a b', password: 'p@1' },
+  );
+  assert.equal(httpLink, 'http://a%20b:p%401@198.51.100.1:8080#HttpNode-a%20b');
+  const wgLink = formatMod.buildStandardNodeLink(
+    { tag: 'wg1', type: 'wireguard', listenPort: 51820 }, '198.51.100.1', 'PUB', 'WgNode', { username: 'p1', password: 'PRIV' },
+  );
+  assert.ok(wgLink.includes('address=10.0.0.2%2F32'), 'wireguard 分享链接应携带本端 address');
+  const wgYaml = formatMod.buildMihomoYaml(
+    { tag: 'wg1', type: 'wireguard', listenPort: 51820 }, '198.51.100.1', 'PUB', 'WgNode', { username: 'p1', password: 'PRIV' }, '',
+  );
+  assert.match(wgYaml, /ip:\s*"10\.0\.0\.2"/);
+  assert.equal(formatMod.resolveSingleNodeDialer({ topologyRole: 'standalone', nodeRole: 'vps' }, '前置代理'), '');
+  assert.equal(formatMod.resolveSingleNodeDialer({ topologyRole: 'front', nodeRole: 'vps' }, '前置代理'), '');
+  assert.equal(formatMod.resolveSingleNodeDialer({ topologyRole: 'landing', nodeRole: 'vps' }, '前置代理'), '前置代理');
+  assert.equal(formatMod.resolveSingleNodeDialer({ topologyRole: '', nodeRole: 'nat' }, '前置代理'), '前置代理');
+  const directSingleYaml = formatMod.buildMihomoYaml(
+    { tag: 'v1', type: 'vless', listenPort: 443, sni: 'swdist.apple.com', shortId: 'abcd' },
+    '198.51.100.41', 'PK', 'DirectRelay', { name: 'me', uuid: '11111111-4444-4aaa-8bbb-000000000088', flow: 'xtls-rprx-vision' }, '',
+  );
+  assert.ok(!directSingleYaml.includes('dialer-proxy:'), '直连单节点 YAML 不应附带 dialer-proxy');
+  assert.match(directSingleYaml, /ip-version:\s*ipv4-prefer/);
+});
+
+await checkAsync('家宽机总览渲染 WireGuard 多 Peer 卡片、NAT Conntrack 与 vnstat 月单向统计', async () => {
+  const nodes = new Map();
+  function element(id) {
+    if (!nodes.has(id)) {
+      const classes = new Set();
+      nodes.set(id, {
+        textContent: '',
+        innerHTML: '',
+        className: '',
+        style: {},
+        disabled: false,
+        clientWidth: 520,
+        setAttribute: () => {},
+        classList: {
+          add: (k) => classes.add(k),
+          remove: (k) => classes.delete(k),
+          contains: (k) => classes.has(k),
+          toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)),
+        },
+        querySelectorAll: () => [],
+      });
+    }
+    return nodes.get(id);
+  }
+  const previous = ['document', 'window', 'localStorage'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  try {
+    const invoke = async (cmd) => {
+      if (cmd === 'get_overview') {
+        return {
+          data: {
+            serverName: 'Demo Residential GW',
+            host: '192.0.2.77',
+            sshPort: 22,
+            servicePort: 20460,
+            os: 'Debian GNU/Linux 12',
+            kernel: '6.1.0',
+            uptimeSec: 864000,
+            sshLatencyMs: 95,
+            monthlyQuotaGB: 2000,
+            trafficBillingMode: 'unidirectional',
+            portBandwidthMbps: 80,
+            cpu: { percent: 3.2, cores: 2, load: [0.05, 0.04, 0.02] },
+            memory: { total: 2147483648, used: 314572800, percent: 14.6 },
+            disk: { total: 21474836480, used: 4294967296, free: 17179869184, percent: 20.0 },
+            network: {
+              iface: 'eth0',
+              rxBytes: 1073741824,
+              txBytes: 2147483648,
+              rxBps: 1200000,
+              txBps: 1400000,
+              tcpRetrans: { totalPct: 0.12, deltaPct: 0.0 },
+              conntrack: { count: 240, max: 65536, percent: 0.4 },
+              monthlyBilled: { rxBytes: 107374182400, txBytes: 161061273600, year: 2026, month: 12, source: 'vnstat' },
+            },
+            singbox: { installed: false, active: false, status: 'not_installed', version: 'none', memoryBytes: 0, config: {} },
+            wgTunnel: {
+              active: true,
+              role: 'server',
+              interface: 'usvpswg0',
+              listenPort: 20460,
+              txBytes: 3221225472,
+              rxBytes: 2147483648,
+              peerCount: 2,
+              interfaces: [{
+                name: 'usvpswg0',
+                listenPort: 20460,
+                peers: [
+                  { publicKeyPrefix: 'AAA11111', endpoint: '198.51.100.41:48316', endpointHost: '198.51.100.41', allowedIps: ['10.8.0.2/32'], handshakeAgeSec: 25, rxBytes: 1500000000, txBytes: 2500000000 },
+                  { publicKeyPrefix: 'BBB22222', endpoint: '198.51.100.42:59546', endpointHost: '198.51.100.42', allowedIps: ['10.8.0.3/32'], handshakeAgeSec: 320, rxBytes: 647483648, txBytes: 721225472 },
+                ],
+              }],
+            },
+            memberLive: null,
+            security: { checkedAt: '12:00:00', failedSsh24h: 0, fail2banTotal: 2, fail2banCurrent: 0, fail2banActive: true, sshPasswordAuth: 'no', ufwRules: ['20460/udp ALLOW 198.51.100.41'], recentLogins: [] },
+          },
+        };
+      }
+      return { ok: true, data: {} };
+    };
+    Object.defineProperty(globalThis, 'window', { value: { __TAURI__: { core: { invoke } } }, configurable: true });
+    Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => null }, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: { getElementById: element }, configurable: true });
+    const st = {
+      activeNodeId: 'vps_main',
+      navSeq: 2,
+      localConfig: {
+        host: '192.0.2.77',
+        name: 'Demo Residential GW',
+        sshPort: 22,
+        engineProfile: { engineHint: 'monitor_only' },
+        natNodes: [
+          { id: 'relay_a', name: 'Demo CN2 Relay', nodeRole: 'vps', publicIp: '198.51.100.41', sshPort: 22 },
+          { id: 'relay_b', name: 'Demo Alt Relay', nodeRole: 'vps', publicIp: '198.51.100.42', sshPort: 22 },
+        ],
+      },
+      vpsHistories: {},
+      nodeCapCache: {},
+    };
+    await loadOverview(st, true);
+    assert.match(element('overviewMemberTitle').textContent, /WireGuard/);
+    assert.match(element('overviewMemberStrip').innerHTML, /Demo CN2 Relay/);
+    assert.match(element('overviewMemberStrip').innerHTML, /Demo Alt Relay/);
+    assert.match(element('overviewMemberStrip').innerHTML, /⚠️/);
+    assert.match(element('conntrackPill').textContent, /240 \/ 65536/);
+    assert.match(element('trafficCardLabel').textContent, /vnstat/);
+    assert.equal(element('trafficVal').textContent, '150.0');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+});
+
+await checkAsync('网卡丢包/泛洪/TCP状态/WG速率监控、成员实时速率、minimal 运维+AI+Fake-IP 规则及 Reality 字段无损保留回归', async () => {
+  const uiConst = await import(pathToFileURL(path.join(SRC_DIR, 'constants', 'ui-constants.js')).href);
+
+  // 1) format.fmtRate 与 audit.computeAuditRates 增量速率校验（连接关闭/重启不产生负数）
+  assert.equal(formatMod.fmtRate(0), '0 B/s');
+  assert.equal(formatMod.fmtRate(2048), '2.00 KB/s');
+  const rateState = {};
+  const r0 = computeAuditRates(rateState, 'n1', {
+    uploadTotal: 1000, downloadTotal: 2000,
+    connections: [{ id: 'c1', user: 'Alice', upload: 100, download: 500 }],
+  }, 1000);
+  assert.equal(r0.hasSample, false);
+  const r1 = computeAuditRates(rateState, 'n1', {
+    uploadTotal: 11000, downloadTotal: 22000,
+    connections: [
+      { id: 'c1', user: 'Alice', upload: 1100, download: 2500 },
+      { id: 'c2', user: 'Bob', upload: 500, download: 1500 },
+    ],
+  }, 11000);
+  assert.equal(r1.hasSample, true);
+  assert.equal(r1.totalUpBps, 1000);
+  assert.equal(r1.totalDownBps, 2000);
+  assert.equal(r1.users.Alice.upBps, 100);
+  assert.equal(r1.users.Alice.downBps, 200);
+  assert.equal(r1.users.Bob.upBps, 50);
+  assert.equal(r1.users.Bob.downBps, 150);
+  const rReboot = computeAuditRates(rateState, 'n1', {
+    uploadTotal: 200, downloadTotal: 300, connections: [],
+  }, 21000);
+  assert.equal(rReboot.totalUpBps, 0);
+  assert.equal(rReboot.totalDownBps, 0);
+
+  // 2) minimal 极简双线：保留 4 套 AI .mrs、国内/粉笔 Fake-IP 黑名单、120s/3000ms fallback，且按需支持运维通道而不外泄
+  const rA = { ...usLanding, key: 'rA::v::me', host: '198.51.100.51', port: 443, nodeName: 'CN2Relay', topologyRole: 'standalone', sni: 'learn.example.com' };
+  const rB = { ...usLanding, key: 'rB::v::me', host: '198.51.100.52', port: 443, nodeName: 'AltRelay', topologyRole: 'standalone', sni: 'www.example.com' };
+  const minNoOps = clientExport.buildStandaloneYaml([rA, rB], {
+    frontCtxs: [], standaloneLayout: 'minimal', includeOpsChannel: false, extraManagedIps: ['192.0.2.99'],
+  });
+  assert.equal(clientExport.lintGeneratedExport(minNoOps, 'standalone_yaml').ok, true);
+  assert.equal((yamlSection(minNoOps, 'proxy-groups').match(/^  - name:/gm) || []).length, 2);
+  assert.ok(!minNoOps.includes('192.0.2.99') && !minNoOps.includes('🔧 运维通道'));
+  assert.match(minNoOps, /interval:\s*120/);
+  assert.match(minNoOps, /timeout:\s*3000/);
+  assert.match(minNoOps, /fake-ip-filter-mode:\s*"blacklist"/);
+  assert.ok(minNoOps.includes('"rule-set:cn_domain"') && minNoOps.includes('"+.fenbi.com"'));
+  assert.ok(minNoOps.includes('"+.fenbi.com": ["https://223.5.5.5/dns-query"'));
+  for (const [aiKey] of uiConst.EXPORT_AI_RULE_PROVIDERS) {
+    assert.ok(minNoOps.includes(`  ${aiKey}:`), `minimal 模式缺少 AI 规则集: ${aiKey}`);
+    assert.ok(minNoOps.includes(`RULE-SET,${aiKey},落地出口`), `minimal 模式缺少 AI 路由: ${aiKey}`);
+  }
+  const minWithOps = clientExport.buildStandaloneYaml([rA, rB], {
+    frontCtxs: [], standaloneLayout: 'minimal', includeOpsChannel: true, includeAllManagedIps: true, extraManagedIps: ['192.0.2.99'],
+  });
+  assert.equal(clientExport.lintGeneratedExport(minWithOps, 'standalone_yaml').ok, true);
+  assert.equal((yamlSection(minWithOps, 'proxy-groups').match(/^  - name:/gm) || []).length, 3);
+  assert.match(minWithOps, /IP-CIDR,192\.0\.2\.99\/32,🔧 运维通道,no-resolve/);
+  const brokenFakeIp = minNoOps.replace('fake-ip-filter-mode: "blacklist"', 'fake-ip-filter-mode: "whitelist"');
+  assert.equal(clientExport.lintGeneratedExport(brokenFakeIp, 'standalone_yaml').ok, false);
+
+  // 3) overview.js 渲染网卡丢包、TCP 连接态、WG 实时速率与疑似泛洪预警胶囊
+  for (const id of ['nicDropsPill', 'tcpStatesPill', 'wgRatePill', 'floodWarnPill']) {
+    assert.equal(htmlText.split('id="' + id + '"').length - 1, 1, `HTML 必须包含唯一 #${id}`);
+  }
+  const nodes = new Map();
+  function element(id) {
+    if (!nodes.has(id)) {
+      const classes = new Set();
+      nodes.set(id, {
+        textContent: '', innerHTML: '', className: '', title: '', style: {}, disabled: false, clientWidth: 520,
+        setAttribute: () => {}, querySelectorAll: () => [],
+        classList: {
+          add: (k) => classes.add(k), remove: (k) => classes.delete(k),
+          contains: (k) => classes.has(k), toggle: (k, on) => (on ? classes.add(k) : classes.delete(k)),
+        },
+      });
+    }
+    return nodes.get(id);
+  }
+  const previous = ['document', 'window', 'localStorage'].map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  try {
+    const invoke = async (cmd) => (cmd === 'get_overview' ? {
+      data: {
+        serverName: 'Demo Flood Relay', host: '198.51.100.51', sshPort: 22, servicePort: 443,
+        os: 'Debian 12', kernel: '6.1', uptimeSec: 3600, sshLatencyMs: 80, monthlyQuotaGB: 800,
+        trafficBillingMode: 'bidirectional', portBandwidthMbps: 500,
+        cpu: { percent: 8.5, cores: 1, load: [0.1, 0.1, 0.1] },
+        memory: { total: 1073741824, used: 200000000, percent: 18.6 },
+        disk: { total: 10737418240, used: 2000000000, free: 8737418240, percent: 18.6 },
+        network: {
+          iface: 'eth0', rxBytes: 3000000000, txBytes: 900000000, rxBps: 900000, txBps: 100000,
+          tcpRetrans: { totalPct: 0.4, deltaPct: 0.1 },
+          nicDrops: { rxPackets: 100000, txPackets: 50000, rxDrops: 14529, txDrops: 0, rxErrs: 0, txErrs: 0, rxDropDelta: 65, txDropDelta: 0, rxErrDelta: 0, txErrDelta: 0, rxDropPct: 1.5, txDropPct: 0 },
+          udpStats: { inDatagrams: 5000, noPorts: 2, inErrors: 0, rcvbufErrors: 0 },
+          tcpStates: { established: 24, synRecv: 35, timeWait: 12, total: 80 },
+          conntrack: { count: 120, max: 65536, percent: 0.2 },
+          monthlyBilled: null,
+        },
+        singbox: { installed: true, active: true, status: 'active', version: 'sing-box version 1.14.7', memoryBytes: 30000000, config: { listenPort: 443, sni: 'learn.example.com', userCount: 3, antiChinaEnabled: true, clashApiEnabled: true } },
+        wgTunnel: { active: true, role: 'client_full_tunnel', interface: 'usvpswg0', endpoint: '192.0.2.77:20460', rxBytes: 200000000, txBytes: 500000000, rxBps: 40000, txBps: 50000, handshakeAgeSec: 18, peerCount: 1, interfaces: [] },
+        memberLive: null,
+        security: { checkedAt: '12:00:00', failedSsh24h: 0, fail2banTotal: 0, fail2banCurrent: 0, fail2banActive: true, sshPasswordAuth: 'no', ufwRules: ['443/tcp ALLOW'], recentLogins: [] },
+      },
+    } : { ok: true, data: {} });
+    Object.defineProperty(globalThis, 'window', { value: { __TAURI__: { core: { invoke } } }, configurable: true });
+    Object.defineProperty(globalThis, 'localStorage', { value: { getItem: () => null }, configurable: true });
+    Object.defineProperty(globalThis, 'document', { value: { getElementById: element }, configurable: true });
+    await loadOverview({ activeNodeId: 'vps_main', navSeq: 3, localConfig: { host: '198.51.100.51', name: 'Demo Flood Relay', sshPort: 22 }, vpsHistories: {}, nodeCapCache: {} }, true);
+    assert.match(element('nicDropsPill').textContent, /14529.*窗口 \+65.*1\.50%/);
+    assert.match(element('nicDropsPill').className, /red/);
+    assert.match(element('tcpStatesPill').textContent, /TCP 活跃 24 · 半开 35 · TW 12/);
+    assert.match(element('tcpStatesPill').className, /orange/);
+    assert.match(element('wgRatePill').textContent, /WG usvpswg0/);
+    assert.match(element('floodWarnPill').textContent, /泛洪/);
+    assert.ok(!element('floodWarnPill').classList.contains('hidden'));
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  } finally {
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  }
+
+  // 4) 静态断言 remote_agent.py 已含无损 Reality 字段保留与物理主网卡识别加固
+  const remotePy = fs.readFileSync(path.join(ROOT, 'src-tauri', 'assets', 'remote_agent.py'), 'utf8');
+  assert.ok(remotePy.includes('handshakeBindInterface') && remotePy.includes('maxTimeDifference'));
+  assert.ok(remotePy.includes('ref_handshake') && remotePy.includes('VIRTUAL_IFACE_PREFIXES'));
+  assert.ok(remotePy.includes('get_tcp_states') && remotePy.includes('get_udp_stats'));
 });
 
 console.log('\n=== [4/4] 开源仓库隐私防泄漏扫描 ===');

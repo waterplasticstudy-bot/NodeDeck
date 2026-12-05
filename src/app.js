@@ -13,6 +13,7 @@ import {
   NODE_ROLES,
   TAB_TITLES,
   THEME_STORAGE_KEY,
+  TOP_STATUS_DEFAULTS,
 } from './constants/ui-constants.js';
 import { initAssetsEvents, loadAssets, openNatEditor, unbindManagedNode, updateAssetsNavBadge } from './pages/assets.js';
 import { initAuditEvents, loadAudit } from './pages/audit.js';
@@ -286,6 +287,40 @@ function switchTab(tabName, filterUser = null) {
   }
 }
 
+function resetTopStatusStrip({ empty = false } = {}) {
+  const connDot = document.getElementById('connDot');
+  const sbDot = document.getElementById('sbDot');
+  if (sbDot) sbDot.className = 'dot';
+  if (connDot) connDot.className = empty ? 'dot' : 'dot orange';
+  const values = empty
+    ? {
+        connText: TOP_STATUS_DEFAULTS.emptyConn,
+        sbText: TOP_STATUS_DEFAULTS.emptySb,
+        latChip: TOP_STATUS_DEFAULTS.latPlaceholder,
+        upChip: TOP_STATUS_DEFAULTS.upPlaceholder,
+        syncChip: TOP_STATUS_DEFAULTS.syncEmpty,
+        navLatBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+        navUserBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+        navConnBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+        navInbBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+      }
+    : {
+        connText: TOP_STATUS_DEFAULTS.syncingConn,
+        sbText: TOP_STATUS_DEFAULTS.syncingSb,
+        latChip: TOP_STATUS_DEFAULTS.latPlaceholder,
+        upChip: TOP_STATUS_DEFAULTS.upPlaceholder,
+        syncChip: TOP_STATUS_DEFAULTS.syncWaiting,
+        navLatBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+        navUserBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+        navConnBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+        navInbBadge: TOP_STATUS_DEFAULTS.badgePlaceholder,
+      };
+  for (const [id, value] of Object.entries(values)) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = value;
+  }
+}
+
 function switchToNode(nodeId, targetTab = null) {
   if (!getManagedNode(appState.localConfig, nodeId)) return;
   appState.activeNodeId = nodeId;
@@ -294,13 +329,7 @@ function switchToNode(nodeId, targetTab = null) {
   appState.auditData = null;
   appState.auditRenderedNodeId = '';
   syncSideHost();
-  document.getElementById('sbDot').className = 'dot';
-  for (const [id, value] of Object.entries({
-    sbText: '状态同步中...', latChip: '往返 --', upChip: '已运行 --', syncChip: '等待同步',
-    navLatBadge: '--', navUserBadge: '--', navConnBadge: '--',
-  })) document.getElementById(id).textContent = value;
-  document.getElementById('connText').textContent = '等待当前节点状态';
-  document.getElementById('connDot').className = 'dot orange';
+  resetTopStatusStrip({ empty: false });
   if (!isDemoMode()) {
     try { localStorage.setItem(LAST_NODE_STORAGE_KEY, nodeId); } catch { /* ignore */ }
   }
@@ -534,8 +563,15 @@ async function bootstrap() {
     const btn = ev.target.closest('[data-quick-node]');
     if (!btn) return;
     const nextId = btn.dataset.quickNode;
-    if (nextId && nextId !== appState.activeNodeId) {
+    if (!nextId) return;
+    if (nextId !== appState.activeNodeId) {
       switchToNode(nextId);
+    } else if (appState.tab === 'overview') {
+      refreshCurrentTab(true);
+    } else {
+      appState.navSeq++;
+      resetTopStatusStrip({ empty: false });
+      void loadActiveOverview(true);
     }
   });
 
@@ -565,7 +601,12 @@ async function bootstrap() {
   });
 
   document.getElementById('refreshBtn').addEventListener('click', (ev) => {
-    withButtonLoading(ev.currentTarget, () => refreshCurrentTab(true));
+    withButtonLoading(ev.currentTarget, async () => {
+      await refreshCurrentTab(true);
+      if (['assets', 'settings'].includes(appState.tab) && appState.activeNodeId) {
+        await loadActiveOverview(true);
+      }
+    });
   });
 
   const ctx = {
@@ -599,9 +640,25 @@ async function bootstrap() {
       hideBanner();
       renderNodeSwitcher();
       updateAssetsNavBadge(appState);
-      if (!appState.activeNodeId && ['logs', 'audit', 'terminal', 'singbox'].includes(appState.tab)) switchTab('overview');
-      else if (appState.tab === 'settings' && removedId === MAIN_VPS_NODE_ID) loadConfigUI(appState);
-      else if (!['assets', 'settings'].includes(appState.tab)) refreshCurrentTab(true);
+      resetTopStatusStrip({ empty: !appState.activeNodeId });
+      if (!appState.activeNodeId) {
+        if (['logs', 'audit', 'terminal', 'singbox'].includes(appState.tab)) switchTab('overview');
+        else if (appState.tab === 'overview') showEmptyOverview();
+        else if (appState.tab === 'settings') loadConfigUI(appState);
+        return;
+      }
+      if (appState.tab === 'settings') {
+        loadConfigUI(appState);
+        void loadActiveOverview(true);
+      } else if (appState.tab === 'assets') {
+        void loadActiveOverview(true);
+      } else if (appState.tab === 'overview') {
+        refreshCurrentTab(true);
+      } else {
+        void loadActiveOverview(true);
+        refreshCurrentTab(true);
+      }
+      void removedId;
     },
   };
 
@@ -609,8 +666,7 @@ async function bootstrap() {
   document.getElementById('sidebarAddNodeBtn').addEventListener('click', () => openNatEditor(appState));
   document.getElementById('quickAddNodeBtn').addEventListener('click', () => openNatEditor(appState));
   document.getElementById('quickEditNodeBtn').addEventListener('click', () => {
-    if (appState.activeNodeId === MAIN_VPS_NODE_ID) switchTab('settings');
-    else if (appState.activeNodeId) openNatEditor(appState, appState.activeNodeId);
+    if (appState.activeNodeId) openNatEditor(appState, appState.activeNodeId);
   });
   document.getElementById('quickUnbindNodeBtn').addEventListener('click', () => unbindManagedNode(appState, appState.activeNodeId));
 

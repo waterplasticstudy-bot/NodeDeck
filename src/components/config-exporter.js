@@ -3,8 +3,9 @@
  */
 
 import {
-  DEFAULT_DIALER_PROXY, EXPORT_FORMAT_CATALOG, EXPORT_SCENARIO_TEMPLATES, MAIN_VPS_NODE_ID,
-  MANAGED_NODE_ROLE_META, MEDIA_GOOGLE_MODES, MRS_MIRROR_CATALOG, STANDALONE_LAYOUT_OPTIONS, TOPOLOGY_ROLE_META,
+  DEFAULT_DIALER_PROXY, EXPORT_CUSTOM_EXCLUDE_PRESETS, EXPORT_FORMAT_CATALOG, EXPORT_SCENARIO_TEMPLATES,
+  LANDING_ACCESS_MODES, MAIN_VPS_NODE_ID, MANAGED_NODE_ROLE_META, MEDIA_GOOGLE_MODES, MRS_MIRROR_CATALOG,
+  STANDALONE_LAYOUT_OPTIONS, TOPOLOGY_ROLE_META,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -256,6 +257,9 @@ function selectTopologyCandidates() {
   const candidates = visibleCandidates();
   exportFrontKeys = new Set(candidates.filter((item) => item.topologyRole === 'front').map((item) => item.key));
   exportSelectedKeys = new Set(candidates.filter((item) => item.topologyRole === 'landing').map((item) => item.key));
+  if (!exportFrontKeys.size && !exportSelectedKeys.size) {
+    exportSelectedKeys = new Set(candidates.filter((item) => item.topologyRole === 'standalone').map((item) => item.key));
+  }
 }
 
 function renderMemberBar() {
@@ -268,13 +272,23 @@ function renderMemberBar() {
 
 function readRoutingOptions() {
   return {
-    standaloneLayout: $('exportLayout').value, mediaGoogleRegionMode: $('exportMediaMode').value,
-    mrsMirrorId: $('exportMirror').value, includeCnFallbackDirect: $('exportCnDirect').checked,
+    standaloneLayout: $('exportLayout').value,
+    landingAccessMode: $('exportLandingAccessMode')?.value || 'chained',
+    allowGroupAirportSelect: Boolean($('exportAllowGroupAirport')?.checked),
+    mediaGoogleRegionMode: $('exportMediaMode').value,
+    mrsMirrorId: $('exportMirror').value,
+    includeCnFallbackDirect: $('exportCnDirect').checked,
   };
 }
 
 function setRoutingOptions(options = {}) {
   $('exportLayout').value = Object.hasOwn(STANDALONE_LAYOUT_OPTIONS, options.standaloneLayout) ? options.standaloneLayout : 'standard';
+  if ($('exportLandingAccessMode')) {
+    $('exportLandingAccessMode').value = Object.hasOwn(LANDING_ACCESS_MODES, options.landingAccessMode) ? options.landingAccessMode : 'chained';
+  }
+  if ($('exportAllowGroupAirport')) {
+    $('exportAllowGroupAirport').checked = Boolean(options.allowGroupAirportSelect);
+  }
   $('exportMediaMode').value = Object.hasOwn(MEDIA_GOOGLE_MODES, options.mediaGoogleRegionMode) ? options.mediaGoogleRegionMode : 'default';
   $('exportMirror').value = Object.hasOwn(MRS_MIRROR_CATALOG, options.mrsMirrorId) ? options.mrsMirrorId : 'testingcf';
   $('exportCnDirect').checked = options.includeCnFallbackDirect !== false;
@@ -380,6 +394,8 @@ function buildExportOutput(appState) {
   const isYaml = format === 'all_platform_yaml';
   const isStandalone = format === 'standalone_yaml';
   $('exportLayoutWrap').classList.toggle('hidden', !isStandalone);
+  $('exportLandingAccessWrap')?.classList.toggle('hidden', isStandalone);
+  $('exportGroupAirportWrap')?.classList.toggle('hidden', isStandalone);
   $('exportMediaModeWrap').classList.toggle('hidden', isStandalone);
   $('exportYamlOptsWrap')?.classList.toggle('hidden', !isYaml);
   $('exportAirportConfigSection')?.classList.toggle('hidden', isStandalone);
@@ -616,7 +632,12 @@ export async function openConfigExporterWithDomain(appState, rootDomain, mode = 
 }
 
 export function initConfigExporter(appState) {
-  for (const [id, catalog] of [['exportLayout', STANDALONE_LAYOUT_OPTIONS], ['exportMediaMode', MEDIA_GOOGLE_MODES], ['exportMirror', MRS_MIRROR_CATALOG]]) {
+  for (const [id, catalog] of [
+    ['exportLayout', STANDALONE_LAYOUT_OPTIONS],
+    ['exportLandingAccessMode', LANDING_ACCESS_MODES],
+    ['exportMediaMode', MEDIA_GOOGLE_MODES],
+    ['exportMirror', MRS_MIRROR_CATALOG],
+  ]) {
     $(id).innerHTML = Object.entries(catalog).map(([key, value]) => `<option value="${esc(key)}">${esc(value.label)}</option>`).join('');
   }
   $('exportScenarioBar').innerHTML = Object.entries(EXPORT_SCENARIO_TEMPLATES).map(([key, item]) =>
@@ -627,6 +648,9 @@ export function initConfigExporter(appState) {
     if (!template) return;
     $('exportFormatSelect').value = template.format;
     $('exportDefaultOutbound').value = template.defaultOutboundMode;
+    if (template.exitFallbackMode && $('exportExitFallbackMode')) {
+      $('exportExitFallbackMode').value = template.exitFallbackMode;
+    }
     $('exportExcludeHighMult').checked = true;
     setRoutingOptions(template);
     exportFilenameEdited = false;
@@ -917,8 +941,8 @@ export function initConfigExporter(appState) {
     refreshExportPreview(appState);
   };
 
-  $('exportPresetGeckoBtn')?.addEventListener('click', () => appendCustomExclude('1💎|[^0-9]1$'));
-  $('exportPresetSpecialBtn')?.addEventListener('click', () => appendCustomExclude('移动优化\\s*v6|下载推荐'));
+  $('exportPresetGeckoBtn')?.addEventListener('click', () => appendCustomExclude(EXPORT_CUSTOM_EXCLUDE_PRESETS.gecko));
+  $('exportPresetSpecialBtn')?.addEventListener('click', () => appendCustomExclude(EXPORT_CUSTOM_EXCLUDE_PRESETS.special));
   $('exportPresetClearBtn')?.addEventListener('click', () => {
     if ($('exportCustomExclude')) $('exportCustomExclude').value = '';
     refreshExportPreview(appState);
@@ -1089,7 +1113,8 @@ export function initConfigExporter(appState) {
 
   [
     'exportFormatSelect',
-    'exportLayout', 'exportMediaMode', 'exportMirror', 'exportCnDirect',
+    'exportLayout', 'exportLandingAccessMode', 'exportAllowGroupAirport',
+    'exportMediaMode', 'exportMirror', 'exportCnDirect',
     'exportDevicePreset',
     'exportIncludeOps',
     'exportIncludeAllManagedIps',

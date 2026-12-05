@@ -11,6 +11,7 @@ import {
   DEFAULT_NAT_PORTAL_URL,
   DEFAULT_NAT_SINGBOX_CONFIG,
   DEFAULT_SNI,
+  DEFAULT_VPS_SINGBOX_CONFIG,
   ENGINE_CATALOG,
   INBOUND_PRESETS,
   MAIN_VPS_NODE_ID,
@@ -27,8 +28,9 @@ import {
   randomHex,
   randomSs2022Key,
   randomUuidV4,
+  resolveSingleNodeDialer,
 } from '../utils/format.js';
-import { resolveSupportedProtocols } from '../utils/node-pool.js';
+import { getManagedNode, isMonitorOnlyNode, isUnifiedVpsNode, resolveSupportedProtocols } from '../utils/node-pool.js';
 import { getActiveNatNode } from './nat-overview.js';
 
 const $ = (id) => document.getElementById(id);
@@ -89,7 +91,8 @@ function updateModalFieldsForProto(proto) {
 }
 
 function openInboundModal(appState, inb = null, forcedProto = null) {
-  const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID;
+  const isVps = isUnifiedVpsNode(appState.localConfig, appState.activeNodeId, appState.vpsNoPythonIds);
+  const managed = getManagedNode(appState.localConfig, appState.activeNodeId);
   const nat = isVps ? null : getActiveNatNode(appState);
   editingInboundOrigTag = inb ? inb.tag : null;
 
@@ -102,7 +105,7 @@ function openInboundModal(appState, inb = null, forcedProto = null) {
 
   populateProtocolSelect(appState, defaultProto);
 
-  const scopeName = isVps ? (appState.localConfig?.name || '主 VPS') : (nat?.name || '纳管节点');
+  const scopeName = managed?.name || (isVps ? (appState.localConfig?.name || '独立 VPS') : (nat?.name || '纳管节点'));
   $('inbModalTitle').textContent = inb
     ? `编辑节点「${inb.tag}」(${scopeName})`
     : `新增入站节点 (${scopeName})`;
@@ -117,6 +120,8 @@ function openInboundModal(appState, inb = null, forcedProto = null) {
   $('newInbPass').value = inb
     ? (inb.type === 'shadowsocks' ? (inb.password || '') : (firstUser?.password || firstUser?.uuid || inb.password || ''))
     : '';
+  if ($('sbSkipUfw')) $('sbSkipUfw').checked = false;
+  $('sbSkipUfwWrap')?.classList.toggle('hidden', !isVps);
 
   const cap = getNodeCapCache(appState, appState.activeNodeId).data;
   const eng = ENGINE_CATALOG[cap?.engineType] || ENGINE_CATALOG['sing-box'];
@@ -162,6 +167,7 @@ function renderCapMatrixCard(appState) {
 }
 
 async function ensureNodeCapabilities(appState, nodeId, force = false) {
+  const seq = appState.navSeq;
   const cache = getNodeCapCache(appState, nodeId);
   if (!force && cache.fetchedAt > 0 && Date.now() - cache.fetchedAt < CAPABILITY_CACHE_TTL_MS) {
     renderCapMatrixCard(appState);
@@ -176,7 +182,7 @@ async function ensureNodeCapabilities(appState, nodeId, force = false) {
     cache.error = err.message;
     cache.fetchedAt = Date.now();
   }
-  if (appState.activeNodeId === nodeId) {
+  if (appState.activeNodeId === nodeId && appState.navSeq === seq) {
     renderCapMatrixCard(appState);
   }
   return cache.data;
@@ -187,9 +193,15 @@ function renderInboundDetailsRows(inb, proto) {
   const userPills = (inb.users || []).map((u) => `<span class="pill gray ml-xs">${esc(u)}</span>`).join('') || '--';
 
   if (proto === 'vless') {
+    const isoParts = [
+      inb.handshakeBindInterface ? `bind_interface=${inb.handshakeBindInterface}` : '',
+      inb.handshakeInet4Bind ? `inet4_bind=${inb.handshakeInet4Bind}` : '',
+      inb.maxTimeDifference ? `max_time_diff=${inb.maxTimeDifference}` : '',
+    ].filter(Boolean);
     return `
       <div class="ios-row"><span class="ios-row-title">伪装域名 (SNI)</span><span class="mono">${esc(inb.sni || '--')}</span></div>
       <div class="ios-row"><span class="ios-row-title">ShortID</span><span class="mono">${esc(inb.shortId || '--')}</span></div>
+      ${isoParts.length ? `<div class="ios-row"><span class="ios-row-title">Reality 回落保护</span><span class="mono"><span class="pill teal xs">${esc(isoParts.join(' · '))}</span></span></div>` : ''}
       <div class="ios-row"><span class="ios-row-title">授权用户 (${inb.userCount}人)</span><span>${userPills}</span></div>
     `;
   }
@@ -312,24 +324,61 @@ function renderSingboxData(appState, data, scopeMeta) {
 }
 
 export async function loadSingboxConfig(appState) {
-  const isVps = !appState || appState.activeNodeId === MAIN_VPS_NODE_ID;
+  const nodeId = appState?.activeNodeId || MAIN_VPS_NODE_ID;
+  const seq = appState?.navSeq;
+  const isVps = isUnifiedVpsNode(appState?.localConfig, nodeId, appState?.vpsNoPythonIds);
+  const managed = getManagedNode(appState?.localConfig, nodeId);
 
   if (isVps) {
+    const flag = countryFlag(managed?.region || appState.localConfig?.region || 'US');
+    const name = managed?.name || appState.localConfig?.name || '独立 VPS';
+    const cfgPath = managed?.engineProfile?.configPath || DEFAULT_VPS_SINGBOX_CONFIG;
     $('natSingboxPane').classList.add('hidden');
     $('vpsSingboxPane').classList.remove('hidden');
+    $('sbRawJson').textContent = '正在经 SSH 探测引擎并读取入站配置与备份清单...';
     try {
       const [{ data }] = await Promise.all([
-        invokeCmd('get_singbox_config'),
-        ensureNodeCapabilities(appState, MAIN_VPS_NODE_ID, false),
+        invokeCmd('get_singbox_config', { nodeId }),
+        ensureNodeCapabilities(appState, nodeId, false),
       ]);
+      if (appState.activeNodeId !== nodeId || appState.navSeq !== seq) return;
+      if (data?.installed === false || isMonitorOnlyNode(managed)) {
+        currentSbData = null;
+        $('navInbBadge').textContent = '--';
+        $('vpsSingboxPane').classList.add('hidden');
+        $('natSingboxPane').classList.remove('hidden');
+        const wg = data?.wgTunnel || null;
+        $('natSingboxPane').innerHTML = `
+          <div class="card empty-state-box">
+            <div class="empty-state-icon">🛡️</div>
+            <h3 class="card-title-lg mb-sm">${flag} ${esc(name)} · ${wg?.active ? 'WireGuard 隧道出口机' : '纯系统监控模式'}</h3>
+            <p class="sub-note empty-state-desc">
+              ${wg?.active
+                ? `该机器未安装 <code>sing-box</code> 代理内核，通过内核 WireGuard 隧道（<code>${esc(wg.interface)}</code> · UDP <code>:${esc(wg.listenPort || '--')}</code>）直接转发上游线路流量，零额外加解密开销。所有入站协议与成员管理请在前置线路机操作。`
+                : `未在服务器检测到 <code>${esc(cfgPath)}</code>。该机器当前处于纯系统监控模式，如需部署代理内核可在内置 SSH 终端中操作。`}
+            </p>
+            <div class="toolbar toolbar-center">
+              <button class="btn primary" data-action="vps-sb-terminal">⌨️ 打开 SSH 交互终端</button>
+              <button class="btn" data-action="vps-sb-edit">⚙️ 编辑节点配置</button>
+            </div>
+          </div>
+        `;
+        return;
+      }
       renderSingboxData(appState, data, {
         isVps: true,
-        nodeId: MAIN_VPS_NODE_ID,
-        flag: countryFlag(appState.localConfig?.region || 'US'),
-        name: appState.localConfig?.name || '主 VPS',
-        cfgPath: appState.localConfig?.engineProfile?.configPath || '/etc/sing-box/config.json',
+        nodeId,
+        flag,
+        name,
+        cfgPath,
       });
     } catch (err) {
+      if (appState.activeNodeId !== nodeId || appState.navSeq !== seq) return;
+      if ((err.code === 'NO_PYTHON3' || String(err.message).includes('NO_PYTHON3')) && nodeId !== MAIN_VPS_NODE_ID) {
+        appState.vpsNoPythonIds ??= new Set();
+        appState.vpsNoPythonIds.add(nodeId);
+        return loadSingboxConfig(appState);
+      }
       showToast(err.message, true);
     }
     return;
@@ -366,6 +415,7 @@ export async function loadSingboxConfig(appState) {
       invokeCmd('get_nat_alpine_config', { nodeId: node.id }),
       ensureNodeCapabilities(appState, node.id, false),
     ]);
+    if (appState.activeNodeId !== node.id || appState.navSeq !== seq) return;
     renderSingboxData(appState, data, {
       isVps: false,
       nodeId: node.id,
@@ -374,6 +424,7 @@ export async function loadSingboxConfig(appState) {
       cfgPath: node.engineProfile?.configPath || node.singboxConfigPath || DEFAULT_NAT_SINGBOX_CONFIG,
     });
   } catch (err) {
+    if (appState.activeNodeId !== node.id || appState.navSeq !== seq) return;
     showToast(err.message, true);
   }
 }
@@ -404,6 +455,14 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
   $('natSingboxPane').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
+    if (btn.dataset.action === 'vps-sb-terminal') {
+      openTerminalSb();
+      return;
+    }
+    if (btn.dataset.action === 'vps-sb-edit') {
+      if (appState.activeNodeId) openNatEditor(appState.activeNodeId);
+      return;
+    }
     const node = getActiveNatNode(appState);
     if (!node) return;
     if (btn.dataset.action === 'nat-sb-terminal') {
@@ -446,7 +505,7 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
     if (!editingInboundOrigTag) {
       const preset = INBOUND_PRESETS[proto] || INBOUND_PRESETS.socks;
       $('newInbTag').value = preset.tag;
-      if (appState.activeNodeId === MAIN_VPS_NODE_ID) {
+      if (isUnifiedVpsNode(appState.localConfig, appState.activeNodeId, appState.vpsNoPythonIds)) {
         $('newInbPort').value = String(preset.port);
       }
       if (preset.sni) $('newInbSni').value = preset.sni;
@@ -486,6 +545,7 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
         username: username || null,
         password: password || null,
         origName: null,
+        skipUfw: Boolean($('sbSkipUfw')?.checked),
       };
       const res = await invokeCmd('mutate_node_inbound', { nodeId: appState.activeNodeId, payload });
       closeModal('addInbModal');
@@ -543,7 +603,10 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
       const host = currentSbData.host || '';
       const pbk = currentSbData.publicKey || '';
       const nodeName = currentSbData.scopeMeta?.name || '';
-      const dialer = appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY;
+      const dialer = resolveSingleNodeDialer(
+        currentSbData.scopeMeta,
+        appState.localConfig?.dialerProxy || DEFAULT_DIALER_PROXY,
+      );
       const text = act === 'copy-link'
         ? buildStandardNodeLink(inb, host, pbk, nodeName)
         : buildMihomoYaml(inb, host, pbk, nodeName, null, dialer);
@@ -552,7 +615,7 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
         await copyToClipboard(text);
         showToast(act === 'copy-link'
           ? `已复制 ${protoTag} 分享链接（${inb.tag}）`
-          : `已复制 ${protoTag} Mihomo / Clash 链式 YAML`);
+          : `已复制 ${protoTag} ${dialer ? '链式' : '直连'} Mihomo / Clash YAML`);
       } catch (err) {
         showToast(err.message, true);
       }
@@ -587,7 +650,7 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
     const btn = ev.target.closest('[data-action="restore-bak"]');
     if (!btn) return;
     const { backup } = btn.dataset;
-    const isVps = appState.activeNodeId === MAIN_VPS_NODE_ID;
+    const isVps = isUnifiedVpsNode(appState.localConfig, appState.activeNodeId, appState.vpsNoPythonIds);
     const ok = await confirmDialog({
       title: '恢复历史备份配置',
       message: `确认将当前节点的配置文件还原为 ${backup} 并重启服务？`,
@@ -598,7 +661,7 @@ export function initSingboxEvents(appState, { switchTab, reloadOverview, openNat
     await withButtonLoading(btn, async () => {
       try {
         const res = isVps
-          ? await invokeCmd('restore_singbox_backup', { backup })
+          ? await invokeCmd('restore_singbox_backup', { backup, nodeId: appState.activeNodeId })
           : await invokeCmd('restore_nat_alpine_backup', { nodeId: appState.activeNodeId, backup });
         showToast(res.message || '已还原历史备份');
         setTimeout(() => { loadSingboxConfig(appState); reloadOverview(); }, POST_MUTATION_REFRESH_MS);

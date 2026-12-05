@@ -18,6 +18,7 @@ import {
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
   SSH_PASSWORD_AUTH_META,
+  TOP_STATUS_DEFAULTS,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, isDemoMode, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -31,7 +32,7 @@ import {
   fmtUptime,
   nowTimeStr,
 } from '../utils/format.js';
-import { isUnifiedVpsNode, resolveSupportedProtocols } from '../utils/node-pool.js';
+import { getManagedNode, isMonitorOnlyNode, isUnifiedVpsNode, normalizeNodePool, resolveSupportedProtocols } from '../utils/node-pool.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -47,16 +48,95 @@ export function hideBanner() {
 
 export function showEmptyOverview() {
   $('connDot').className = 'dot';
-  $('connText').textContent = '暂无托管节点';
-  $('navConnBadge').textContent = '--';
+  $('connText').textContent = TOP_STATUS_DEFAULTS.emptyConn;
+  $('sbDot').className = 'dot';
+  $('sbText').textContent = TOP_STATUS_DEFAULTS.emptySb;
+  $('latChip').textContent = TOP_STATUS_DEFAULTS.latPlaceholder;
+  $('upChip').textContent = TOP_STATUS_DEFAULTS.upPlaceholder;
+  $('syncChip').textContent = TOP_STATUS_DEFAULTS.syncEmpty;
+  $('navLatBadge').textContent = TOP_STATUS_DEFAULTS.badgePlaceholder;
+  $('navUserBadge').textContent = TOP_STATUS_DEFAULTS.badgePlaceholder;
+  $('navConnBadge').textContent = TOP_STATUS_DEFAULTS.badgePlaceholder;
+  $('navInbBadge').textContent = TOP_STATUS_DEFAULTS.badgePlaceholder;
   showBanner(`<div class="flex-between"><strong>尚未绑定机器</strong>
     <div class="toolbar"><button class="btn primary sm" data-action="add-machine">＋ 添加 VPS / NAT</button>
     <button class="btn sm" data-action="goto-settings">⚙️ 配置主 VPS</button></div></div>`);
 }
 
-function renderOverviewMembers(ml) {
+function fmtHandshakeAge(ageSec) {
+  if (ageSec === null || ageSec === undefined || !Number.isFinite(ageSec)) return '从未握手';
+  if (ageSec < 60) return `${Math.round(ageSec)}s 前`;
+  if (ageSec < 3600) return `${Math.floor(ageSec / 60)}m ${Math.round(ageSec % 60)}s 前`;
+  return `${Math.floor(ageSec / 3600)}h 前`;
+}
+
+function renderOverviewMembers(ml, { sbInstalled = true, wg = null, nodePool = [] } = {}) {
   const bar = $('memberStorageBar');
   const strip = $('overviewMemberStrip');
+  const titleEl = $('overviewMemberTitle');
+  const subEl = $('overviewMemberSub');
+
+  if (!sbInstalled) {
+    if (titleEl) titleEl.textContent = wg?.active ? 'WireGuard 隧道对端与流量分布' : '节点监控摘要';
+    if (subEl) {
+      subEl.textContent = wg?.active
+        ? `接口 ${wg.interface} (UDP :${wg.listenPort || '--'}) · 自动反查接入节点名称 · 超过 ${HEALTH_THRESHOLDS.wgHandshakeWarnSec}s 无握手预警`
+        : '当前节点处于纯系统监控模式（未安装代理内核）';
+    }
+    const allPeers = (wg?.interfaces || []).flatMap((iface) => (iface.peers || []).map((p) => ({ ...p, ifaceName: iface.name })));
+    if (wg?.active && allPeers.length) {
+      const totalWgBytes = allPeers.reduce((acc, p) => acc + (p.rxBytes || 0) + (p.txBytes || 0), 0);
+      $('liveTotalPill').textContent = `${wg.interface} · ${allPeers.length} 对端 · 累计 ${fmtBytes(totalWgBytes)}`;
+      $('navConnBadge').textContent = `${allPeers.length}P`;
+      if (totalWgBytes > 0) {
+        bar.innerHTML = allPeers.map((p, idx) => {
+          const bytes = (p.rxBytes || 0) + (p.txBytes || 0);
+          if (bytes <= 0) return '';
+          const pct = Math.max(4, (bytes / totalWgBytes) * 100);
+          const matched = p.endpointHost ? nodePool.find((n) => n.publicIp === p.endpointHost) : null;
+          const label = matched?.name || p.endpointHost || p.allowedIps?.[0] || `Peer ${idx + 1}`;
+          return `<div class="storage-seg" style="width:${pct.toFixed(1)}%;background:${MEMBER_COLORS[idx % MEMBER_COLORS.length]}" title="${esc(label)}: ${fmtBytes(bytes)}"></div>`;
+        }).join('');
+      } else {
+        bar.innerHTML = '<div class="storage-seg" style="width:100%;background:var(--teal)"></div>';
+      }
+      strip.innerHTML = allPeers.map((p, idx) => {
+        const color = MEMBER_COLORS[idx % MEMBER_COLORS.length];
+        const matched = p.endpointHost ? nodePool.find((n) => n.publicIp === p.endpointHost) : null;
+        const peerName = matched?.name || (p.endpointHost ? `对端 ${p.endpointHost}` : `Peer #${idx + 1}`);
+        const tunnelIp = (p.allowedIps || []).join(', ') || '--';
+        const age = p.handshakeAgeSec;
+        const healthy = age !== null && age !== undefined && age <= HEALTH_THRESHOLDS.wgHandshakeWarnSec;
+        const peerBytes = (p.rxBytes || 0) + (p.txBytes || 0);
+        const sharePct = totalWgBytes > 0 ? ((peerBytes / totalWgBytes) * 100).toFixed(1) : '0.0';
+        return `
+          <div class="member-mini ${healthy ? '' : 'alert'}">
+            <div class="flex-between mb-xs">
+              <span class="row-inline text-strong">
+                <span class="color-dot" style="background:${color}"></span>
+                ${esc(peerName)}
+              </span>
+              <span class="pill ${healthy ? 'green' : 'red'} num">${healthy ? `● 正常 · ${fmtHandshakeAge(age)}` : `⚠️ ${fmtHandshakeAge(age)}`}</span>
+            </div>
+            <div class="sub-note num">隧道流量：↑ ${fmtBytes(p.txBytes || 0)} · ↓ ${fmtBytes(p.rxBytes || 0)}（占比 ${sharePct}%）</div>
+            <div class="sub-note mono mt-xs">内网 ${esc(tunnelIp)} · 对端 ${esc(p.endpoint || '等待握手')} · Key ${esc(p.publicKeyPrefix || '--')}…</div>
+          </div>
+        `;
+      }).join('');
+      return;
+    }
+
+    $('liveTotalPill').textContent = wg?.active ? `WG 隧道 · ${wg.interface}` : '纯系统监控';
+    $('navConnBadge').textContent = '--';
+    bar.innerHTML = '<div class="storage-seg" style="width:100%;background:var(--teal)"></div>';
+    strip.innerHTML = wg?.active
+      ? `<div class="sub-note col-span-full">当前节点为 <strong>WireGuard 隧道出口机</strong>（接口 <code>${esc(wg.interface)}</code> · UDP <code>:${esc(wg.listenPort || '--')}</code> · 累计 ↑ ${fmtBytes(wg.txBytes)} / ↓ ${fmtBytes(wg.rxBytes)}），尚未检测到活跃对端。</div>`
+      : '<div class="sub-note col-span-full">当前节点处于纯系统监控模式（未安装代理内核），仅采集 CPU、内存、带宽、防火墙与 SSH 安全指标。</div>';
+    return;
+  }
+
+  if (titleEl) titleEl.textContent = '成员实时在线与流量分布';
+  if (subEl) subEl.textContent = '独立 UUID 门禁 · 点击任意成员卡片直达详细连接审计';
   if (!ml) {
     $('liveTotalPill').textContent = '统计未开启';
     $('navConnBadge').textContent = '--';
@@ -147,19 +227,22 @@ function renderVpsCapabilityStrip(appState, nodeId = appState.activeNodeId || MA
       : '<span class="sub-note">点击右侧「🔍 重新探测」自动识别本机 OS、Init 服务、防火墙与已安装代理核心/面板</span>';
     return;
   }
-  const eng = ENGINE_CATALOG[cap.engineType] || ENGINE_CATALOG.unknown;
-  const protos = resolveSupportedProtocols(cap, []);
+  const current = getManagedNode(appState.localConfig, nodeId);
+  const monitorOnly = isMonitorOnlyNode(current) && (!cap.engineType || cap.engineType === 'unknown');
+  const eng = monitorOnly ? ENGINE_CATALOG.monitor_only : (ENGINE_CATALOG[cap.engineType] || ENGINE_CATALOG.unknown);
+  const protos = monitorOnly ? [] : resolveSupportedProtocols(cap, []);
   const providerName = getProviderNameForNode(appState, nodeId);
   box.innerHTML = `
     <div class="cap-strip mb-xs">
       <span class="pill blue">🖥️ ${esc(cap.os || 'Linux')} (${esc(cap.arch || 'amd64')})</span>
-      <span class="pill ${eng.tone}">🧩 ${esc(cap.engineLabel || eng.name)}</span>
+      <span class="pill ${eng.tone}">🧩 ${esc(monitorOnly ? eng.name : (cap.engineLabel || eng.name))}</span>
       <span class="pill gray">⚙️ ${esc(cap.initSystem || 'systemd')} · 防火墙 ${esc(cap.firewall || 'ufw')}</span>
       ${providerName ? `<span class="pill gray">🏷️ ${esc(providerName)}</span>` : ''}
     </div>
     <div class="row-wrap">
-      <span class="sub-note">动态支持协议 (${protos.length})：</span>
-      ${protos.map((p) => `<span class="pill ${p.tone} xs">${esc(p.shortLabel)}</span>`).join('')}
+      ${monitorOnly
+        ? '<span class="sub-note">纯系统 / WireGuard 隧道监控模式（未安装代理内核，仅保留系统与隧道指标）</span>'
+        : `<span class="sub-note">动态支持协议 (${protos.length})：</span>${protos.map((p) => `<span class="pill ${p.tone} xs">${esc(p.shortLabel)}</span>`).join('')}`}
     </div>
   `;
 }
@@ -213,14 +296,28 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
     $('connDot').className = 'dot green';
     $('connText').textContent = `${data.serverName} (${data.host})`;
 
+    const currentNode = getManagedNode(appState.localConfig, targetNodeId);
     const sb = data.singbox;
+    const wg = data.wgTunnel || null;
+    const sbInstalled = sb.installed !== false && !isMonitorOnlyNode(currentNode);
     appState.antiChinaEnabled = Boolean(sb.config.antiChinaEnabled);
     appState.clashApiEnabled = Boolean(sb.config.clashApiEnabled);
-    $('sbDot').className = `dot ${sb.active ? 'green' : 'red'}`;
-    $('sbText').textContent = sb.active
-      ? `sing-box 正常 · ${sb.config.userCount} 成员`
-      : `sing-box 异常 (${sb.status})`;
-    $('navUserBadge').textContent = sb.config.userCount;
+    if (!sbInstalled) {
+      if (wg?.active) {
+        $('sbDot').className = 'dot green';
+        $('sbText').textContent = `WireGuard 隧道正常 · ${wg.interface}${wg.listenPort ? ` (UDP :${wg.listenPort})` : ''}`;
+      } else {
+        $('sbDot').className = 'dot';
+        $('sbText').textContent = '纯系统监控模式（未装代理）';
+      }
+      $('navUserBadge').textContent = '--';
+    } else {
+      $('sbDot').className = `dot ${sb.active ? 'green' : 'red'}`;
+      $('sbText').textContent = sb.active
+        ? `sing-box 正常 · ${sb.config.userCount} 成员${wg?.active ? ` · WG ${wg.interface}` : ''}`
+        : `sing-box 异常 (${sb.status})`;
+      $('navUserBadge').textContent = sb.config.userCount;
+    }
 
     const lat = data.sshLatencyMs;
     const latLabel = lat < HEALTH_THRESHOLDS.latencyGoodMs
@@ -243,7 +340,9 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
 
     const mem = data.memory.percent;
     $('memVal').textContent = mem.toFixed(1);
-    $('memSub').innerHTML = `<strong>${fmtBytes(data.memory.used)}</strong> / ${fmtBytes(data.memory.total)} · sing-box 占 ${fmtBytes(sb.memoryBytes)}`;
+    $('memSub').innerHTML = sbInstalled
+      ? `<strong>${fmtBytes(data.memory.used)}</strong> / ${fmtBytes(data.memory.total)} · sing-box 占 ${fmtBytes(sb.memoryBytes)}`
+      : `<strong>${fmtBytes(data.memory.used)}</strong> / ${fmtBytes(data.memory.total)}${wg?.active ? ` · WG ${esc(wg.interface)} 运行中` : ' · 纯监控无代理'}`;
     const memTone = mem >= HEALTH_THRESHOLDS.memDangerPct ? 'red' : mem >= HEALTH_THRESHOLDS.memWarnPct ? 'orange' : 'green';
     const memColor = memTone === 'red' ? 'var(--red)' : memTone === 'orange' ? 'var(--orange)' : 'var(--purple)';
     setRing($('memRing'), mem, memColor);
@@ -256,15 +355,29 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
     setRing($('diskRing'), dsk, dskDanger ? 'var(--red)' : 'var(--teal)');
     setHealthPill($('diskHealth'), dskDanger ? '空间紧张' : '空间充裕', dskDanger ? 'red' : 'green');
 
-    const biGB = (data.network.rxBytes + data.network.txBytes) / (1024 ** 3);
+    const monthly = data.network.monthlyBilled;
+    const useMonthly = Boolean(monthly && (monthly.rxBytes > 0 || monthly.txBytes > 0));
+    const statRxBytes = useMonthly ? monthly.rxBytes : data.network.rxBytes;
+    const statTxBytes = useMonthly ? monthly.txBytes : data.network.txBytes;
+    const rxGB = statRxBytes / (1024 ** 3);
+    const txGB = statTxBytes / (1024 ** 3);
+    const biGB = rxGB + txGB;
     const uniGB = biGB / 2;
-    const days = Math.max(0.1, data.uptimeSec / 86400);
-    const dailyUni = uniGB / days;
+    const days = useMonthly ? Math.max(1, new Date().getDate()) : Math.max(0.1, data.uptimeSec / 86400);
+    const billingMode = data.trafficBillingMode || currentNode?.trafficBillingMode || 'bidirectional';
+    const isUnidirectional = billingMode === 'unidirectional';
+    const billedGB = isUnidirectional ? Math.max(rxGB, txGB) : biGB;
+    const dailyDisplay = isUnidirectional ? (billedGB / days) : (uniGB / days);
     const quota = data.monthlyQuotaGB || DEFAULT_MONTHLY_QUOTA_GB;
-    const tPct = Math.min(100, (biGB / quota) * 100);
-    $('trafficCardLabel').textContent = `开机双向流量 · ${quota >= 1000 ? `${(quota / 1000).toFixed(quota % 1000 === 0 ? 0 : 1)}TB` : `${quota}GB`}配额`;
-    $('trafficVal').textContent = biGB.toFixed(biGB < HEALTH_THRESHOLDS.trafficFinePrecisionGB ? 2 : 1);
-    $('trafficSub').innerHTML = `折算单向约 <strong>${uniGB.toFixed(1)} GB</strong> · 日均 ${dailyUni.toFixed(1)} GB`;
+    const tPct = Math.min(100, (billedGB / quota) * 100);
+    const quotaLabel = quota >= 1000 ? `${(quota / 1000).toFixed(quota % 1000 === 0 ? 0 : 1)}TB` : `${quota}GB`;
+    $('trafficCardLabel').textContent = useMonthly
+      ? (isUnidirectional ? `本月单向 (vnstat) · ${quotaLabel}配额` : `本月双向 (vnstat) · ${quotaLabel}配额`)
+      : (isUnidirectional ? `开机单向计费 · ${quotaLabel}配额` : `开机双向流量 · ${quotaLabel}配额`);
+    $('trafficVal').textContent = billedGB.toFixed(billedGB < HEALTH_THRESHOLDS.trafficFinePrecisionGB ? 2 : 1);
+    $('trafficSub').innerHTML = isUnidirectional
+      ? `入站 <strong>${fmtBytes(statRxBytes)}</strong> · 出站 <strong>${fmtBytes(statTxBytes)}</strong> · 日均 ${dailyDisplay.toFixed(1)} GB`
+      : `折算单向约 <strong>${uniGB.toFixed(1)} GB</strong> · 日均 ${dailyDisplay.toFixed(1)} GB`;
     const trafficWarn = tPct >= HEALTH_THRESHOLDS.trafficWarnPct;
     setRing($('trafficRing'), Math.max(2, tPct), trafficWarn ? 'var(--orange)' : 'var(--green)');
     setHealthPill($('trafficHealth'), `已用 ${tPct.toFixed(1)}%`, trafficWarn ? 'orange' : 'green');
@@ -288,7 +401,8 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
     $('legMem').textContent = `${mem.toFixed(1)}%`;
     $('legRx').textContent = fmtMbps(data.network.rxBps);
     $('legTx').textContent = fmtMbps(data.network.txBps);
-    $('netPeakNote').textContent = `端口参考上限 ${DEFAULT_PORT_BANDWIDTH_MBPS} Mbps · 本次观测峰值 ${hist.peakMbps.toFixed(2)} Mbps`;
+    const portBw = Number(data.portBandwidthMbps || currentNode?.portBandwidthMbps) || DEFAULT_PORT_BANDWIDTH_MBPS;
+    $('netPeakNote').textContent = `端口参考上限 ${portBw} Mbps · 本次观测峰值 ${hist.peakMbps.toFixed(2)} Mbps`;
     const retrans = data.network.tcpRetrans;
     const retransPill = $('tcpRetransPill');
     if (Number.isFinite(retrans?.totalPct)) {
@@ -301,12 +415,108 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
       retransPill.textContent = '';
       retransPill.classList.add('hidden');
     }
+    const drops = data.network.nicDrops;
+    const dropsPill = $('nicDropsPill');
+    if (dropsPill) {
+      if (drops && (Number.isFinite(drops.rxDrops) || Number.isFinite(drops.txDrops))) {
+        const totalDrops = Number(drops.rxDrops || 0) + Number(drops.txDrops || 0);
+        const totalErrs = Number(drops.rxErrs || 0) + Number(drops.txErrs || 0);
+        const hasDropWin = Number.isFinite(drops.rxDropDelta) || Number.isFinite(drops.txDropDelta);
+        const dropDelta = Number(drops.rxDropDelta || 0) + Number(drops.txDropDelta || 0);
+        const errDelta = Number(drops.rxErrDelta || 0) + Number(drops.txErrDelta || 0);
+        const dropPct = Number.isFinite(drops.rxDropPct) ? drops.rxDropPct : null;
+        const winText = hasDropWin
+          ? `（窗口 +${dropDelta}${dropPct !== null && dropDelta > 0 ? ` · ${dropPct.toFixed(2)}%` : ''}）`
+          : '';
+        const errText = totalErrs > 0 ? ` · 错包 ${totalErrs}` : '';
+        const dropTone = (dropDelta >= HEALTH_THRESHOLDS.nicDropDangerDelta || errDelta > 0)
+          ? 'red num'
+          : (dropDelta >= HEALTH_THRESHOLDS.nicDropWarnDelta
+            || (dropPct !== null && dropPct >= HEALTH_THRESHOLDS.nicDropWarnPct)
+            || (!hasDropWin && totalDrops >= HEALTH_THRESHOLDS.nicDropDangerDelta))
+            ? 'orange num'
+            : 'gray num';
+        const udp = data.network.udpStats;
+        const udpTip = udp
+          ? ` ｜ UDP 错包 ${udp.inErrors || 0} / 缓冲溢出 ${udp.rcvbufErrors || 0} / 无端口 ${udp.noPorts || 0}`
+          : '';
+        dropsPill.title = `网卡 ${data.network.iface || '--'}：RX 丢包 ${drops.rxDrops || 0} / TX 丢包 ${drops.txDrops || 0} / RX 错包 ${drops.rxErrs || 0} / TX 错包 ${drops.txErrs || 0}${udpTip}`;
+        setHealthPill(dropsPill, `网卡丢包 ${totalDrops}${winText}${errText}`, dropTone);
+      } else {
+        dropsPill.textContent = '';
+        dropsPill.classList.add('hidden');
+      }
+    }
+    const tcpStates = data.network.tcpStates;
+    const tcpStatesPill = $('tcpStatesPill');
+    if (tcpStatesPill) {
+      if (tcpStates && Number.isFinite(tcpStates.established)) {
+        const synTone = Number(tcpStates.synRecv || 0) >= HEALTH_THRESHOLDS.synRecvWarnCount ? 'orange num' : 'gray num';
+        setHealthPill(
+          tcpStatesPill,
+          `TCP 活跃 ${tcpStates.established} · 半开 ${tcpStates.synRecv || 0} · TW ${tcpStates.timeWait || 0}`,
+          synTone,
+        );
+      } else {
+        tcpStatesPill.textContent = '';
+        tcpStatesPill.classList.add('hidden');
+      }
+    }
+    const ct = data.network.conntrack;
+    const ctPill = $('conntrackPill');
+    if (ctPill) {
+      if (ct && Number(ct.max) > 0) {
+        const ctPct = Number(ct.percent || 0);
+        const ctTone = ctPct >= HEALTH_THRESHOLDS.conntrackDangerPct
+          ? 'red num'
+          : ctPct >= HEALTH_THRESHOLDS.conntrackWarnPct
+            ? 'orange num'
+            : 'gray num';
+        setHealthPill(ctPill, `NAT 连接 ${ct.count} / ${ct.max} (${ctPct.toFixed(1)}%)`, ctTone);
+      } else {
+        ctPill.textContent = '';
+        ctPill.classList.add('hidden');
+      }
+    }
+    const wgRatePill = $('wgRatePill');
+    const hasWgRate = Boolean(wg?.active && (Number.isFinite(wg.rxBps) || Number.isFinite(wg.txBps)));
+    if (wgRatePill) {
+      if (hasWgRate) {
+        setHealthPill(wgRatePill, `WG ${wg.interface} ↑ ${fmtMbps(wg.txBps || 0)} · ↓ ${fmtMbps(wg.rxBps || 0)}`, 'teal num');
+      } else {
+        wgRatePill.textContent = '';
+        wgRatePill.classList.add('hidden');
+      }
+    }
+    const floodPill = $('floodWarnPill');
+    if (floodPill) {
+      const physRx = Number(data.network.rxBps || 0);
+      const wgTotal = hasWgRate ? Number(wg.rxBps || 0) + Number(wg.txBps || 0) : 0;
+      const rxDropDelta = Number(drops?.rxDropDelta || 0);
+      const rxDropsTotal = Number(drops?.rxDrops || 0);
+      const suspectedFlood = Boolean(
+        hasWgRate
+        && wg.role === 'client_full_tunnel'
+        && physRx >= HEALTH_THRESHOLDS.floodMinRxBps
+        && physRx >= wgTotal * HEALTH_THRESHOLDS.floodRatioWarn
+        && (rxDropDelta > 0 || rxDropsTotal >= HEALTH_THRESHOLDS.nicDropDangerDelta),
+      );
+      if (suspectedFlood) {
+        floodPill.title = `物理口 ${data.network.iface || 'eth0'} 入站 ${fmtMbps(physRx)} 远高于 WG 隧道总吞吐 ${fmtMbps(wgTotal)}，且存在网卡丢包，疑似外部 UDP 泛洪打流量`;
+        setHealthPill(floodPill, '⚠️ 物理口疑似外部无效流量/泛洪', 'red num');
+      } else {
+        floodPill.textContent = '';
+        floodPill.classList.add('hidden');
+      }
+    }
     renderOverviewCharts(appState);
 
-    renderOverviewMembers(data.memberLive);
+    renderOverviewMembers(data.memberLive, { sbInstalled, wg, nodePool: normalizeNodePool(appState.localConfig) });
 
-    $('ovAntiChinaSwitch').classList.toggle('on', appState.antiChinaEnabled);
-    $('ovAuditSwitch').classList.toggle('on', appState.clashApiEnabled);
+    $('ovAntiChinaSwitch').classList.toggle('on', sbInstalled && appState.antiChinaEnabled);
+    $('ovAuditSwitch').classList.toggle('on', sbInstalled && appState.clashApiEnabled);
+    $('ovAntiChinaSwitch').disabled = !sbInstalled;
+    $('ovAuditSwitch').disabled = !sbInstalled;
 
     const sec = data.security;
     $('secCheckTime').textContent = sec.checkedAt ? `最近复检 ${sec.checkedAt}（每 60 秒自动更新）` : '已开启实时守护';
@@ -317,17 +527,36 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
       ? SSH_PASSWORD_AUTH_META[sec.sshPasswordAuth] : SSH_PASSWORD_AUTH_META.unknown;
     setHealthPill($('sshPasswordAuthPill'), auth.label, auth.tone);
 
-    const portCtx = { sshPort: data.sshPort, servicePort: data.servicePort || sb.config.listenPort };
-    $('ufwPorts').innerHTML = sec.ufwRules.length
-      ? sec.ufwRules.map((rule) => {
-        const info = annotatePort(rule, portCtx);
-        return `<div class="port-chip"><span class="mono text-strong">${esc(info.port)}</span><span class="pill ${info.tone}">${esc(info.desc)}</span></div>`;
-      }).join('')
+    const portCtx = {
+      sshPort: data.sshPort,
+      servicePort: sbInstalled ? (data.servicePort || sb.config.listenPort) : 0,
+      wgPort: wg?.listenPort || 0,
+    };
+    const seenUfwKeys = new Set();
+    const ufwChips = [];
+    for (const rule of sec.ufwRules || []) {
+      const info = annotatePort(rule, portCtx);
+      const key = `${info.port}|${info.desc}`;
+      if (seenUfwKeys.has(key)) continue;
+      seenUfwKeys.add(key);
+      ufwChips.push(`<div class="port-chip"><span class="mono text-strong">${esc(info.port)}</span><span class="pill ${info.tone}">${esc(info.desc)}</span></div>`);
+    }
+    $('ufwPorts').innerHTML = ufwChips.length
+      ? ufwChips.join('')
       : '<span class="sub-note">未检测到 UFW 放行规则</span>';
 
     $('sysOsLine').textContent = `${data.os} · 内核 ${data.kernel}`;
-    $('sbVerRow').textContent = `${sb.version.replace('sing-box version ', 'v')} (${fmtBytes(sb.memoryBytes)})`;
-    $('sbPortRow').textContent = `TCP :${sb.config.listenPort} · Reality (${sb.config.sni})`;
+    if (!sbInstalled) {
+      $('sbVerRow').textContent = wg?.active
+        ? `WireGuard (${wg.role === 'server' ? '隧道服务端' : '隧道节点'} · ${wg.peerCount || 0} 对端)`
+        : '未安装代理内核（纯系统监控）';
+      $('sbPortRow').textContent = wg?.active
+        ? `${wg.interface} · UDP :${wg.listenPort || '--'}${wg.endpoint ? ` ↔ ${wg.endpoint}` : ''} · ↑${fmtBytes(wg.txBytes)} / ↓${fmtBytes(wg.rxBytes)}`
+        : '仅 SSH 系统监控';
+    } else {
+      $('sbVerRow').textContent = `${sb.version.replace('sing-box version ', 'v')} (${fmtBytes(sb.memoryBytes)})`;
+      $('sbPortRow').textContent = `TCP :${sb.config.listenPort} · Reality (${sb.config.sni})${wg?.active ? ` · WG ${wg.interface}${wg.endpoint ? ` → ${wg.endpoint}` : ''}` : ''}`;
+    }
     $('recentLogins').textContent = sec.recentLogins.length ? sec.recentLogins.join('\n') : '暂无记录';
     probeVpsCapabilities(appState, forceSecurity, targetNodeId);
   } catch (err) {
@@ -341,7 +570,12 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
       }
     }
     $('connDot').className = 'dot red';
-    $('connText').textContent = '未连接';
+    $('connText').textContent = TOP_STATUS_DEFAULTS.errorConn;
+    $('sbDot').className = err.code === 'NO_HOST' ? 'dot' : 'dot red';
+    $('sbText').textContent = err.code === 'NO_HOST' ? TOP_STATUS_DEFAULTS.noHostSb : TOP_STATUS_DEFAULTS.errorSb;
+    $('latChip').textContent = TOP_STATUS_DEFAULTS.latPlaceholder;
+    $('upChip').textContent = TOP_STATUS_DEFAULTS.upPlaceholder;
+    $('syncChip').textContent = TOP_STATUS_DEFAULTS.syncFailed;
     if (err.code === 'NO_SSH_KEY' || err.code === 'AUTH_FAILED') {
       showBanner(`
         <div class="flex-between">

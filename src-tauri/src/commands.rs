@@ -12,14 +12,15 @@ use crate::alpine::{
     run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit, InboundMutateInput,
 };
 use crate::config::{
-    build_vless_link, clear_primary_binding, load_config, promote_primary_binding,
-    resolve_key_path, resolve_panel_dir, try_update_config, update_config, AppConfig,
-    EngineProfileConfig, ExportPresetConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
+    apply_primary_engine_profile, build_vless_link, clear_primary_binding, load_config,
+    preserve_inherited_ssh_keys, promote_primary_binding, resolve_key_path, resolve_panel_dir,
+    try_update_config, update_config, AppConfig, EngineProfileConfig, ExportPresetConfig,
+    NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
 };
 use crate::constants::{
-    DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SNI, INBOUND_TAG_PATTERN, MAIN_WINDOW_LABEL,
-    MEMBER_NAME_PATTERN, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS, TOPOLOGY_ROLES,
-    DEFAULT_SERVICE_PORT, HOP_PROBE_SAMPLE_COUNT, HOP_PROBE_TIMEOUT_MS,
+    DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SERVICE_PORT, DEFAULT_SNI, HOP_PROBE_SAMPLE_COUNT,
+    HOP_PROBE_TIMEOUT_MS, INBOUND_TAG_PATTERN, MAIN_WINDOW_LABEL, MEMBER_NAME_PATTERN,
+    SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS, TOPOLOGY_ROLES, TRAFFIC_BILLING_MODES,
 };
 use crate::mihomo::MihomoClient;
 use crate::ssh_client::{
@@ -45,7 +46,87 @@ pub struct NetSample {
     pub iface: String,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
+    pub rx_packets: u64,
+    pub tx_packets: u64,
+    pub rx_drops: u64,
+    pub tx_drops: u64,
+    pub rx_errs: u64,
+    pub tx_errs: u64,
+    pub wg_rx_bytes: Option<u64>,
+    pub wg_tx_bytes: Option<u64>,
     pub timestamp: f64,
+}
+
+struct NetDeltaMetrics {
+    rx_bps: u64,
+    tx_bps: u64,
+    rx_drop_delta: Option<u64>,
+    tx_drop_delta: Option<u64>,
+    rx_err_delta: Option<u64>,
+    tx_err_delta: Option<u64>,
+    rx_drop_pct: Option<f64>,
+    tx_drop_pct: Option<f64>,
+    wg_rx_bps: Option<u64>,
+    wg_tx_bps: Option<u64>,
+}
+
+fn compute_net_deltas(prev: Option<&NetSample>, curr: &NetSample) -> NetDeltaMetrics {
+    let mut out = NetDeltaMetrics {
+        rx_bps: 0,
+        tx_bps: 0,
+        rx_drop_delta: None,
+        tx_drop_delta: None,
+        rx_err_delta: None,
+        tx_err_delta: None,
+        rx_drop_pct: None,
+        tx_drop_pct: None,
+        wg_rx_bps: None,
+        wg_tx_bps: None,
+    };
+    let Some(p) = prev else {
+        return out;
+    };
+    if p.iface != curr.iface || curr.timestamp <= p.timestamp {
+        return out;
+    }
+    let dt = curr.timestamp - p.timestamp;
+    if curr.rx_bytes >= p.rx_bytes {
+        out.rx_bps = ((curr.rx_bytes - p.rx_bytes) as f64 / dt).round() as u64;
+    }
+    if curr.tx_bytes >= p.tx_bytes {
+        out.tx_bps = ((curr.tx_bytes - p.tx_bytes) as f64 / dt).round() as u64;
+    }
+    if curr.rx_packets >= p.rx_packets && curr.rx_drops >= p.rx_drops && curr.rx_errs >= p.rx_errs {
+        let drop_d = curr.rx_drops - p.rx_drops;
+        let pkt_d = curr.rx_packets - p.rx_packets;
+        out.rx_drop_delta = Some(drop_d);
+        out.rx_err_delta = Some(curr.rx_errs - p.rx_errs);
+        let denom = pkt_d.saturating_add(drop_d);
+        if denom > 0 {
+            out.rx_drop_pct = Some(((drop_d as f64 * 100.0 / denom as f64) * 100.0).round() / 100.0);
+        }
+    }
+    if curr.tx_packets >= p.tx_packets && curr.tx_drops >= p.tx_drops && curr.tx_errs >= p.tx_errs {
+        let drop_d = curr.tx_drops - p.tx_drops;
+        let pkt_d = curr.tx_packets - p.tx_packets;
+        out.tx_drop_delta = Some(drop_d);
+        out.tx_err_delta = Some(curr.tx_errs - p.tx_errs);
+        let denom = pkt_d.saturating_add(drop_d);
+        if denom > 0 {
+            out.tx_drop_pct = Some(((drop_d as f64 * 100.0 / denom as f64) * 100.0).round() / 100.0);
+        }
+    }
+    if let (Some(prx), Some(crx)) = (p.wg_rx_bytes, curr.wg_rx_bytes) {
+        if crx >= prx {
+            out.wg_rx_bps = Some(((crx - prx) as f64 / dt).round() as u64);
+        }
+    }
+    if let (Some(ptx), Some(ctx)) = (p.wg_tx_bytes, curr.wg_tx_bytes) {
+        if ctx >= ptx {
+            out.wg_tx_bps = Some(((ctx - ptx) as f64 / dt).round() as u64);
+        }
+    }
+    out
 }
 
 pub struct AppState {
@@ -72,8 +153,11 @@ struct ResolvedVpsMeta {
     target: SshTarget,
     server_name: String,
     monthly_quota_gb: u64,
+    traffic_billing_mode: String,
+    port_bandwidth_mbps: u64,
     service_port: u16,
     provider_name: String,
+    reality_public_key: String,
 }
 
 fn resolve_vps_target(cfg: &AppConfig, node_id: Option<&str>) -> Result<ResolvedVpsMeta, SshError> {
@@ -96,8 +180,11 @@ fn resolve_vps_target(cfg: &AppConfig, node_id: Option<&str>) -> Result<Resolved
             },
             server_name: cfg.name.clone(),
             monthly_quota_gb: cfg.monthly_quota_gb,
+            traffic_billing_mode: cfg.traffic_billing_mode.clone(),
+            port_bandwidth_mbps: cfg.port_bandwidth_mbps,
             service_port: cfg.service_port,
             provider_name: cfg.provider_name.clone(),
+            reality_public_key: cfg.reality_public_key.clone(),
         });
     }
     let node = find_nat_node(cfg, id)?;
@@ -119,8 +206,11 @@ fn resolve_vps_target(cfg: &AppConfig, node_id: Option<&str>) -> Result<Resolved
         },
         server_name: node.name.clone(),
         monthly_quota_gb: node.monthly_quota_gb,
+        traffic_billing_mode: node.traffic_billing_mode.clone(),
+        port_bandwidth_mbps: node.port_bandwidth_mbps,
         service_port: node.service_port,
         provider_name: node.provider_name.clone(),
+        reality_public_key: node.reality_public_key.clone(),
     })
 }
 
@@ -208,6 +298,8 @@ pub struct PartialConfigInput {
     pub engine_profile: Option<EngineProfileConfig>,
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: Option<u64>,
+    pub traffic_billing_mode: Option<String>,
+    pub port_bandwidth_mbps: Option<u64>,
     pub clash_api_port: Option<u16>,
     pub mihomo_api_url: Option<String>,
     pub mihomo_secret: Option<String>,
@@ -239,6 +331,13 @@ pub async fn save_config_cmd(
         .is_some_and(|role| !TOPOLOGY_ROLES.contains(&role.as_str()))
     {
         return Err(bad_request("未知拓扑定位"));
+    }
+    if input
+        .traffic_billing_mode
+        .as_ref()
+        .is_some_and(|mode| !TRAFFIC_BILLING_MODES.contains(&mode.as_str()))
+    {
+        return Err(bad_request("未知流量计费口径"));
     }
     let mut ssh_changed = false;
     let saved = update_config(|current| {
@@ -311,16 +410,27 @@ pub async fn save_config_cmd(
             current.user = v.trim().to_string();
         }
         if let Some(v) = input.key_path.filter(|s| !s.trim().is_empty()) {
-            current.key_path = v.trim().to_string();
+            let trimmed = v.trim().to_string();
+            if !current.host.trim().is_empty() {
+                let prev_key = current.key_path.clone();
+                preserve_inherited_ssh_keys(current, &prev_key, &trimmed, None);
+            }
+            current.key_path = trimmed;
         }
         if let Some(v) = input.reality_public_key {
             current.reality_public_key = v.trim().to_string();
         }
         if let Some(ep) = input.engine_profile {
-            current.engine_profile = ep;
+            apply_primary_engine_profile(current, ep);
         }
         if let Some(q) = input.monthly_quota_gb.filter(|&q| q > 0) {
             current.monthly_quota_gb = q;
+        }
+        if let Some(mode) = input.traffic_billing_mode {
+            current.traffic_billing_mode = mode;
+        }
+        if let Some(bw) = input.port_bandwidth_mbps {
+            current.port_bandwidth_mbps = bw;
         }
         if let Some(p) = input.clash_api_port.filter(|&p| p >= 1024) {
             current.clash_api_port = p;
@@ -358,6 +468,12 @@ pub async fn save_nat_nodes(
         .any(|node| !TOPOLOGY_ROLES.contains(&node.topology_role.as_str()))
     {
         return Err(bad_request("未知拓扑定位"));
+    }
+    if nodes
+        .iter()
+        .any(|node| !TRAFFIC_BILLING_MODES.contains(&node.traffic_billing_mode.as_str()))
+    {
+        return Err(bad_request("未知流量计费口径"));
     }
     let saved = update_config(|cfg| cfg.nat_nodes = nodes)
         .map_err(|e| SshError::new("CONFIG_SAVE_ERR", e, None))?;
@@ -585,30 +701,53 @@ pub async fn get_overview(
     let rx_bytes = data["network"]["rxBytes"].as_u64().unwrap_or(0);
     let tx_bytes = data["network"]["txBytes"].as_u64().unwrap_or(0);
     let ts = data["network"]["timestamp"].as_f64().unwrap_or(0.0);
-
-    let (mut rx_bps, mut tx_bps) = (0u64, 0u64);
-    let mut prev_guard = state.prev_net.lock().await;
-    if let Some(prev) = prev_guard.get(&meta.target.node_id) {
-        if prev.iface == iface && ts > prev.timestamp {
-            let dt = ts - prev.timestamp;
-            rx_bps = ((rx_bytes.saturating_sub(prev.rx_bytes)) as f64 / dt).round() as u64;
-            tx_bps = ((tx_bytes.saturating_sub(prev.tx_bytes)) as f64 / dt).round() as u64;
-        }
-    }
-    prev_guard.insert(
-        meta.target.node_id.clone(),
-        NetSample {
-            iface,
-            rx_bytes,
-            tx_bytes,
-            timestamp: ts,
+    let drops_val = &data["network"]["nicDrops"];
+    let wg_active = data["wgTunnel"]["active"].as_bool().unwrap_or(false);
+    let curr_sample = NetSample {
+        iface,
+        rx_bytes,
+        tx_bytes,
+        rx_packets: drops_val["rxPackets"].as_u64().unwrap_or(0),
+        tx_packets: drops_val["txPackets"].as_u64().unwrap_or(0),
+        rx_drops: drops_val["rxDrops"].as_u64().unwrap_or(0),
+        tx_drops: drops_val["txDrops"].as_u64().unwrap_or(0),
+        rx_errs: drops_val["rxErrs"].as_u64().unwrap_or(0),
+        tx_errs: drops_val["txErrs"].as_u64().unwrap_or(0),
+        wg_rx_bytes: if wg_active {
+            data["wgTunnel"]["rxBytes"].as_u64()
+        } else {
+            None
         },
-    );
+        wg_tx_bytes: if wg_active {
+            data["wgTunnel"]["txBytes"].as_u64()
+        } else {
+            None
+        },
+        timestamp: ts,
+    };
+
+    let mut prev_guard = state.prev_net.lock().await;
+    let delta = compute_net_deltas(prev_guard.get(&meta.target.node_id), &curr_sample);
+    prev_guard.insert(meta.target.node_id.clone(), curr_sample);
     drop(prev_guard);
 
     if let Some(net_obj) = data.get_mut("network").and_then(Value::as_object_mut) {
-        net_obj.insert("rxBps".to_string(), json!(rx_bps));
-        net_obj.insert("txBps".to_string(), json!(tx_bps));
+        net_obj.insert("rxBps".to_string(), json!(delta.rx_bps));
+        net_obj.insert("txBps".to_string(), json!(delta.tx_bps));
+        if let Some(drop_obj) = net_obj.get_mut("nicDrops").and_then(Value::as_object_mut) {
+            drop_obj.insert("rxDropDelta".to_string(), json!(delta.rx_drop_delta));
+            drop_obj.insert("txDropDelta".to_string(), json!(delta.tx_drop_delta));
+            drop_obj.insert("rxErrDelta".to_string(), json!(delta.rx_err_delta));
+            drop_obj.insert("txErrDelta".to_string(), json!(delta.tx_err_delta));
+            drop_obj.insert("rxDropPct".to_string(), json!(delta.rx_drop_pct));
+            drop_obj.insert("txDropPct".to_string(), json!(delta.tx_drop_pct));
+        }
+    }
+    if wg_active {
+        if let Some(wg_obj) = data.get_mut("wgTunnel").and_then(Value::as_object_mut) {
+            wg_obj.insert("rxBps".to_string(), json!(delta.wg_rx_bps));
+            wg_obj.insert("txBps".to_string(), json!(delta.wg_tx_bps));
+        }
     }
     if let Some(root) = data.as_object_mut() {
         root.insert("nodeId".to_string(), json!(meta.target.node_id));
@@ -616,6 +755,14 @@ pub async fn get_overview(
         root.insert("sshPort".to_string(), json!(meta.target.ssh_port));
         root.insert("servicePort".to_string(), json!(meta.service_port));
         root.insert("monthlyQuotaGB".to_string(), json!(meta.monthly_quota_gb));
+        root.insert(
+            "trafficBillingMode".to_string(),
+            json!(meta.traffic_billing_mode),
+        );
+        root.insert(
+            "portBandwidthMbps".to_string(),
+            json!(meta.port_bandwidth_mbps),
+        );
         root.insert("serverName".to_string(), json!(meta.server_name));
         root.insert("providerName".to_string(), json!(meta.provider_name));
         root.insert("host".to_string(), json!(meta.target.host));
@@ -872,7 +1019,12 @@ pub async fn get_logs(
             SSH_DEFAULT_CALL_TIMEOUT_MS,
         )
         .await?;
-    Ok(json!({ "ok": true, "logs": res["logs"] }))
+    Ok(json!({
+        "ok": true,
+        "logs": res["logs"],
+        "source": res.get("source").cloned().unwrap_or_else(|| json!("sing-box")),
+        "installed": res.get("installed").cloned().unwrap_or_else(|| json!(true))
+    }))
 }
 
 #[tauri::command]
@@ -915,15 +1067,19 @@ pub async fn check_vps_ip(
 }
 
 #[tauri::command]
-pub async fn get_singbox_config(state: State<'_, AppState>) -> Result<Value, SshError> {
+pub async fn get_singbox_config(
+    node_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<Value, SshError> {
     let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (mut data, _) = state
         .ssh
-        .call("sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
+        .call_target(&meta.target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
         .await?;
     if let Some(obj) = data.as_object_mut() {
-        obj.insert("host".to_string(), json!(cfg.host));
-        obj.insert("publicKey".to_string(), json!(cfg.reality_public_key));
+        obj.insert("host".to_string(), json!(meta.target.host));
+        obj.insert("publicKey".to_string(), json!(meta.reality_public_key));
     }
     Ok(json!({ "ok": true, "data": data }))
 }
@@ -931,11 +1087,15 @@ pub async fn get_singbox_config(state: State<'_, AppState>) -> Result<Value, Ssh
 #[tauri::command]
 pub async fn restore_singbox_backup(
     backup: String,
+    node_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
+    let cfg = load_config();
+    let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
     let (res, _) = state
         .ssh
-        .call(
+        .call_target(
+            &meta.target,
             "sb_inbound",
             json!({ "op": "restore", "backup": backup }),
             SSH_MUTATE_CALL_TIMEOUT_MS,
@@ -960,7 +1120,13 @@ pub async fn mutate_node_inbound(
     payload: InboundMutateInput,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
-    if node_id == "vps_main" {
+    let cfg = load_config();
+    let use_vps_rpc = node_id == "vps_main"
+        || cfg
+            .nat_nodes
+            .iter()
+            .any(|n| n.id == node_id && n.node_role == "vps" && n.ssh_port > 0);
+    if use_vps_rpc {
         if matches!(payload.op.as_str(), "add" | "edit") {
             if let Some(ref tag) = payload.tag {
                 let tag_re = INBOUND_TAG_RE.get_or_init(|| {
@@ -973,9 +1139,11 @@ pub async fn mutate_node_inbound(
                 }
             }
         }
-        let (res, _) = state
+        let meta = resolve_vps_target(&cfg, Some(&node_id))?;
+        let rpc_res = state
             .ssh
-            .call(
+            .call_target(
+                &meta.target,
                 "sb_inbound",
                 json!({
                     "op": payload.op,
@@ -983,19 +1151,23 @@ pub async fn mutate_node_inbound(
                     "tag": payload.tag,
                     "proto": payload.proto,
                     "port": payload.port,
-                    "sni": payload.sni.unwrap_or_else(|| DEFAULT_SNI.to_string()),
+                    "sni": payload.sni.clone().unwrap_or_else(|| DEFAULT_SNI.to_string()),
                     "method": payload.method,
                     "username": payload.username,
                     "password": payload.password,
-                    "origName": payload.orig_name
+                    "origName": payload.orig_name,
+                    "skipUfw": payload.skip_ufw.unwrap_or(false)
                 }),
                 SSH_MUTATE_CALL_TIMEOUT_MS,
             )
-            .await?;
-        return Ok(res);
+            .await;
+        match rpc_res {
+            Ok((res, _)) => return Ok(res),
+            Err(err) if err.code == "NO_PYTHON3" && node_id != "vps_main" => {}
+            Err(err) => return Err(err),
+        }
     }
 
-    let cfg = load_config();
     let node = find_nat_node(&cfg, &node_id)?;
     let (res, derived_pbk) = mutate_alpine_inbound(&node, &cfg.key_path, &payload).await?;
     if let Some(pbk) = derived_pbk {
@@ -1035,6 +1207,7 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
                 "region": vps_region,
                 "host": cfg.host,
                 "publicKey": cfg.reality_public_key,
+                "installed": data.get("installed").and_then(Value::as_bool).unwrap_or(true),
                 "ok": true,
                 "inbounds": data.get("inbounds").cloned().unwrap_or_else(|| json!([]))
             }),
@@ -1083,11 +1256,12 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
                 match result {
                     Ok(data) => json!({
                         "nodeId": nat.id,
-                        "nodeKind": "nat", "nodeRole": if nat.node_role == "vps" { "vps" } else { "nat" }, "topologyRole": nat.topology_role,
+                        "nodeKind": if nat.node_role == "vps" { "vps" } else { "nat" }, "nodeRole": if nat.node_role == "vps" { "vps" } else { "nat" }, "topologyRole": nat.topology_role,
                         "name": nat.name,
                         "region": nat.region,
                         "host": nat.public_ip,
                         "publicKey": nat.reality_public_key,
+                        "installed": data.get("installed").and_then(Value::as_bool).unwrap_or(true),
                         "ok": true,
                         "inbounds": data.get("inbounds").cloned().unwrap_or_else(|| json!([]))
                     }),
@@ -1899,5 +2073,67 @@ mod tests {
         let mut nat = cfg.clone();
         nat.nat_nodes[0].node_role = "nat".to_string();
         assert!(resolve_hop_probe(&nat, "vps_main", "203.0.113.20", 8443).is_err());
+    }
+
+    #[test]
+    fn net_delta_computes_bps_drops_wg_and_guards_counter_rollback() {
+        let prev = NetSample {
+            iface: "eth0".to_string(),
+            rx_bytes: 1_000,
+            tx_bytes: 2_000,
+            rx_packets: 1_000,
+            tx_packets: 1_000,
+            rx_drops: 10,
+            tx_drops: 0,
+            rx_errs: 1,
+            tx_errs: 0,
+            wg_rx_bytes: Some(500),
+            wg_tx_bytes: Some(800),
+            timestamp: 100.0,
+        };
+        let curr = NetSample {
+            iface: "eth0".to_string(),
+            rx_bytes: 11_000,
+            tx_bytes: 7_000,
+            rx_packets: 1_990,
+            tx_packets: 1_500,
+            rx_drops: 20,
+            tx_drops: 0,
+            rx_errs: 2,
+            tx_errs: 0,
+            wg_rx_bytes: Some(2_500),
+            wg_tx_bytes: Some(4_800),
+            timestamp: 110.0,
+        };
+        let d = compute_net_deltas(Some(&prev), &curr);
+        assert_eq!(d.rx_bps, 1_000);
+        assert_eq!(d.tx_bps, 500);
+        assert_eq!(d.rx_drop_delta, Some(10));
+        assert_eq!(d.rx_err_delta, Some(1));
+        assert_eq!(d.rx_drop_pct, Some(1.0));
+        assert_eq!(d.tx_drop_delta, Some(0));
+        assert_eq!(d.wg_rx_bps, Some(200));
+        assert_eq!(d.wg_tx_bps, Some(400));
+
+        // 模拟重启导致计数回退时，窗口丢包与速率全部清零/置空而不下溢
+        let rebooted = NetSample {
+            rx_bytes: 500,
+            tx_bytes: 500,
+            rx_packets: 100,
+            tx_packets: 100,
+            rx_drops: 0,
+            tx_drops: 0,
+            rx_errs: 0,
+            tx_errs: 0,
+            wg_rx_bytes: Some(100),
+            wg_tx_bytes: Some(100),
+            timestamp: 120.0,
+            ..curr
+        };
+        let r = compute_net_deltas(Some(&prev), &rebooted);
+        assert_eq!(r.rx_bps, 0);
+        assert_eq!(r.tx_bps, 0);
+        assert_eq!(r.rx_drop_delta, None);
+        assert_eq!(r.wg_rx_bps, None);
     }
 }

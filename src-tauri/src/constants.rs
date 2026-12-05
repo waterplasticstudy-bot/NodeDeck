@@ -177,6 +177,8 @@ pub const SSH_QUICK_FILL_TIMEOUT_MS: u64 = 8_000;
 pub const SSH_USER_PATTERN: &str = r"^[a-zA-Z0-9._-]{1,32}$";
 /// 拓扑字段合法值，空字符串兼容尚未分类的旧配置。
 pub const TOPOLOGY_ROLES: &[&str] = &["", "front", "landing", "standalone"];
+/// 节点流量计费口径合法值（空字符串兼容旧配置，默认为双向计费）。
+pub const TRAFFIC_BILLING_MODES: &[&str] = &["", "bidirectional", "unidirectional"];
 /// 双跳诊断仅执行三次 TCP 连接，RPC 超时涵盖各次连接的三秒超时。
 pub const HOP_PROBE_SAMPLE_COUNT: u8 = 3;
 pub const HOP_PROBE_TIMEOUT_MS: u64 = 12_000;
