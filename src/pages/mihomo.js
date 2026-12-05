@@ -6,37 +6,17 @@ import { confirmDialog } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
 import {
   AI_DOMAIN_REGEX,
+  DEFAULT_DIY_PREFS,
   DEFAULT_MIHOMO_URL,
+  DEFAULT_TEST_URL,
   HEALTH_THRESHOLDS,
   MIHOMO_MODE_LABELS,
+  MIHOMO_UI,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, openExternal, withButtonLoading } from '../utils/bridge.js';
 import { annotateHost, esc, extractRootDomain, fmtBytes } from '../utils/format.js';
 
 const $ = (id) => document.getElementById(id);
-const DEFAULT_VISIBLE_NODES = 24;
-const MAX_VISIBLE_RULES = 400;
-const DIY_PREFS_KEY = 'nodedeck_mihomo_diy_v1';
-const DEFAULT_DELAY_TEST_URL = 'https://www.gstatic.com/generate_204';
-
-const VALID_SORTS = new Set(['default', 'delay', 'name']);
-const VALID_DENSITIES = new Set(['normal', 'compact', 'wide']);
-const VALID_TIMEOUTS = new Set([3000, 5000, 8000]);
-const VALID_CONN_SORTS = new Set(['traffic', 'host', 'process']);
-const VALID_CONN_COLS = new Set(['process', 'host', 'rule', 'chains', 'traffic', 'action']);
-const CONTROL_PSEUDO_NAMES = new Set(['DIRECT', 'REJECT']);
-const CONTROL_PSEUDO_TYPES = new Set(['Direct', 'Reject', 'Selector', 'URLTest', 'Fallback', 'LoadBalance']);
-
-const DEFAULT_DIY_PREFS = {
-  sort: 'default',
-  density: 'normal',
-  hideUnavailable: false,
-  testUrl: DEFAULT_DELAY_TEST_URL,
-  timeoutMs: 5000,
-  connSort: 'traffic',
-  hiddenCols: [],
-};
-
 const expandedGroups = new Set();
 const groupSearchTerms = new Map();
 let diyPrefs = { ...DEFAULT_DIY_PREFS };
@@ -44,7 +24,7 @@ let connPaused = false;
 
 function loadDiyPrefs() {
   try {
-    const raw = localStorage.getItem(DIY_PREFS_KEY);
+    const raw = localStorage.getItem(MIHOMO_UI.prefsKey);
     if (!raw) {
       diyPrefs = { ...DEFAULT_DIY_PREFS };
       return;
@@ -52,16 +32,16 @@ function loadDiyPrefs() {
     const parsed = JSON.parse(raw);
     const timeoutNum = Number(parsed?.timeoutMs);
     diyPrefs = {
-      sort: VALID_SORTS.has(parsed?.sort) ? parsed.sort : DEFAULT_DIY_PREFS.sort,
-      density: VALID_DENSITIES.has(parsed?.density) ? parsed.density : DEFAULT_DIY_PREFS.density,
+      sort: MIHOMO_UI.sorts.has(parsed?.sort) ? parsed.sort : DEFAULT_DIY_PREFS.sort,
+      density: MIHOMO_UI.densities.has(parsed?.density) ? parsed.density : DEFAULT_DIY_PREFS.density,
       hideUnavailable: Boolean(parsed?.hideUnavailable),
       testUrl: typeof parsed?.testUrl === 'string' && parsed.testUrl.trim()
         ? parsed.testUrl.trim()
         : DEFAULT_DIY_PREFS.testUrl,
-      timeoutMs: VALID_TIMEOUTS.has(timeoutNum) ? timeoutNum : DEFAULT_DIY_PREFS.timeoutMs,
-      connSort: VALID_CONN_SORTS.has(parsed?.connSort) ? parsed.connSort : DEFAULT_DIY_PREFS.connSort,
+      timeoutMs: MIHOMO_UI.timeouts.has(timeoutNum) ? timeoutNum : DEFAULT_DIY_PREFS.timeoutMs,
+      connSort: MIHOMO_UI.connSorts.has(parsed?.connSort) ? parsed.connSort : DEFAULT_DIY_PREFS.connSort,
       hiddenCols: Array.isArray(parsed?.hiddenCols)
-        ? parsed.hiddenCols.filter((c) => VALID_CONN_COLS.has(c))
+        ? parsed.hiddenCols.filter((c) => MIHOMO_UI.connCols.has(c))
         : [],
     };
   } catch {
@@ -71,7 +51,7 @@ function loadDiyPrefs() {
 
 function saveDiyPrefs() {
   try {
-    localStorage.setItem(DIY_PREFS_KEY, JSON.stringify(diyPrefs));
+    localStorage.setItem(MIHOMO_UI.prefsKey, JSON.stringify(diyPrefs));
   } catch {
     // 存储空间受限时静默忽略
   }
@@ -113,20 +93,20 @@ function updateConnPauseBtn() {
 
 function getDelayTestParams() {
   const rawUrl = ($('mhTestUrlInput')?.value ?? diyPrefs.testUrl ?? '').trim();
-  const testUrl = rawUrl || DEFAULT_DELAY_TEST_URL;
-  const rawTimeout = Number($('mhTestTimeoutSelect')?.value ?? diyPrefs.timeoutMs ?? 5000);
-  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : 5000;
+  const testUrl = rawUrl || DEFAULT_TEST_URL;
+  const rawTimeout = Number($('mhTestTimeoutSelect')?.value ?? diyPrefs.timeoutMs ?? DEFAULT_DIY_PREFS.timeoutMs);
+  const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_DIY_PREFS.timeoutMs;
   return { testUrl, timeoutMs };
 }
 
 function isControlPseudoNode(node) {
-  return CONTROL_PSEUDO_NAMES.has(node.name) || CONTROL_PSEUDO_TYPES.has(node.type);
+  return MIHOMO_UI.controlNames.has(node.name) || MIHOMO_UI.controlTypes.has(node.type);
 }
 
 function delayToneClass(delay) {
   if (!delay || delay <= 0) return '';
-  if (delay <= 120) return 'good';
-  if (delay <= 300) return 'warn';
+  if (delay <= HEALTH_THRESHOLDS.mihomoDelayGoodMs) return 'good';
+  if (delay <= HEALTH_THRESHOLDS.mihomoDelayWarnMs) return 'warn';
   return 'bad';
 }
 
@@ -212,7 +192,7 @@ export function renderMihomoGroups(appState) {
     }
 
     const isExpanded = expandedGroups.has(g.name) || Boolean(kw);
-    const visible = isExpanded ? filtered : filtered.slice(0, DEFAULT_VISIBLE_NODES);
+    const visible = isExpanded ? filtered : filtered.slice(0, MIHOMO_UI.visibleNodes);
     const hiddenCount = Math.max(0, filtered.length - visible.length);
 
     return `
@@ -231,7 +211,7 @@ export function renderMihomoGroups(appState) {
         ${g.nodes.length > 12 ? `
           <div class="flex-between mb-xs" style="gap:8px;">
             <input class="input sm-search" data-mh-group-search="${esc(g.name)}" value="${esc(groupSearchTerms.get(g.name) || '')}" placeholder="筛选「${esc(g.name)}」内 ${g.nodes.length} 个节点..." />
-            ${filtered.length > DEFAULT_VISIBLE_NODES && !kw ? `
+            ${filtered.length > MIHOMO_UI.visibleNodes && !kw ? `
               <button class="btn sm" data-action="mh-toggle-expand" data-group="${esc(g.name)}">${isExpanded ? '收起' : `展开全部 (+${hiddenCount})`}</button>
             ` : ''}
           </div>
@@ -325,7 +305,7 @@ function renderMihomoRules(appState) {
     badge.textContent = filtered.length === total ? `${total} 条` : `${filtered.length} / ${total} 条`;
   }
 
-  const shown = filtered.slice(0, MAX_VISIBLE_RULES);
+  const shown = filtered.slice(0, MIHOMO_UI.maxRules);
   const rowsHtml = shown.map((r) => `
     <tr>
       <td class="mono num">${esc(r.index)}</td>
@@ -335,8 +315,8 @@ function renderMihomoRules(appState) {
     </tr>
   `).join('');
 
-  const overflowRow = filtered.length > MAX_VISIBLE_RULES
-    ? `<tr><td colspan="4" class="empty-cell">仅展示前 ${MAX_VISIBLE_RULES} 条匹配规则（共 ${filtered.length} 条，请输入关键词或选择目标策略进一步筛选）</td></tr>`
+  const overflowRow = filtered.length > MIHOMO_UI.maxRules
+    ? `<tr><td colspan="4" class="empty-cell">仅展示前 ${MIHOMO_UI.maxRules} 条匹配规则（共 ${filtered.length} 条，请输入关键词或选择目标策略进一步筛选）</td></tr>`
     : '';
 
   tbody.innerHTML = (rowsHtml + overflowRow) || '<tr><td colspan="4" class="empty-cell">暂无匹配的规则条目</td></tr>';
@@ -493,13 +473,13 @@ export function initMihomoEvents(appState, { reloadConfigUI, openConfigExporterW
   $('showAllGroups')?.addEventListener('change', () => renderMihomoGroups(appState));
 
   $('mhNodeSort')?.addEventListener('change', (ev) => {
-    diyPrefs.sort = VALID_SORTS.has(ev.target.value) ? ev.target.value : 'default';
+    diyPrefs.sort = MIHOMO_UI.sorts.has(ev.target.value) ? ev.target.value : DEFAULT_DIY_PREFS.sort;
     saveDiyPrefs();
     renderMihomoGroups(appState);
   });
 
   $('mhCardDensity')?.addEventListener('change', (ev) => {
-    diyPrefs.density = VALID_DENSITIES.has(ev.target.value) ? ev.target.value : 'normal';
+    diyPrefs.density = MIHOMO_UI.densities.has(ev.target.value) ? ev.target.value : DEFAULT_DIY_PREFS.density;
     saveDiyPrefs();
     renderMihomoGroups(appState);
   });
@@ -511,7 +491,7 @@ export function initMihomoEvents(appState, { reloadConfigUI, openConfigExporterW
   });
 
   $('mhTestUrlInput')?.addEventListener('change', (ev) => {
-    const val = ev.target.value.trim() || DEFAULT_DELAY_TEST_URL;
+    const val = ev.target.value.trim() || DEFAULT_TEST_URL;
     ev.target.value = val;
     diyPrefs.testUrl = val;
     saveDiyPrefs();
@@ -519,14 +499,14 @@ export function initMihomoEvents(appState, { reloadConfigUI, openConfigExporterW
 
   $('mhTestTimeoutSelect')?.addEventListener('change', (ev) => {
     const val = Number(ev.target.value);
-    diyPrefs.timeoutMs = VALID_TIMEOUTS.has(val) ? val : 5000;
+    diyPrefs.timeoutMs = MIHOMO_UI.timeouts.has(val) ? val : DEFAULT_DIY_PREFS.timeoutMs;
     saveDiyPrefs();
   });
 
   $('mhConnSearch')?.addEventListener('input', () => renderMihomoConnections(appState));
 
   $('mhConnSort')?.addEventListener('change', (ev) => {
-    diyPrefs.connSort = VALID_CONN_SORTS.has(ev.target.value) ? ev.target.value : 'traffic';
+    diyPrefs.connSort = MIHOMO_UI.connSorts.has(ev.target.value) ? ev.target.value : DEFAULT_DIY_PREFS.connSort;
     saveDiyPrefs();
     renderMihomoConnections(appState);
   });
@@ -543,7 +523,7 @@ export function initMihomoEvents(appState, { reloadConfigUI, openConfigExporterW
     const cb = ev.target.closest('input[data-conn-col]');
     if (!cb) return;
     const col = cb.dataset.connCol;
-    if (!VALID_CONN_COLS.has(col)) return;
+    if (!MIHOMO_UI.connCols.has(col)) return;
     const next = new Set(diyPrefs.hiddenCols);
     if (cb.checked) next.delete(col);
     else next.add(col);

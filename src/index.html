@@ -239,6 +239,7 @@
               <div>
                 <h3 class="card-title-lg">实时网络吞吐 (Mbps)</h3>
                 <div class="sub-note num" id="netPeakNote">端口上限 -- Mbps · 本次观测峰值 --</div>
+                <span class="pill gray num hidden" id="tcpRetransPill"></span>
               </div>
               <div class="chart-legend num">
                 <span class="legend-item"><span class="legend-dot rx"></span>下行 RX <strong id="legRx">--</strong></span>
@@ -298,6 +299,10 @@
                   <div class="ios-row-desc num" id="f2bDesc">检测中...</div>
                 </div>
                 <span class="pill green num" id="f2bPill">--</span>
+              </div>
+              <div class="ios-row">
+                <div class="ios-row-title">SSH 登录鉴权策略</div>
+                <span class="pill gray" id="sshPasswordAuthPill" title="根据 sshd 的 PasswordAuthentication 配置判断">未检出</span>
               </div>
             </div>
 
@@ -533,7 +538,7 @@
               </div>
               <div class="row-inline flex-1" style="min-width:220px;">
                 <span class="sub-note">测速URL</span>
-                <input class="input mono sm-search flex-1" id="mhTestUrlInput" value="https://www.gstatic.com/generate_204" placeholder="https://www.gstatic.com/generate_204" />
+                <input class="input mono sm-search flex-1" id="mhTestUrlInput" placeholder="测速 URL" />
               </div>
               <div class="row-inline">
                 <span class="sub-note">超时</span>
@@ -656,6 +661,7 @@
                 <option value="18">18px</option>
               </select>
               <button class="term-icon-btn" id="termPasteBtn" type="button" title="粘贴剪贴板 (Ctrl+Shift+V)">📋</button>
+              <button class="term-icon-btn" id="termRightPasteBtn" type="button" aria-pressed="false" title="右键仅复制选区，防止误粘执行">右键静默粘贴：关</button>
               <button class="term-icon-btn" id="termClearBtn" type="button" title="清屏">🧹</button>
               <button class="term-icon-btn" id="termReconnectBtn" type="button" title="重连当前标签">↻</button>
               <button class="term-icon-btn" id="termToggleSnippetsBtn" type="button" title="显示 / 隐藏右侧快捷命令">⚡ 快捷命令</button>

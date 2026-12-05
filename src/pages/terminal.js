@@ -5,7 +5,10 @@
 
 import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
-import { MAIN_VPS_NODE_ID } from '../constants/ui-constants.js';
+import {
+  DEFAULT_SNIPPETS, MAIN_VPS_NODE_ID, TERM_DRAWER_KEY, TERM_FONT_KEY,
+  TERM_PASTE_GUARD, TERM_PASTE_PREF_KEY, TERM_THEME,
+} from '../constants/ui-constants.js';
 import {
   copyToClipboard,
   invokeCmd,
@@ -19,47 +22,13 @@ import { getActiveNatNode } from './nat-overview.js';
 
 const $ = (id) => document.getElementById(id);
 
-const TERM_FONT_KEY = 'nodedeck_term_font_size';
-const TERM_DRAWER_KEY = 'nodedeck_term_drawer_collapsed';
-
-const DEFAULT_SNIPPETS = [
-  { id: 'builtin_sb', title: 'sing-box 脚本面板 (sb)', command: 'sb', scope: 'all' },
-  { id: 'builtin_mem', title: '内存与系统负载', command: 'free -m && uptime', scope: 'all' },
-  { id: 'builtin_ports', title: '查看监听端口', command: 'ss -tulnp 2>/dev/null || netstat -tulnp', scope: 'all' },
-  { id: 'builtin_status', title: 'sing-box 服务状态', command: 'systemctl status sing-box --no-pager 2>/dev/null || rc-service sing-box status', scope: 'all' },
-  { id: 'builtin_ledger', title: '查看成员流量账本', command: 'cat /var/lib/nodedeck/ledger.json 2>/dev/null || echo "尚未安装流量账本"', scope: 'all' },
-];
-
-const TERM_THEME = {
-  background: '#0d0f13',
-  foreground: '#e6edf3',
-  cursor: '#2dd4bf',
-  cursorAccent: '#0d0f13',
-  selectionBackground: 'rgba(45, 212, 191, 0.28)',
-  black: '#1c2128',
-  red: '#ff6b6b',
-  green: '#3fb950',
-  yellow: '#e3b341',
-  blue: '#58a6ff',
-  magenta: '#bc8cff',
-  cyan: '#39d0d8',
-  white: '#d0d7de',
-  brightBlack: '#6e7681',
-  brightRed: '#ffa198',
-  brightGreen: '#56d364',
-  brightYellow: '#f2cc60',
-  brightBlue: '#79c0ff',
-  brightMagenta: '#d2a8ff',
-  brightCyan: '#56d4dd',
-  brightWhite: '#f0f6fc',
-};
-
 /** @type {Array<{id:string, label:string, nodeId:string, nodeName:string, host:string, port:number, sessionId:string|null, status:'connecting'|'connected'|'closed', term:any, fitAddon:any, hostEl:HTMLElement, decoder:TextDecoder, pendingCmd:string|null, demoMode:boolean, demoBuf:string}>} */
 const tabs = [];
 let activeTabId = null;
 let tabSeq = 1;
 let fontSize = Number(localStorage.getItem(TERM_FONT_KEY)) || 14;
 let drawerCollapsed = localStorage.getItem(TERM_DRAWER_KEY) === '1';
+let rightPasteEnabled = localStorage.getItem(TERM_PASTE_PREF_KEY) === '1';
 let selectedSnippetId = null;
 let editingSnippetId = null;
 let isMaximized = false;
@@ -122,7 +91,7 @@ function updateNavTermBadge() {
   if (!badge) return;
   const alive = tabs.filter((t) => t.status === 'connected').length;
   badge.textContent = alive > 0 ? String(alive) : 'SSH';
-  badge.className = `nav-badge num${alive > 0 ? '' : ''}`;
+  badge.className = 'nav-badge num';
 }
 
 function getActiveTab() {
@@ -293,6 +262,58 @@ function sendToTab(tab, rawData) {
   });
 }
 
+async function pasteTextToTab(tab, rawText, { source = '剪贴板' } = {}) {
+  const text = String(rawText ?? '');
+  if (!text) return false;
+  if (!tab || tab.status !== 'connected' || !tabs.includes(tab)) {
+    showToast('当前终端会话已断开，请重连后再粘贴', true);
+    return false;
+  }
+  if (tab.pastePending) return false;
+  const sessionId = tab.sessionId;
+  const lineCount = text.split(TERM_PASTE_GUARD.multilinePattern).length;
+  const needsConfirmation = lineCount > 1 || text.length > TERM_PASTE_GUARD.longTextChars;
+  if (needsConfirmation) {
+    tab.pastePending = true;
+    let approved;
+    try {
+      const preview = text.slice(0, TERM_PASTE_GUARD.previewChars);
+      approved = await confirmDialog({
+        title: '确认粘贴终端内容',
+        message: `${source} · ${text.length} 字符 · ${lineCount} 行\n包含换行或长文本，粘贴后可能立即执行命令。\n\n${preview}${text.length > preview.length ? '\n…（预览已截断）' : ''}`,
+        confirmText: '确认粘贴',
+        danger: true,
+      });
+    } finally {
+      tab.pastePending = false;
+    }
+    if (!approved) return false;
+  }
+  // 等待确认时可能关闭、重连或移除标签，重新核对原会话后再写入。
+  if (tab.status !== 'connected' || tab.sessionId !== sessionId || !tabs.includes(tab)) {
+    showToast('终端会话已变化，已取消此次粘贴', true);
+    return false;
+  }
+  sendToTab(tab, text);
+  tab.term.focus();
+  return true;
+}
+
+async function pasteClipboardToTab(tab, source) {
+  if (!tab || tab.status !== 'connected') {
+    showToast('当前没有活动终端会话', true);
+    return;
+  }
+  const sessionId = tab.sessionId;
+  try {
+    const text = await navigator.clipboard.readText();
+    if (tab.sessionId !== sessionId) return;
+    await pasteTextToTab(tab, text, { source });
+  } catch {
+    showToast('剪贴板读取受限，请使用系统粘贴快捷键', true);
+  }
+}
+
 function syncTabVisibility() {
   const emptyEl = $('termEmptyState');
   const stageEl = $('termStage');
@@ -426,31 +447,36 @@ async function openNewTabForNode(appState, initialCmd = null) {
       return false;
     }
     if (ev.type === 'keydown' && ev.ctrlKey && ev.shiftKey && ev.key.toLowerCase() === 'v') {
-      if (navigator.clipboard?.readText) {
-        navigator.clipboard.readText().then((txt) => {
-          if (txt) sendToTab(tab, txt);
-        }).catch(() => {});
-      }
+      ev.preventDefault();
+      pasteClipboardToTab(tab, 'Ctrl+Shift+V');
       return false;
     }
     return true;
   });
 
-  // 右键智能复制/粘贴
+  // 系统 Ctrl+V / Shift+Insert 等原生粘贴同样先过护栏，阻止 xterm 直接写入 PTY。
+  hostEl.addEventListener('paste', (ev) => {
+    ev.preventDefault();
+    ev.stopImmediatePropagation();
+    pasteTextToTab(tab, ev.clipboardData?.getData('text/plain') || '', { source: '系统粘贴' });
+  }, true);
+
+  // 有选区直接复制，无选区须由用户主动打开右键粘贴。
   hostEl.addEventListener('contextmenu', (ev) => {
     ev.preventDefault();
+    ev.stopImmediatePropagation();
     const sel = term.getSelection();
     if (sel) {
       copyToClipboard(sel).then(() => {
         term.clearSelection();
         showToast('已复制选中文本');
       }).catch(() => {});
-    } else if (navigator.clipboard?.readText) {
-      navigator.clipboard.readText().then((txt) => {
-        if (txt) sendToTab(tab, txt);
-      }).catch(() => {});
+    } else if (rightPasteEnabled) {
+      pasteClipboardToTab(tab, '右键粘贴');
+    } else {
+      showToast('已开启防误粘，请用 Ctrl+Shift+V 或 📋 粘贴');
     }
-  });
+  }, true);
 
   term.onData((data) => {
     sendToTab(tab, data);
@@ -580,6 +606,12 @@ function applyDrawerAndFontUI() {
   if (wb) wb.classList.toggle('is-maximized', isMaximized);
   const maxBtn = $('termMaxBtn');
   if (maxBtn) maxBtn.title = isMaximized ? '退出终端全屏' : '终端沉浸全屏';
+  const rightPasteBtn = $('termRightPasteBtn');
+  if (rightPasteBtn) {
+    rightPasteBtn.textContent = `右键静默粘贴：${rightPasteEnabled ? '开' : '关'}`;
+    rightPasteBtn.setAttribute('aria-pressed', String(rightPasteEnabled));
+    rightPasteBtn.title = rightPasteEnabled ? '单行右键直接粘贴，多行及长文本仍需确认' : '右键仅复制选区，防止误粘执行';
+  }
   requestAnimationFrame(() => fitActiveTerminal());
 }
 
@@ -671,17 +703,13 @@ export function initTerminalEvents(appState, { switchTab, openNatEditor }) {
   });
 
   $('termPasteBtn')?.addEventListener('click', async () => {
-    const tab = getActiveTab();
-    if (!tab || tab.status !== 'connected') return showToast('当前没有活动终端会话', true);
-    try {
-      const txt = await navigator.clipboard.readText();
-      if (txt) {
-        sendToTab(tab, txt);
-        tab.term.focus();
-      }
-    } catch {
-      showToast('剪贴板读取受限，请直接在终端内按 Ctrl+Shift+V 粘贴', true);
-    }
+    await pasteClipboardToTab(getActiveTab(), '📋 粘贴');
+  });
+
+  $('termRightPasteBtn')?.addEventListener('click', () => {
+    rightPasteEnabled = !rightPasteEnabled;
+    try { localStorage.setItem(TERM_PASTE_PREF_KEY, rightPasteEnabled ? '1' : '0'); } catch { /* ignore */ }
+    applyDrawerAndFontUI();
   });
 
   $('termFontSizeSel')?.addEventListener('change', (ev) => {

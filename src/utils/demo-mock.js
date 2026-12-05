@@ -3,7 +3,7 @@
  * 全部使用 RFC 5737 国际文档保留 IP（198.51.100.x / 203.0.113.x）与虚构示例数据，绝不读取本机 config.json
  */
 
-import { DEFAULT_VPS_SINGBOX_CONFIG, ENGINE_CATALOG, MAIN_VPS_NODE_ID, PROTOCOL_REGISTRY } from '../constants/ui-constants.js';
+import { DEFAULT_TEST_URL, DEFAULT_VPS_SINGBOX_CONFIG, ENGINE_CATALOG, MAIN_VPS_NODE_ID, PROTOCOL_REGISTRY } from '../constants/ui-constants.js';
 import { randomHex, randomSs2022Key, randomUuidV4 } from './format.js';
 import { getManagedNode, isPrimaryBound, isUnifiedVpsNode, isValidExitCode, parseQuickImportText } from './node-pool.js';
 
@@ -957,6 +957,7 @@ export async function demoInvoke(cmd, args = {}) {
             txBytes: 229900000000,
             rxBps: Math.round(jitter(3100000, 900000)),
             txBps: Math.round(jitter(2800000, 800000)),
+            tcpRetrans: extraVps ? { totalPct: 0.92, deltaPct: 1.24 } : { totalPct: 0.18, deltaPct: 0.06 },
           },
           singbox: {
             active: true,
@@ -982,6 +983,7 @@ export async function demoInvoke(cmd, args = {}) {
           security: {
             checkedAt: new Date().toTimeString().slice(0, 8),
             fail2banActive: true,
+            sshPasswordAuth: extraVps ? 'yes' : 'no',
             fail2banCurrent: 5,
             fail2banTotal: 142,
             failedSsh24h: 38,
@@ -1619,7 +1621,7 @@ export async function demoInvoke(cmd, args = {}) {
     }
 
     case 'test_mihomo_delay': {
-      const testUrl = String(args.testUrl || 'https://www.gstatic.com/generate_204');
+      const testUrl = String(args.testUrl || DEFAULT_TEST_URL);
       const timeoutMs = Math.max(1000, Number(args.timeoutMs) || 5000);
       const base = testUrl.includes('cloudflare') ? 54 : 64;
       const delay = Math.min(timeoutMs, Math.max(18, Math.round(jitter(base, 15))));
@@ -1631,7 +1633,7 @@ export async function demoInvoke(cmd, args = {}) {
     }
 
     case 'test_mihomo_group_delay': {
-      const testUrl = String(args.testUrl || 'https://www.gstatic.com/generate_204');
+      const testUrl = String(args.testUrl || DEFAULT_TEST_URL);
       const timeoutMs = Math.max(1000, Number(args.timeoutMs) || 5000);
       const grp = state.mihomo.groups.find((g) => g.name === args.group);
       const delays = {};

@@ -89,6 +89,79 @@ export const THEME_STORAGE_KEY = 'nodedeck_theme';
 export const DEMO_STORAGE_KEY = 'nodedeck_demo';
 export const TRAY_REFRESH_EVENT = 'nodedeck://tray-refresh';
 
+// 终端外观与右键粘贴偏好仅保存在当前客户端。
+export const TERM_FONT_KEY = 'nodedeck_term_font_size';
+export const TERM_DRAWER_KEY = 'nodedeck_term_drawer_collapsed';
+export const TERM_PASTE_PREF_KEY = 'nodedeck_term_right_paste';
+
+// 任一换行或超过 512 个字符都要确认；预览最多显示 160 个字符，发送时保留原文。
+export const TERM_PASTE_GUARD = { multilinePattern: /\r\n|\r|\n/, longTextChars: 512, previewChars: 160 };
+
+// 终端未配置自定义快捷命令时使用此列表。
+export const DEFAULT_SNIPPETS = [
+  { id: 'builtin_sb', title: 'sing-box 脚本面板 (sb)', command: 'sb', scope: 'all' },
+  { id: 'builtin_mem', title: '内存与系统负载', command: 'free -m && uptime', scope: 'all' },
+  { id: 'builtin_ports', title: '查看监听端口', command: 'ss -tulnp 2>/dev/null || netstat -tulnp', scope: 'all' },
+  { id: 'builtin_status', title: 'sing-box 服务状态', command: 'systemctl status sing-box --no-pager 2>/dev/null || rc-service sing-box status', scope: 'all' },
+  { id: 'builtin_ledger', title: '查看成员流量账本', command: 'cat /var/lib/nodedeck/traffic_ledger.json 2>/dev/null || cat /etc/sing-box/traffic_ledger.json', scope: 'all' },
+  { id: 'builtin_tcp', title: '查看 TCP 重传与连接状态', command: "ss -tin '( sport = :443 or sport = :8443 )' 2>/dev/null | head -n 60", scope: 'all' },
+];
+
+// xterm.js 使用这套 ANSI 配色渲染终端内容。
+export const TERM_THEME = {
+  background: '#0d0f13',
+  foreground: '#e6edf3',
+  cursor: '#2dd4bf',
+  cursorAccent: '#0d0f13',
+  selectionBackground: 'rgba(45, 212, 191, 0.28)',
+  black: '#1c2128',
+  red: '#ff6b6b',
+  green: '#3fb950',
+  yellow: '#e3b341',
+  blue: '#58a6ff',
+  magenta: '#bc8cff',
+  cyan: '#39d0d8',
+  white: '#d0d7de',
+  brightBlack: '#6e7681',
+  brightRed: '#ffa198',
+  brightGreen: '#56d364',
+  brightYellow: '#f2cc60',
+  brightBlue: '#79c0ff',
+  brightMagenta: '#d2a8ff',
+  brightCyan: '#56d4dd',
+  brightWhite: '#f0f6fc',
+};
+
+// 本机 Mihomo 面板和客户端配置导出共用的默认测速地址。
+export const DEFAULT_TEST_URL = 'https://www.gstatic.com/generate_204';
+
+// Mihomo 面板的列表上限、支持的筛选项及偏好存储键。
+export const MIHOMO_UI = {
+  visibleNodes: 24,
+  maxRules: 400,
+  prefsKey: 'nodedeck_mihomo_diy_v1',
+  sorts: new Set(['default', 'delay', 'name']),
+  densities: new Set(['normal', 'compact', 'wide']),
+  timeouts: new Set([3000, 5000, 8000]),
+  connSorts: new Set(['traffic', 'host', 'process']),
+  connCols: new Set(['process', 'host', 'rule', 'chains', 'traffic', 'action']),
+  controlNames: new Set(['DIRECT', 'REJECT']),
+  controlTypes: new Set(['Direct', 'Reject', 'Selector', 'URLTest', 'Fallback', 'LoadBalance']),
+};
+
+// Mihomo 面板首次打开或旧偏好不可用时采用的展示与测速参数。
+export const DEFAULT_DIY_PREFS = {
+  sort: 'default', density: 'normal', hideUnavailable: false, testUrl: DEFAULT_TEST_URL,
+  timeoutMs: 5000, connSort: 'traffic', hiddenCols: [],
+};
+
+/** 安全体检按 sshd 的 PasswordAuthentication 值显示状态，兼容缺少此字段的旧探针。 */
+export const SSH_PASSWORD_AUTH_META = {
+  no: { label: '仅密钥登录', tone: 'green' },
+  yes: { label: '⚠️ 允许密码登录', tone: 'red' },
+  unknown: { label: '未检出', tone: 'gray' },
+};
+
 /** 各类指标健康状态评估阈值 */
 export const HEALTH_THRESHOLDS = {
   latencyGoodMs: 280,
@@ -99,6 +172,13 @@ export const HEALTH_THRESHOLDS = {
   memDangerPct: 85,
   diskDangerPct: 85,
   trafficWarnPct: 80,
+  /** 双向累计流量低于该值时以两位小数显示 GB。 */
+  trafficFinePrecisionGB: 10,
+  /** 最近有效 TCP 重传率达到此百分比显示橙色，尚无窗口时参考累计值。 */
+  tcpRetransWarnPct: 1,
+  /** Mihomo 节点测速卡片的延迟分级（毫秒）。 */
+  mihomoDelayGoodMs: 120,
+  mihomoDelayWarnMs: 300,
   /** 同一成员并发不同 /24 网段达到该值即触发疑似外泄预警 */
   suspiciousSubnetCount: 3,
   /** AI 连通性延迟分级阈值 (ms) */

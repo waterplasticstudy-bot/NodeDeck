@@ -660,6 +660,7 @@ pre.terminal.code-preview {
 }
 .modal h3 { margin: 0 0 var(--space-4); font-size: 17px; letter-spacing: -0.02em; }
 .modal-desc { font-size: var(--text-base); color: var(--text-2); line-height: 1.6; margin: 0 0 var(--space-5); }
+#confirmModalDesc { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 40vh; overflow: auto; }
 
 /* Sidebar Node Switcher */
 .node-switcher-wrap {

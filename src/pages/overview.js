@@ -17,6 +17,7 @@ import {
   MAX_HISTORY_POINTS,
   MEMBER_COLORS,
   POST_MUTATION_REFRESH_MS,
+  SSH_PASSWORD_AUTH_META,
 } from '../constants/ui-constants.js';
 import { copyToClipboard, invokeCmd, isDemoMode, openExternal, withButtonLoading } from '../utils/bridge.js';
 import {
@@ -262,7 +263,7 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
     const quota = data.monthlyQuotaGB || DEFAULT_MONTHLY_QUOTA_GB;
     const tPct = Math.min(100, (biGB / quota) * 100);
     $('trafficCardLabel').textContent = `开机双向流量 · ${quota >= 1000 ? `${(quota / 1000).toFixed(quota % 1000 === 0 ? 0 : 1)}TB` : `${quota}GB`}配额`;
-    $('trafficVal').textContent = biGB.toFixed(1);
+    $('trafficVal').textContent = biGB.toFixed(biGB < HEALTH_THRESHOLDS.trafficFinePrecisionGB ? 2 : 1);
     $('trafficSub').innerHTML = `折算单向约 <strong>${uniGB.toFixed(1)} GB</strong> · 日均 ${dailyUni.toFixed(1)} GB`;
     const trafficWarn = tPct >= HEALTH_THRESHOLDS.trafficWarnPct;
     setRing($('trafficRing'), Math.max(2, tPct), trafficWarn ? 'var(--orange)' : 'var(--green)');
@@ -288,6 +289,18 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
     $('legRx').textContent = fmtMbps(data.network.rxBps);
     $('legTx').textContent = fmtMbps(data.network.txBps);
     $('netPeakNote').textContent = `端口参考上限 ${DEFAULT_PORT_BANDWIDTH_MBPS} Mbps · 本次观测峰值 ${hist.peakMbps.toFixed(2)} Mbps`;
+    const retrans = data.network.tcpRetrans;
+    const retransPill = $('tcpRetransPill');
+    if (Number.isFinite(retrans?.totalPct)) {
+      const hasWindow = Number.isFinite(retrans.deltaPct);
+      const windowText = hasWindow ? `（窗口 ${retrans.deltaPct.toFixed(2)}%）` : '';
+      const rate = hasWindow ? retrans.deltaPct : retrans.totalPct;
+      setHealthPill(retransPill, `TCP 重传 累计 ${retrans.totalPct.toFixed(2)}%${windowText}`,
+        rate >= HEALTH_THRESHOLDS.tcpRetransWarnPct ? 'orange' : 'gray');
+    } else {
+      retransPill.textContent = '';
+      retransPill.classList.add('hidden');
+    }
     renderOverviewCharts(appState);
 
     renderOverviewMembers(data.memberLive);
@@ -300,6 +313,9 @@ export async function loadOverview(appState, forceSecurity = false, opts = {}) {
     $('f2bDesc').textContent = `近 24h 拦下 ${sec.failedSsh24h} 次公网爆破 · 累计拉黑 ${sec.fail2banTotal} 个恶意 IP`;
     $('f2bPill').textContent = sec.fail2banActive ? `封禁中 ${sec.fail2banCurrent} IP` : '未运行';
     $('f2bPill').className = `pill num ${sec.fail2banActive ? 'green' : 'red'}`;
+    const auth = Object.hasOwn(SSH_PASSWORD_AUTH_META, sec.sshPasswordAuth)
+      ? SSH_PASSWORD_AUTH_META[sec.sshPasswordAuth] : SSH_PASSWORD_AUTH_META.unknown;
+    setHealthPill($('sshPasswordAuthPill'), auth.label, auth.tone);
 
     const portCtx = { sshPort: data.sshPort, servicePort: data.servicePort || sb.config.listenPort };
     $('ufwPorts').innerHTML = sec.ufwRules.length

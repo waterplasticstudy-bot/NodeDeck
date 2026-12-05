@@ -7,13 +7,13 @@
  */
 
 import {
-  CORE_CN_FALLBACK_DOMAINS, DEFAULT_DIALER_PROXY, DEFAULT_SNI, EXPORT_DNS_ENDPOINTS,
+  CORE_CN_FALLBACK_DOMAINS, DEFAULT_DIALER_PROXY, DEFAULT_SNI, DEFAULT_TEST_URL, EXPORT_DNS_ENDPOINTS,
   EXPORT_QUIC_BLOCK_RULE, EXPORT_SNIFFER_SKIP_CIDRS, MRS_MIRROR_CATALOG,
 } from '../constants/ui-constants.js';
 
 const INFO_FILTER_STR = '剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|邀请|返利|工单|Expire|Traffic|Reset|Website';
 const resolveMrsMirror = (opts) => (MRS_MIRROR_CATALOG[opts.mrsMirrorId] || MRS_MIRROR_CATALOG.testingcf).url;
-export const DEFAULT_TEST_URL = 'https://www.gstatic.com/generate_204';
+export { DEFAULT_TEST_URL };
 
 // 精准匹配 >1.0x 高倍率节点（兼容 Go RE2 与 JS 正则）：
 // - 精准命中：1.05x / 1.2x / 1.5x / 1.8x / 2x / 2.5x / 3x / 8x / 10x / 2倍 / 3倍率 / ×2 / x3 / 倍率:2.5
@@ -2080,7 +2080,7 @@ function main(config) {
     ? { use: providerKeys, "exclude-filter": INFO_FILTER_STR }
     : {};
 
-  const probeUrl = MEMBER_CONFIG.testUrl || "https://www.gstatic.com/generate_204";
+  const probeUrl = MEMBER_CONFIG.testUrl || ${JSON.stringify(DEFAULT_TEST_URL)};
   const landingNameSet = new Set(landingNames);
   const customAppGroups = [];
   const customAppRules = [];

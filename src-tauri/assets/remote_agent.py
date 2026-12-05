@@ -2,11 +2,13 @@
 
 import base64
 import datetime
+import glob
 import json
 import ipaddress
 import os
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -25,6 +27,10 @@ BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
 SECURITY_CACHE_TTL_SEC = 60                      # 安全体检（UFW/fail2ban/last）缓存秒数
+# TCP 累计计数来自内核 SNMP，窗口仅比较同一探针进程内连续有效采样；重启或计数回退不推算窗口。
+TCP_SNMP_PATH = "/proc/net/snmp"                 # 只读 TCP 分段与重传计数，不触发网络请求
+SSH_CONFIG_PATH = "/etc/ssh/sshd_config"          # sshd -T 不可用时的只读鉴权策略来源
+SSH_CONFIG_DROPIN_GLOB = "/etc/ssh/sshd_config.d/*.conf"  # 兼容发行版拆分的 SSH 配置
 MAX_AUDIT_CONNECTIONS = 200                      # 审计接口返回的最大实时连接条数
 HOP_CONNECT_TIMEOUT_SEC = 3                     # 每次 TCP 握手连接超时
 HOP_MAX_SAMPLE_COUNT = 5                        # 每次诊断允许的最多握手次数
@@ -61,6 +67,7 @@ SUSPICIOUS_LOCATION_RE = re.compile(
 
 STATE = {
     "cpu_prev": None,
+    "tcp_prev": None,
     "sec_cache": None,
     "sec_ts": 0.0,
     "os_name": None,
@@ -210,6 +217,89 @@ def atomic_apply_config(sc, disabled_users=None, ufw_port_add=None, ufw_port_del
     return bak_path
 
 
+def get_ssh_password_auth():
+    try:
+        output, _, status = run_cmd(["sshd", "-T"])
+        if status == 0:
+            match = re.search(r"^passwordauthentication\s+(yes|no)\s*$", output, re.I | re.M)
+            if match:
+                return match.group(1).lower()
+
+        # sshd 采用首个全局值，并在 Include 出现处展开配置。无法求值的 Match 块保持未知。
+        seen = set()
+        values = []
+        conditional = False
+        has_match_auth = False
+
+        def read_config(filename):
+            nonlocal conditional, has_match_auth
+            filename = os.path.realpath(filename)
+            if filename in seen:
+                raise ValueError("SSH Include cycle or repeated source")
+            seen.add(filename)
+            with open(filename, "r", encoding="utf-8") as config_file:
+                for line in config_file:
+                    tokens = shlex.split(line, comments=True)
+                    if not tokens:
+                        continue
+                    # Both keyword=value and keyword value are valid in sshd_config.
+                    keyword, separator, inline = tokens[0].partition("=")
+                    args = ([inline] if separator else []) + tokens[1:]
+                    if args and args[0] == "=":
+                        args = args[1:]
+                    keyword = keyword.lower()
+                    if keyword == "match":
+                        conditional = True
+                    elif keyword == "include":
+                        for pattern in args:
+                            if not os.path.isabs(pattern):
+                                pattern = os.path.join(os.path.dirname(SSH_CONFIG_PATH), pattern)
+                            for included in sorted(glob.glob(pattern)):
+                                read_config(included)
+                    elif keyword == "passwordauthentication":
+                        if len(args) != 1 or args[0].lower() not in ("yes", "no"):
+                            raise ValueError("Invalid PasswordAuthentication value")
+                        if conditional:
+                            has_match_auth = True
+                        elif not values:
+                            values.append(args[0].lower())
+
+        if os.path.isfile(SSH_CONFIG_PATH):
+            read_config(SSH_CONFIG_PATH)
+        else:
+            for filename in sorted(glob.glob(SSH_CONFIG_DROPIN_GLOB)):
+                read_config(filename)
+        return values[0] if values and not has_match_auth else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def get_tcp_retrans():
+    try:
+        with open(TCP_SNMP_PATH, "r", encoding="utf-8") as snmp_file:
+            tcp_lines = [line.split()[1:] for line in snmp_file if line.startswith("Tcp:")]
+        if len(tcp_lines) != 2 or len(tcp_lines[0]) != len(tcp_lines[1]):
+            raise ValueError("Incomplete TCP SNMP counters")
+        counters = dict(zip(tcp_lines[0], tcp_lines[1]))
+        now = (int(counters["OutSegs"]), int(counters["RetransSegs"]))
+        if min(now) < 0:
+            raise ValueError("Negative TCP SNMP counters")
+        prev = STATE["tcp_prev"]
+        STATE["tcp_prev"] = now
+        delta_pct = None
+        if prev is not None:
+            out_delta, retrans_delta = now[0] - prev[0], now[1] - prev[1]
+            if out_delta > 0 and retrans_delta > 0:
+                delta_pct = round(100.0 * retrans_delta / out_delta, 2)
+        return {
+            "totalPct": round(100.0 * now[1] / now[0], 2) if now[0] > 0 else None,
+            "deltaPct": delta_pct,
+        }
+    except Exception:
+        STATE["tcp_prev"] = None
+        return None
+
+
 def get_security_info(force=False):
     now = time.time()
     if not force and STATE["sec_cache"] and (now - STATE["sec_ts"] < SECURITY_CACHE_TTL_SEC):
@@ -258,6 +348,7 @@ def get_security_info(force=False):
         "fail2banTotal": f2b_total,
         "failedSsh24h": failed_24h,
         "recentLogins": recent_logins,
+        "sshPasswordAuth": get_ssh_password_auth(),
         "checkedAt": datetime.datetime.now().strftime("%H:%M:%S"),
     }
     STATE["sec_cache"] = sec
@@ -389,6 +480,7 @@ def handle_overview(params):
             "rxBytes": rx_bytes,
             "txBytes": tx_bytes,
             "timestamp": time.time(),
+            "tcpRetrans": get_tcp_retrans(),
         },
         "singbox": {
             "active": sb_active == "active",

@@ -164,6 +164,7 @@ check('远端 SSH 脚本强制 LF 且 Rust 发送前统一清洗 CR (防 Windows
   const remotePy = fs.readFileSync(path.join(ROOT, 'src-tauri', 'assets', 'remote_agent.py'), 'utf8');
   assert.equal(alpineSh.includes('\r'), false, 'remote_agent_alpine.sh 不得包含 CR (\\r) 字符');
   assert.equal(remotePy.includes('\r'), false, 'remote_agent.py 不得包含 CR (\\r) 字符');
+  assert.ok(remotePy.endsWith('\n'), 'remote_agent.py 必须以 LF 结束');
   const alpineSshRs = fs.readFileSync(path.join(ROOT, 'src-tauri', 'src', 'alpine', 'ssh.rs'), 'utf8');
   const sshClientRs = fs.readFileSync(path.join(ROOT, 'src-tauri', 'src', 'ssh_client.rs'), 'utf8');
   assert.ok(alpineSshRs.includes(".replace('\\r', \"\")"), 'alpine/ssh.rs 发送前必须执行 .replace(\'\\r\', "") 清洗');
@@ -174,7 +175,67 @@ console.log('\n=== [2/4] 导出引擎、倍率过滤与 Demo Mock 回归 ===');
 const clientExport = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'client-export.js')).href);
 const formatMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'format.js')).href);
 const demoMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'demo-mock.js')).href);
-const { CORE_CN_FALLBACK_DOMAINS, EXPORT_QUIC_BLOCK_RULE } = await import('../src/constants/ui-constants.js');
+const { CORE_CN_FALLBACK_DOMAINS, EXPORT_QUIC_BLOCK_RULE, DEFAULT_SNIPPETS, TERM_PASTE_GUARD } = await import('../src/constants/ui-constants.js');
+
+check('默认终端命令使用现行账本路径，新增终端和体检控件均有唯一 HTML 入口', () => {
+  const obsolete = ['/var/lib/nodedeck', 'ledger.json'].join('/');
+  const assets = path.join(ROOT, 'src-tauri', 'assets');
+  const sources = [...jsFiles, INDEX_HTML, ...collectFiles(assets, '.py'), ...collectFiles(assets, '.sh'),
+    ...collectFiles(path.join(ROOT, 'src-tauri', 'src'), '.rs'), ...collectFiles(path.join(ROOT, 'scripts'), '.mjs')];
+  for (const file of sources) assert.ok(!fs.readFileSync(file, 'utf8').includes(obsolete), path.relative(ROOT, file));
+  const ledger = DEFAULT_SNIPPETS.find((s) => s.id === 'builtin_ledger').command;
+  assert.match(ledger, /cat \/var\/lib\/nodedeck\/traffic_ledger\.json[^|]+\|\| cat \/etc\/sing-box\/traffic_ledger\.json/);
+  assert.equal(DEFAULT_SNIPPETS.find((s) => s.id === 'builtin_tcp').command, "ss -tin '( sport = :443 or sport = :8443 )' 2>/dev/null | head -n 60");
+  for (const id of ['termRightPasteBtn', 'sshPasswordAuthPill', 'tcpRetransPill']) {
+    assert.equal(htmlText.split('id="' + id + '"').length - 1, 1, id);
+  }
+});
+
+await checkAsync('终端粘贴保留原文，换行和长文本需确认，取消或会话变化时丢弃', async () => {
+  const terminal = fs.readFileSync(path.join(SRC_DIR, 'pages', 'terminal.js'), 'utf8');
+  const fn = terminal.match(/async function pasteTextToTab\([\s\S]*?^\}/m)[0];
+  const tab = { status: 'connected', sessionId: 'sample', term: { focus() {} } };
+  const writes = [];
+  let approval;
+  const dialogs = [];
+  const paste = vm.runInNewContext(fn + '\npasteTextToTab', {
+    tabs: [tab], TERM_PASTE_GUARD, showToast() {}, sendToTab: (_, text) => writes.push(text),
+    confirmDialog: (dialog) => { dialogs.push(dialog); return new Promise((resolve) => { approval = resolve; }); },
+  });
+  const single = 'x'.repeat(TERM_PASTE_GUARD.longTextChars);
+  await paste(tab, single);
+  assert.deepEqual(writes, [single]);
+  assert.equal(dialogs.length, 0);
+  for (const input of ['a\rb', 'a\nb', 'a\r\nb', single + 'x']) {
+    const before = dialogs.length;
+    const pending = paste(tab, input);
+    assert.equal(dialogs.length, before + 1);
+    assert.equal(writes.length, 1);
+    assert.ok(dialogs.at(-1).message.includes(input.length + ' 字符'));
+    assert.ok(dialogs.at(-1).message.includes((input === single + 'x' ? 1 : 2) + ' 行'));
+    approval(false);
+    await pending;
+  }
+  const approved = paste(tab, 'a\r\nb');
+  approval(true);
+  await approved;
+  const disconnected = paste(tab, 'late\n');
+  tab.status = 'closed';
+  approval(true);
+  await disconnected;
+  assert.deepEqual(writes, [single, 'a\r\nb']);
+});
+
+await checkAsync('Demo 主机和扩展 VPS 的总览包含 SSH 鉴权及双层 TCP 重传率', async () => {
+  const { config } = await demoMod.demoInvoke('get_config');
+  const extra = config.natNodes.find((node) => node.nodeRole === 'vps');
+  for (const [nodeId, auth] of [['vps_main', 'no'], [extra.id, 'yes']]) {
+    const { data } = await demoMod.demoInvoke('get_overview', { nodeId });
+    assert.equal(data.security.sshPasswordAuth, auth);
+    assert.ok(Number.isFinite(data.network.tcpRetrans.totalPct));
+    assert.ok(Number.isFinite(data.network.tcpRetrans.deltaPct));
+  }
+});
 
 const sampleLandingJp = {
   nodeName: 'JP-Demo-NAT',
