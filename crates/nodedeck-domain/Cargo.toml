@@ -1,0 +1,16 @@
+[package]
+name = "nodedeck-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Pure-Rust zero-I/O domain models, constants, node pool, formatting, QR, audit engine, and 3-format offline client exporter for NodeDeck"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+url.workspace = true
+base64.workspace = true
+uuid.workspace = true
+qrcode.workspace = true

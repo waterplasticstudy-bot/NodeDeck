@@ -1,0 +1,20 @@
+[package]
+name = "nodedeck-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Zero-Tauri pure-Rust async backend for NodeDeck: cached config store, dual-lane SSH RPC, sing-box compiler, provision, DoH DNS, Mihomo, PTY, tunnels, and isolated browser profiles"
+
+[dependencies]
+nodedeck-domain = { path = "../nodedeck-domain" }
+serde.workspace = true
+serde_json.workspace = true
+regex.workspace = true
+url.workspace = true
+base64.workspace = true
+uuid.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+portable-pty.workspace = true
+open.workspace = true

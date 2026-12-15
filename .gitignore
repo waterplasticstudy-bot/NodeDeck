@@ -1,6 +1,7 @@
 # Personal runtime config, exported configs & local secrets (NEVER commit)
 config.json
 exports/
+profiles/
 *.local.json
 *.key
 *.pem
@@ -11,6 +12,7 @@ id_rsa*
 *.exe
 *.msi
 *.nsis
+target/
 src-tauri/target/
 src-tauri/gen/
 .cargo/config.toml
