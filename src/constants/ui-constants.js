@@ -67,6 +67,45 @@ export const DEFAULT_NAT_PORTAL_URL = '';
 export const DEFAULT_NAT_SINGBOX_CONFIG = '/usr/local/etc/sing-box/config.json';
 /** 角色预设决定向导初始值，拓扑提示仅用于导出时排序和展示。 */
 export const DEFAULT_VPS_SINGBOX_CONFIG = '/etc/sing-box/config.json';
+/** 搭建向导拓扑与默认值，影响步骤校验、入站创建和客户端链式导出。 */
+export const SETUP_WIZARD_MODES = {
+  single: { label: '单机直连', roles: ['standalone'] },
+  chain: { label: '双机客户端链式', roles: ['front', 'landing'] },
+};
+export const SETUP_WIZARD_DEFAULTS = {
+  steps: ['机器体检', '协议与证书', 'DNS 与防火墙', '确认并执行', '连接与导出'],
+  protocol: 'vless', certMode: 'acme_native', username: 'setup-user',
+  servicePort: 443, minHighPort: 1024, challengePorts: [80, 443], wsPath: '/nodedeck',
+  certDirectory: '/etc/sing-box/certs', minAnytlsVersion: '1.12.0',
+};
+/** 协议的域名、灰云/CDN 和传输要求，向导仅显示本批支持的协议。 */
+export const PROTOCOL_TLS_REQUIREMENTS = {
+  vless: { category: 'no_domain', label: 'VLESS Reality', transport: 'tcp' },
+  shadowsocks: { category: 'no_domain', label: 'SS-2022', transport: 'tcp_udp' },
+  hysteria2: { category: 'gray_cloud', label: 'Hysteria 2', transport: 'udp' },
+  anytls: { category: 'gray_cloud', label: 'AnyTLS', transport: 'tcp' },
+  trojan: { category: 'gray_cloud', label: 'Trojan', transport: 'tcp' },
+  tuic: { category: 'gray_cloud', label: 'TUIC v5', transport: 'udp' },
+  vmess: { category: 'cdn', label: 'VMess-WS', transport: 'tcp' },
+};
+/** 所有搭建指南与客户端下载均交给系统默认浏览器，地址集中便于维护。 */
+export const EXTERNAL_GUIDE_LINKS = {
+  dns: [
+    { label: 'Cloudflare DNS', url: 'https://dash.cloudflare.com/' },
+    { label: '阿里云 DNS', url: 'https://dns.console.aliyun.com/' },
+    { label: '腾讯云 DNSPod', url: 'https://console.dnspod.cn/dns/list' },
+    { label: 'Namecheap DNS', url: 'https://ap.www.namecheap.com/domains/list/' },
+  ],
+  firewall: [
+    { label: '阿里云安全组', url: 'https://ecs.console.aliyun.com/' },
+    { label: '腾讯云安全组', url: 'https://console.cloud.tencent.com/cvm/securitygroup' },
+  ],
+  clients: [
+    { label: 'Clash Verge Rev', url: 'https://github.com/clash-verge-rev/clash-verge-rev/releases' },
+    { label: 'FlClash', url: 'https://github.com/chen08209/FlClash/releases' },
+    { label: 'sing-box', url: 'https://github.com/SagerNet/sing-box/releases' },
+  ],
+};
 export const TOPOLOGY_ROLE_META = {
   front: { label: '前置中转', color: 'blue', recommendation: '🚀 推荐前置' },
   landing: { label: '落地出口', color: 'teal', recommendation: '🏠 推荐落地' },

@@ -1,6 +1,6 @@
 //! Alpine NAT 127.0.0.1 零公网暴露实时连接统计与防外泄/定位域审计（单次 SSH 合并提速）
 
-use super::config::{apply_alpine_json, extract_users_detail, sync_alpine_auth_rules};
+use super::config::{apply_alpine_json, extract_users_detail, read_for_update, sync_alpine_auth_rules};
 use super::ssh::exec_alpine_script;
 use crate::config::NatNodeConfig;
 use crate::constants::{DEFAULT_NAT_CLASH_API_PORT, SUSPICIOUS_LOCATION_DOMAINS};
@@ -33,9 +33,7 @@ pub async fn configure_alpine_audit(
     fallback_key_path: &str,
     enable: bool,
 ) -> Result<Value, SshError> {
-    let (raw, _) = exec_alpine_script(node, fallback_key_path, "config", None).await?;
-    let mut sc: Value = serde_json::from_str(&raw)
-        .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
+    let (mut sc, digest) = read_for_update(node, fallback_key_path).await?;
 
     let msg = if enable {
         let secret = Uuid::new_v4().simple().to_string();
@@ -78,7 +76,7 @@ pub async fn configure_alpine_audit(
     };
 
     sync_alpine_auth_rules(&mut sc)?;
-    apply_alpine_json(node, fallback_key_path, &sc).await?;
+    apply_alpine_json(node, fallback_key_path, &sc, &digest).await?;
     Ok(json!({ "ok": true, "message": msg }))
 }
 

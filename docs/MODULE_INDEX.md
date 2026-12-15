@@ -19,6 +19,8 @@
 
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
+| `/src/constants/ui-constants.js` | 从零搭建的两种拓扑、五步名称、默认端口、七种可选协议的灰云/CDN/传输要求、四家 DNS 控制台、云安全组及官方客户端外链 | `SETUP_WIZARD_MODES`, `SETUP_WIZARD_DEFAULTS`, `PROTOCOL_TLS_REQUIREMENTS`, `EXTERNAL_GUIDE_LINKS` |
+| `/src-tauri/src/constants.rs` | DNS 名、邮箱、证书路径白名单，TLS 协议、ACME/Origin 目录，官方安装端点、版本、命令超时及 CF 前缀 | `DOMAIN_NAME_PATTERN`, `EMAIL_PATTERN`, `CERT_PATH_PATTERN`, `TLS_INBOUND_PROTOS`, `SINGBOX_MIN_VER_ANYTLS`, `SINGBOX_BLOCK_REMOVED_VER`, `DOH_ENDPOINTS`, `CF_IPV4_PREFIXES`, `CF_IPV6_PREFIXES`, `CF_PROXY_WARNING` |
 | `/src/constants/ui-constants.js` | 角色快选、拓扑推荐、节点徽标，以及引擎（含 `monitor_only` 纯监控）、流量计费口径、协议、出口和地区注册表 | `MACHINE_QUICK_PRESETS`, `TOPOLOGY_ROLES`, `TOPOLOGY_ROLE_META`, `MANAGED_NODE_ROLE_META`, `TRAFFIC_BILLING_MODES`, `PROTOCOL_REGISTRY`, `EXPORT_FORMAT_CATALOG`, `ENGINE_CATALOG`, `EXIT_ADAPTER_PRESETS`, `REGION_KEYWORD_FLAGS` |
 | `/src/constants/ui-constants.js` | 审计留存上限和国内域名提示；三种导出格式共用的布局、落地接入模式 (`LANDING_ACCESS_MODES`)、区域策略（含 `media_only_airport`）、模板、镜像、DNS、QUIC 阻断、嗅探豁免网段、13 域防送中清单、AI 4 份规则集清单、带词边界亚太正则、快捷排除正则、故障转移 120s/3000ms 参数、国内/粉笔 Fake-IP 黑名单及 WireGuard 默认本端地址 | `AUDIT_RECENT_LIMIT`, `AUDIT_RECENT_TTL_MS`, `DOMESTIC_LEAK_DOMAIN_RE`, `STANDALONE_LAYOUT_OPTIONS`, `LANDING_ACCESS_MODES`, `MEDIA_GOOGLE_MODES`, `EXPORT_SCENARIO_TEMPLATES`, `MRS_MIRROR_CATALOG`, `CORE_CN_FALLBACK_DOMAINS`, `EXPORT_CN_EXTRA_DIRECT_DOMAINS`, `EXPORT_FAKE_IP_CN_FILTERS`, `EXPORT_FALLBACK_INTERVAL_SEC`, `EXPORT_FALLBACK_TIMEOUT_MS`, `EXPORT_DNS_ENDPOINTS`, `EXPORT_QUIC_BLOCK_RULE`, `EXPORT_SNIFFER_SKIP_CIDRS`, `EXPORT_ANTI_LOCATION_DOMAINS`, `EXPORT_AI_RULE_PROVIDERS`, `EXPORT_APAC_FILTER_RE2`, `EXPORT_CUSTOM_EXCLUDE_PRESETS`, `DEFAULT_WG_CLIENT_ADDRESS`, `DEFAULT_WG_CLIENT_IP` |
 | `/src/constants/ui-constants.js` | 终端默认命令、ANSI 主题与粘贴确认阈值，Mihomo 面板显示上限、测速和偏好校验，总览健康状态，以及资产中心内联建账哨兵与顶栏复位文案 | `DEFAULT_SNIPPETS`, `TERM_THEME`, `TERM_PASTE_GUARD`, `TERM_PASTE_PREF_KEY`, `MIHOMO_UI`, `DEFAULT_DIY_PREFS`, `DEFAULT_TEST_URL`, `HEALTH_THRESHOLDS`, `SSH_PASSWORD_AUTH_META`, `ASSETS_INLINE_NEW_ACCOUNT`, `ASSETS_MACHINE_VIEW_MODES`, `ASSETS_MACHINE_VIEW_STORAGE_KEY`, `PROFILE_ID_REGEX`, `TOP_STATUS_DEFAULTS` |
@@ -41,6 +43,8 @@
 
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
+| `/src/components/setup-wizard.js` · `/src/index.html` · `/src/styles/components.css` | 总览（含空绑定）、资产、引擎页共用弹窗。选单机或客户端双机链式，复用机器编辑器及免密，逐端体检、协议与证书、DNS/防火墙、确认安装/创建、连通/二维码/导出。新机器保存通过 `nodedeck:machine-saved` 返回。所有向导网页走 `openExternal` → `open_external_url`，PEM 仅保留在本次会话。 | `openSetupWizard(appState, openMachineEditor)`, `setupWizardModal` |
+| `/src/components/config-exporter.js` · `/src/utils/format.js` · `/src/utils/client-export.js` | 向导通过 `seedCtx.setupTargets` 只选本次机器和入站，临时指定角色，默认纯自建极简 YAML。单机直连，双机落地使用前置。VMess-WS 域名、Host、路径贯通二维码、YAML、JS。 | `openConfigExporter`, `getExportCredentials`, `buildStandardNodeLink`, `renderSingleProxyYaml` |
 | `/src/styles/tokens.css` | 全站唯一 Design Tokens（Light/Dark 双主题 + 6 强调色 + 紧凑密度） | CSS Custom Properties (`--bg`, `--blue`, `--space-*`, `--radius-*`) |
 | `/src/styles/layout.css` | 响应式侧边栏、主画布、网格与顶部快捷栏布局 | 布局类 (`.sidebar`, `.main`, `.grid-2`, `.grid-3`, `.grid-4`) |
 | `/src/styles/components.css` | 统一卡片、胶囊、分段开关、弹窗、终端、能力矩阵与资产中心自适应账号栅格/按厂分组/内联建账样式 | 组件类 (`.card`, `.pill`, `.btn`, `.sub-panel`, `.exit-tile`, `.cap-strip`, `.proto-chip`, `.assets-account-grid`, `.assets-group-box`, `.assets-card-actions`) |
@@ -74,6 +78,10 @@
 
 | 模块路径 | 职责说明 |
 | :--- | :--- |
+| `/src-tauri/src/provision.rs` | 无 Tauri 引用。通过 `ssh_client::exec_ssh_script` 的固定 `sh -s` 与 stdin 执行单次体检 `preflight_machine`。安装 `install_singbox_official` 在 Debian/Ubuntu 用临时 Signed-By 官方 APT 源下载并解包，在其他 Linux 用 [官方 Release](https://github.com/SagerNet/sing-box/releases/latest) 清单或该资产的 SHA-256 digest 生成校验输入，必须通过 `sha256sum -c checksums.txt`。已达版本且有配置可跳过。缺配置时生成回环控制器和直出，1.13 以前附 block，1.13 起用 reject 规则保护控制端口，依据 [上游迁移说明](https://sing-box.sagernet.org/deprecated/)。保留已有服务参数，支持 systemd/OpenRC。 |
+| `/src-tauri/src/dns_check.rs` | 无 Tauri 引用。`validate_domain` 同时供证书校验复用。`verify_domain_dns` 并发查询 A/AAAA，阿里 DoH 失败回退 Cloudflare，拒绝 Fake-IP 响应。返回真实地址匹配、CF 橙云段提示和限定数量的目标 IP TCP 结果。UDP 协议仍需客户端握手验证。 |
+| `/src-tauri/src/commands.rs` · `/src-tauri/src/lib.rs` | 新增注册 `preflight_setup_node(nodeId)`、`install_singbox_node(nodeId,req)`、`verify_domain_dns(domain,expectedIp,requireGrayCloud,checkPorts)`。扩展 `mutate_node_inbound` 的扁平 TLS/WS 请求，向导添加后按原机器身份登记服务端口、Reality 公钥。回写失败可用 `sync_setup` 校对已有入站并补写。本机与扩展 VPS 缺 Python 时可通过 POSIX 路径读取、修改、恢复及导出。 |
+| `/src-tauri/src/alpine/{config,ssh,audit}.rs` · `/src-tauri/assets/remote_agent.py` · `/src-tauri/assets/remote_agent_alpine.sh` | VLESS Reality、SS-2022、SOCKS、HTTP、Mixed 和 Hysteria 2、TUIC、AnyTLS、Trojan、VMess-WS 十种入站。Reality 缺密钥时在远端生成，回传公钥。TLS 支持 `acme_native`、`existing_files`、`origin_pem`。证书和配置经 SSH stdin 传递，Origin 文件 0600。远端锁、POSIX `config_snapshot` 摘要比对、备份、临时校验、原子替换、重载与失败回滚。UFW 先识别并放行 SSH，再按传输协议放行服务及 ACME 端口，识别失败停止。 |
 | `/src-tauri/src/lib.rs` | Tauri 应用装配与全部 IPC 命令注册表（`#![deny(dead_code, unused_imports)]`） |
 | `/src-tauri/src/config.rs` · `ExportPresetConfig` | `standaloneLayout`、`landingAccessMode`、`allowGroupAirportSelect`、`mediaGoogleRegionMode`、`mrsMirrorId`、`includeCnFallbackDirect` 支持旧 JSON 向后兼容与往返持久化。 |
 | `/src-tauri/src/config.rs` | 本机配置读写和主机互换事务。`AppConfig` 与 `NatNodeConfig` 支持拓扑、账号、周期价等兼容字段。`clear_primary_binding` 保留应用偏好与资产清单，`promote_primary_binding` 迁移导出引用及配额并通过 `preserve_inherited_ssh_keys` 固化空密钥扩展机的旧主密钥，`apply_primary_engine_profile` 同步刷新 `primaryNodeMetadata` 防降级回退旧路径，`build_vless_link` 采用 RFC 3986 片段编码（空格为 `%20`）。 |
@@ -92,6 +100,8 @@
 
 | 脚本路径 | 验证内容 |
 | :--- | :--- |
+| `/scripts/verify-all.mjs` · 搭建向导 | `npm run lint` 验证三处入口、三条命令、核心零 Tauri、外链、七协议、三种证书、重复安装及端口/标签冲突、WS 分享和双机诊断。内存 Demo 用 `example.com` 验证正常解析、`cdn.example.com` 模拟橙云、`pending.example.com` 模拟未生效。 |
+| Rust 模块内单测 | `cargo test --manifest-path src-tauri/Cargo.toml` 覆盖白名单、版本及官方资产、DoH、CF、十协议、PEM、配置事务、UFW 缺 SSH 阻断和机器身份回写。Windows 的 POSIX 用例使用 Git 自带 sh。`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` 检查全部目标。 |
 | `/scripts/verify-all.mjs` | Import / DOM / IPC、原生弹窗、远端脚本 LF、隐私、离线导出与二维码；覆盖解绑空态、粘贴确认与断连、终端默认命令、总览新增控件与 Demo 指标、SSH 能力与快填、分享链接与 SSH 文本解析、月费去重、方案引用、主副互换、扩展机审计/日志隔离、多机按厂分组/未建账发现、统一编辑与切机顶栏同步防错回归，以及 APAC 词边界、`gecko`/`1\s*💎` 排除、JS `proxy-providers` 过滤、规则遮蔽/死组防线、13 域防送中、AI 4 份规则集、`standalone_minimal` 运维/AI/Fake-IP 黑名单与 120s/3000ms fallback、网卡丢包/泛洪/TCP 状态/WG 速率渲染、成员增量实时速率与 11 协议单节点链接/YAML 回归。 |
 | `/scripts/privacy-check.mjs` | 个人配置文件、私钥、订阅 Token 与非 RFC 5737 公网 IP 零泄漏扫描 |
 | `/scripts/verify-all.mjs` · M1–M4 | 覆盖静默刷新失败保帧、60 秒留存、双机目的与来源归属、三次握手响应、成员凭证差异、三种自建布局、五种机场输入、镜像及规则引用闭合。对三种成品验证 DNS、嗅探、双层 IPv6 与国内直连优先顺序，检查损坏成品阻断以及 Vision、SNI 告警边界。 |

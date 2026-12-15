@@ -175,6 +175,97 @@ console.log('\n=== [2/4] 导出引擎、倍率过滤与 Demo Mock 回归 ===');
 const clientExport = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'client-export.js')).href);
 const formatMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'format.js')).href);
 const demoMod = await import(pathToFileURL(path.join(SRC_DIR, 'utils', 'demo-mock.js')).href);
+const setupUi = await import('../src/constants/ui-constants.js');
+
+check('搭建向导 · 三入口、纯 Rust 核心、外链和协议矩阵一致', () => {
+  const wizard = fs.readFileSync(path.join(SRC_DIR, 'components', 'setup-wizard.js'), 'utf8');
+  for (const page of ['overview', 'assets', 'singbox']) {
+    assert.ok(htmlText.includes('id="' + page + 'SetupWizardBtn"'));
+    assert.ok(fs.readFileSync(path.join(SRC_DIR, 'pages', page + '.js'), 'utf8').includes('openSetupWizard('));
+  }
+  for (const file of ['provision.rs', 'dns_check.rs']) {
+    const source = fs.readFileSync(path.join(ROOT, 'src-tauri', 'src', file), 'utf8');
+    assert.doesNotMatch(source, /\btauri\s*::|\bAppHandle\b|\buse\s+tauri\b/);
+  }
+  for (const name of ['preflight_setup_node', 'install_singbox_node', 'verify_domain_dns']) {
+    assert.ok(libRsText.includes('commands::' + name));
+    assert.ok(wizard.includes("invokeCmd('" + name + "'"));
+    assert.ok(demoMockText.includes("case '" + name + "'"));
+  }
+  assert.doesNotMatch(wizard, /window\.open|open_account_window|<iframe|<webview/i);
+  assert.ok(wizard.includes('openExternal('));
+  assert.equal(setupUi.EXTERNAL_GUIDE_LINKS.dns.length, 4);
+  assert.ok(Object.values(setupUi.EXTERNAL_GUIDE_LINKS).flat().every(({ url }) => new URL(url).protocol === 'https:'));
+  assert.equal(setupUi.SETUP_WIZARD_DEFAULTS.steps.length, 5);
+  assert.deepEqual(setupUi.SETUP_WIZARD_MODES.chain.roles, ['front', 'landing']);
+  assert.equal(setupUi.PROTOCOL_TLS_REQUIREMENTS.vmess.category, 'cdn');
+  for (const proto of ['hysteria2', 'tuic', 'anytls', 'trojan']) {
+    assert.equal(setupUi.PROTOCOL_TLS_REQUIREMENTS[proto].category, 'gray_cloud');
+  }
+});
+
+await checkAsync('搭建 Demo · 预检、幂等安装、灰云与橙云提示、端口去重', async () => {
+  demoMod.resetDemoState();
+  const { demoInvoke } = demoMod;
+  const nodeId = 'vps_main';
+  const before = await demoInvoke('preflight_setup_node', { nodeId });
+  assert.deepEqual(before.sshPorts, [22]);
+  const install = (upgrade) => demoInvoke('install_singbox_node', { nodeId, req: { upgrade } });
+  assert.equal((await install(false)).skipped, false);
+  assert.equal((await install(false)).skipped, true);
+  assert.equal((await install(true)).skipped, false);
+  assert.equal((await demoInvoke('preflight_setup_node', { nodeId })).supportsAnytls, true);
+  const verify = (domain, requireGrayCloud = true) => demoInvoke('verify_domain_dns', {
+    domain, requireGrayCloud, expectedIp: '198.51.100.10', checkPorts: [443, 80, 443],
+  });
+  const ok = await verify('example.com');
+  assert.ok(ok.matches && !ok.cloudflare);
+  assert.deepEqual(ok.ports.map((item) => item.port), [80, 443]);
+  assert.match((await verify('cdn.example.com')).warning, /灰云/);
+  assert.equal((await verify('cdn.example.com', false)).warning, '');
+  assert.deepEqual((await verify('pending.example.com')).ips, []);
+  await assert.rejects(verify('example.com;id'));
+  demoMod.resetDemoState();
+});
+
+await checkAsync('搭建 Demo · 七协议、三证书模式、WS 链接与 YAML、单端重试和双机诊断', async () => {
+  demoMod.resetDemoState();
+  const { demoInvoke } = demoMod;
+  const nodeId = 'vps_demo_sui';
+  const modes = [
+    { certMode: 'acme_native', email: 'admin@example.com', provider: 'letsencrypt' },
+    { certMode: 'existing_files', certificatePath: '/etc/example.com.crt', keyPath: '/etc/example.com.key' },
+    { certMode: 'origin_pem', certificatePem: 'demo-cert-only', keyPem: 'demo-key-only' },
+  ];
+  for (const [i, proto] of ['vless', 'shadowsocks', 'hysteria2', 'tuic', 'anytls', 'trojan', 'vmess'].entries()) {
+    const tag = 'test-' + proto;
+    const payload = { op: 'add', setup: true, tag, proto, port: 22000 + i, username: 'demo',
+      ...(i >= 2 ? { domain: 'example.com', ...modes[i % modes.length] } : { sni: 'example.com' }),
+      ...(proto === 'vmess' ? { wsHost: 'ws.example.com', wsPath: '/setup-ws' } : {}),
+    };
+    const result = await demoInvoke('mutate_node_inbound', { nodeId, payload });
+    if (proto === 'vless') assert.ok(result.publicKey);
+    await assert.rejects(demoInvoke('mutate_node_inbound', { nodeId, payload }));
+    const { data } = await demoInvoke('get_singbox_config', { nodeId });
+    const inb = data.inbounds.find((item) => item.tag === tag);
+    assert.equal(inb.type, proto);
+    assert.ok(inb.usersDetail.length);
+    if (proto === 'tuic') assert.ok(inb.usersDetail[0].uuid && inb.usersDetail[0].password);
+    if (i >= 2) assert.equal(inb.certMode, payload.certMode);
+    assert.doesNotMatch(JSON.stringify(data), /demo-key-only|demo-cert-only/);
+    const uri = formatMod.buildStandardNodeLink(inb, data.host, data.publicKey);
+    assert.ok(uri.startsWith((proto === 'shadowsocks' ? 'ss' : proto) + '://'));
+    if (proto === 'vmess') {
+      const link = JSON.parse(Buffer.from(uri.slice(8), 'base64').toString('utf8'));
+      assert.deepEqual([link.net, link.path, link.host, link.add], ['ws', '/setup-ws', 'ws.example.com', 'example.com']);
+      const yaml = formatMod.buildMihomoYaml(inb, data.host);
+      for (const part of ['network: ws', 'ws-opts:', '/setup-ws', 'ws.example.com']) assert.ok(yaml.includes(part));
+    }
+  }
+  const hop = await demoInvoke('probe_hop_latency', { fromNodeId: 'vps_main', targetHost: '198.51.100.45', targetPort: 22006 });
+  assert.equal(hop.samplesMs.length, 3);
+  demoMod.resetDemoState();
+});
 const { CORE_CN_FALLBACK_DOMAINS, EXPORT_QUIC_BLOCK_RULE, DEFAULT_SNIPPETS, TERM_PASTE_GUARD } = await import('../src/constants/ui-constants.js');
 
 check('默认终端命令使用现行账本路径，新增终端和体检控件均有唯一 HTML 入口', () => {

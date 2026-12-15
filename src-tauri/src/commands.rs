@@ -18,10 +18,13 @@ use crate::config::{
     NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
 };
 use crate::constants::{
-    DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SERVICE_PORT, DEFAULT_SNI, HOP_PROBE_SAMPLE_COUNT,
+    DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SERVICE_PORT, DEFAULT_SNI, DEFAULT_VPS_SINGBOX_CONFIG,
+    HOP_PROBE_SAMPLE_COUNT, INBOUND_APPLY_TIMEOUT_MS,
     HOP_PROBE_TIMEOUT_MS, INBOUND_TAG_PATTERN, MAIN_WINDOW_LABEL, MEMBER_NAME_PATTERN,
     SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS, TOPOLOGY_ROLES, TRAFFIC_BILLING_MODES,
 };
+use crate::dns_check::{self, DnsVerifyReport};
+use crate::provision::{self, InstallReport, InstallSingboxRequest, PreflightReport};
 use crate::mihomo::MihomoClient;
 use crate::ssh_client::{
     launch_ssh_key_wizard, probe_ssh_target_quick_fill, validate_ssh_target, PersistentSshClient,
@@ -216,6 +219,31 @@ fn resolve_vps_target(cfg: &AppConfig, node_id: Option<&str>) -> Result<Resolved
 
 fn bad_request(msg: impl Into<String>) -> SshError {
     SshError::new("VALIDATION_ERROR", msg, None)
+}
+
+#[tauri::command]
+pub async fn preflight_setup_node(node_id: String) -> Result<PreflightReport, SshError> {
+    let target = resolve_vps_target(&load_config(), Some(&node_id))?.target;
+    provision::preflight_machine(&target).await
+}
+
+#[tauri::command]
+pub async fn install_singbox_node(
+    node_id: String,
+    req: InstallSingboxRequest,
+) -> Result<InstallReport, SshError> {
+    let target = resolve_vps_target(&load_config(), Some(&node_id))?.target;
+    provision::install_singbox_official(&target, &req).await
+}
+
+#[tauri::command]
+pub async fn verify_domain_dns(
+    domain: String,
+    expected_ip: String,
+    require_gray_cloud: bool,
+    check_ports: Vec<u16>,
+) -> Result<DnsVerifyReport, SshError> {
+    dns_check::verify_domain_dns(&domain, &expected_ip, require_gray_cloud, &check_ports).await
 }
 
 /// 诊断只连接另一台受管独立 VPS 已配置的服务端口。
@@ -1023,7 +1051,7 @@ pub async fn get_logs(
         "ok": true,
         "logs": res["logs"],
         "source": res.get("source").cloned().unwrap_or_else(|| json!("sing-box")),
-        "installed": res.get("installed").cloned().unwrap_or_else(|| json!(true))
+        "installed": res.get("installed").cloned().unwrap_or(Value::Bool(true))
     }))
 }
 
@@ -1073,10 +1101,7 @@ pub async fn get_singbox_config(
 ) -> Result<Value, SshError> {
     let cfg = load_config();
     let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
-    let (mut data, _) = state
-        .ssh
-        .call_target(&meta.target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
-        .await?;
+    let mut data = read_vps_inbounds(&state.ssh, &cfg, &meta.target, false).await?;
     if let Some(obj) = data.as_object_mut() {
         obj.insert("host".to_string(), json!(meta.target.host));
         obj.insert("publicKey".to_string(), json!(meta.reality_public_key));
@@ -1092,16 +1117,20 @@ pub async fn restore_singbox_backup(
 ) -> Result<Value, SshError> {
     let cfg = load_config();
     let meta = resolve_vps_target(&cfg, node_id.as_deref())?;
-    let (res, _) = state
-        .ssh
-        .call_target(
+    let node = posix_node(&cfg, &meta.target.node_id)?;
+    if node.singbox_config_path != crate::constants::DEFAULT_NAT_SINGBOX_CONFIG {
+        match state.ssh.call_target(
             &meta.target,
             "sb_inbound",
             json!({ "op": "restore", "backup": backup }),
-            SSH_MUTATE_CALL_TIMEOUT_MS,
-        )
-        .await?;
-    Ok(res)
+            INBOUND_APPLY_TIMEOUT_MS,
+        ).await {
+            Ok((value, _)) => return Ok(value),
+            Err(err) if err.code == "NO_PYTHON3" => {}
+            Err(err) => return Err(err),
+        }
+    }
+    restore_alpine_backup(&node, &cfg.key_path, &backup).await
 }
 
 // ---------- 三端统一入站协议增删改 & 跨节点用户归属矩阵 ----------
@@ -1114,70 +1143,181 @@ fn find_nat_node(cfg: &AppConfig, node_id: &str) -> Result<NatNodeConfig, SshErr
         .ok_or_else(|| bad_request("未找到指定的 NAT 节点"))
 }
 
+/// 将主 VPS 投影到既有轻量适配器，确保无 Python 时读写和导出使用同一份配置。
+fn posix_node(cfg: &AppConfig, id: &str) -> Result<NatNodeConfig, SshError> {
+    if id != "vps_main" {
+        return find_nat_node(cfg, id);
+    }
+    let path = &cfg.engine_profile.config_path;
+    Ok(NatNodeConfig {
+        id: id.into(),
+        name: cfg.name.clone(),
+        node_role: "vps".into(),
+        public_ip: cfg.host.clone(),
+        ssh_port: cfg.ssh_port,
+        ssh_user: cfg.user.clone(),
+        ssh_key_path: cfg.key_path.clone(),
+        reality_public_key: cfg.reality_public_key.clone(),
+        singbox_config_path: if path.is_empty() {
+            DEFAULT_VPS_SINGBOX_CONFIG.into()
+        } else {
+            path.clone()
+        },
+        ..Default::default()
+    })
+}
+
+async fn read_vps_inbounds(
+    ssh: &PersistentSshClient,
+    cfg: &AppConfig,
+    target: &SshTarget,
+    fast: bool,
+) -> Result<Value, SshError> {
+    let node = posix_node(cfg, &target.node_id)?;
+    if node.singbox_config_path != crate::constants::DEFAULT_NAT_SINGBOX_CONFIG {
+        match ssh
+            .call_target(target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
+            .await
+        {
+            Ok((data, _)) => return Ok(data),
+            Err(err) if err.code == "NO_PYTHON3" => {}
+            Err(err) => return Err(err),
+        }
+    }
+    if fast {
+        fetch_alpine_config_fast(&node, &cfg.key_path).await
+    } else {
+        fetch_alpine_config(&node, &cfg.key_path).await
+    }
+}
+
+fn record_inbound(
+    cfg: &mut AppConfig,
+    node: &NatNodeConfig,
+    key: Option<&str>,
+    port: Option<u16>,
+) -> Result<(), String> {
+    let current = posix_node(cfg, &node.id).map_err(|err| err.error)?;
+    if current.public_ip != node.public_ip
+        || current.ssh_port != node.ssh_port
+        || current.ssh_user != node.ssh_user
+    {
+        return Err("操作期间机器绑定已更改，请重新读取节点".into());
+    }
+    if node.id == "vps_main" {
+        if let Some(key) = key {
+            cfg.reality_public_key = key.into();
+        }
+        if let Some(port) = port {
+            cfg.service_port = port;
+        }
+    } else if let Some(target) = cfg.nat_nodes.iter_mut().find(|n| n.id == node.id) {
+        if let Some(key) = key {
+            target.reality_public_key = key.into();
+        }
+        if let Some(port) = port {
+            target.service_port = port;
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn mutate_node_inbound(
     node_id: String,
     payload: InboundMutateInput,
     state: State<'_, AppState>,
 ) -> Result<Value, SshError> {
+    crate::alpine::config::validate_inbound_tls(&payload)?;
     let cfg = load_config();
-    let use_vps_rpc = node_id == "vps_main"
-        || cfg
-            .nat_nodes
-            .iter()
-            .any(|n| n.id == node_id && n.node_role == "vps" && n.ssh_port > 0);
-    if use_vps_rpc {
-        if matches!(payload.op.as_str(), "add" | "edit") {
-            if let Some(ref tag) = payload.tag {
-                let tag_re = INBOUND_TAG_RE.get_or_init(|| {
-                    Regex::new(INBOUND_TAG_PATTERN).expect("valid inbound tag regex")
-                });
-                if !tag_re.is_match(tag.trim()) {
-                    return Err(bad_request(
-                        "节点标识仅支持 2-32 位英文字母、数字、下划线或短横线",
-                    ));
-                }
+    let node = posix_node(&cfg, &node_id)?;
+    if payload.setup && payload.op == "sync_setup" {
+        let target = resolve_vps_target(&cfg, Some(&node_id))?.target;
+        let data = read_vps_inbounds(&state.ssh, &cfg, &target, true).await?;
+        let port = payload
+            .port
+            .filter(|port| *port != 0)
+            .ok_or_else(|| bad_request("请提供已创建的服务端口"))?;
+        let matches = data["inbounds"].as_array().is_some_and(|items| {
+            items.iter().any(|item| {
+                item["tag"].as_str() == payload.tag.as_deref()
+                    && item["type"].as_str() == payload.proto.as_deref()
+                    && item["listenPort"].as_u64() == Some(u64::from(port))
+            })
+        });
+        if !matches {
+            return Err(bad_request("未找到对应的远端入站，请重新体检"));
+        }
+        let key = payload.public_key.as_deref().filter(|key| !key.is_empty());
+        if let Some(key) = key {
+            if payload.proto.as_deref() != Some("vless")
+                || key.len() != 43
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            {
+                return Err(bad_request("Reality 公钥格式不正确"));
             }
         }
+        try_update_config(|cfg| record_inbound(cfg, &node, key, Some(port)))
+            .map_err(|err| SshError::new("CONFIG_SAVE_ERR", err, None))?;
+        return Ok(json!({"ok": true}));
+    }
+    if matches!(payload.op.as_str(), "add" | "edit") {
+        let tag_re = INBOUND_TAG_RE
+            .get_or_init(|| Regex::new(INBOUND_TAG_PATTERN).expect("valid inbound tag regex"));
+        if payload
+            .tag
+            .as_deref()
+            .is_some_and(|tag| !tag_re.is_match(tag))
+        {
+            return Err(bad_request(
+                "节点标识仅支持 2-32 位英文字母、数字、下划线或短横线",
+            ));
+        }
+    }
+    let use_rpc = node.node_role == "vps"
+        && node.ssh_port > 0
+        && node.singbox_config_path != crate::constants::DEFAULT_NAT_SINGBOX_CONFIG;
+    let mut response = None;
+    if use_rpc {
         let meta = resolve_vps_target(&cfg, Some(&node_id))?;
-        let rpc_res = state
+        let mut params = json!(&payload);
+        if let Some(fields) = params.as_object_mut() {
+            fields.retain(|_, value| !value.is_null());
+        }
+        match state
             .ssh
-            .call_target(
-                &meta.target,
-                "sb_inbound",
-                json!({
-                    "op": payload.op,
-                    "origTag": payload.orig_tag,
-                    "tag": payload.tag,
-                    "proto": payload.proto,
-                    "port": payload.port,
-                    "sni": payload.sni.clone().unwrap_or_else(|| DEFAULT_SNI.to_string()),
-                    "method": payload.method,
-                    "username": payload.username,
-                    "password": payload.password,
-                    "origName": payload.orig_name,
-                    "skipUfw": payload.skip_ufw.unwrap_or(false)
-                }),
-                SSH_MUTATE_CALL_TIMEOUT_MS,
-            )
-            .await;
-        match rpc_res {
-            Ok((res, _)) => return Ok(res),
-            Err(err) if err.code == "NO_PYTHON3" && node_id != "vps_main" => {}
+            .call_target(&meta.target, "sb_inbound", params, INBOUND_APPLY_TIMEOUT_MS)
+            .await
+        {
+            Ok((value, _)) => response = Some(value),
+            Err(err) if err.code == "NO_PYTHON3" => {}
             Err(err) => return Err(err),
         }
     }
-
-    let node = find_nat_node(&cfg, &node_id)?;
-    let (res, derived_pbk) = mutate_alpine_inbound(&node, &cfg.key_path, &payload).await?;
-    if let Some(pbk) = derived_pbk {
-        let _ = update_config(|c| {
-            if let Some(target) = c.nat_nodes.iter_mut().find(|n| n.id == node_id) {
-                target.reality_public_key = pbk;
-            }
-        });
+    let result = match response {
+        Some(value) => value,
+        None => {
+            mutate_alpine_inbound(&node, &cfg.key_path, &payload)
+                .await?
+                .0
+        }
+    };
+    let key = result["publicKey"].as_str().filter(|key| !key.is_empty());
+    let port = payload
+        .port
+        .filter(|_| payload.setup && payload.op == "add");
+    if key.is_some() || port.is_some() {
+        try_update_config(|cfg| record_inbound(cfg, &node, key, port)).map_err(|error| {
+            SshError::new(
+                "CONFIG_SAVE_ERR",
+                format!("远端已生效，本机节点信息保存失败：{error}"),
+                key.map(str::to_owned),
+            )
+        })?;
     }
-    Ok(res)
+    Ok(result)
 }
 
 #[tauri::command]
@@ -1195,12 +1335,8 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
             return None;
         }
         let target = resolve_vps_target(&cfg, None).ok()?.target;
-        let item = match state
-            .ssh
-            .call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
-            .await
-        {
-            Ok((data, _)) => json!({
+        let item = match read_vps_inbounds(&state.ssh, &cfg, &target, true).await {
+            Ok(data) => json!({
                 "nodeId": "vps_main",
                 "nodeKind": "vps", "nodeRole": "vps", "topologyRole": cfg.topology_role,
                 "name": cfg.name,
@@ -1244,7 +1380,7 @@ pub async fn get_all_nodes_users(state: State<'_, AppState>) -> Result<Value, Ss
                         "inbounds": []
                     });
                 }
-                let result = if nat.node_role == "vps" {
+                let result = if nat.node_role == "vps" && nat.singbox_config_path != crate::constants::DEFAULT_NAT_SINGBOX_CONFIG {
                     let target = SshTarget { node_id: nat.id.clone(), host: nat.public_ip.clone(), ssh_port: nat.ssh_port,
                         user: nat.ssh_user.clone(), key_path: if nat.ssh_key_path.is_empty() { fallback_key.clone() } else { nat.ssh_key_path.clone() } };
                     match ssh.call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
@@ -2003,6 +2139,32 @@ pub fn open_export_folder(file_path: Option<String>, app: AppHandle) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_records_generated_key_and_port_only_on_the_original_machine() {
+        let mut cfg = AppConfig {
+            host: "192.0.2.11".into(),
+            nat_nodes: vec![NatNodeConfig {
+                id: "landing".into(),
+                public_ip: "198.51.100.11".into(),
+                node_role: "vps".into(),
+                ssh_port: 2222,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let primary = posix_node(&cfg, "vps_main").unwrap();
+        let landing = posix_node(&cfg, "landing").unwrap();
+        record_inbound(&mut cfg, &primary, Some("demo-main"), Some(443)).unwrap();
+        record_inbound(&mut cfg, &landing, Some("demo-landing"), Some(8443)).unwrap();
+        assert_eq!(cfg.reality_public_key, "demo-main");
+        assert_eq!(cfg.service_port, 443);
+        assert_eq!(cfg.nat_nodes[0].reality_public_key, "demo-landing");
+        assert_eq!(cfg.nat_nodes[0].service_port, 8443);
+        cfg.host = "203.0.113.11".into();
+        assert!(record_inbound(&mut cfg, &primary, Some("stale"), None).is_err());
+        assert_eq!(cfg.reality_public_key, "demo-main");
+    }
 
     #[test]
     fn vps_resolution_rejects_empty_unbound_and_nat_targets() {

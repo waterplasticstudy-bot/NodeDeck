@@ -3,6 +3,8 @@
 import base64
 import datetime
 import glob
+import contextlib
+import functools
 import json
 import ipaddress
 import os
@@ -14,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.request
 import uuid
 
@@ -29,10 +32,11 @@ PROTO_UFW_TRANSPORTS = {
     "wireguard": ("udp",),
     "shadowsocks": ("tcp", "udp"),
 }                                                # 协议对应 UFW 放行传输层映射（未命中默认 tcp）
-SINGBOX_DIR = "/etc/sing-box"                    # sing-box 配置目录
-CONFIG_PATH = "/etc/sing-box/config.json"        # sing-box 主配置文件
-TMP_CONFIG_PATH = "/etc/sing-box/.config.json.tmp"  # 原子写入校验临时文件
-DISABLED_USERS_PATH = "/etc/sing-box/disabled_users.json"  # 已暂停成员归档文件
+SINGBOX_DIR = "/etc/sing-box"
+if not os.path.isfile(f"{SINGBOX_DIR}/config.json") and os.path.isfile("/usr/local/etc/sing-box/config.json"):
+    SINGBOX_DIR = "/usr/local/etc/sing-box"
+CONFIG_PATH = f"{SINGBOX_DIR}/config.json"        # sing-box 主配置文件
+DISABLED_USERS_PATH = f"{SINGBOX_DIR}/disabled_users.json"  # 已暂停成员归档文件
 BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
@@ -63,6 +67,13 @@ MIN_HIGH_LISTEN_PORT = 1024                      # 常规高位监听端口下�
 DEFAULT_SNI = "www.microsoft.com"                # 默认 Reality 伪装域名
 DEFAULT_VLESS_FLOW = "xtls-rprx-vision"          # 默认 VLESS 流控
 SS2022_METHOD = "2022-blake3-aes-128-gcm"        # 新增 Shadowsocks-2022 加密套件
+# TLS 入站允许值与证书存储位置，保持与桌面常量注册表一致。
+TLS_INBOUND_PROTOS = ("hysteria2", "tuic", "anytls", "trojan", "vmess")
+CERT_DIR = "/etc/sing-box/certs"
+ACME_DATA_DIR = "/var/lib/sing-box/acme"
+DEFAULT_WS_PATH = "/nodedeck"
+DOMAIN_PATTERN = r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+CONFIG_LOCK_DEPTH = 0                         # 单线程 RPC 的可重入配置事务锁，与 POSIX 路径一致
 LEDGER_DIR = "/var/lib/nodedeck"                 # 持久化成员流量账本目录
 LEDGER_JSON_PATH = "/var/lib/nodedeck/traffic_ledger.json"  # 持久化流量账本文件
 LEDGER_FALLBACK_JSON_PATH = "/etc/sing-box/traffic_ledger.json"  # POSIX 账本兼容路径
@@ -365,6 +376,90 @@ def _ufw_transports_for(proto):
     return PROTO_UFW_TRANSPORTS.get(str(proto or "").strip().lower(), ("tcp",))
 
 
+def _protect_ssh_before_ufw():
+    ports = set()
+    out, _, _ = run_cmd(["sshd", "-T"], timeout=5)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "port" and parts[1].isdigit():
+            ports.add(int(parts[1]))
+    connection = os.environ.get("SSH_CONNECTION", "").split()
+    if len(connection) == 4 and connection[-1].isdigit():
+        ports.add(int(connection[-1]))
+    out, _, _ = run_cmd(["ss", "-ltnp"], timeout=5)
+    for line in out.splitlines():
+        parts = line.split()
+        if "sshd" in line and len(parts) >= 4:
+            value = parts[3].rsplit(":", 1)[-1]
+            if value.isdigit():
+                ports.add(int(value))
+    ports = {port for port in ports if 1 <= port <= 65535}
+    if not ports:
+        raise RuntimeError("无法确认活跃 SSH 端口，已阻断 UFW 变更")
+    for port in sorted(ports):
+        out, err, rc = run_cmd(["ufw", "allow", f"{port}/tcp"], timeout=10)
+        if rc:
+            raise RuntimeError("SSH 端口放行失败：" + (err or out))
+    return ports
+
+
+def _restart_singbox():
+    if shutil.which("systemctl"):
+        out, err, rc = run_cmd(["systemctl", "reload-or-restart", "sing-box"], timeout=30)
+        if not rc:
+            _, _, rc = run_cmd(["systemctl", "is-active", "--quiet", "sing-box"], timeout=5)
+    elif shutil.which("rc-service"):
+        out, err, rc = run_cmd(["rc-service", "sing-box", "restart"], timeout=30)
+        if not rc:
+            _, _, rc = run_cmd(["rc-service", "sing-box", "status"], timeout=5)
+    else:
+        raise RuntimeError("未找到 systemd 或 OpenRC 服务")
+    if rc:
+        raise RuntimeError("sing-box 重载失败：" + (err or out))
+
+
+def _apply_ufw(ssh_ports, add, remove, acme, undo):
+    """只记录本事务实际新增或删除的业务规则，保留 SSH 与原有规则。"""
+    additions = {(add[0], tr) for tr in _ufw_transports_for(add[1])} if add[0] else set()
+    if acme:
+        additions.update({(80, "tcp"), (443, "tcp")})
+    removals = {(remove[0], tr) for tr in _ufw_transports_for(remove[1])} if remove[0] else set()
+    for port, transport in sorted(additions | removals):
+        if transport == "tcp" and port in ssh_ports:
+            continue
+        adding = (port, transport) in additions
+        rule = f"{port}/{transport}"
+        allow = ["ufw", "allow", rule]
+        delete = ["ufw", "delete", "allow", rule]
+        out, err, rc = run_cmd(allow if adding else delete, timeout=10)
+        if rc:
+            raise RuntimeError("UFW 变更失败：" + (err or out))
+        if "Skipping" not in out and ("Rule added" in out or "Rules updated" in out or "Rule deleted" in out):
+            undo.append(delete if adding else allow)
+
+
+def _serialized_config(function):
+    @functools.wraps(function)
+    def wrapped(*args, **kwargs):
+        global CONFIG_LOCK_DEPTH
+        outer = CONFIG_LOCK_DEPTH == 0
+        lock_path = CONFIG_PATH + ".nodedeck-lock"
+        if outer:
+            try:
+                os.mkdir(lock_path, 0o700)
+            except FileExistsError as exc:
+                raise RuntimeError("配置正在被其他操作修改，请稍后重试") from exc
+        CONFIG_LOCK_DEPTH += 1
+        try:
+            return function(*args, **kwargs)
+        finally:
+            CONFIG_LOCK_DEPTH -= 1
+            if outer:
+                os.rmdir(lock_path)
+    return wrapped
+
+
+@_serialized_config
 def atomic_apply_config(
     sc,
     disabled_users=None,
@@ -373,57 +468,74 @@ def atomic_apply_config(
     ufw_proto_add="tcp",
     ufw_proto_del="tcp",
     skip_ufw=False,
+    certificate_args=None,
 ):
-    """备份 → 临时写入 → sing-box check 语法校验 → 原子替换 → 延迟平滑重启与失败自动回滚。"""
-    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    """备份、临时写入、校验、原子替换、同步重载；失败恢复证书及配置。"""
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     bak_path = f"{CONFIG_PATH}.bak.{ts}"
     shutil.copy2(CONFIG_PATH, bak_path)
-
-    with open(TMP_CONFIG_PATH, "w", encoding="utf-8") as f:
-        json.dump(sc, f, indent=2, ensure_ascii=False)
-        f.write("\n")
-    os.chmod(TMP_CONFIG_PATH, 0o600)
-
-    out, err, rc = run_cmd([resolve_singbox_bin(), "check", "-c", TMP_CONFIG_PATH], timeout=10)
-    if rc != 0:
-        try:
-            os.remove(TMP_CONFIG_PATH)
-        except Exception:
-            pass
-        raise RuntimeError("sing-box 配置校验未通过，已取消修改：" + (err or out))
-
-    os.replace(TMP_CONFIG_PATH, CONFIG_PATH)
-    os.chmod(CONFIG_PATH, 0o600)
-
-    if disabled_users is not None:
-        with open(DISABLED_USERS_PATH, "w", encoding="utf-8") as f:
-            json.dump(disabled_users, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-        os.chmod(DISABLED_USERS_PATH, 0o600)
-
-    if not skip_ufw:
-        if ufw_port_add:
-            for tr in _ufw_transports_for(ufw_proto_add):
-                run_cmd(["ufw", "allow", f"{ufw_port_add}/{tr}"], timeout=5)
-        if ufw_port_del:
-            for tr in _ufw_transports_for(ufw_proto_del):
-                run_cmd(["ufw", "delete", "allow", f"{ufw_port_del}/{tr}"], timeout=5)
-
-    # 延迟 0.3s 独立重启，保证当前 SSH JSON 响应先完整写回本机
-    subprocess.Popen(
-        [
-            "bash",
-            "-c",
-            (
-                f"sleep 0.3 && (systemctl restart sing-box && "
-                f'[ "$(systemctl is-active sing-box)" = active ] || '
-                f"(cp '{bak_path}' '{CONFIG_PATH}' && systemctl restart sing-box))"
-            ),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    replaced = False
+    config_owner = os.stat(CONFIG_PATH)
+    temp_path = None
+    undo_ufw = []
+    disabled_before = None
+    if disabled_users is not None and os.path.exists(DISABLED_USERS_PATH):
+        with open(DISABLED_USERS_PATH, "rb") as handle:
+            disabled_before = handle.read()
+    try:
+        with _certificate_transaction(certificate_args or {}):
+            fd, temp_path = tempfile.mkstemp(prefix=".config-", dir=SINGBOX_DIR)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(sc, f, indent=2, ensure_ascii=False)
+                f.write("\n")
+            os.chmod(temp_path, 0o600)
+            os.chown(temp_path, config_owner.st_uid, config_owner.st_gid)
+            check = [resolve_singbox_bin(), "check", "-c", temp_path]
+            relay = os.path.join(SINGBOX_DIR, "relay.json")
+            if os.path.isfile(relay):
+                check.extend(["-c", relay])
+            out, err, rc = run_cmd(check, timeout=30)
+            if rc:
+                raise RuntimeError("sing-box 配置校验未通过，已取消修改：" + (err or out))
+            acme = (certificate_args or {}).get("certMode") == "acme_native"
+            if not skip_ufw and (ufw_port_add or ufw_port_del or acme) and shutil.which("ufw"):
+                ssh_ports = _protect_ssh_before_ufw()
+                _apply_ufw(ssh_ports, (ufw_port_add, ufw_proto_add), (ufw_port_del, ufw_proto_del), acme, undo_ufw)
+            os.replace(temp_path, CONFIG_PATH)
+            replaced = True
+            _restart_singbox()
+            if disabled_users is not None:
+                with open(DISABLED_USERS_PATH, "w", encoding="utf-8") as f:
+                    json.dump(disabled_users, f, indent=2, ensure_ascii=False)
+                    f.write("\n")
+                os.chmod(DISABLED_USERS_PATH, 0o600)
+    except Exception:
+        if undo_ufw:
+            with contextlib.suppress(Exception):
+                active_ssh = _protect_ssh_before_ufw()
+                for command in reversed(undo_ufw):
+                    if int(command[-1].split("/")[0]) not in active_ssh:
+                        run_cmd(command, timeout=10)
+        if replaced:
+            fd, restore_path = tempfile.mkstemp(prefix=".restore-", dir=SINGBOX_DIR)
+            os.close(fd)
+            shutil.copy2(bak_path, restore_path)
+            os.chown(restore_path, config_owner.st_uid, config_owner.st_gid)
+            os.replace(restore_path, CONFIG_PATH)
+            with contextlib.suppress(Exception):
+                _restart_singbox()
+        if disabled_users is not None:
+            if disabled_before is None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(DISABLED_USERS_PATH)
+            else:
+                with open(DISABLED_USERS_PATH, "wb") as handle:
+                    handle.write(disabled_before)
+        raise
+    finally:
+        if temp_path:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(temp_path)
 
     backups = sorted(
         f for f in os.listdir(SINGBOX_DIR) if f.startswith(BACKUP_PREFIX)
@@ -1355,6 +1467,9 @@ def handle_sb_config(_params):
                 "listenPort": raw_inb.get("listen_port"),
                 "sni": raw_inb.get("tls", {}).get("server_name", ""),
                 "shortId": sid,
+                "transport": raw_inb.get("transport", {}).get("type", ""),
+                "wsPath": raw_inb.get("transport", {}).get("path", ""),
+                "wsHost": raw_inb.get("transport", {}).get("headers", {}).get("Host", ""),
                 "handshakeBindInterface": handshake_raw.get("bind_interface", "") if isinstance(handshake_raw, dict) else "",
                 "handshakeInet4Bind": handshake_raw.get("inet4_bind_address", "") if isinstance(handshake_raw, dict) else "",
                 "maxTimeDifference": reality_raw.get("max_time_difference", "") if isinstance(reality_raw, dict) else "",
@@ -1392,7 +1507,152 @@ def handle_sb_config(_params):
     }
 
 
+def _validate_domain(domain):
+    if not isinstance(domain, str) or not re.fullmatch(DOMAIN_PATTERN, domain):
+        raise ValueError("域名格式无效")
+    return domain
+
+
+def _validate_cert_path(path):
+    if not isinstance(path, str) or not re.fullmatch(r"/[A-Za-z0-9._/-]{1,240}", path) or any(part in (".", "..") for part in path.split("/")):
+        raise ValueError("证书路径格式无效")
+    return path
+
+
+def _validate_pem(value, labels):
+    if not isinstance(value, str) or len(value) > 65536 or "\r" in value or "\0" in value:
+        raise ValueError("PEM 必须使用 LF 换行且不超过 64 KiB")
+    lines = value.strip().splitlines()
+    if len(lines) < 3 or not any(lines[0] == f"-----BEGIN {label}-----" and lines[-1] == f"-----END {label}-----" for label in labels):
+        raise ValueError("PEM 首尾边界不匹配")
+    try:
+        base64.b64decode("".join(lines[1:-1]), validate=True)
+    except ValueError as exc:
+        raise ValueError("PEM 正文无效") from exc
+
+
+def _tls_config(args, existing=None):
+    mode = args.get("certMode")
+    if not mode:
+        if existing and existing.get("tls"):
+            return json.loads(json.dumps(existing["tls"]))
+        raise ValueError("新建 TLS 入站必须选择证书模式")
+    domain = _validate_domain(args.get("domain"))
+    result = {"enabled": True, "server_name": domain}
+    if mode == "acme_native":
+        email = args.get("email") or ""
+        provider = args.get("provider") or "letsencrypt"
+        if not re.fullmatch(r"[A-Za-z0-9_+%-]+(?:\.[A-Za-z0-9_+%-]+)*@(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}", email) or provider not in ("letsencrypt", "zerossl"):
+            raise ValueError("ACME 邮箱或提供商格式无效")
+        result["acme"] = {"domain": [domain], "data_directory": ACME_DATA_DIR, "email": email, "provider": provider}
+    elif mode == "existing_files":
+        result.update(certificate_path=_validate_cert_path(args.get("certificatePath")), key_path=_validate_cert_path(args.get("keyPath")))
+    elif mode == "origin_pem":
+        _validate_pem(args.get("certificatePem"), ("CERTIFICATE",))
+        _validate_pem(args.get("keyPem"), ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"))
+        result.update(certificate_path=f"{CERT_DIR}/{domain}.crt", key_path=f"{CERT_DIR}/{domain}.key")
+    else:
+        raise ValueError("未知证书模式")
+    return result
+
+
+@contextlib.contextmanager
+def _certificate_transaction(args):
+    previous = []
+    try:
+        if args.get("certMode") == "acme_native":
+            if os.path.islink(ACME_DATA_DIR):
+                raise ValueError("拒绝使用 ACME 目录符号链接")
+            os.makedirs(ACME_DATA_DIR, mode=0o700, exist_ok=True)
+            owner = os.stat(CONFIG_PATH)
+            os.chown(ACME_DATA_DIR, owner.st_uid, owner.st_gid)
+        if args.get("certMode") == "existing_files":
+            for field in ("certificatePath", "keyPath"):
+                path = _validate_cert_path(args.get(field))
+                with open(path, "rb") as handle:
+                    handle.read(1)
+        if args.get("certMode") == "origin_pem":
+            domain = _validate_domain(args.get("domain"))
+            if os.path.islink(CERT_DIR):
+                raise ValueError("拒绝使用证书目录符号链接")
+            os.makedirs(CERT_DIR, mode=0o700, exist_ok=True)
+            owner = os.stat(CONFIG_PATH)
+            os.chown(CERT_DIR, owner.st_uid, owner.st_gid)
+            for suffix, field, labels in (("crt", "certificatePem", ("CERTIFICATE",)), ("key", "keyPem", ("PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"))):
+                pem = args.get(field)
+                _validate_pem(pem, labels)
+                path = f"{CERT_DIR}/{domain}.{suffix}"
+                if os.path.islink(path):
+                    raise ValueError("拒绝覆盖证书符号链接")
+                old = None
+                stat = None
+                if os.path.exists(path):
+                    stat = os.stat(path)
+                    with open(path, "rb") as handle:
+                        old = handle.read()
+                previous.append((path, old, stat))
+                fd, temp = tempfile.mkstemp(prefix=".cert-", dir=CERT_DIR)
+                try:
+                    with os.fdopen(fd, "w", encoding="ascii", newline="\n") as handle:
+                        handle.write(pem)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.chmod(temp, 0o600)
+                    os.chown(temp, owner.st_uid, owner.st_gid)
+                    os.replace(temp, path)
+                finally:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(temp)
+        yield
+    except Exception:
+        for path, old, stat in reversed(previous):
+            if old is None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+            else:
+                fd, temp = tempfile.mkstemp(prefix=".restore-", dir=CERT_DIR)
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(old)
+                os.chmod(temp, stat.st_mode & 0o777)
+                os.chown(temp, stat.st_uid, stat.st_gid)
+                os.replace(temp, path)
+        raise
+
+
 def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
+    if proto in TLS_INBOUND_PROTOS:
+        result = json.loads(json.dumps(existing)) if existing and existing.get("type") == proto else {}
+        tls_existing = existing if existing and existing.get("type") == proto else None
+        result.update(type=proto, tag=tag, listen=result.get("listen") or "::", listen_port=port, tls=_tls_config(args, tls_existing))
+        if not result.get("users"):
+            user = {"name": args.get("username") or "user"}
+            if proto == "vmess":
+                user["uuid"] = str(uuid.UUID(args["password"])) if args.get("password") else str(uuid.uuid4())
+            elif proto == "tuic":
+                user.update(uuid=str(uuid.uuid4()), password=args.get("password") or secrets.token_hex(16))
+            else:
+                user["password"] = args.get("password") or secrets.token_hex(16)
+            result["users"] = [user]
+        if args.get("username"):
+            result["users"][0]["name"] = args["username"]
+        if args.get("password"):
+            if proto == "vmess":
+                result["users"][0]["uuid"] = str(uuid.UUID(args["password"]))
+            else:
+                result["users"][0]["password"] = args["password"]
+        if proto == "vmess":
+            path = args.get("wsPath") or (existing or {}).get("transport", {}).get("path") or DEFAULT_WS_PATH
+            if not path.startswith("/") or len(path) > 1024 or any(ord(char) < 32 for char in path):
+                raise ValueError("WebSocket 路径格式无效")
+            if (result.get("transport") or {}).get("type") != "ws":
+                result["transport"] = {"type": "ws"}
+            result["transport"]["path"] = path
+            if args.get("wsHost"):
+                result["transport"].setdefault("headers", {})["Host"] = _validate_domain(args["wsHost"])
+        if proto == "tuic":
+            result["congestion_control"] = "bbr"
+            result["tls"]["alpn"] = ["h3"]
+        return result
     if proto == "vless":
         sni = (args.get("sni") or (existing or {}).get("tls", {}).get("server_name") or DEFAULT_SNI).strip()
         ref = existing if (existing and existing.get("type") == "vless") else (base_vless or {})
@@ -1400,6 +1660,14 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
         ref_reality = ref_tls.get("reality", {}) if isinstance(ref_tls.get("reality"), dict) else {}
         ref_handshake = ref_reality.get("handshake", {}) if isinstance(ref_reality.get("handshake"), dict) else {}
         priv_key = ref_reality.get("private_key", "")
+        if not priv_key:
+            out, err, rc = run_cmd([resolve_singbox_bin(), "generate", "reality-keypair"], timeout=10)
+            keys = dict(line.split(":", 1) for line in out.splitlines() if ":" in line)
+            priv_key = keys.get("PrivateKey", "").strip()
+            public_key = keys.get("PublicKey", "").strip()
+            if rc or not priv_key or not public_key:
+                raise RuntimeError("Reality 密钥生成失败：" + (err or "输出格式无效"))
+            args["_generatedPublicKey"] = public_key
         sids = ref_reality.get("short_id", [])
         if isinstance(sids, list) and sids:
             short_ids = list(sids)
@@ -1409,7 +1677,7 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
             short_ids = [secrets.token_hex(8)]
         if existing and existing.get("type") == "vless" and existing.get("users"):
             users_copy = json.loads(json.dumps(existing["users"]))
-        elif base_vless and base_vless.get("users"):
+        elif not args.get("setup") and base_vless and base_vless.get("users"):
             users_copy = json.loads(json.dumps(base_vless["users"]))
         else:
             uname = (args.get("username") or "me").strip()
@@ -1437,7 +1705,7 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
             {
                 "type": "vless",
                 "tag": tag,
-                "listen": inb_base.get("listen") or "0.0.0.0",
+                "listen": inb_base.get("listen") or ("::" if args.get("setup") else "0.0.0.0"),
                 "listen_port": port,
                 "users": users_copy,
                 "tls": tls_cfg,
@@ -1465,7 +1733,7 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
         res = {
             "type": "shadowsocks",
             "tag": tag,
-            "listen": "0.0.0.0",
+            "listen": (existing or {}).get("listen") or ("::" if args.get("setup") else "0.0.0.0"),
             "listen_port": port,
             "method": method,
             "password": raw_pwd,
@@ -1504,6 +1772,7 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
     raise ValueError(f"不支持的协议类型: {proto}")
 
 
+@_serialized_config
 def handle_sb_inbound_mutate(args):
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         sc = json.load(f)
@@ -1515,10 +1784,11 @@ def handle_sb_inbound_mutate(args):
     ufw_proto_del = "tcp"
     skip_ufw = bool(args.get("skipUfw"))
     extra = {}
-    base_vless = next((i for i in inbs if i.get("type") == "vless"), inbs[0] if inbs else None)
+    base_vless = next((i for i in inbs if i.get("type") == "vless" and
+                       (i.get("tls") or {}).get("reality", {}).get("private_key")), None)
 
     if op == "add":
-        proto = args.get("proto", "vless")
+        proto = args.get("proto") or "vless"
         port = int(args["port"])
         tag = args["tag"].strip()
         if (port != STANDARD_TLS_PORT and port < MIN_HIGH_LISTEN_PORT) or port > 65535:
@@ -1558,9 +1828,10 @@ def handle_sb_inbound_mutate(args):
         args_edit = dict(args)
         args_edit["replaceFirstUser"] = True
         inbs[idx] = _build_vps_inbound(proto, tag, port, args_edit, existing=cur, base_vless=base_vless)
-        if old_port != port:
+        if old_port != port or cur.get("type") != proto or args.get("certMode") == "acme_native":
             ufw_port_add = port
             ufw_proto_add = proto
+        if old_port != port or cur.get("type") != proto:
             ufw_port_del = old_port
             ufw_proto_del = cur.get("type") or "tcp"
         msg = f"已更新节点「{tag}」({proto.upper()} :{port})"
@@ -1592,6 +1863,28 @@ def handle_sb_inbound_mutate(args):
                 users.append({"name": uname, "uuid": uid, "flow": DEFAULT_VLESS_FLOW})
             sync_user_audit_rules(sc)
             msg = f"已更新 VLESS 节点「{tag}」用户「{uname}」"
+        elif itype in TLS_INBOUND_PROTOS:
+            users = inb.setdefault("users", [])
+            target = next((u for u in users if u.get("name") == orig_name), None) if orig_name else None
+            if orig_name and target is None:
+                raise ValueError(f"未找到用户 {orig_name}")
+            if any(u is not target and u.get("name") == uname for u in users):
+                raise ValueError(f"用户 {uname} 已存在")
+            creating = target is None
+            target = target if target is not None else {}
+            target["name"] = uname
+            if itype == "vmess":
+                if pwd or creating:
+                    target["uuid"] = str(uuid.UUID(pwd)) if pwd else str(uuid.uuid4())
+            else:
+                if itype == "tuic" and creating:
+                    target["uuid"] = str(uuid.uuid4())
+                if pwd or creating:
+                    target["password"] = pwd or secrets.token_hex(16)
+            if creating:
+                users.append(target)
+            sync_user_audit_rules(sc)
+            msg = f"已更新 {itype.upper()} 节点「{tag}」用户「{uname}」"
         elif itype in ("socks", "http", "mixed"):
             users = inb.setdefault("users", [])
             final_pwd = pwd or secrets.token_hex(12)
@@ -1687,7 +1980,11 @@ def handle_sb_inbound_mutate(args):
         ufw_proto_add=ufw_proto_add,
         ufw_proto_del=ufw_proto_del,
         skip_ufw=skip_ufw,
+        certificate_args=args if op in ("add", "edit") else None,
     )
+    generated = args.get("_generatedPublicKey") or locals().get("args_edit", {}).get("_generatedPublicKey")
+    if generated:
+        extra.update(publicKey=generated, realityPublicKey=generated)
     return {"ok": True, "message": msg, "restarting": True, **extra}
 
 

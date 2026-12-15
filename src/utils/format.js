@@ -217,6 +217,7 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
   const sni = inb.sni || DEFAULT_SNI;
   const remark = buildNodeRemark(nodeName, inb.tag, u.name || u.username);
   const hash = encodeURIComponent(remark);
+  if (type !== 'vmess' && host?.includes(':') && !host.startsWith('[')) host = `[${host}]`;
 
   if (type === 'vless') {
     const uid = u.uuid || '';
@@ -246,15 +247,15 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
     const payload = {
       v: '2',
       ps: remark,
-      add: host,
+      add: inb.transport === 'ws' && inb.sni ? inb.sni : host,
       port: String(port),
       id: u.uuid || '',
       aid: '0',
       scy: 'auto',
       net: inb.transport || 'ws',
       type: 'none',
-      host: sni,
-      path: inb.path || '/',
+      host: inb.wsHost || sni,
+      path: inb.wsPath || inb.path || '/',
       tls: inb.tls === false ? '' : 'tls',
       sni,
     };
@@ -322,7 +323,11 @@ export function buildStandardNodeLink(inb, host, publicKey = '', nodeName = '', 
 export function getExportCredentials(inb, user = {}) {
   const password = user.password || inb.password || '';
   const usesUuid = ['vless', 'vmess', 'tuic'].includes(String(inb.type || '').toLowerCase());
-  return { credential: usesUuid ? (user.uuid || '') : password, password };
+  const credentials = { credential: usesUuid ? (user.uuid || '') : password, password };
+  if (inb.type === 'vmess' && inb.transport === 'ws') {
+    return { ...credentials, transport: 'ws', wsPath: inb.wsPath || inb.path || '/', wsHost: inb.wsHost || inb.sni };
+  }
+  return credentials;
 }
 
 /** 根据节点拓扑角色决定单节点 YAML 是否默认附加 dialer-proxy（仅明确的链式落地机附带，前置/直连单跳节点不加） */

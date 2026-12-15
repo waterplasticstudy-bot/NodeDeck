@@ -4,6 +4,7 @@
 
 import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { showToast } from '../components/toast.js';
+import { openSetupWizard } from '../components/setup-wizard.js';
 import {
   ACCOUNT_CATEGORY_LABELS,
   ASSETS_INLINE_NEW_ACCOUNT,
@@ -768,6 +769,7 @@ export function openNatEditor(appState, natId = null, prefill = null) {
 }
 
 export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
+  $('assetsSetupWizardBtn')?.addEventListener('click', () => openSetupWizard(appState, (nodeId, prefill) => openNatEditor(appState, nodeId, prefill)));
   nodesChanged = onNodesChanged;
   syncMachineViewButtons();
 
@@ -1037,6 +1039,7 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
         showToast(`已保存主 VPS「${name}」${creatingInlineAcc ? '并创建关联账号' : ''}`);
         onNodesChanged();
         await loadAssets(appState);
+        window.dispatchEvent(new CustomEvent('nodedeck:machine-saved', { detail: { nodeId: MAIN_VPS_NODE_ID } }));
         return;
       }
 
@@ -1101,6 +1104,7 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
       if (appState.natExitCache) delete appState.natExitCache[nextNat.id];
 
       let promoteMsg = '';
+      let savedNodeId = nextNat.id;
       if (!editingNatId && role === NODE_ROLES.vps && $('natSetAsPrimary').checked) {
         if (!publicIp) {
           promoteMsg = '（未填公网 IP，暂未设为主 VPS）';
@@ -1117,6 +1121,7 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
             appState.vpsHistories = {};
             appState.vpsNoPythonIds?.clear();
             appState.activeNodeId = MAIN_VPS_NODE_ID;
+            savedNodeId = MAIN_VPS_NODE_ID;
             promoteMsg = '并已设为主 VPS';
           } catch (promoteErr) {
             promoteMsg = `（已保存，但设为主 VPS 失败：${promoteErr.message}）`;
@@ -1128,6 +1133,7 @@ export function initAssetsEvents(appState, { onNodesChanged, switchToNode }) {
       showToast(`已保存节点「${name}」${creatingInlineAcc ? '并创建关联账号' : ''}${promoteMsg}`);
       onNodesChanged();
       await loadAssets(appState);
+      window.dispatchEvent(new CustomEvent('nodedeck:machine-saved', { detail: { nodeId: savedNodeId } }));
     } catch (err) {
       showToast(err.message, true);
     }

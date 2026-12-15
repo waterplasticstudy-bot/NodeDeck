@@ -5,6 +5,7 @@
 import { closeModal, confirmDialog, openModal } from '../components/modal.js';
 import { openQrModal } from '../components/qr-modal.js';
 import { showToast } from '../components/toast.js';
+import { openSetupWizard } from '../components/setup-wizard.js';
 import {
   CAPABILITY_CACHE_TTL_MS,
   DEFAULT_DIALER_PROXY,
@@ -430,6 +431,7 @@ export async function loadSingboxConfig(appState) {
 }
 
 export function initSingboxEvents(appState, { switchTab, reloadOverview, openNatEditor, openConfigExporter, openTerminalSb }) {
+  $('singboxSetupWizardBtn')?.addEventListener('click', () => openSetupWizard(appState, openNatEditor));
   $('sbOpenExportBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, () => openConfigExporter(null)));
   $('sbOpenCliBtn')?.addEventListener('click', () => openTerminalSb());
   $('sbReprobeCapBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {

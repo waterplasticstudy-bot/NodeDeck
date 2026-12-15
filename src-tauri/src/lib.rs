@@ -7,7 +7,9 @@ mod alpine;
 mod commands;
 mod config;
 mod constants;
+mod dns_check;
 mod mihomo;
+mod provision;
 mod ssh_client;
 mod terminal;
 mod tray;
@@ -39,6 +41,9 @@ pub fn run() {
             commands::pty_close,
             commands::launch_ssh_wizard,
             commands::probe_ssh_quick_fill,
+            commands::preflight_setup_node,
+            commands::install_singbox_node,
+            commands::verify_domain_dns,
             commands::probe_hop_latency,
             commands::unbind_primary_vps,
             commands::promote_node_to_primary,

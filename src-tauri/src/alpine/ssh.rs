@@ -86,6 +86,7 @@ fn is_idempotent_alpine_action(action: &str) -> bool {
         "overview"
             | "probe_capabilities"
             | "config"
+            | "config_snapshot"
             | "config_bundle"
             | "audit"
             | "audit_bundle"
@@ -137,7 +138,10 @@ async fn exec_alpine_script_once(
         "StrictHostKeyChecking=accept-new",
         "-o",
         "LogLevel=ERROR",
-        &format!("{user}@{public_ip}"),
+        "-l",
+        user,
+        "--",
+        public_ip,
         remote_sh,
     ])
     .stdin(Stdio::piped())
@@ -179,6 +183,30 @@ async fn exec_alpine_script_once(
     }
 
     Ok((stdout, elapsed_ms))
+}
+
+/// 私密配置与证书内容仅从 SSH stdin 传输，固定远端命令不含参数内容。
+pub(crate) async fn exec_alpine_stdin_script(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    script: &str,
+) -> Result<String, SshError> {
+    let target = crate::ssh_client::SshTarget {
+        node_id: node.id.clone(),
+        host: node.public_ip.clone(),
+        ssh_port: node.ssh_port,
+        user: if node.ssh_user.is_empty() {
+            "root".to_string()
+        } else {
+            node.ssh_user.clone()
+        },
+        key_path: if node.ssh_key_path.is_empty() {
+            fallback_key_path.to_string()
+        } else {
+            node.ssh_key_path.clone()
+        },
+    };
+    crate::ssh_client::exec_ssh_script(&target, script, crate::constants::ALPINE_LONG_TIMEOUT_MS).await
 }
 
 pub(crate) async fn exec_alpine_script_with_api(

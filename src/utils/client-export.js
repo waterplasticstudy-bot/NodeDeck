@@ -832,6 +832,11 @@ function buildSingleProxyObject(ctx, displayName, { dialer = '', isFront = false
     obj = {
       ...base,
       type: 'vmess',
+      ...(ctx.transport === 'ws' ? {
+        server: ctx.sni || base.server,
+        network: 'ws',
+        'ws-opts': { path: ctx.wsPath || '/', headers: { Host: ctx.wsHost || ctx.sni || host } },
+      } : {}),
       uuid: ctx.credential || '00000000-0000-4000-8000-000000000000',
       alterId: 0,
       cipher: 'auto',
@@ -1198,6 +1203,9 @@ function renderProxyYamlBlock(obj, indent = '  ') {
       `${indent}  udp: true`,
       `${indent}  servername: ${q(obj.servername)}`,
     );
+    if (obj.network === 'ws') {
+      lines.push(`${indent}  network: ws`, renderNetworkYaml({ 'ws-opts': obj['ws-opts'] }, indent + '  '));
+    }
   } else if (obj.type === 'trojan') {
     lines.push(
       `${indent}  password: ${q(obj.password)}`,

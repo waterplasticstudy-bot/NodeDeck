@@ -66,11 +66,7 @@ export async function openExternal(url) {
     window.open(url, '_blank', 'noopener,noreferrer');
     return;
   }
-  try {
-    await getTauriCore().invoke('open_external_url', { url });
-  } catch {
-    window.open(url, '_blank', 'noopener,noreferrer');
-  }
+  await getTauriCore().invoke('open_external_url', { url });
 }
 
 /** 监听托盘菜单触发的全局刷新事件 */

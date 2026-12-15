@@ -1,15 +1,16 @@
-//! Alpine NAT sing-box 配置读取（单次 SSH 合并）、四协议增删改与无 Panic 安全回滚
+//! Alpine / 无 Python VPS 配置读取、十协议入站变更与事务回滚。
 
-use super::ssh::exec_alpine_script;
+use super::ssh::{exec_alpine_script, exec_alpine_stdin_script};
 use crate::config::NatNodeConfig;
 use crate::constants::{
-    DEFAULT_SNI, DEFAULT_VLESS_FLOW, INBOUND_TAG_PATTERN, MIN_HIGH_LISTEN_PORT,
-    NODE_USERNAME_PATTERN, SS2022_DEFAULT_METHOD, STANDARD_TLS_PORT, SUPPORTED_INBOUND_PROTOS,
+    ACME_DATA_DIR, CERT_DIR, CERT_PATH_PATTERN, DEFAULT_SNI, DEFAULT_VLESS_FLOW, DEFAULT_WS_PATH,
+    EMAIL_PATTERN, INBOUND_TAG_PATTERN, MIN_HIGH_LISTEN_PORT, NODE_USERNAME_PATTERN,
+    SS2022_DEFAULT_METHOD, STANDARD_TLS_PORT, SUPPORTED_INBOUND_PROTOS, TLS_INBOUND_PROTOS,
 };
 use crate::ssh_client::SshError;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
@@ -30,7 +31,7 @@ fn node_mutate_lock(node_id: &str) -> Arc<AsyncMutex<()>> {
         .clone()
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InboundMutateInput {
     pub op: String,
@@ -45,6 +46,246 @@ pub struct InboundMutateInput {
     pub orig_name: Option<String>,
     #[serde(default)]
     pub skip_ufw: Option<bool>,
+    pub cert_mode: Option<String>,
+    pub domain: Option<String>,
+    pub email: Option<String>,
+    pub provider: Option<String>,
+    pub certificate_path: Option<String>,
+    pub key_path: Option<String>,
+    pub certificate_pem: Option<String>,
+    pub key_pem: Option<String>,
+    pub ws_path: Option<String>,
+    pub ws_host: Option<String>,
+    #[serde(default)]
+    pub setup: bool,
+    /// 远端已完成、本机回写失败时，仅用于恢复向导的公钥登记。
+    #[serde(skip_serializing)]
+    pub public_key: Option<String>,
+}
+
+fn validation_error(message: &str) -> SshError {
+    SshError::new("VALIDATION_ERROR", message, None)
+}
+
+fn validate_cert_path(path: &str) -> Result<(), SshError> {
+    if path.len() > 240
+        || !Regex::new(CERT_PATH_PATTERN)
+            .expect("certificate path regex")
+            .is_match(path)
+        || path.split('/').any(|part| part == ".." || part == ".")
+    {
+        return Err(validation_error("证书路径必须是无目录穿越的绝对路径"));
+    }
+    Ok(())
+}
+
+fn validate_pem(pem: &str, labels: &[&str]) -> Result<(), SshError> {
+    if pem.len() > crate::constants::ORIGIN_PEM_MAX_BYTES
+        || pem.contains('\r')
+        || pem.contains('\0')
+    {
+        return Err(validation_error("PEM 须为 LF 换行且大小不超过 64 KiB"));
+    }
+    let lines: Vec<&str> = pem.trim().lines().collect();
+    let label = labels.iter().find(|label| {
+        lines.first().copied() == Some(format!("-----BEGIN {label}-----").as_str())
+            && lines.last().copied() == Some(format!("-----END {label}-----").as_str())
+    });
+    if label.is_none() || lines.len() < 3 {
+        return Err(validation_error("PEM 首尾边界不匹配"));
+    }
+    let body = lines[1..lines.len() - 1].join("");
+    if body.is_empty() || B64.decode(body).is_err() {
+        return Err(validation_error("PEM 正文必须为有效 Base64"));
+    }
+    Ok(())
+}
+
+/// 命令层与 POSIX 适配器共用的 TLS 输入校验，编辑未带证书参数时保留旧配置。
+pub(crate) fn validate_inbound_tls(req: &InboundMutateInput) -> Result<(), SshError> {
+    let is_tls = req
+        .proto
+        .as_deref()
+        .is_some_and(|proto| TLS_INBOUND_PROTOS.contains(&proto));
+    if req.op == "add" && is_tls && req.cert_mode.is_none() {
+        return Err(validation_error("新建 TLS 入站必须选择证书模式"));
+    }
+    if req.cert_mode.is_some()
+        && (!matches!(req.op.as_str(), "add" | "edit") || (req.proto.is_some() && !is_tls))
+    {
+        return Err(validation_error("仅 TLS 入站可设置证书"));
+    }
+    if req.proto.as_deref() == Some("vless") {
+        if let Some(sni) = req.sni.as_deref().filter(|sni| !sni.is_empty()) {
+            crate::dns_check::validate_domain(sni)?;
+        }
+    }
+    if let Some(domain) = &req.domain {
+        crate::dns_check::validate_domain(domain)?;
+    }
+    if let Some(host) = &req.ws_host {
+        crate::dns_check::validate_domain(host)?;
+    }
+    if let Some(path) = &req.ws_path {
+        if !path.starts_with('/') || path.len() > 1024 || path.chars().any(char::is_control) {
+            return Err(validation_error(
+                "WebSocket 路径必须以 / 开头且不含控制字符",
+            ));
+        }
+    }
+    if let Some(email) = &req.email {
+        if !Regex::new(EMAIL_PATTERN)
+            .expect("email regex")
+            .is_match(email)
+        {
+            return Err(validation_error("ACME 邮箱格式无效"));
+        }
+    }
+    if let Some(provider) = &req.provider {
+        if !matches!(provider.as_str(), "letsencrypt" | "zerossl") {
+            return Err(validation_error("ACME 提供商仅支持 letsencrypt 或 zerossl"));
+        }
+    }
+    for path in [&req.certificate_path, &req.key_path].into_iter().flatten() {
+        validate_cert_path(path)?;
+    }
+    if let Some(pem) = &req.certificate_pem {
+        validate_pem(pem, &["CERTIFICATE"])?;
+    }
+    if let Some(pem) = &req.key_pem {
+        validate_pem(pem, &["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"])?;
+    }
+    let Some(mode) = req.cert_mode.as_deref() else {
+        return Ok(());
+    };
+    if req.domain.as_deref().unwrap_or("").is_empty() {
+        return Err(validation_error("TLS 模式需要域名"));
+    }
+    match mode {
+        "acme_native" if req.email.as_deref().unwrap_or("").is_empty() => {
+            Err(validation_error("ACME 模式需要邮箱"))
+        }
+        "acme_native" => Ok(()),
+        "existing_files" if req.certificate_path.is_none() || req.key_path.is_none() => {
+            Err(validation_error("请填写远端证书和私钥路径"))
+        }
+        "existing_files" => Ok(()),
+        "origin_pem" if req.certificate_pem.is_none() || req.key_pem.is_none() => {
+            Err(validation_error("请填写证书与私钥 PEM"))
+        }
+        "origin_pem" => Ok(()),
+        _ => Err(validation_error("未知证书模式")),
+    }
+}
+
+fn tls_config(req: &InboundMutateInput, existing: Option<&Value>) -> Result<Value, SshError> {
+    validate_inbound_tls(req)?;
+    let Some(mode) = req.cert_mode.as_deref() else {
+        return existing
+            .and_then(|value| value.get("tls"))
+            .cloned()
+            .ok_or_else(|| validation_error("新建 TLS 入站必须选择证书模式"));
+    };
+    let domain = req.domain.as_deref().unwrap_or("");
+    let mut tls = json!({"enabled": true, "server_name": domain});
+    match mode {
+        "acme_native" => {
+            tls["acme"] = json!({"domain": [domain], "data_directory": ACME_DATA_DIR,
+            "email": req.email, "provider": req.provider.as_deref().unwrap_or("letsencrypt")})
+        }
+        "existing_files" => {
+            tls["certificate_path"] = json!(req.certificate_path);
+            tls["key_path"] = json!(req.key_path);
+        }
+        "origin_pem" => {
+            tls["certificate_path"] = json!(format!("{CERT_DIR}/{domain}.crt"));
+            tls["key_path"] = json!(format!("{CERT_DIR}/{domain}.key"));
+        }
+        _ => return Err(validation_error("未知证书模式")),
+    }
+    Ok(tls)
+}
+
+fn build_tls_inbound(
+    proto: &str,
+    tag: &str,
+    port: u16,
+    req: &InboundMutateInput,
+    existing: Option<&Value>,
+) -> Result<Value, SshError> {
+    let mut result = existing
+        .filter(|value| value["type"] == proto)
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    result["type"] = json!(proto);
+    result["tag"] = json!(tag);
+    result["listen"] = existing
+        .and_then(|value| value.get("listen"))
+        .cloned()
+        .unwrap_or_else(|| json!("::"));
+    result["listen_port"] = json!(port);
+    result["tls"] = tls_config(req, existing.filter(|value| value["type"] == proto))?;
+    if result
+        .get("users")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
+        let name = req.username.as_deref().unwrap_or("user");
+        let password = req
+            .password
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(gen_hex_password);
+        let user = match proto {
+            "vmess" => {
+                json!({"name": name, "uuid": req.password.as_deref().filter(|s| Uuid::parse_str(s).is_ok()).map(str::to_owned).unwrap_or_else(|| Uuid::new_v4().to_string())})
+            }
+            "tuic" => {
+                json!({"name": name, "uuid": Uuid::new_v4().to_string(), "password": password})
+            }
+            _ => json!({"name": name, "password": password}),
+        };
+        result["users"] = json!([user]);
+    }
+    if let Some(user) = result["users"]
+        .as_array_mut()
+        .and_then(|users| users.first_mut())
+    {
+        if let Some(name) = req.username.as_deref().filter(|name| !name.is_empty()) {
+            user["name"] = json!(name);
+        }
+        if let Some(password) = req
+            .password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+        {
+            if proto == "vmess" {
+                Uuid::parse_str(password).map_err(|_| validation_error("VMess 密码必须为 UUID"))?;
+                user["uuid"] = json!(password);
+            } else {
+                user["password"] = json!(password);
+            }
+        }
+    }
+    if proto == "vmess" {
+        let path = req
+            .ws_path
+            .as_deref()
+            .or_else(|| existing.and_then(|v| v["transport"]["path"].as_str()))
+            .unwrap_or(DEFAULT_WS_PATH);
+        if result["transport"]["type"] != "ws" {
+            result["transport"] = json!({"type": "ws"});
+        }
+        result["transport"]["path"] = json!(path);
+        if let Some(host) = &req.ws_host {
+            result["transport"]["headers"]["Host"] = json!(host);
+        }
+    }
+    if proto == "tuic" {
+        result["congestion_control"] = json!("bbr");
+        result["tls"]["alpn"] = json!(["h3"]);
+    }
+    Ok(result)
 }
 
 fn sanitize_singbox_json(val: &mut Value) {
@@ -70,7 +311,10 @@ fn sanitize_singbox_json(val: &mut Value) {
 pub(crate) fn extract_users_detail(raw_inb: &Value) -> Vec<Value> {
     let mut out = Vec::new();
     let itype = raw_inb.get("type").and_then(Value::as_str).unwrap_or("");
-    let server_pwd = raw_inb.get("password").and_then(Value::as_str).unwrap_or("");
+    let server_pwd = raw_inb
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if let Some(users) = raw_inb.get("users").and_then(Value::as_array) {
         if !users.is_empty() {
             for u in users {
@@ -110,7 +354,10 @@ pub(crate) fn extract_users_detail(raw_inb: &Value) -> Vec<Value> {
         }
     }
     if itype == "shadowsocks" && !server_pwd.is_empty() {
-        let tag = raw_inb.get("tag").and_then(Value::as_str).unwrap_or("ss-user");
+        let tag = raw_inb
+            .get("tag")
+            .and_then(Value::as_str)
+            .unwrap_or("ss-user");
         out.push(json!({
             "name": tag,
             "username": tag,
@@ -179,6 +426,9 @@ fn build_inbounds_view(parsed: &Value) -> Vec<Value> {
                 "listenPort": listen_port,
                 "sni": sni,
                 "shortId": sid,
+                "transport": inb.pointer("/transport/type").and_then(Value::as_str).unwrap_or(""),
+                "wsPath": inb.pointer("/transport/path").and_then(Value::as_str).unwrap_or(""),
+                "wsHost": inb.pointer("/transport/headers/Host").and_then(Value::as_str).unwrap_or(""),
                 "method": method,
                 "password": password,
                 "userCount": users_detail.len(),
@@ -190,7 +440,12 @@ fn build_inbounds_view(parsed: &Value) -> Vec<Value> {
         .collect()
 }
 
-fn assemble_config_response(node: &NatNodeConfig, parsed: Value, raw: String, backups: Vec<String>) -> Value {
+fn assemble_config_response(
+    node: &NatNodeConfig,
+    parsed: Value,
+    raw: String,
+    backups: Vec<String>,
+) -> Value {
     let inbounds_view = build_inbounds_view(&parsed);
     let clash_addr = parsed
         .get("experimental")
@@ -240,7 +495,12 @@ pub async fn fetch_alpine_config(
         .map(str::to_string)
         .collect();
 
-    Ok(assemble_config_response(node, parsed, raw_cfg.to_string(), backups))
+    Ok(assemble_config_response(
+        node,
+        parsed,
+        raw_cfg.to_string(),
+        backups,
+    ))
 }
 
 /// 轻量读取（仅拉 config.json，供全节点用户矩阵并发提速使用）
@@ -293,7 +553,10 @@ fn normalize_ss2022_user_psk(raw: &str, key_len: usize) -> Result<String, SshErr
     if decoded.len() != key_len {
         return Err(SshError::new(
             "VALIDATION_ERROR",
-            format!("SS-2022 用户密钥长度应为 {key_len} 字节，当前为 {} 字节", decoded.len()),
+            format!(
+                "SS-2022 用户密钥长度应为 {key_len} 字节，当前为 {} 字节",
+                decoded.len()
+            ),
             None,
         ));
     }
@@ -335,7 +598,10 @@ pub(crate) fn sync_alpine_auth_rules(sc: &mut Value) -> Result<(), SshError> {
         .as_object_mut()
         .ok_or_else(|| SshError::new("JSON_ERR", "sing-box 配置根节点不是有效 JSON 对象", None))?;
     if !root.get("route").is_some_and(Value::is_object) {
-        root.insert("route".to_string(), json!({ "rules": [], "final": "direct" }));
+        root.insert(
+            "route".to_string(),
+            json!({ "rules": [], "final": "direct" }),
+        );
     }
     let route = root
         .get_mut("route")
@@ -350,7 +616,9 @@ pub(crate) fn sync_alpine_auth_rules(sc: &mut Value) -> Result<(), SshError> {
         .ok_or_else(|| SshError::new("JSON_ERR", "sing-box route.rules 字段异常", None))?;
 
     rules.retain(|r| {
-        let Some(obj) = r.as_object() else { return true };
+        let Some(obj) = r.as_object() else {
+            return true;
+        };
         !(obj.len() == 2
             && obj.get("outbound").and_then(Value::as_str) == Some("direct")
             && obj
@@ -367,18 +635,220 @@ pub(crate) fn sync_alpine_auth_rules(sc: &mut Value) -> Result<(), SshError> {
     Ok(())
 }
 
+/// 读写分两次 SSH 完成，提交时在远端锁内校验快照，避免覆盖其他客户端刚提交的配置。
+pub(crate) async fn read_for_update(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+) -> Result<(Value, String), SshError> {
+    let (snapshot, _) =
+        exec_alpine_script(node, fallback_key_path, "config_snapshot", None).await?;
+    let (digest, raw) = snapshot
+        .split_once('\n')
+        .ok_or_else(|| validation_error("缺少远端配置摘要"))?;
+    let config = serde_json::from_str(raw)
+        .map_err(|e| SshError::new("JSON_ERR", format!("解析 sing-box 配置失败: {e}"), None))?;
+    Ok((config, digest.to_owned()))
+}
+
 pub(crate) async fn apply_alpine_json(
     node: &NatNodeConfig,
     fallback_key_path: &str,
     sc: &Value,
+    digest: &str,
 ) -> Result<String, SshError> {
-    let pretty = serde_json::to_string_pretty(sc)
-        .map_err(|e| SshError::new("JSON_ERR", format!("序列化配置失败: {e}"), None))?
-        + "\n";
-    let encoded = B64.encode(pretty.as_bytes());
-    let (out, _) =
-        exec_alpine_script(node, fallback_key_path, "apply_config", Some(&encoded)).await?;
-    Ok(out)
+    apply_alpine_transaction(node, fallback_key_path, sc, digest, None, &[]).await
+}
+
+fn transaction_script(
+    config_path: &str,
+    sc: &Value,
+    digest: &str,
+    req: Option<&InboundMutateInput>,
+    ports: &[(u16, &str)],
+) -> Result<String, SshError> {
+    validate_cert_path(config_path)?;
+    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(validation_error("远端配置摘要无效"));
+    }
+    let encoded =
+        B64.encode(serde_json::to_vec_pretty(sc).map_err(|_| validation_error("配置序列化失败"))?);
+    let mut script = format!("set -eu\numask 077\nSB_CFG='{config_path}'\nBASELINE='{digest}'\n");
+    script.push_str(r#"
+[ "$(id -u)" = 0 ] || { echo '配置变更需要 root 权限' >&2; exit 1; }
+if [ ! -f "$SB_CFG" ]; then
+  for p in /usr/local/etc/sing-box/config.json /etc/sing-box/config.json; do
+    if [ -f "$p" ]; then SB_CFG="$p"; break; fi
+  done
+fi
+SB_DIR=$(dirname "$SB_CFG")
+OWNER=$(stat -c '%u:%g' "$SB_CFG")
+LOCK="$SB_CFG.nodedeck-lock"
+mkdir "$LOCK" 2>/dev/null || { echo '配置正在被其他操作修改' >&2; exit 1; }
+TX=$(mktemp -d "$SB_DIR/.nodedeck.XXXXXX") || { rmdir "$LOCK"; exit 1; }
+CONFIG_REPLACED=0
+CERT_COUNT=0
+COMMITTED=0
+restart_service() {
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl reload-or-restart sing-box && systemctl is-active --quiet sing-box
+  elif command -v rc-service >/dev/null 2>&1; then
+    rc-service sing-box restart && rc-service sing-box status >/dev/null
+  else return 1; fi
+}
+cleanup() {
+  status=$?
+  trap - EXIT HUP INT TERM
+  set +e
+  if [ "$COMMITTED" = 0 ]; then
+    if [ -s "$TX/ufw.added" ] && protect_ssh; then
+      while IFS= read -r rule; do
+        if ! printf '%s\n' "$SSH_PORTS" | grep -qx "${rule%/*}"; then
+          ufw delete allow "$rule" >/dev/null
+        fi
+      done < "$TX/ufw.added"
+    fi
+    if [ "$CONFIG_REPLACED" = 1 ]; then cp -p "$BAK" "$TX/config.restore" && mv -f "$TX/config.restore" "$SB_CFG"; fi
+    idx=1
+    while [ "$idx" -le "$CERT_COUNT" ]; do
+      cert_path=$(cat "$TX/cert.$idx.path")
+      if [ -f "$TX/cert.$idx.old" ]; then
+        restore_cert=$(mktemp "${cert_path}.restore.XXXXXX")
+        cp -p "$TX/cert.$idx.old" "$restore_cert" && mv -f "$restore_cert" "$cert_path"
+      else rm -f "$cert_path"; fi
+      idx=$((idx + 1))
+    done
+    if [ "$CONFIG_REPLACED" = 1 ]; then restart_service >/dev/null 2>&1 || true; fi
+  fi
+  rm -rf "$TX"
+  if [ -n "${CERT_TMP:-}" ]; then rm -f "$CERT_TMP"; fi
+  rmdir "$LOCK"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+current=$(sha256sum "$SB_CFG")
+[ "${current%% *}" = "$BASELINE" ] || { echo '配置刚被其他会话修改，请刷新后重试' >&2; exit 1; }
+BAK="$SB_CFG.bak.$(date +%Y%m%d_%H%M%S)_$$"
+cp -p "$SB_CFG" "$BAK"
+SB_BIN=$(command -v sing-box || true)
+if [ -z "$SB_BIN" ] && [ -x /usr/local/bin/sing-box ]; then SB_BIN=/usr/local/bin/sing-box; fi
+[ -n "$SB_BIN" ] || { echo '未找到 sing-box' >&2; exit 1; }
+install_cert() {
+  cert_path="$1"
+  [ ! -L "$cert_path" ] || { echo '拒绝覆盖证书符号链接' >&2; exit 1; }
+  next_cert=$((CERT_COUNT + 1))
+  printf '%s' "$cert_path" > "$TX/cert.$next_cert.path"
+  if [ -e "$cert_path" ]; then cp -p "$cert_path" "$TX/cert.$next_cert.old"; fi
+  CERT_COUNT=$next_cert
+  cat > "$TX/cert.b64"
+  CERT_TMP=$(mktemp "${cert_path}.tmp.XXXXXX")
+  base64 -d < "$TX/cert.b64" > "$CERT_TMP"
+  chmod 600 "$CERT_TMP"
+  chown "$OWNER" "$CERT_TMP"
+  mv -f "$CERT_TMP" "$cert_path"
+  CERT_TMP=''
+}
+SSH_PORTS=''
+protect_ssh() {
+  SSH_PORTS=$({
+    sshd -T 2>/dev/null | awk '$1 == "port" {print $2}'
+    printf '%s\n' "${SSH_CONNECTION:-}" | awk 'NF == 4 {print $4}'
+    if command -v ss >/dev/null 2>&1; then ss -ltnp 2>/dev/null | awk '/sshd/ {n=split($4,a,":"); print a[n]}'; fi
+  } | awk '/^[0-9]+$/ && $1 > 0 && $1 <= 65535' | sort -un)
+  [ -n "$SSH_PORTS" ] || { echo '无法确认活跃 SSH 端口，已阻断 UFW 变更' >&2; return 1; }
+  for ssh_port in $SSH_PORTS; do ufw allow "$ssh_port/tcp" >/dev/null || return 1; done
+}
+allow_service() {
+  for ssh_port in $SSH_PORTS; do [ "$1" != "$ssh_port/tcp" ] || return 0; done
+  output=$(LC_ALL=C ufw allow "$1")
+  case "$output" in
+    *Skipping*) ;;
+    *"Rule added"*|*"Rules updated"*) printf '%s\n' "$1" >> "$TX/ufw.added";;
+  esac
+}
+"#);
+    if let Some(req) = req {
+        validate_inbound_tls(req)?;
+        match req.cert_mode.as_deref() {
+            Some("origin_pem") => {
+                let domain = req.domain.as_deref().unwrap_or("");
+                script.push_str(&format!("[ ! -L '{CERT_DIR}' ] || exit 1\nmkdir -p '{CERT_DIR}'\nchmod 700 '{CERT_DIR}'\nchown \"$OWNER\" '{CERT_DIR}'\n"));
+                for (extension, pem) in [("crt", &req.certificate_pem), ("key", &req.key_pem)] {
+                    let payload = B64.encode(pem.as_deref().unwrap_or(""));
+                    script.push_str(&format!("install_cert '{CERT_DIR}/{domain}.{extension}' <<'NODEDECK_CERT'\n{payload}\nNODEDECK_CERT\n"));
+                }
+            }
+            Some("acme_native") => {
+                script.push_str(&format!("[ ! -L '{ACME_DATA_DIR}' ] || exit 1\nmkdir -p '{ACME_DATA_DIR}'\nchmod 700 '{ACME_DATA_DIR}'\nchown \"$OWNER\" '{ACME_DATA_DIR}'\n"));
+            }
+            Some("existing_files") => {
+                for path in [&req.certificate_path, &req.key_path].into_iter().flatten() {
+                    script.push_str(&format!(
+                        "[ -r '{path}' ] || {{ echo '证书文件不可读' >&2; exit 1; }}\n"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    script.push_str(&format!("base64 -d > \"$TX/config.new\" <<'NODEDECK_CONFIG'\n{encoded}\nNODEDECK_CONFIG\nchmod 600 \"$TX/config.new\"\n"));
+    script.push_str(
+        r#"
+if [ -f "$SB_DIR/relay.json" ]; then
+  "$SB_BIN" check -c "$TX/config.new" -c "$SB_DIR/relay.json"
+else "$SB_BIN" check -c "$TX/config.new"; fi
+"#,
+    );
+    if !ports.is_empty() {
+        script.push_str("if command -v ufw >/dev/null 2>&1; then\nprotect_ssh\n");
+        for (port, proto) in ports {
+            let transports: &[&str] = match *proto {
+                "hysteria2" | "tuic" => &["udp"],
+                "shadowsocks" => &["tcp", "udp"],
+                _ => &["tcp"],
+            };
+            for transport in transports {
+                script.push_str(&format!("allow_service '{port}/{transport}'\n"));
+            }
+        }
+        if req.is_some_and(|req| req.cert_mode.as_deref() == Some("acme_native")) {
+            script.push_str("allow_service '80/tcp'\nallow_service '443/tcp'\n");
+        }
+        script.push_str("fi\n");
+    }
+    script.push_str(
+        r#"
+chown "$OWNER" "$TX/config.new"
+mv -f "$TX/config.new" "$SB_CFG"
+CONFIG_REPLACED=1
+restart_service || { echo '服务重载失败，正在回滚配置与证书' >&2; exit 1; }
+COMMITTED=1
+count=0
+for backup in $(ls -1r "$SB_CFG".bak.* 2>/dev/null); do
+  count=$((count + 1))
+  if [ "$count" -gt 10 ]; then rm -f "$backup"; fi
+done
+printf 'BACKUP=%s\n' "$(basename "$BAK")"
+"#,
+    );
+    Ok(script)
+}
+
+async fn apply_alpine_transaction(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    sc: &Value,
+    digest: &str,
+    req: Option<&InboundMutateInput>,
+    ports: &[(u16, &str)],
+) -> Result<String, SshError> {
+    let path = if node.singbox_config_path.is_empty() {
+        crate::constants::DEFAULT_NAT_SINGBOX_CONFIG
+    } else {
+        &node.singbox_config_path
+    };
+    let script = transaction_script(path, sc, digest, req, ports)?;
+    exec_alpine_stdin_script(node, fallback_key_path, &script).await
 }
 
 async fn generate_alpine_reality_keypair(
@@ -402,7 +872,7 @@ async fn generate_alpine_reality_keypair(
     if priv_k.is_empty() || pub_k.is_empty() {
         return Err(SshError::new(
             "REALITY_KEY_ERR",
-            format!("无法生成 Reality 密钥对: {out}"),
+            "无法生成 Reality 密钥对，远端返回格式无效",
             None,
         ));
     }
@@ -420,6 +890,9 @@ async fn build_alpine_inbound(
 ) -> Result<(Value, Option<String>), SshError> {
     let mut derived_pub_key: Option<String> = None;
     let built = match proto {
+        proto if TLS_INBOUND_PROTOS.contains(&proto) => {
+            build_tls_inbound(proto, tag, port, req, existing)?
+        }
         "socks" | "http" | "mixed" => {
             let uname = req
                 .username
@@ -575,6 +1048,7 @@ async fn build_alpine_inbound(
                 .unwrap_or_else(|| Uuid::new_v4().simple().to_string()[..16].to_string());
 
             let users_arr: Vec<Value> = existing
+                .filter(|_| !(req.setup && req.op == "add"))
                 .filter(|e| e.get("type").and_then(Value::as_str) == Some("vless"))
                 .and_then(|e| e.get("users").and_then(Value::as_array))
                 .filter(|a| !a.is_empty())
@@ -643,12 +1117,11 @@ pub async fn mutate_alpine_inbound(
     fallback_key_path: &str,
     req: &InboundMutateInput,
 ) -> Result<(Value, Option<String>), SshError> {
+    validate_inbound_tls(req)?;
     let lock = node_mutate_lock(&node.id);
     let _guard = lock.lock().await;
 
-    let (raw, _) = exec_alpine_script(node, fallback_key_path, "config", None).await?;
-    let mut sc: Value = serde_json::from_str(&raw)
-        .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
+    let (mut sc, digest) = read_for_update(node, fallback_key_path).await?;
 
     let tag_re =
         INBOUND_TAG_RE.get_or_init(|| Regex::new(INBOUND_TAG_PATTERN).expect("valid tag regex"));
@@ -687,11 +1160,25 @@ pub async fn mutate_alpine_inbound(
                 ));
             }
             if let Some(inbs) = sc.get("inbounds").and_then(Value::as_array) {
-                if inbs.iter().any(|x| x.get("listen_port").and_then(Value::as_u64) == Some(u64::from(port))) {
-                    return Err(SshError::new("VALIDATION_ERROR", format!("端口 {port} 已被占用"), None));
+                if inbs
+                    .iter()
+                    .any(|x| x.get("listen_port").and_then(Value::as_u64) == Some(u64::from(port)))
+                {
+                    return Err(SshError::new(
+                        "VALIDATION_ERROR",
+                        format!("端口 {port} 已被占用"),
+                        None,
+                    ));
                 }
-                if inbs.iter().any(|x| x.get("tag").and_then(Value::as_str) == Some(tag)) {
-                    return Err(SshError::new("VALIDATION_ERROR", format!("节点标识「{tag}」已存在"), None));
+                if inbs
+                    .iter()
+                    .any(|x| x.get("tag").and_then(Value::as_str) == Some(tag))
+                {
+                    return Err(SshError::new(
+                        "VALIDATION_ERROR",
+                        format!("节点标识「{tag}」已存在"),
+                        None,
+                    ));
                 }
             }
             let (new_inb, pk) = build_alpine_inbound(
@@ -701,7 +1188,19 @@ pub async fn mutate_alpine_inbound(
                 tag,
                 port,
                 req,
-                None,
+                if proto == "vless" {
+                    sc["inbounds"].as_array().and_then(|inbounds| {
+                        inbounds.iter().find(|inbound| {
+                            inbound["type"] == "vless"
+                                && inbound
+                                    .pointer("/tls/reality/private_key")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|key| !key.is_empty())
+                        })
+                    })
+                } else {
+                    None
+                },
             )
             .await?;
             if pk.is_some() {
@@ -738,15 +1237,25 @@ pub async fn mutate_alpine_inbound(
             let existing = sc
                 .get("inbounds")
                 .and_then(Value::as_array)
-                .and_then(|arr| arr.iter().position(|x| x.get("tag").and_then(Value::as_str) == Some(orig_tag)))
-                .ok_or_else(|| SshError::new("NOT_FOUND", format!("未找到节点「{orig_tag}」"), None))?;
+                .and_then(|arr| {
+                    arr.iter()
+                        .position(|x| x.get("tag").and_then(Value::as_str) == Some(orig_tag))
+                })
+                .ok_or_else(|| {
+                    SshError::new("NOT_FOUND", format!("未找到节点「{orig_tag}」"), None)
+                })?;
             let cur_clone = sc["inbounds"][existing].clone();
             let proto = req
                 .proto
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| cur_clone.get("type").and_then(Value::as_str).unwrap_or("socks"));
+                .unwrap_or_else(|| {
+                    cur_clone
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("socks")
+                });
             if !SUPPORTED_INBOUND_PROTOS.contains(&proto) {
                 return Err(SshError::new("VALIDATION_ERROR", "不支持的入站协议", None));
             }
@@ -767,7 +1276,10 @@ pub async fn mutate_alpine_inbound(
                 .port
                 .filter(|&p| p == STANDARD_TLS_PORT || p >= MIN_HIGH_LISTEN_PORT)
                 .unwrap_or_else(|| {
-                    cur_clone.get("listen_port").and_then(Value::as_u64).unwrap_or(25000) as u16
+                    cur_clone
+                        .get("listen_port")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(25000) as u16
                 });
 
             if let Some(inbs) = sc.get("inbounds").and_then(Value::as_array) {
@@ -776,10 +1288,18 @@ pub async fn mutate_alpine_inbound(
                         continue;
                     }
                     if x.get("listen_port").and_then(Value::as_u64) == Some(u64::from(port)) {
-                        return Err(SshError::new("VALIDATION_ERROR", format!("端口 {port} 已被其他节点占用"), None));
+                        return Err(SshError::new(
+                            "VALIDATION_ERROR",
+                            format!("端口 {port} 已被其他节点占用"),
+                            None,
+                        ));
                     }
                     if x.get("tag").and_then(Value::as_str) == Some(tag) {
-                        return Err(SshError::new("VALIDATION_ERROR", format!("节点标识「{tag}」已存在"), None));
+                        return Err(SshError::new(
+                            "VALIDATION_ERROR",
+                            format!("节点标识「{tag}」已存在"),
+                            None,
+                        ));
                     }
                 }
             }
@@ -797,7 +1317,13 @@ pub async fn mutate_alpine_inbound(
                 derived_pub_key = pk;
             }
             sc["inbounds"][existing] = updated;
-            msg = format!("已更新 {} 节点「{}」({} :{})", node.name, tag, proto.to_uppercase(), port);
+            msg = format!(
+                "已更新 {} 节点「{}」({} :{})",
+                node.name,
+                tag,
+                proto.to_uppercase(),
+                port
+            );
         }
         "delete" => {
             let tag = req.tag.as_deref().unwrap_or("").trim();
@@ -815,7 +1341,11 @@ pub async fn mutate_alpine_inbound(
             let before = arr.len();
             arr.retain(|x| x.get("tag").and_then(Value::as_str) != Some(tag));
             if arr.len() == before {
-                return Err(SshError::new("NOT_FOUND", format!("未找到节点「{tag}」"), None));
+                return Err(SshError::new(
+                    "NOT_FOUND",
+                    format!("未找到节点「{tag}」"),
+                    None,
+                ));
             }
             msg = format!("已从 {} 删除节点「{}」", node.name, tag);
         }
@@ -839,7 +1369,11 @@ pub async fn mutate_alpine_inbound(
                 .iter_mut()
                 .find(|x| x.get("tag").and_then(Value::as_str) == Some(tag))
                 .ok_or_else(|| SshError::new("NOT_FOUND", format!("未找到节点「{tag}」"), None))?;
-            let itype = inb.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+            let itype = inb
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
 
             match itype.as_str() {
                 "socks" | "http" | "mixed" => {
@@ -848,45 +1382,102 @@ pub async fn mutate_alpine_inbound(
                         let target = users
                             .iter_mut()
                             .find(|u| u.get("username").and_then(Value::as_str) == Some(orig_name))
-                            .ok_or_else(|| SshError::new("NOT_FOUND", format!("未找到用户 {orig_name}"), None))?;
+                            .ok_or_else(|| {
+                                SshError::new("NOT_FOUND", format!("未找到用户 {orig_name}"), None)
+                            })?;
                         target["username"] = json!(uname);
                         if !pwd.is_empty() {
                             target["password"] = json!(pwd);
                         }
                     } else {
-                        if users.iter().any(|u| u.get("username").and_then(Value::as_str) == Some(uname)) {
-                            return Err(SshError::new("VALIDATION_ERROR", format!("用户「{uname}」已存在"), None));
+                        if users
+                            .iter()
+                            .any(|u| u.get("username").and_then(Value::as_str) == Some(uname))
+                        {
+                            return Err(SshError::new(
+                                "VALIDATION_ERROR",
+                                format!("用户「{uname}」已存在"),
+                                None,
+                            ));
                         }
-                        let final_pwd = if pwd.is_empty() { gen_hex_password() } else { pwd.to_string() };
+                        let final_pwd = if pwd.is_empty() {
+                            gen_hex_password()
+                        } else {
+                            pwd.to_string()
+                        };
                         users.push(json!({ "username": uname, "password": final_pwd }));
                     }
                     msg = format!("已更新 {} [{}] 用户「{}」", node.name, tag, uname);
                 }
-                "vless" => {
+                "vless" | "vmess" => {
                     let users = ensure_users_array(inb)?;
                     let next_uid = if pwd.is_empty() {
                         Uuid::new_v4().to_string()
                     } else {
-                        Uuid::parse_str(pwd)
-                            .map_err(|_| SshError::new("VALIDATION_ERROR", "VLESS 密码必须为标准 UUID 格式", None))?;
+                        Uuid::parse_str(pwd).map_err(|_| {
+                            SshError::new(
+                                "VALIDATION_ERROR",
+                                "VLESS 密码必须为标准 UUID 格式",
+                                None,
+                            )
+                        })?;
                         pwd.to_string()
                     };
                     if !orig_name.is_empty() {
                         let target = users
                             .iter_mut()
                             .find(|u| u.get("name").and_then(Value::as_str) == Some(orig_name))
-                            .ok_or_else(|| SshError::new("NOT_FOUND", format!("未找到用户 {orig_name}"), None))?;
+                            .ok_or_else(|| {
+                                SshError::new("NOT_FOUND", format!("未找到用户 {orig_name}"), None)
+                            })?;
                         target["name"] = json!(uname);
                         if !pwd.is_empty() {
                             target["uuid"] = json!(next_uid);
                         }
                     } else {
-                        if users.iter().any(|u| u.get("name").and_then(Value::as_str) == Some(uname)) {
-                            return Err(SshError::new("VALIDATION_ERROR", format!("用户「{uname}」已存在"), None));
+                        if users
+                            .iter()
+                            .any(|u| u.get("name").and_then(Value::as_str) == Some(uname))
+                        {
+                            return Err(SshError::new(
+                                "VALIDATION_ERROR",
+                                format!("用户「{uname}」已存在"),
+                                None,
+                            ));
                         }
-                        users.push(json!({ "name": uname, "uuid": next_uid, "flow": DEFAULT_VLESS_FLOW }));
+                        let mut user = json!({ "name": uname, "uuid": next_uid });
+                        if itype == "vless" {
+                            user["flow"] = json!(DEFAULT_VLESS_FLOW);
+                        }
+                        users.push(user);
                     }
                     msg = format!("已更新 {} [{}] VLESS 用户「{}」", node.name, tag, uname);
+                }
+                "hysteria2" | "tuic" | "anytls" | "trojan" => {
+                    let users = ensure_users_array(inb)?;
+                    let mut target = if orig_name.is_empty() {
+                        if users.iter().any(|user| user["name"] == uname) {
+                            return Err(validation_error("用户名已存在"));
+                        }
+                        let mut user = json!({"name": uname, "password": if pwd.is_empty() { gen_hex_password() } else { pwd.to_string() }});
+                        if itype == "tuic" {
+                            user["uuid"] = json!(Uuid::new_v4().to_string());
+                        }
+                        users.push(user);
+                        None
+                    } else {
+                        users.iter_mut().find(|user| user["name"] == orig_name)
+                    };
+                    if !orig_name.is_empty() && target.is_none() {
+                        return Err(validation_error("未找到指定用户"));
+                    }
+                    if let Some(user) = target.as_mut() {
+                        user["name"] = json!(uname);
+                        if !pwd.is_empty() {
+                            user["password"] = json!(pwd);
+                        }
+                    }
+                    msg = format!("已更新 {} [{}] 用户「{}」", node.name, tag, uname);
                 }
                 "shadowsocks" => {
                     let method = inb
@@ -921,7 +1512,11 @@ pub async fn mutate_alpine_inbound(
                                 .iter_mut()
                                 .find(|u| u.get("name").and_then(Value::as_str) == Some(orig_name))
                                 .ok_or_else(|| {
-                                    SshError::new("NOT_FOUND", format!("未找到用户 {orig_name}"), None)
+                                    SshError::new(
+                                        "NOT_FOUND",
+                                        format!("未找到用户 {orig_name}"),
+                                        None,
+                                    )
                                 })?;
                             target["name"] = json!(uname);
                             if !pwd.is_empty() {
@@ -942,15 +1537,26 @@ pub async fn mutate_alpine_inbound(
                             let next_user_psk = normalize_ss2022_user_psk(pwd, key_len)?;
                             users.push(json!({ "name": uname, "password": next_user_psk }));
                         }
-                        msg = format!("已更新 {} [{}] SS-2022 EIH 用户「{}」", node.name, tag, uname);
+                        msg = format!(
+                            "已更新 {} [{}] SS-2022 EIH 用户「{}」",
+                            node.name, tag, uname
+                        );
                     } else {
-                        let next_pwd = if pwd.is_empty() { gen_ss2022_password() } else { pwd.to_string() };
+                        let next_pwd = if pwd.is_empty() {
+                            gen_ss2022_password()
+                        } else {
+                            pwd.to_string()
+                        };
                         inb["password"] = json!(next_pwd);
                         msg = format!("已更新 {} [{}] Shadowsocks 密码", node.name, tag);
                     }
                 }
                 _ => {
-                    return Err(SshError::new("VALIDATION_ERROR", format!("协议 {itype} 不支持独立用户编辑"), None));
+                    return Err(SshError::new(
+                        "VALIDATION_ERROR",
+                        format!("协议 {itype} 不支持独立用户编辑"),
+                        None,
+                    ));
                 }
             }
         }
@@ -970,7 +1576,11 @@ pub async fn mutate_alpine_inbound(
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| SshError::new("VALIDATION_ERROR", "该协议不支持按用户移除", None))?;
             if users.len() <= 1 {
-                return Err(SshError::new("VALIDATION_ERROR", "每个节点至少保留 1 个有效用户", None));
+                return Err(SshError::new(
+                    "VALIDATION_ERROR",
+                    "每个节点至少保留 1 个有效用户",
+                    None,
+                ));
             }
             let before = users.len();
             users.retain(|u| {
@@ -980,7 +1590,11 @@ pub async fn mutate_alpine_inbound(
                     != Some(uname)
             });
             if users.len() == before {
-                return Err(SshError::new("NOT_FOUND", format!("未找到用户「{uname}」"), None));
+                return Err(SshError::new(
+                    "NOT_FOUND",
+                    format!("未找到用户「{uname}」"),
+                    None,
+                ));
             }
             msg = format!("已从 {} [{}] 移除用户「{}」", node.name, tag, uname);
         }
@@ -988,14 +1602,33 @@ pub async fn mutate_alpine_inbound(
     }
 
     sync_alpine_auth_rules(&mut sc)?;
-    let apply_out = apply_alpine_json(node, fallback_key_path, &sc).await?;
+    let ports: Vec<(u16, &str)> =
+        if matches!(req.op.as_str(), "add" | "edit") && req.skip_ufw != Some(true) {
+            sc["inbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|inb| inb["tag"].as_str() == req.tag.as_deref().or(req.orig_tag.as_deref()))
+                .filter_map(|inb| {
+                    Some((
+                        u16::try_from(inb["listen_port"].as_u64()?).ok()?,
+                        inb["type"].as_str()?,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let apply_out =
+        apply_alpine_transaction(node, fallback_key_path, &sc, &digest, Some(req), &ports).await?;
 
     Ok((
         json!({
             "ok": true,
             "message": msg,
             "backup": apply_out,
-            "realityPublicKey": derived_pub_key
+            "realityPublicKey": derived_pub_key,
+            "publicKey": derived_pub_key
         }),
         derived_pub_key,
     ))
@@ -1049,5 +1682,175 @@ mod tests {
         assert!(normalize_ss2022_user_psk("too-short", 16).is_err());
         let auto = normalize_ss2022_user_psk("", 16).unwrap();
         assert_eq!(B64.decode(auto).unwrap().len(), 16);
+    }
+
+    fn tls_request(mode: &str) -> InboundMutateInput {
+        let pem = |label: &str| format!("-----BEGIN {label}-----\nMAA=\n-----END {label}-----\n");
+        InboundMutateInput {
+            op: "add".to_string(),
+            cert_mode: Some(mode.to_string()),
+            domain: Some("example.com".to_string()),
+            email: Some("admin@example.com".to_string()),
+            certificate_path: Some("/etc/sing-box/certs/example.com.crt".to_string()),
+            key_path: Some("/etc/sing-box/certs/example.com.key".to_string()),
+            certificate_pem: Some(pem("CERTIFICATE")),
+            key_pem: Some(pem("PRIVATE KEY")),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tls_modes_validate_and_reject_shell_injection_and_bad_pem() {
+        for mode in ["acme_native", "existing_files", "origin_pem"] {
+            assert!(validate_inbound_tls(&tls_request(mode)).is_ok());
+        }
+        let mut req = tls_request("acme_native");
+        for email in ["a@example.com;id", "a\n@example.com", "$(id)@example.com"] {
+            req.email = Some(email.to_string());
+            assert!(validate_inbound_tls(&req).is_err());
+        }
+        for path in ["/etc/../key", "/etc/key';id", "/etc/key\n", "relative/key"] {
+            assert!(validate_cert_path(path).is_err());
+        }
+        req = tls_request("origin_pem");
+        req.key_pem = Some("invalid".to_string());
+        assert!(validate_inbound_tls(&req).is_err());
+        req = tls_request("origin_pem");
+        req.domain = Some("example.com;id".to_string());
+        assert!(validate_inbound_tls(&req).is_err());
+    }
+
+    #[tokio::test]
+    async fn all_ten_protocols_build_json_and_preserve_tls_modes() {
+        let node: NatNodeConfig =
+            serde_json::from_value(json!({"id":"demo", "name":"Demo", "publicIp":"192.0.2.1"}))
+                .unwrap();
+        let existing = json!({"type":"vless", "tls":{"reality":{"private_key":"fixture-only", "short_id":["0123456789abcdef"]}}});
+        for proto in [
+            "vless",
+            "shadowsocks",
+            "socks",
+            "http",
+            "mixed",
+            "hysteria2",
+            "tuic",
+            "anytls",
+            "trojan",
+            "vmess",
+        ] {
+            let req = tls_request("acme_native");
+            let (built, _) =
+                build_alpine_inbound(&node, "", proto, "demo", 8443, &req, Some(&existing))
+                    .await
+                    .unwrap();
+            assert_eq!(built["type"], proto);
+            assert_eq!(built["listen_port"], 8443);
+            if TLS_INBOUND_PROTOS.contains(&proto) {
+                assert_eq!(built["tls"]["acme"]["domain"][0], "example.com");
+                assert!(!built["users"].as_array().unwrap().is_empty());
+            }
+            if proto == "vmess" {
+                assert_eq!(built["transport"]["type"], "ws");
+            }
+        }
+        for mode in ["existing_files", "origin_pem"] {
+            let tls = tls_config(&tls_request(mode), None).unwrap();
+            assert!(tls["certificate_path"]
+                .as_str()
+                .unwrap()
+                .ends_with("example.com.crt"));
+        }
+    }
+
+    #[test]
+    fn origin_transaction_is_stdin_only_permissions_and_rollback() {
+        let req = tls_request("origin_pem");
+        let script = transaction_script(
+            "/etc/sing-box/config.json",
+            &json!({}),
+            &"a".repeat(64),
+            Some(&req),
+            &[(8443, "trojan")],
+        )
+        .unwrap();
+        assert!(script.contains("chmod 600 \"$CERT_TMP\""));
+        assert!(script.contains("install_cert '/etc/sing-box/certs/example.com.key'"));
+        assert!(script.contains("cp -p \"$TX/cert.$idx.old\""));
+        assert!(
+            script.find("protect_ssh\n").unwrap()
+                < script.find("allow_service '8443/tcp'").unwrap()
+        );
+        assert!(script.contains("已阻断 UFW 变更"));
+        assert!(!script.contains(req.key_pem.as_deref().unwrap()));
+    }
+
+    #[test]
+    fn actual_posix_ufw_guard_blocks_without_ssh_ports() {
+        let script = transaction_script(
+            "/etc/sing-box/config.json",
+            &json!({}),
+            &"a".repeat(64),
+            None,
+            &[(8443, "trojan")],
+        )
+        .unwrap();
+        let guard = script
+            .split("SSH_PORTS=''\n")
+            .nth(1)
+            .unwrap()
+            .split("\nbase64 -d >")
+            .next()
+            .unwrap();
+        let test_script = format!("set -eu\nPATH=/usr/bin:$PATH\nSSH_CONNECTION=''\nsshd() {{ return 1; }}\nss() {{ return 1; }}\nufw() {{ echo UNEXPECTED_UFW >&2; exit 99; }}\n{guard}\nprotect_ssh\n");
+        #[cfg(target_os = "windows")]
+        let shell = {
+            let output = std::process::Command::new("git")
+                .arg("--exec-path")
+                .output()
+                .unwrap();
+            let exec_path =
+                std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+            exec_path.ancestors().nth(3).unwrap().join("usr/bin/sh.exe")
+        };
+        #[cfg(not(target_os = "windows"))]
+        let shell = std::path::PathBuf::from("sh");
+        let output = std::process::Command::new(&shell)
+            .arg("-c")
+            .arg(test_script)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("已阻断 UFW 变更"), "{stderr}");
+        assert!(!stderr.contains("UNEXPECTED_UFW"));
+        let protected = format!(
+            r#"set -eu
+PATH=/usr/bin:$PATH
+SSH_CONNECTION='192.0.2.10 1025 198.51.100.21 2022'
+sshd() {{ printf 'port 2222\nport 2022\n'; }}
+ss() {{ printf 'LISTEN 0 128 *:2200 *:* sshd\n'; }}
+ufw() {{ echo "$*" >&2; }}
+{guard}
+protect_ssh
+allow_service '8443/tcp'
+"#
+        );
+        let output = std::process::Command::new(shell)
+            .arg("-c")
+            .arg(protected)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr)
+                .lines()
+                .collect::<Vec<_>>(),
+            [
+                "allow 2022/tcp",
+                "allow 2200/tcp",
+                "allow 2222/tcp",
+                "allow 8443/tcp"
+            ]
+        );
     }
 }

@@ -133,6 +133,7 @@
 
     <!-- ==================== TAB: OVERVIEW (VPS + NAT DUAL MODE) ==================== -->
     <section class="tab active" id="tab-overview">
+      <div class="toolbar mb-md"><button type="button" class="btn primary" id="overviewSetupWizardBtn">从零搭建连接</button></div>
       <!-- Mode A: Main VPS Overview -->
       <div id="vpsOverviewPane">
         <div class="grid-4">
@@ -810,6 +811,7 @@
               <button class="btn" id="sbOpenCliBtn">⌨️ 打开 sb 交互脚本</button>
               <button class="btn" id="sbOpenRemotePanelBtn">📊 远端连接监控</button>
               <button class="btn" id="sbOpenExportBtn">📦 生成配置文件</button>
+              <button type="button" class="btn" id="singboxSetupWizardBtn">从零搭建连接</button>
               <button class="btn primary" id="openAddInbBtn">＋ 新增入站节点</button>
             </div>
           </div>
@@ -1002,6 +1004,7 @@
             <button class="btn sm" id="pingAllNatBtn">⚡ 全部机器测速</button>
             <button class="btn primary sm" id="addAccountBtn">＋ 新增账号</button>
             <button class="btn sm" id="addNatBtn">＋ 新增机器 (VPS/NAT)</button>
+            <button type="button" class="btn sm" id="assetsSetupWizardBtn">从零搭建连接</button>
           </div>
         </div>
       </div>
@@ -1161,6 +1164,21 @@
   </main>
 
   <!-- Modal: Edit / Create Provider Account -->
+  <div class="modal-bg" id="setupWizardModal">
+    <div class="modal xl modal-scroll" role="dialog" aria-modal="true" aria-labelledby="setupWizardTitle">
+      <div class="flex-between mb-md">
+        <h3 id="setupWizardTitle" tabindex="-1">从零搭建连接</h3>
+        <button type="button" class="btn sm" id="setupWizardClose">关闭</button>
+      </div>
+      <ol class="setup-steps" id="setupWizardSteps" aria-label="搭建进度"></ol>
+      <div id="setupWizardBody"></div>
+      <div class="toolbar setup-navigation">
+        <button type="button" class="btn" id="setupWizardBack">上一步</button>
+        <button type="button" class="btn primary" id="setupWizardNext">下一步</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal-bg" id="accountEditModal">
     <div class="modal wide modal-scroll">
       <h3 id="accModalTitle">编辑账号与续费卡片</h3>

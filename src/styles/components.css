@@ -2015,3 +2015,47 @@ pre.terminal.code-preview {
   border-radius: var(--radius-sm);
   padding: var(--space-3);
 }
+/* 搭建向导与公共弹窗共用主题、表单、按钮及状态语义。 */
+.setup-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: 0;
+  margin: 0 0 var(--space-5);
+  list-style: none;
+  counter-reset: setup-step;
+}
+.setup-steps li {
+  counter-increment: setup-step;
+  padding: var(--space-2) var(--space-3);
+  background: var(--bg-sub);
+  color: var(--muted);
+  border-radius: var(--radius-full);
+  font-size: var(--text-sm);
+}
+.setup-steps li::before { content: counter(setup-step) " · "; }
+.setup-steps li.active { background: var(--blue-bg); color: var(--blue); }
+.setup-steps li.done { background: var(--green-bg); color: var(--text); }
+.setup-endpoints { display: grid; gap: var(--space-4); }
+.setup-endpoints .sub-panel { min-width: 0; }
+.setup-endpoints h4 { margin: 0 0 var(--space-4); font-size: var(--text-lg); }
+.setup-endpoints .toolbar { margin-block: var(--space-3); flex-wrap: wrap; }
+.setup-output {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--font-mono);
+  font-size: var(--text-sm);
+  background: var(--bg-sub);
+  color: var(--text-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-sm);
+  max-height: 16em;
+  overflow: auto;
+}
+.setup-check { display: flex; align-items: flex-start; gap: var(--space-2); margin-block: var(--space-4); font-size: var(--text-md); color: var(--text-2); }
+.setup-check input { flex: 0 0 auto; width: auto; margin-top: var(--space-1); }
+.setup-warning { color: var(--orange); }
+.setup-success { border-color: var(--green); }
+.setup-navigation { justify-content: space-between; margin-top: var(--space-5); }
+#setupWizardBody > .sub-panel { margin-top: var(--space-4); }
+#setupWizardBody textarea { min-width: 0; width: 100%; font-family: var(--font-mono); }

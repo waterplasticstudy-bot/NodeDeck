@@ -6,6 +6,7 @@ import { renderOverviewCharts } from '../components/area-chart.js';
 import { closeModal, openModal } from '../components/modal.js';
 import { setHealthPill, setRing } from '../components/ring-card.js';
 import { showToast } from '../components/toast.js';
+import { openSetupWizard } from '../components/setup-wizard.js';
 import {
   CAPABILITY_CACHE_TTL_MS,
   DEFAULT_MONTHLY_QUOTA_GB,
@@ -59,7 +60,8 @@ export function showEmptyOverview() {
   $('navConnBadge').textContent = TOP_STATUS_DEFAULTS.badgePlaceholder;
   $('navInbBadge').textContent = TOP_STATUS_DEFAULTS.badgePlaceholder;
   showBanner(`<div class="flex-between"><strong>尚未绑定机器</strong>
-    <div class="toolbar"><button class="btn primary sm" data-action="add-machine">＋ 添加 VPS / NAT</button>
+    <div class="toolbar"><button class="btn primary sm" data-action="setup-wizard">从零搭建连接</button>
+    <button class="btn sm" data-action="add-machine">＋ 添加 VPS / NAT</button>
     <button class="btn sm" data-action="goto-settings">⚙️ 配置主 VPS</button></div></div>`);
 }
 
@@ -651,6 +653,7 @@ export async function openIpCheckSheet(appState = null) {
 }
 
 export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTerminalSb, openNatEditor }) {
+  $('overviewSetupWizardBtn')?.addEventListener('click', () => openSetupWizard(appState, openNatEditor));
   $('goAuditBtn').addEventListener('click', () => switchTab('audit'));
   $('ovOpenSbBtn')?.addEventListener('click', () => openTerminalSb());
   $('vpsProbeCapBtn')?.addEventListener('click', (ev) => withButtonLoading(ev.currentTarget, async () => {
@@ -727,7 +730,9 @@ export function initOverviewEvents(appState, { switchTab, toggleDemoMode, openTe
     const btn = ev.target.closest('[data-action]');
     if (!btn) return;
     const act = btn.dataset.action;
-    if (act === 'goto-settings') {
+    if (act === 'setup-wizard') {
+      openSetupWizard(appState, openNatEditor);
+    } else if (act === 'goto-settings') {
       switchTab('settings');
     } else if (act === 'add-machine') {
       openNatEditor();

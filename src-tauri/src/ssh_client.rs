@@ -138,15 +138,6 @@ pub fn validate_ssh_target(target: &SshTarget) -> Result<(), SshError> {
 
 /// 单次只读探测，固定脚本经 stdin 传入，所有 SSH 参数使用独立 argv。
 pub async fn probe_ssh_target_quick_fill(target: &SshTarget) -> Result<Value, SshError> {
-    validate_ssh_target(target)?;
-    let key_path = resolve_key_path(&target.key_path);
-    if !key_path.is_file() {
-        return Err(SshError::new(
-            "NO_SSH_KEY",
-            "未找到 SSH 私钥，请先配置 SSH 免密",
-            None,
-        ));
-    }
     let script = r#"set -eu
 printf 'os\t%s\narch\t%s\n' "$(uname -s)" "$(uname -m)"
 if [ -r /etc/os-release ]; then . /etc/os-release; printf 'os\t%s\n' "${PRETTY_NAME:-${ID:-Linux}}"; fi
@@ -178,63 +169,9 @@ PYPROBE
 done
 if [ -r /etc/sing-box/reality_public_key ]; then printf 'realityPublicKey\t%s\n' "$(head -n 1 /etc/sing-box/reality_public_key)"; fi
 "#;
-    let mut command = Command::new(get_ssh_bin());
-    command
-        .args(["-T", "-i"])
-        .arg(key_path)
-        .args([
-            "-p",
-            &target.ssh_port.to_string(),
-            "-l",
-            &target.user,
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=8",
-            "-o",
-            "StrictHostKeyChecking=accept-new",
-            "--",
-            &target.host,
-            "sh -s",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(target_os = "windows")]
-    command.creation_flags(CREATE_NO_WINDOW);
-    let output = timeout(Duration::from_millis(SSH_QUICK_FILL_TIMEOUT_MS), async {
-        let mut child = command.spawn().map_err(|error| {
-            SshError::new("SSH_ERROR", format!("启动 SSH 探测失败：{error}"), None)
-        })?;
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| SshError::new("SSH_ERROR", "无法打开 SSH 探测输入", None))?;
-        stdin.write_all(script.as_bytes()).await.map_err(|error| {
-            SshError::new("SSH_ERROR", format!("发送探测脚本失败：{error}"), None)
-        })?;
-        drop(stdin);
-        child
-            .wait_with_output()
-            .await
-            .map_err(|error| SshError::new("SSH_ERROR", format!("读取探测结果失败：{error}"), None))
-    })
-    .await
-    .map_err(|_| {
-        SshError::new(
-            "SSH_TIMEOUT",
-            "SSH 探测超过 8 秒，请检查地址、端口及免密设置",
-            None,
-        )
-    })??;
-    if !output.status.success() {
-        return Err(PersistentSshClient::classify_error(
-            &String::from_utf8_lossy(&output.stderr),
-        ));
-    }
+    let stdout = exec_ssh_script(target, script, SSH_QUICK_FILL_TIMEOUT_MS).await?;
     let mut data = serde_json::Map::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in stdout.lines() {
         if let Some((key, value)) = line.split_once('\t') {
             if key == "servicePort" {
                 if let Ok(port) = value.parse::<u16>() {
@@ -251,6 +188,83 @@ if [ -r /etc/sing-box/reality_public_key ]; then printf 'realityPublicKey\t%s\n'
         }
     }
     Ok(Value::Object(data))
+}
+
+/// 固定 POSIX 脚本通过标准输入发送，参数使用独立 argv；不记录脚本内容。
+pub(crate) async fn exec_ssh_script(
+    target: &SshTarget,
+    script: &str,
+    timeout_ms: u64,
+) -> Result<String, SshError> {
+    validate_ssh_target(target)?;
+    let key_path = resolve_key_path(&target.key_path);
+    if !key_path.is_file() {
+        return Err(SshError::new(
+            "NO_SSH_KEY",
+            "未找到 SSH 私钥，请先配置 SSH 免密",
+            None,
+        ));
+    }
+    let mut command = Command::new(get_ssh_bin());
+    command
+        .args(["-T", "-i"])
+        .arg(key_path)
+        .args([
+            "-p",
+            &target.ssh_port.to_string(),
+            "-l",
+            &target.user,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            &format!("ConnectTimeout={SSH_CONNECT_TIMEOUT_SECS}"),
+            "-o",
+            "StrictHostKeyChecking=accept-new",
+            "--",
+            &target.host,
+            "sh -s",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    command.creation_flags(CREATE_NO_WINDOW);
+    let output = timeout(Duration::from_millis(timeout_ms), async {
+        let mut child = command.spawn().map_err(|error| {
+            SshError::new("SSH_ERROR", format!("启动 SSH 探测失败：{error}"), None)
+        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| SshError::new("SSH_ERROR", "无法打开 SSH 探测输入", None))?;
+        // 大配置和 PEM 可能超过管道容量。并发排空 stdout/stderr，避免远端提前退出时互锁。
+        let write = async move {
+            stdin.write_all(script.as_bytes()).await?;
+            stdin.shutdown().await
+        };
+        let (sent, output) = tokio::join!(write, child.wait_with_output());
+        let output = output
+            .map_err(|err| SshError::new("SSH_ERROR", format!("读取 SSH 输出失败：{err}"), None))?;
+        if output.status.success() && sent.is_err() {
+            return Err(SshError::new("SSH_ERROR", "SSH 标准输入发送不完整", None));
+        }
+        Ok(output)
+    })
+    .await
+    .map_err(|_| {
+        SshError::new(
+            "SSH_TIMEOUT",
+            "SSH 操作超时，请检查连接与远端服务状态",
+            None,
+        )
+    })??;
+    if !output.status.success() {
+        return Err(PersistentSshClient::classify_error(
+            &String::from_utf8_lossy(&output.stderr),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 pub struct PersistentSshClient {
@@ -782,11 +796,7 @@ pub fn launch_ssh_key_wizard(target: SshTarget) -> Result<String, SshError> {
         );
 
         std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-EncodedCommand",
-                &encoded_script,
-            ])
+            .args(["-NoProfile", "-EncodedCommand", &encoded_script])
             .spawn()
             .map_err(|e| SshError::new("LAUNCH_ERR", format!("拉起配置窗口失败: {e}"), None))?;
 
@@ -926,7 +936,12 @@ mod tests {
     #[test]
     fn ssh_target_accepts_safe_ip_hostname_and_port_boundaries() {
         let mut value = target();
-        for host in ["203.0.113.10", "example.com", "vps-1.example.com", "::ffff:203.0.113.10"] {
+        for host in [
+            "203.0.113.10",
+            "example.com",
+            "vps-1.example.com",
+            "::ffff:203.0.113.10",
+        ] {
             value.host = host.to_string();
             for port in [1, 22, 65535] {
                 value.ssh_port = port;

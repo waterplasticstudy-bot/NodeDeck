@@ -131,12 +131,20 @@ if [ "$ACTION" = "overview" ]; then
   exit 0
 fi
 
-if [ "$ACTION" = "config" ]; then
+if [ "$ACTION" = "config" ] || [ "$ACTION" = "config_snapshot" ]; then
   if [ ! -f "$SB_CFG" ]; then
     echo "ERROR: 配置文件不存在 ($SB_CFG)" >&2
     exit 1
   fi
-  cat "$SB_CFG"
+  if [ "$ACTION" = "config_snapshot" ]; then
+    digest=$(sha256sum "$SB_CFG") || exit 1
+    printf '%s\n' "${digest%% *}"
+  fi
+  cat "$SB_CFG" || exit 1
+  if [ "$ACTION" = "config_snapshot" ]; then
+    after=$(sha256sum "$SB_CFG") || exit 1
+    [ "$after" = "$digest" ] || { echo '读取期间配置已变化，请重试' >&2; exit 1; }
+  fi
   exit 0
 fi
 
@@ -634,46 +642,10 @@ if [ "$ACTION" = "gen_reality" ]; then
   exit $?
 fi
 
-if [ "$ACTION" = "apply_config" ]; then
-  [ -z "$EXTRA" ] && echo "ERROR: 缺少配置内容" >&2 && exit 1
-  [ ! -f "$SB_CFG" ] && echo "ERROR: 目标配置文件不存在 ($SB_CFG)" >&2 && exit 1
-  TS=$(date +%Y%m%d_%H%M%S)
-  BAK="${SB_CFG}.bak.${TS}"
-  TMP="${SB_DIR}/.config.json.tmp"
-  cp -p "$SB_CFG" "$BAK" || { echo "ERROR: 创建备份失败" >&2; exit 1; }
-  printf '%s' "$EXTRA" | base64 -d > "$TMP" 2>/dev/null || { rm -f "$TMP"; echo "ERROR: 解码配置失败" >&2; exit 1; }
-  chmod 600 "$TMP" 2>/dev/null || true
-
-  if ! check_sb_cfg "$TMP"; then
-    rm -f "$TMP"
-    echo "ERROR: sing-box 语法校验未通过，已取消本次修改" >&2
-    exit 1
-  fi
-
-  mv -f "$TMP" "$SB_CFG"
-  chmod 600 "$SB_CFG" 2>/dev/null || true
-
-  if ! restart_sb; then
-    cp -p "$BAK" "$SB_CFG"
-    restart_sb >/dev/null 2>&1 || true
-    echo "ERROR: sing-box 重启失败，已自动回滚至 $(basename "$BAK")" >&2
-    exit 1
-  fi
-
-  # 自动滚动清理，仅保留最近 10 份历史备份
-  CNT=0
-  for bf in $(ls -1r "$SB_DIR"/config.json.bak.* 2>/dev/null); do
-    CNT=$((CNT + 1))
-    if [ "$CNT" -gt 10 ]; then
-      rm -f "$bf" 2>/dev/null || true
-    fi
-  done
-
-  echo "BACKUP=$(basename "$BAK")"
-  exit 0
-fi
-
 if [ "$ACTION" = "restore_backup" ]; then
+  mkdir "$SB_CFG.nodedeck-lock" 2>/dev/null || { echo '配置正在变更，请稍后重试' >&2; exit 1; }
+  trap 'rmdir "$SB_CFG.nodedeck-lock"' EXIT
+  trap 'exit 1' HUP INT TERM
   BAK_NAME=$(basename "$EXTRA")
   case "$BAK_NAME" in
     config.json.bak.*) ;;
@@ -685,9 +657,19 @@ if [ "$ACTION" = "restore_backup" ]; then
     echo "ERROR: 该备份语法校验失败，已取消回滚" >&2
     exit 1
   fi
-  cp -p "$BAK_FULL" "$SB_CFG"
-  chmod 600 "$SB_CFG" 2>/dev/null || true
-  restart_sb || exit 1
+  BEFORE_RESTORE="${SB_CFG}.bak.$(date +%Y%m%d_%H%M%S)_$$"
+  RESTORE_TMP=$(mktemp "$SB_DIR/.restore.XXXXXX") || exit 1
+  cp -p "$SB_CFG" "$BEFORE_RESTORE" || { rm -f "$RESTORE_TMP"; exit 1; }
+  cp -p "$BAK_FULL" "$RESTORE_TMP" || { rm -f "$RESTORE_TMP"; exit 1; }
+  chmod 600 "$RESTORE_TMP" || { rm -f "$RESTORE_TMP"; exit 1; }
+  mv -f "$RESTORE_TMP" "$SB_CFG" || exit 1
+  if ! restart_sb; then
+    RESTORE_TMP=$(mktemp "$SB_DIR/.restore.XXXXXX") || exit 1
+    cp -p "$BEFORE_RESTORE" "$RESTORE_TMP" && mv -f "$RESTORE_TMP" "$SB_CFG"
+    restart_sb >/dev/null 2>&1 || true
+    echo "ERROR: 历史配置重载失败，已恢复本次变更前配置" >&2
+    exit 1
+  fi
   echo "已恢复历史备份 $BAK_NAME 并重启 sing-box"
   exit 0
 fi

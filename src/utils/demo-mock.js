@@ -3,7 +3,10 @@
  * 全部使用 RFC 5737 国际文档保留 IP（198.51.100.x / 203.0.113.x）与虚构示例数据，绝不读取本机 config.json
  */
 
-import { DEFAULT_TEST_URL, DEFAULT_VPS_SINGBOX_CONFIG, ENGINE_CATALOG, MAIN_VPS_NODE_ID, PROTOCOL_REGISTRY } from '../constants/ui-constants.js';
+import {
+  DEFAULT_TEST_URL, DEFAULT_VPS_SINGBOX_CONFIG, ENGINE_CATALOG, MAIN_VPS_NODE_ID,
+  PROTOCOL_REGISTRY, PROTOCOL_TLS_REQUIREMENTS, SETUP_WIZARD_DEFAULTS,
+} from '../constants/ui-constants.js';
 import { randomHex, randomSs2022Key, randomUuidV4 } from './format.js';
 import { getManagedNode, isPrimaryBound, isUnifiedVpsNode, isValidExitCode, parseQuickImportText } from './node-pool.js';
 
@@ -900,6 +903,47 @@ export async function demoInvoke(cmd, args = {}) {
       demoSshEndpoint(args);
       return { ok: true, message: '[演示模式] 已模拟启动 SSH 免密配置向导' };
 
+    case 'preflight_setup_node': {
+      const runtime = demoVps(nodeId);
+      const node = getManagedNode(state.config, nodeId);
+      const existing = nodeId === MAIN_VPS_NODE_ID ? buildVpsInbounds() : state.natInbounds[nodeId] || [];
+      const version = runtime.setupVersion || (existing.length ? '1.11.4' : '');
+      return {
+        os: 'Linux', distro: nodeId === MAIN_VPS_NODE_ID ? 'ubuntu' : 'debian',
+        arch: 'amd64', init: 'systemd', singboxPath: version ? '/usr/local/bin/sing-box' : '',
+        singboxVersion: version, supportsAnytls: Boolean(runtime.setupVersion),
+        wgInstalled: true, wireguardKernel: true, sshPorts: [node.sshPort],
+        listeners: existing.filter((item) => SETUP_WIZARD_DEFAULTS.challengePorts.includes(item.listenPort))
+          .map((item) => `sing-box · ${item.listenPort} · ${item.tag}`),
+        ufwStatus: 'active', configPath: DEFAULT_VPS_SINGBOX_CONFIG, configExists: Boolean(version),
+      };
+    }
+
+    case 'install_singbox_node': {
+      const runtime = demoVps(nodeId);
+      const skipped = Boolean(runtime.setupVersion && !args.req?.upgrade);
+      runtime.setupVersion = SETUP_WIZARD_DEFAULTS.minAnytlsVersion;
+      return { skipped, version: runtime.setupVersion, configPath: DEFAULT_VPS_SINGBOX_CONFIG,
+        message: skipped ? '版本满足要求，已跳过安装' : '[演示模式] 已校验配置并启动服务' };
+    }
+
+    case 'verify_domain_dns': {
+      const { domain, expectedIp, requireGrayCloud, checkPorts = [] } = args;
+      if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain)
+          || !expectedIp || checkPorts.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) {
+        throw new Error('域名、IP 或端口无效');
+      }
+      const cloudflare = domain.toLowerCase() === 'cdn.example.com';
+      const matches = !cloudflare && domain.toLowerCase() !== 'pending.example.com';
+      return {
+        ips: matches ? [expectedIp] : cloudflare ? ['203.0.113.84'] : [], matches, cloudflare,
+        warning: requireGrayCloud && cloudflare ? '疑似 Cloudflare 橙云代理，请切换到仅 DNS（灰云）。' : '',
+        ports: [...new Set(checkPorts)].sort((a, b) => a - b).map((port) => ({
+          port, reachable: port !== 80, latencyMs: port === 80 ? null : 22,
+        })),
+      };
+    }
+
     case 'probe_ssh_quick_fill': {
       const host = demoSshEndpoint(args);
       const node = state.config.natNodes.find((n) => n.publicIp === host);
@@ -1142,7 +1186,7 @@ export async function demoInvoke(cmd, args = {}) {
       return {
         ok: true,
         data: {
-          installed: true,
+          installed: Boolean(demoVps(targetId).setupVersion || inbounds.length),
           wgTunnel: null,
           host,
           publicKey,
@@ -1171,9 +1215,31 @@ export async function demoInvoke(cmd, args = {}) {
         state.natInbounds[nodeId] = [];
       }
       const list = nodeId === 'vps_main' ? state.vpsExtraInbounds : state.natInbounds[nodeId];
-      if (payload.op === 'add') {
+      const machine = nodeId === MAIN_VPS_NODE_ID ? state.config : state.config.natNodes.find((node) => node.id === nodeId);
+      let publicKey;
+      if (payload.op === 'sync_setup' && payload.setup) {
+        const existing = list.find((item) => item.tag === payload.tag && item.type === payload.proto && item.listenPort === payload.port);
+        if (!existing) throw new Error('未找到对应的远端入站，请重新体检');
+        machine.servicePort = existing.listenPort;
+        if (payload.proto === 'vless' && payload.publicKey) machine.realityPublicKey = payload.publicKey;
+      } else if (payload.op === 'add') {
         const proto = String(payload.proto || 'socks').toLowerCase();
         const meta = PROTOCOL_REGISTRY[proto] || PROTOCOL_REGISTRY.socks;
+        const all = nodeId === MAIN_VPS_NODE_ID ? buildVpsInbounds() : list;
+        if (all.some((item) => item.tag === payload.tag || item.listenPort === payload.port)) {
+          throw new Error('入站标识或监听端口已占用，请更换后重试');
+        }
+        const tls = PROTOCOL_TLS_REQUIREMENTS[proto]?.category;
+        if (tls && tls !== 'no_domain') {
+          if (!payload.domain || !['acme_native', 'existing_files', 'origin_pem'].includes(payload.certMode)) {
+            throw new Error('请选择证书模式并填写服务域名');
+          }
+          if ((payload.certMode === 'acme_native' && !payload.email)
+            || (payload.certMode === 'existing_files' && (!payload.certificatePath || !payload.keyPath))
+            || (payload.certMode === 'origin_pem' && (!payload.certificatePem || !payload.keyPem))) {
+            throw new Error('所选证书模式的参数不完整');
+          }
+        }
         const pass = payload.password || (
           meta.credType === 'uuid'
             ? randomUuidV4()
@@ -1183,14 +1249,22 @@ export async function demoInvoke(cmd, args = {}) {
         );
         const uname = payload.username || 'user';
         const detail = meta.credType === 'uuid'
-          ? { name: uname, uuid: pass, flow: proto === 'vless' ? 'xtls-rprx-vision' : '', password: proto === 'tuic' ? randomHex(12) : '' }
-          : { username: uname, name: uname, password: pass };
+          ? { name: uname, uuid: proto === 'tuic' ? randomUuidV4() : pass, flow: proto === 'vless' ? 'xtls-rprx-vision' : '', password: proto === 'tuic' ? pass : '' }
+          : { username: uname, name: proto === 'shadowsocks' ? payload.tag : uname, password: pass };
+        if (proto === 'vless') {
+          machine.realityPublicKey ||= 'DemoPublicKeyPlaceholder' + randomHex(10);
+          publicKey = machine.realityPublicKey;
+        }
+        if (payload.setup) machine.servicePort = payload.port;
         list.push({
           tag: payload.tag,
           type: proto,
           listenPort: payload.port || meta.defaultPort || 25000,
           isPrimary: false,
-          sni: payload.sni || 'www.microsoft.com',
+          sni: payload.domain || payload.sni || 'example.com',
+          ...(proto === 'vless' ? { shortId: randomHex(8), reality: true } : {}),
+          ...(payload.certMode ? { tls: true, certMode: payload.certMode } : {}),
+          ...(proto === 'vmess' ? { transport: 'ws', wsPath: payload.wsPath || SETUP_WIZARD_DEFAULTS.wsPath, wsHost: payload.wsHost || payload.domain } : {}),
           method: payload.method || '2022-blake3-aes-128-gcm',
           password: pass,
           userCount: 1,
@@ -1237,7 +1311,7 @@ export async function demoInvoke(cmd, args = {}) {
         const idx = list.findIndex((i) => i.tag === payload.tag);
         if (idx >= 0) list.splice(idx, 1);
       }
-      return { ok: true, message: `[演示模式] 已完成节点变更 (${payload.op})` };
+      return { ok: true, publicKey, message: `[演示模式] 已完成节点变更 (${payload.op})` };
     }
 
     case 'probe_node_capabilities': {

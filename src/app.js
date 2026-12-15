@@ -618,7 +618,7 @@ async function bootstrap() {
     reloadMihomo: () => loadMihomo(appState),
     reloadConfigUI: () => loadConfigUI(appState),
     refreshNodeSwitcher: () => renderNodeSwitcher(),
-    openNatEditor: (natId) => openNatEditor(appState, natId),
+    openNatEditor: (natId, prefill = null) => openNatEditor(appState, natId, prefill),
     openConfigExporter: (seedCtx = null) => openConfigExporter(appState, seedCtx),
     openConfigExporterWithDomain: (domain, mode = 'app_route') => openConfigExporterWithDomain(appState, domain, mode),
     openTerminalSb: () => {

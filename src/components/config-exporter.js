@@ -494,9 +494,21 @@ export async function openConfigExporter(appState, seedCtx = null) {
     }
   }
 
-  exportMember = seedCtx?.username || '';
-  memberLocked = Boolean(seedCtx);
+  exportMember = seedCtx?.setupTargets ? '' : (seedCtx?.username || '');
+  memberLocked = Boolean(seedCtx && !seedCtx.setupTargets);
   exportCandidates = collectExportCandidates(appState).filter((item) => !memberLocked || item.username === exportMember);
+  // 搭建向导只导出本次创建的入站，拓扑仅作用于本次客户端配置。
+  if (Array.isArray(seedCtx?.setupTargets)) {
+    exportCandidates = exportCandidates.flatMap((item) => {
+      const target = seedCtx.setupTargets.find((entry) => entry.nodeId === item.nodeId && entry.inboundTag === item.inboundTag);
+      return target ? [{ ...item, topologyRole: target.topologyRole }] : [];
+    });
+    if (seedCtx.setupTargets.some((target) => !exportCandidates.some(
+      (item) => item.nodeId === target.nodeId && item.inboundTag === target.inboundTag,
+    ))) {
+      throw new Error('尚未读取到本次搭建的全部入站凭证，请重试导出。');
+    }
+  }
 
   let seedItem = null;
   if (seedCtx) {
@@ -530,7 +542,8 @@ export async function openConfigExporter(appState, seedCtx = null) {
   }
 
   exportFilenameEdited = false;
-  setRoutingOptions();
+  const setupTemplate = seedCtx?.setupTargets ? EXPORT_SCENARIO_TEMPLATES.standalone_minimal : undefined;
+  setRoutingOptions(setupTemplate);
   renderMemberBar();
   lastExportSavedPath = '';
   $('exportSavedBar').classList.add('hidden');
@@ -541,7 +554,7 @@ export async function openConfigExporter(appState, seedCtx = null) {
     ? `📦 生成客户端配置文件 · ${seedCtx.nodeName || ''} (${seedCtx.username || ''})`
     : '📦 离线生成客户端配置文件（支持多节点组合与方案预设）';
   const includeOps = Boolean(seedCtx && String(seedCtx.username || '').toLowerCase() === 'me');
-  if ($('exportFormatSelect')) $('exportFormatSelect').value = 'all_platform_yaml';
+  if ($('exportFormatSelect')) $('exportFormatSelect').value = setupTemplate?.format || 'all_platform_yaml';
   if ($('exportDevicePreset')) $('exportDevicePreset').value = 'universal';
   if ($('exportIncludeOps')) $('exportIncludeOps').checked = includeOps;
   if ($('exportIncludeAllManagedIps')) $('exportIncludeAllManagedIps').checked = includeOps;
