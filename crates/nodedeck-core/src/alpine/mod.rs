@@ -10,7 +10,7 @@ pub use audit::{
     manage_alpine_ledger,
 };
 pub use config::{
-    fetch_alpine_config, fetch_alpine_config_fast, mutate_alpine_inbound, InboundMutateInput,
+    fetch_alpine_config, mutate_alpine_inbound, InboundMutateInput,
 };
 pub use exits::{
     fetch_nat_exit_latency, fetch_nat_exit_status, run_nat_exit_diagnostics, switch_nat_exit,

@@ -11,12 +11,11 @@ pub const EXPORTS_SUBDIR: &str = "exports";
 pub const ENV_DATA_DIR: &str = "NODEDECK_DATA_DIR";
 
 /// 系统托盘标识与菜单 ID
-pub const TRAY_TOOLTIP: &str = "NodeDeck — 纯原生零 WebView 节点运维工作台";
+pub const TRAY_TOOLTIP: &str = "NodeDeck · 节点运维工作台";
 pub const TRAY_MENU_SHOW: &str = "tray_show";
 pub const TRAY_MENU_MODE_RULE: &str = "tray_mode_rule";
 pub const TRAY_MENU_MODE_GLOBAL: &str = "tray_mode_global";
 pub const TRAY_MENU_MODE_DIRECT: &str = "tray_mode_direct";
-pub const TRAY_MENU_REFRESH: &str = "tray_refresh";
 pub const TRAY_MENU_QUIT: &str = "tray_quit";
 
 /// 默认主 VPS 与本机代理兜底参数（零个人预设）
@@ -294,7 +293,8 @@ pub const MRS_MIRRORS: &[(&str, &str, &str)] = &[
 ];
 
 /// 协议元数据注册表
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ProtocolSpec {
     pub id: &'static str,
     pub label: &'static str,
@@ -358,3 +358,24 @@ pub const EXTERNAL_IP_CHECKERS: &[(&str, &str)] = &[
     ("ipure.dev", "https://ipure.dev/ip/"),
     ("Scamalytics", "https://scamalytics.com/ip/"),
 ];
+
+/// 全节点扫描并发上限，避免同时建立过多 SSH 连接。
+pub const NODE_SCAN_CONCURRENCY: usize = 8;
+/// 路由语义识别使用的迅雷/P2P 域名后缀。
+pub const P2P_DOMAIN_SUFFIXES: &[&str] = &["xunlei.com", "sandai.net", "xycdn.com"];
+
+/// 仅供内存演示后端使用，延迟以毫秒计，流量增量以字节计。
+pub const DEMO_VERSION: &str = "1.12.14";
+pub const DEMO_LATENCY_MS: u64 = 36;
+pub const DEMO_TRAFFIC_INCREMENT_BYTES: u64 = 65_536;
+pub const DEMO_EXPORT_ROOT: &str = "memory://exports";
+pub const DEMO_TERMINAL_GREETING: &str = "NodeDeck Demo · offline terminal\r\n$ ";
+pub const DEMO_TERMINAL_UNSUPPORTED: &str = "Demo: command unavailable";
+
+/// 桌面命令、窗口和事件共用标识。
+pub const DEMO_ARG: &str = "--demo";
+pub const DEMO_DATA_DIR: &str = "memory://";
+pub const MAIN_WINDOW: &str = "main";
+pub const PTY_EVENT: &str = "pty-event";
+/// 避免短于 400 毫秒的重复轮询覆盖速率基准。
+pub const AUDIT_MIN_SAMPLE_MS: u64 = 400;

@@ -3,18 +3,16 @@ resolver = "2"
 members = [
     "crates/nodedeck-domain",
     "crates/nodedeck-core",
-    "crates/nodedeck-ui-kit",
-    "crates/nodedeck-app",
+    "crates/nodedeck-desktop",
 ]
 
 [workspace.package]
-version = "2.0.0"
+version = "2.1.0"
 edition = "2021"
 license = "MIT"
 authors = ["NodeDeck Contributors"]
 
 [workspace.dependencies]
-egui_extras = "0.38.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
@@ -25,13 +23,7 @@ qrcode = { version = "0.15", default-features = false }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 portable-pty = "0.8"
-vt100 = "0.18"
-eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "links", "system_fonts"] }
-tray-icon = "0.25"
-muda = "0.20"
-rfd = "0.18"
 open = "5"
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
 
 [profile.release]
 panic = "abort"

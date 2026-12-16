@@ -1,4 +1,4 @@
-//! 零 WebView 多账号隔离浏览器沙箱（Edge/Chrome --user-data-dir --app）、订阅头单次查询与 TCP 延迟测速
+//! 多账号隔离浏览器沙箱（Edge/Chrome --user-data-dir --app）、订阅头单次查询与 TCP 延迟测速
 
 use crate::config_store::profiles_root_dir;
 use nodedeck_domain::constants::{

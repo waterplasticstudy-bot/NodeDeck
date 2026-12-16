@@ -226,7 +226,8 @@ pub fn group_nodes_by_provider(nodes: &[ManagedNode]) -> BTreeMap<String, Vec<Ma
     map
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CostSummary {
     pub airport_cost: f64,
     pub vps_cost: f64,
@@ -237,6 +238,11 @@ pub struct CostSummary {
 }
 
 pub fn calc_deduplicated_monthly_cost(cfg: &AppConfig) -> CostSummary {
+    cost_for_pool(cfg, &normalize_node_pool(cfg))
+}
+
+/// Reuse the normalized pool when sending totals and expiry in the same IPC response.
+pub fn cost_for_pool(cfg: &AppConfig, pool: &[ManagedNode]) -> CostSummary {
     let mut out = CostSummary::default();
     for acc in &cfg.provider_accounts {
         let m = calc_monthly_cost(acc.price_cny, &acc.billing_cycle);
@@ -246,7 +252,7 @@ pub fn calc_deduplicated_monthly_cost(cfg: &AppConfig) -> CostSummary {
             _ => out.airport_cost += m,
         }
     }
-    for node in normalize_node_pool(cfg) {
+    for node in pool {
         if node.billing_included_in_account {
             if !node.is_primary || node.price_cny > 0.0 {
                 out.deduped_count += 1;
@@ -322,7 +328,8 @@ pub fn suggest_profile_slug(raw_name: &str, existing_ids: &[String]) -> String {
     format!("provider_{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QuickImportParsed {
     pub matched: bool,
     pub kind: String,

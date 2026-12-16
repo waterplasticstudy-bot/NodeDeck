@@ -1,10 +1,12 @@
 //! Alpine NAT SSH 传输层与基础运维采集（总览、日志、校验/重启/端口、备份恢复）
 
+use crate::ssh_client::validate_ssh_fields;
 use crate::config_store::{get_ssh_bin, resolve_key_path};
 use nodedeck_domain::model::{AppConfig, NatNodeConfig};
 #[cfg(target_os = "windows")]
 use nodedeck_domain::constants::CREATE_NO_WINDOW;
 use nodedeck_domain::constants::{
+    DEFAULT_SSH_USER,
     ALPINE_CONFIG_PATH_PATTERN, ALPINE_SSH_TIMEOUT_MS, DEFAULT_NAT_SINGBOX_CONFIG,
     NAT_BACKUP_NAME_PATTERN, SKIP_HOST_EXIT_API_SENTINEL, SSH_CONNECT_TIMEOUT_SECS,
 };
@@ -231,6 +233,12 @@ pub(crate) async fn exec_alpine_script_with_api(
     } else {
         node.ssh_key_path.as_str()
     };
+    let user = if node.ssh_user.trim().is_empty() {
+        DEFAULT_SSH_USER
+    } else {
+        node.ssh_user.trim()
+    };
+    validate_ssh_fields(node.public_ip.trim(), node.ssh_port, user, raw_key)?;
     let key_file = resolve_key_path(raw_key);
     if key_file.as_os_str().is_empty() || !key_file.exists() {
         return Err(SshError::new(
@@ -249,11 +257,6 @@ pub(crate) async fn exec_alpine_script_with_api(
         None => None,
     };
 
-    let user = if node.ssh_user.trim().is_empty() {
-        "root"
-    } else {
-        node.ssh_user.trim()
-    };
     let extra_str = extra_arg.unwrap_or("");
     let remote_sh = match safe_api {
         Some(api) => format!("sh -s -- {action} '{cfg_path}' '{extra_str}' '{api}'"),
@@ -272,17 +275,6 @@ pub(crate) async fn exec_alpine_script_with_api(
         }
         Err(err) => Err(err),
     }
-}
-
-#[allow(dead_code)]
-pub(crate) async fn exec_alpine_script_timeout(
-    node: &NatNodeConfig,
-    fallback_key_path: &str,
-    action: &str,
-    extra_arg: Option<&str>,
-    timeout_ms: u64,
-) -> Result<(String, u64), SshError> {
-    exec_alpine_script_with_api(node, fallback_key_path, action, extra_arg, None, timeout_ms).await
 }
 
 pub(crate) async fn exec_alpine_script(

@@ -2,7 +2,8 @@
 
 use qrcode::{Color, EcLevel, QrCode};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct QrMatrix {
     pub width: usize,
     pub modules: Vec<bool>,

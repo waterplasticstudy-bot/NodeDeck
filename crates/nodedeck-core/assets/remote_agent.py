@@ -177,7 +177,9 @@ def get_sb_ver():
     if STATE["sb_ver"]:
         return STATE["sb_ver"]
     out, _, _ = run_cmd([resolve_singbox_bin(), "version"])
-    STATE["sb_ver"] = out.splitlines()[0] if out else "unknown"
+    if not out:
+        return "unknown"
+    STATE["sb_ver"] = out.splitlines()[0]
     return STATE["sb_ver"]
 
 
@@ -352,14 +354,22 @@ def get_iface():
     return STATE["iface"] or ""
 
 
+def _is_antichina_rule(rule):
+    if not isinstance(rule, dict):
+        return False
+    if rule.get("action") != "reject" and rule.get("outbound") != "block":
+        return False
+    domains = rule.get("domain_suffix", [])
+    if isinstance(domains, str):
+        domains = [domains]
+    if not isinstance(domains, list):
+        return False
+    matched = set(d for d in domains if isinstance(d, str)) & set(ANTI_CHINA_DOMAINS)
+    return ANTI_CHINA_DOMAINS[0] in matched or len(matched) >= 3
+
+
 def is_antichina_enabled(sc):
-    for rule in sc.get("route", {}).get("rules", []):
-        ds = rule.get("domain_suffix", [])
-        if isinstance(ds, str):
-            ds = [ds]
-        if ANTI_CHINA_DOMAINS[0] in ds and rule.get("action") == "reject":
-            return True
-    return False
+    return any(_is_antichina_rule(rule) for rule in sc.get("route", {}).get("rules", []))
 
 
 def load_disabled_users():
@@ -961,8 +971,10 @@ def handle_mutate(args):
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         sc = json.load(f)
     disabled = load_disabled_users()
-    inb = sc["inbounds"][0]
-    users = inb.setdefault("users", [])
+    if action.endswith("_user"):
+        if not sc.get("inbounds"):
+            raise ValueError("配置中没有可管理的入站")
+        users = sc["inbounds"][0].setdefault("users", [])
     result_msg = "操作成功"
     extra = {}
 
@@ -1017,7 +1029,7 @@ def handle_mutate(args):
             result_msg = f"已彻底删除已暂停成员 {removed.get('name', uid)}"
     elif action == "edit_user":
         uid = args["uuid"]
-        new_name = (args.get("name") or "").strip()
+        new_name = (args.get("newName") or args.get("name") or "").strip()
         new_uid = (args.get("newUuid") or "").strip()
         target = next((u for u in users if u.get("uuid") == uid), None)
         if target is None:
@@ -1038,17 +1050,18 @@ def handle_mutate(args):
     elif action == "toggle_antichina":
         enable = bool(args["enable"])
         rules = sc.setdefault("route", {}).setdefault("rules", [])
-        anti_set = set(ANTI_CHINA_DOMAINS)
-        rules[:] = [
-            r
-            for r in rules
-            if not (
-                r.get("action") == "reject"
-                and isinstance(r.get("domain_suffix"), list)
-                and r["domain_suffix"]
-                and all(d in anti_set for d in r["domain_suffix"])
-            )
-        ]
+        retained = []
+        for rule in rules:
+            if not _is_antichina_rule(rule):
+                retained.append(rule)
+                continue
+            domains = rule.get("domain_suffix", [])
+            if isinstance(domains, str):
+                domains = [domains]
+            remaining = [domain for domain in domains if domain not in ANTI_CHINA_DOMAINS]
+            if remaining:
+                retained.append(dict(rule, domain_suffix=remaining))
+        rules[:] = retained
         if enable:
             insert_pos = 1 if (rules and rules[0].get("action") == "sniff") else 0
             rules.insert(
@@ -1057,6 +1070,7 @@ def handle_mutate(args):
             result_msg = f"已开启 VPS 侧防定位拦截规则（共 {len(ANTI_CHINA_DOMAINS)} 个定位域名）"
         else:
             result_msg = "已关闭 VPS 侧定位上报拦截规则"
+        extra["antichina"] = is_antichina_enabled(sc)
     elif action == "configure_audit":
         enable = bool(args["enable"])
         port = int(args.get("port", 19090))
@@ -1433,6 +1447,9 @@ def handle_sb_config(_params):
     if not os.path.isfile(CONFIG_PATH):
         return {
             "installed": False,
+            "version": get_sb_ver(),
+            "configPath": CONFIG_PATH,
+            "antichina": False,
             "inbounds": [],
             "outbounds": [],
             "rules": [],
@@ -1499,6 +1516,8 @@ def handle_sb_config(_params):
     )
     return {
         "installed": True,
+        "version": get_sb_ver(),
+        "configPath": CONFIG_PATH,
         "inbounds": inbounds_view,
         "antichina": is_antichina_enabled(sc),
         "outbounds": sanitized.get("outbounds", []),

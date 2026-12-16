@@ -1,6 +1,6 @@
 //! 纯内存 RFC-5737 演示数据生成器（替代 1,734 行 demo-mock.js，供离线预览与自动视觉/交互验证）
 
-use crate::constants::MAIN_VPS_NODE_ID;
+use crate::constants::{DEFAULT_VPS_SINGBOX_CONFIG, DEMO_VERSION, EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID};
 use crate::model::{
     AppConfig, EngineProfileConfig, ExitAdapterConfig, NatNodeConfig, ProviderAccountConfig,
     TrafficSnapshot,
@@ -52,7 +52,7 @@ pub fn demo_config() -> AppConfig {
                 ssh_user: "root".into(),
                 engine_profile: EngineProfileConfig {
                     engine_hint: "sing-box".into(),
-                    config_path: "/etc/sing-box/config.json".into(),
+                    config_path: DEFAULT_VPS_SINGBOX_CONFIG.into(),
                     ..Default::default()
                 },
                 exit_adapter: ExitAdapterConfig { adapter_type: "none".into(), ..Default::default() },
@@ -116,7 +116,7 @@ pub fn demo_overview(node_id: &str) -> Value {
     json!({
         "nodeId": node_id,
         "installed": true,
-        "service": { "status": "active", "version": "1.12.14", "antichina": true },
+        "service": { "status": "active", "version": DEMO_VERSION, "antichina": true },
         "system": {
             "os": if is_nat { "Alpine Linux 3.21 (LXC)" } else { "Debian GNU/Linux 12 (bookworm)" },
             "uptimeSec": if is_main { 1_482_300 } else { 624_900 },
@@ -162,8 +162,8 @@ pub fn demo_overview(node_id: &str) -> Value {
 pub fn demo_singbox_config(node_id: &str) -> Value {
     json!({
         "installed": true,
-        "configPath": "/etc/sing-box/config.json",
-        "version": "1.12.14",
+        "configPath": DEFAULT_VPS_SINGBOX_CONFIG,
+        "version": DEMO_VERSION,
         "antichina": true,
         "backups": ["config.json.bak.20261215_235012", "config.json.bak.20261214_190005"],
         "inbounds": [
@@ -171,7 +171,7 @@ pub fn demo_singbox_config(node_id: &str) -> Value {
                 "tag": "vless-reality-in",
                 "type": "vless",
                 "listenPort": 443,
-                "sni": "www.microsoft.com",
+                "sni": "www.example.com",
                 "shortId": "a1b2c3d4",
                 "reality": true,
                 "usersDetail": [
@@ -192,19 +192,21 @@ pub fn demo_singbox_config(node_id: &str) -> Value {
         "routeRules": [
             { "action": "sniff" },
             { "protocol": "quic", "action": "reject" },
-            { "domain_suffix": ["locationhistory-pa.googleapis.com", "timeline.google.com"], "action": "reject" }
+            { "domain_suffix": EXPORT_ANTI_LOCATION_DOMAINS, "action": "reject" }
         ]
     })
 }
 
 pub fn demo_audit() -> Value {
     json!({
+        "installed": true,
+        "enabled": true,
         "uploadTotal": 14_280_000_000u64,
         "downloadTotal": 68_940_000_000u64,
         "connections": [
-            { "id": "c1", "user": "Alice", "host": "generativelanguage.googleapis.com", "sourceIP": "192.0.2.15", "destIP": "198.51.100.44", "port": 443, "network": "tcp", "upload": 8_420_000, "download": 42_180_000, "inboundTag": "vless-reality-in" },
-            { "id": "c2", "user": "Alice", "host": "api.anthropic.com", "sourceIP": "192.0.2.15", "destIP": "203.0.113.88", "port": 443, "network": "tcp", "upload": 3_120_000, "download": 18_640_000, "inboundTag": "vless-reality-in" },
-            { "id": "c3", "user": "Bob", "host": "github.com", "sourceIP": "192.0.2.28", "destIP": "203.0.113.99", "port": 443, "network": "tcp", "upload": 1_240_000, "download": 9_510_000, "inboundTag": "vless-reality-in" }
+            { "id": "c1", "user": "Alice", "host": "ai.example.com", "sourceIP": "192.0.2.15", "destIP": "198.51.100.44", "port": 443, "network": "tcp", "upload": 8_420_000, "download": 42_180_000, "inboundTag": "vless-reality-in" },
+            { "id": "c2", "user": "Alice", "host": "api.example.com", "sourceIP": "192.0.2.15", "destIP": "203.0.113.88", "port": 443, "network": "tcp", "upload": 3_120_000, "download": 18_640_000, "inboundTag": "vless-reality-in" },
+            { "id": "c3", "user": "Bob", "host": "git.example.com", "sourceIP": "192.0.2.28", "destIP": "203.0.113.99", "port": 443, "network": "tcp", "upload": 1_240_000, "download": 9_510_000, "inboundTag": "vless-reality-in" }
         ],
         "ledger": {
             "active": true,
@@ -247,7 +249,7 @@ pub fn demo_mihomo_status() -> Value {
             }
         ],
         "connections": [
-            { "id": "m1", "process": "Antigravity.exe", "host": "generativelanguage.googleapis.com", "rule": "DOMAIN-SUFFIX", "chains": ["🤖 AI 服务", "落地出口"], "upload": 420_000, "download": 2_840_000 }
+            { "id": "m1", "process": "Antigravity.exe", "host": "ai.example.com", "rule": "DOMAIN-SUFFIX", "chains": ["🤖 AI 服务", "落地出口"], "upload": 420_000, "download": 2_840_000 }
         ]
     })
 }

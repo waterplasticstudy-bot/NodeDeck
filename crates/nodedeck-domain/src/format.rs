@@ -3,6 +3,7 @@
 use crate::constants::{
     DEFAULT_DIALER_PROXY, DEFAULT_SNI, DEFAULT_VLESS_FLOW, DEFAULT_VLESS_FP,
     DEFAULT_WG_CLIENT_ADDRESS, EXPIRY_DANGER_DAYS, EXPIRY_WARN_DAYS, SS2022_DEFAULT_METHOD,
+    EXPORT_ANTI_LOCATION_DOMAINS, P2P_DOMAIN_SUFFIXES,
 };
 use crate::model::{ManagedNode, TrafficSnapshot};
 use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL};
@@ -152,7 +153,8 @@ fn ymd_to_days(date_str: &str) -> Option<i64> {
     Some(era * 146_097 + doe as i64 - 719_468)
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExpiryMeta {
     pub days: Option<i64>,
     pub text: String,
@@ -245,7 +247,8 @@ pub fn resolve_single_node_dialer(node: &ManagedNode, default_dialer: &str) -> S
 }
 
 /// 标准分享链接入参（覆盖全部 11 种协议）
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct NodeLinkInput {
     pub proto: String,
     pub host: String,
@@ -472,23 +475,67 @@ pub fn describe_singbox_rule(rule: &Value) -> (String, String, &'static str) {
     if rule.get("action").and_then(Value::as_str) == Some("sniff") {
         return ("协议流量嗅探 (sniff)".into(), "自动识别 HTTPS/QUIC 域名".into(), "blue");
     }
-    if rule.get("protocol").and_then(Value::as_str) == Some("quic") {
-        return ("禁用 QUIC 协议 (reject)".into(), "强制回退 TCP 443，防止 UDP 断流".into(), "green");
+    if rule.get("action").and_then(Value::as_str) == Some("resolve") {
+        let strategy = rule.get("strategy").and_then(Value::as_str).unwrap_or("默认策略");
+        return ("DNS 解析策略 (resolve)".into(), format!("解析策略：{strategy}"), "blue");
     }
-    if rule.get("protocol").and_then(Value::as_str) == Some("bittorrent") {
+    let outbound = rule.get("outbound").and_then(Value::as_str);
+    let fallback = if outbound == Some("block") { "reject" } else { "route" };
+    let action = rule.get("action").and_then(Value::as_str).unwrap_or(fallback);
+    let blocks = action == "reject" || outbound == Some("block")
+        || (rule.get("action").is_none() && outbound.is_none());
+    if blocks && (rule_contains(rule, "protocol", &json!("quic"))
+        || (rule_contains(rule, "network", &json!("udp")) && rule_contains(rule, "port", &json!(443)))) {
+        return ("禁用 QUIC / UDP 443 (reject)".into(), "强制回退 TCP 443，防止 UDP 断流".into(), "green");
+    }
+    if blocks && rule_contains(rule, "protocol", &json!("bittorrent")) {
         return ("阻断 BitTorrent / P2P (reject)".into(), "保护家宽与线路 IP".into(), "green");
     }
-    if let Some(arr) = rule.get("domain_suffix").and_then(Value::as_array) {
-        if arr.iter().any(|v| v.as_str() == Some("locationhistory-pa.googleapis.com")) {
-            return ("防定位泄露拦截 (reject)".into(), format!("屏蔽 {} 个定位上报域名", arr.len()), "green");
+    if blocks {
+        let matched = EXPORT_ANTI_LOCATION_DOMAINS.iter()
+            .filter(|domain| rule_contains(rule, "domain_suffix", &json!(domain)))
+            .count();
+        if matched >= 2 || rule_contains(rule, "domain_suffix", &json!(EXPORT_ANTI_LOCATION_DOMAINS[0])) {
+            return ("13 域防定位泄露拦截 (reject)".into(), format!("屏蔽 {matched} 个定位上报域名"), "green");
+        }
+        if P2P_DOMAIN_SUFFIXES.iter().any(|domain| rule_contains(rule, "domain_suffix", &json!(domain))) {
+            return ("阻断迅雷 / P2P 域名 (reject)".into(), "拦截迅雷及 P2P 下载域名".into(), "green");
+        }
+        if rule.get("ip_is_private").and_then(Value::as_bool) == Some(true) {
+            return ("拦截内网私有 IP (reject)".into(), "防止内网探测与 SSRF 越权".into(), "green");
         }
     }
-    if let Some(users) = rule.get("auth_user").and_then(Value::as_array) {
-        let names: Vec<&str> = users.iter().filter_map(Value::as_str).collect();
+    if let Some(users) = rule.get("auth_user") {
+        let names: Vec<&str> = match users {
+            Value::Array(users) => users.iter().filter_map(Value::as_str).collect(),
+            Value::String(user) => vec![user],
+            _ => Vec::new(),
+        };
         let ob = rule.get("outbound").and_then(Value::as_str).unwrap_or("direct");
         return (format!("成员归属 · {}", names.join(", ")), format!("命中后走 {ob}"), "purple");
     }
-    (rule.to_string(), "自定义规则".into(), "gray")
+    let matches: Vec<String> = rule.as_object().into_iter().flat_map(|obj| obj.iter())
+        .filter(|(key, _)| !matches!(key.as_str(), "action" | "outbound"))
+        .map(|(key, value)| {
+            let count = match value {
+                Value::Array(values) => values.len(),
+                Value::Object(values) => values.len(),
+                Value::Null => 0,
+                _ => 1,
+            };
+            format!("{key} × {count}")
+        })
+        .collect();
+    let conditions = if matches.is_empty() { "无匹配条件".into() } else { matches.join("，") };
+    (format!("自定义规则 ({action})"), format!("动作 {action} · {conditions}"), "gray")
+}
+
+fn rule_contains(rule: &Value, key: &str, expected: &Value) -> bool {
+    match rule.get(key) {
+        Some(Value::Array(values)) => values.contains(expected),
+        Some(value) => value == expected,
+        None => false,
+    }
 }
 
 /// 从剪贴板/控制台粘贴的页面文本一次性解析流量配额与到期日（纯 Rust 替代 350 行 WebView2 DOM 抓取）
@@ -541,4 +588,47 @@ pub fn parse_traffic_text(raw: &str) -> Option<TrafficSnapshot> {
         synced_at: now_ts,
         source: "clipboard".into(),
     })
+}
+
+#[cfg(test)]
+mod rule_description_tests {
+    use super::*;
+
+    #[test]
+    fn describes_modern_and_legacy_protection_rules() {
+        let cases = [
+            (json!({ "action": "sniff" }), "协议流量嗅探 (sniff)"),
+            (json!({ "protocol": "quic", "action": "reject" }), "禁用 QUIC / UDP 443 (reject)"),
+            (json!({ "protocol": ["quic"], "outbound": "block" }), "禁用 QUIC / UDP 443 (reject)"),
+            (json!({ "network": "udp", "port": 443, "action": "reject" }), "禁用 QUIC / UDP 443 (reject)"),
+            (json!({ "network": ["udp"], "port": [443], "outbound": "block" }), "禁用 QUIC / UDP 443 (reject)"),
+            (json!({ "protocol": "bittorrent", "action": "reject" }), "阻断 BitTorrent / P2P (reject)"),
+            (json!({ "domain_suffix": ["xunlei.com", "sandai.net", "xycdn.com"], "action": "reject" }), "阻断迅雷 / P2P 域名 (reject)"),
+            (json!({ "domain_suffix": ["footprints-pa.googleapis.com", "timeline.google.com"], "action": "reject" }), "13 域防定位泄露拦截 (reject)"),
+            (json!({ "domain_suffix": "locationhistory-pa.googleapis.com", "outbound": "block" }), "13 域防定位泄露拦截 (reject)"),
+            (json!({ "ip_is_private": true, "action": "reject" }), "拦截内网私有 IP (reject)"),
+        ];
+        for (rule, title) in cases { assert_eq!(describe_singbox_rule(&rule).0, title); }
+        assert!(describe_singbox_rule(&json!({ "ip_is_private": true, "action": "reject" })).1.contains("SSRF"));
+    }
+
+    #[test]
+    fn resolve_members_and_custom_rules_never_expose_raw_json() {
+        let resolve = describe_singbox_rule(&json!({ "action": "resolve", "strategy": "ipv4_only" }));
+        assert_eq!(resolve.0, "DNS 解析策略 (resolve)");
+        assert!(resolve.1.contains("ipv4_only"));
+        let member = describe_singbox_rule(&json!({ "auth_user": ["Alice", "Bob"], "outbound": "direct" }));
+        assert!(member.0.contains("成员归属"));
+        assert!(member.0.contains("Alice, Bob"));
+        let raw = json!({ "action": "route", "domain_suffix": ["private.example.com", "secret.example.com"], "outbound": "private-exit", "custom": { "token": "do-not-expose" } });
+        let (title, detail, _) = describe_singbox_rule(&raw);
+        assert_eq!(title, "自定义规则 (route)");
+        assert!(detail.contains("domain_suffix × 2"));
+        assert!(detail.contains("custom × 1"));
+        assert!(!detail.contains("private.example.com"));
+        assert!(!detail.contains("do-not-expose"));
+        assert!(!detail.contains('{'));
+        assert_eq!(describe_singbox_rule(&Value::Null).1, "动作 route · 无匹配条件");
+        assert!(describe_singbox_rule(&json!({ "protocol": "quic", "outbound": "direct" })).0.contains("自定义"));
+    }
 }

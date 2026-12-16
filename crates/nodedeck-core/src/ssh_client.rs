@@ -5,7 +5,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 #[cfg(target_os = "windows")]
 use nodedeck_domain::constants::CREATE_NO_WINDOW;
 use nodedeck_domain::constants::{
-    SSH_CONNECT_TIMEOUT_SECS, SSH_HANDSHAKE_TIMEOUT_MS, SSH_KEY_COMMENT,
+    MAIN_VPS_NODE_ID, SSH_CONNECT_TIMEOUT_SECS, SSH_HANDSHAKE_TIMEOUT_MS, SSH_KEY_COMMENT,
     SSH_QUICK_FILL_TIMEOUT_MS, SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL,
     SSH_STDERR_MAX_LEN, SSH_USER_PATTERN,
 };
@@ -29,7 +29,8 @@ const REMOTE_AGENT_PY: &str = include_str!("../assets/remote_agent.py");
 pub type SshError = CoreError;
 static SSH_USER_RE: OnceLock<Regex> = OnceLock::new();
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SshTarget {
     pub node_id: String,
     pub host: String,
@@ -42,7 +43,7 @@ impl SshTarget {
     pub fn primary_from_config() -> Self {
         let cfg = load_config();
         Self {
-            node_id: "vps_main".to_string(),
+            node_id: MAIN_VPS_NODE_ID.to_string(),
             host: cfg.host,
             ssh_port: cfg.ssh_port,
             user: cfg.user,
@@ -87,7 +88,10 @@ impl MultiplexedSession {
 
 /// SSH 目标白名单校验
 pub fn validate_ssh_target(target: &SshTarget) -> Result<(), SshError> {
-    let host = target.host.as_str();
+    validate_ssh_fields(&target.host, target.ssh_port, &target.user, &target.key_path)
+}
+
+pub(crate) fn validate_ssh_fields(host: &str, port: u16, user: &str, key_path: &str) -> Result<(), SshError> {
     let valid_ip = host.parse::<std::net::IpAddr>().is_ok();
     let numeric_dotted = host.contains('.') && host.bytes().all(|b| b.is_ascii_digit() || b == b'.');
     let valid_dns = !numeric_dotted
@@ -105,13 +109,13 @@ pub fn validate_ssh_target(target: &SshTarget) -> Result<(), SshError> {
         return Err(SshError::validation("服务器地址必须是合法 IP 或主机名，不能包含空白或命令字符"));
     }
     let user_re = SSH_USER_RE.get_or_init(|| Regex::new(SSH_USER_PATTERN).expect("ssh user re"));
-    if !user_re.is_match(&target.user) {
+    if user.starts_with('-') || !user_re.is_match(user) {
         return Err(SshError::validation("SSH 用户名仅允许 1–32 位字母、数字、点、下划线和短横线"));
     }
-    if target.ssh_port == 0 {
+    if port == 0 {
         return Err(SshError::validation("SSH 端口必须在 1–65535 之间"));
     }
-    if target.key_path.trim().is_empty() || target.key_path.chars().any(|c| c.is_control()) {
+    if key_path.trim().is_empty() || key_path.chars().any(|c| c.is_control()) {
         return Err(SshError::validation("SSH 私钥路径为空或包含控制字符"));
     }
     Ok(())
@@ -272,7 +276,7 @@ impl PersistentSshClient {
     pub async fn reset_non_main(&self) {
         let slots: Vec<_> = {
             let mut map = self.sessions.lock().await;
-            let keys: Vec<String> = map.keys().filter(|k| k.as_str() != "vps_main").cloned().collect();
+            let keys: Vec<String> = map.keys().filter(|k| k.as_str() != MAIN_VPS_NODE_ID).cloned().collect();
             keys.into_iter().filter_map(|k| map.remove(&k)).collect()
         };
         for slot in slots {
@@ -604,4 +608,17 @@ pub fn launch_ssh_key_wizard(target: &SshTarget) -> Result<Value, SshError> {
     }
 
     Ok(json!({ "ok": true, "keyPath": key_file.to_string_lossy(), "pubKey": pub_trimmed }))
+}
+
+#[cfg(test)]
+mod validation_tests {
+    use super::*;
+
+    #[test]
+    fn shared_ssh_validation_rejects_options_and_control_characters() {
+        assert!(validate_ssh_fields("192.0.2.1", 22, "demo", "demo-key").is_ok());
+        assert!(validate_ssh_fields("node.example.com", 22, "-option", "demo-key").is_err());
+        assert!(validate_ssh_fields("bad host", 22, "demo", "demo-key").is_err());
+        assert!(validate_ssh_fields("192.0.2.1", 22, "demo", "demo\nkey").is_err());
+    }
 }

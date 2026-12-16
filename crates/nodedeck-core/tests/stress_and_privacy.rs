@@ -243,7 +243,7 @@ fn repository_privacy_and_config_example_guard() {
         assert_eq!(cfg.provider_accounts.len(), 1);
     }
 
-    // 2. Ensure no personal config.json, keys, exports, or secrets exist in repo root/crates
+    // 2. Check repository data boundaries and Rust / frontend source trees.
     assert!(!root.join("config.json").exists(), "personal config.json must never exist in repo");
     assert!(!root.join("exports").exists(), "personal exports/ must never exist in repo");
     let secret_markers = [
@@ -267,7 +267,7 @@ fn repository_privacy_and_config_example_guard() {
                     "forbidden secret file in repo: {}",
                     p.display()
                 );
-                if matches!(p.extension().and_then(|e| e.to_str()), Some("rs" | "py" | "sh" | "toml" | "json" | "md" | "yml"))
+                if matches!(p.extension().and_then(|e| e.to_str()), Some("rs" | "py" | "sh" | "toml" | "json" | "md" | "yml" | "ts" | "tsx" | "html" | "css" | "js"))
                     && name != "stress_and_privacy.rs"
                     && name != "Cargo.lock"
                 {
@@ -281,6 +281,7 @@ fn repository_privacy_and_config_example_guard() {
         }
     }
     walk_check(&root.join("crates"), &secret_markers);
+    walk_check(&root.join("frontend"), &secret_markers);
 }
 
 #[tokio::test]

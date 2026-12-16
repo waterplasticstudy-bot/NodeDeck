@@ -1,9 +1,11 @@
 //! 零公网暴露远端 sing-box 面板加密 SSH 回环隧道管理与实时轮询（零 Tauri 依赖）
 
+use crate::ssh_client::validate_ssh_fields;
 use crate::config_store::{get_ssh_bin, resolve_key_path};
 #[cfg(target_os = "windows")]
 use nodedeck_domain::constants::CREATE_NO_WINDOW;
 use nodedeck_domain::constants::{
+    DEFAULT_SSH_USER,
     SSH_CONNECT_TIMEOUT_SECS, SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL,
     TUNNEL_HTTP_TIMEOUT_MS, TUNNEL_READY_TIMEOUT_MS,
 };
@@ -30,7 +32,8 @@ pub struct TunnelTarget {
     pub secret: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TunnelInfo {
     pub node_id: String,
     pub node_name: String,
@@ -103,13 +106,14 @@ impl TunnelManager {
 
     async fn spawn_tunnel(target: &TunnelTarget) -> Result<ActiveTunnel, CoreError> {
         let remote_port = parse_loopback_controller(&target.remote_controller)?;
+        let ssh_user = if target.ssh_user.trim().is_empty() { DEFAULT_SSH_USER } else { target.ssh_user.trim() };
+        validate_ssh_fields(target.ssh_host.trim(), target.ssh_port, ssh_user, &target.ssh_key_path)?;
         let key_file = resolve_key_path(&target.ssh_key_path);
         if key_file.as_os_str().is_empty() || !key_file.exists() {
             return Err(CoreError::new("NO_SSH_KEY", format!("未找到 SSH 私钥: {}", key_file.display()), None));
         }
         let local_port = pick_free_local_port()?;
         let forward_spec = format!("127.0.0.1:{local_port}:127.0.0.1:{remote_port}");
-        let ssh_user = if target.ssh_user.trim().is_empty() { "root" } else { target.ssh_user.trim() };
 
         let mut cmd = Command::new(get_ssh_bin());
         cmd.args([

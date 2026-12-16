@@ -3,7 +3,8 @@
 use super::config::{apply_alpine_json, extract_users_detail, read_for_update, sync_alpine_auth_rules};
 use super::ssh::exec_alpine_script;
 use nodedeck_domain::model::NatNodeConfig;
-use nodedeck_domain::constants::{DEFAULT_NAT_CLASH_API_PORT, SUSPICIOUS_LOCATION_DOMAINS};
+use nodedeck_domain::constants::DEFAULT_NAT_CLASH_API_PORT;
+use nodedeck_domain::audit_engine::is_suspicious_location_domain;
 use crate::ssh_client::SshError;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
@@ -16,16 +17,6 @@ struct UserAuditAcc {
     download: u64,
     source_ips: BTreeSet<String>,
     suspicious_hosts: BTreeSet<String>,
-}
-
-fn is_suspicious_location_host(host: &str) -> bool {
-    let lower = host.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-    SUSPICIOUS_LOCATION_DOMAINS
-        .iter()
-        .any(|d| lower == *d || lower.ends_with(&format!(".{d}")))
 }
 
 pub async fn configure_alpine_audit(
@@ -226,7 +217,7 @@ pub async fn fetch_alpine_audit(
                 .unwrap_or_default();
             let up = c.get("upload").and_then(Value::as_u64).unwrap_or(0);
             let down = c.get("download").and_then(Value::as_u64).unwrap_or(0);
-            let suspicious = is_suspicious_location_host(&host);
+            let suspicious = is_suspicious_location_domain(&host);
 
             let entry = user_summary.entry(uname.clone()).or_default();
             entry.active_conns += 1;
@@ -243,6 +234,7 @@ pub async fn fetch_alpine_audit(
                 "id": c.get("id").and_then(Value::as_str).unwrap_or(""),
                 "user": uname,
                 "sourceIP": src_ip,
+                "destIP": meta.get("destinationIP").and_then(Value::as_str).unwrap_or(""),
                 "host": host,
                 "port": port,
                 "network": meta.get("network").and_then(Value::as_str).unwrap_or(""),

@@ -1,23 +1,16 @@
-# Contributing to NodeDeck (v2.0 Pure Rust)
+# Contributing to NodeDeck
 
-Thank you for your interest in contributing to **NodeDeck**!
+Start with the [engineering rules](./docs/ENGINEERING_RULES.md), [module index](./docs/MODULE_INDEX.md) and [build instructions](./README_EN.md).
 
-## Development Prerequisites
-- **Rust Stable** (MSVC toolchain on Windows; Xcode CLT on macOS)
-- **Native OpenSSH** (`ssh` / `ssh-keygen`)
-- Zero Node.js, Electron, or WebView2 build dependencies!
+## Project boundaries
 
-## Architecture & Coding Standards
-1. **4-Crate Workspace Separation**:
-   - `crates/nodedeck-domain`: Pure data models, constants, protocol formatters, offline exporter, audit engine, QR encoder (zero I/O, zero GUI).
-   - `crates/nodedeck-core`: Async SSH RPC multiplexing, cached atomic config store, ConPTY/PTY terminal, SSH loopback tunnels, Mihomo loopback client, provisioning & DoH check.
-   - `crates/nodedeck-ui-kit`: Single-source Apple HIG Design Tokens (`tokens.rs`), reusable native widgets (`widgets.rs`), and `vt100` terminal canvas (`terminal_view.rs`).
-   - `crates/nodedeck-app`: Native `eframe`/`egui` desktop shell, 12 views, and OS tray integration.
-2. **Zero Dead Code & Warnings**: Every crate enforces `#![deny(dead_code, unused_imports)]`. Always pass:
-   - `cargo clippy --workspace --all-targets -- -D warnings`
-   - `cargo test --workspace`
-3. **Design Tokens & Constants First**: Put all visual tokens in `nodedeck-ui-kit/src/tokens.rs` and all defaults/limits/timeouts in `nodedeck-domain/src/constants.rs`. Never scatter magic literals in views or services.
-4. **Privacy & Security Boundaries**:
-   - Never commit `config.json`, private keys, `exports/`, or personal server screenshots (automatically enforced by `repository_privacy_and_config_example_guard`).
-   - Never expose local HTTP ports to non-loopback interfaces or persist SSH/website passwords in plain text.
-   - Always update `docs/MODULE_INDEX.md` in the same commit when adding, moving, or removing public modules.
+- Keep pure models, constants, calculations, audit and offline export logic in `crates/nodedeck-domain`. Keep network, process and storage access in `crates/nodedeck-core`.
+- Register typed commands in `crates/nodedeck-desktop/src/commands.rs` and provide a memory-only demo path. Keep `frontend/src/types/ipc.ts`, `models.ts` and `frontend/src/services/api.ts` aligned. Extend the IPC round-trip test when adding commands.
+- Share visual tokens through `frontend/src/shell.css`. Reuse common controls, keyboard behavior, disabled states and error handling across screens.
+- Update the module index and affected source checksums with each public change.
+
+## Verification
+
+Use the README commands to build frontend assets, run strict Clippy, run all workspace tests and build Debug and Release. Each crate enforces `#![deny(dead_code, unused_imports)]`. Remote Python and POSIX scripts use UTF-8 with LF line endings.
+
+Run interactive checks with `--demo`. Test fixtures use RFC 5737 addresses and example domains. Keep personal config, browser data, exports and private keys outside the repository. Bind local services and tunnels to loopback.

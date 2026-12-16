@@ -445,6 +445,9 @@ fn assemble_config_response(
     parsed: Value,
     raw: String,
     backups: Vec<String>,
+    version: &str,
+    config_path: &str,
+    installed: bool,
 ) -> Value {
     let inbounds_view = build_inbounds_view(&parsed);
     let clash_addr = parsed
@@ -461,6 +464,9 @@ fn assemble_config_response(
 
     json!({
         "ok": true,
+        "installed": installed,
+        "version": version,
+        "configPath": config_path,
         "host": node.public_ip,
         "publicKey": node.reality_public_key,
         "inbounds": inbounds_view,
@@ -480,10 +486,21 @@ pub async fn fetch_alpine_config(
     fallback_key_path: &str,
 ) -> Result<Value, SshError> {
     let (bundle, _) = exec_alpine_script(node, fallback_key_path, "config_bundle", None).await?;
-    let (raw_cfg, raw_baks) = bundle
+    parse_config_bundle(node, &bundle)
+}
+
+fn parse_config_bundle(node: &NatNodeConfig, bundle: &str) -> Result<Value, SshError> {
+    let (config_bundle, metadata) = bundle
+        .split_once("\n===NODEDECK_META===\n")
+        .ok_or_else(|| SshError::new("JSON_ERR", "NAT 配置响应缺少版本与路径元信息", None))?;
+    let mut metadata = metadata.lines();
+    let version = metadata.next().unwrap_or("");
+    let config_path = metadata.next().unwrap_or("");
+    let installed = metadata.next() == Some("true");
+    let (raw_cfg, raw_baks) = config_bundle
         .split_once("\n===NODEDECK_BACKUPS===")
         .map(|(a, b)| (a.trim(), b))
-        .unwrap_or((bundle.trim(), ""));
+        .unwrap_or((config_bundle.trim(), ""));
 
     let parsed: Value = serde_json::from_str(raw_cfg)
         .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
@@ -500,18 +517,10 @@ pub async fn fetch_alpine_config(
         parsed,
         raw_cfg.to_string(),
         backups,
+        version,
+        config_path,
+        installed,
     ))
-}
-
-/// 轻量读取（仅拉 config.json，供全节点用户矩阵并发提速使用）
-pub async fn fetch_alpine_config_fast(
-    node: &NatNodeConfig,
-    fallback_key_path: &str,
-) -> Result<Value, SshError> {
-    let (raw, _) = exec_alpine_script(node, fallback_key_path, "config", None).await?;
-    let parsed: Value = serde_json::from_str(&raw)
-        .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
-    Ok(assemble_config_response(node, parsed, raw, Vec::new()))
 }
 
 fn ss2022_key_len(method: &str) -> Option<usize> {
@@ -1852,5 +1861,29 @@ allow_service '8443/tcp'
                 "allow 8443/tcp"
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod config_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn config_bundle_preserves_version_actual_path_and_install_state() {
+        let node = NatNodeConfig::default();
+        let bundle = "{\"inbounds\":[{\"tag\":\"demo\",\"type\":\"socks\"}]}\n===NODEDECK_BACKUPS===\nconfig.json.bak.demo\n\n===NODEDECK_META===\nsing-box version 1.12.14\n/etc/sing-box/config.json\ntrue\n";
+        let response = parse_config_bundle(&node, bundle).unwrap();
+        assert_eq!(response["version"], "sing-box version 1.12.14");
+        assert_eq!(response["configPath"], "/etc/sing-box/config.json");
+        assert_eq!(response["installed"], true);
+        assert_eq!(response["backups"][0], "config.json.bak.demo");
+        assert_eq!(response["inbounds"][0]["tag"], "demo");
+        let missing = "{}\n===NODEDECK_BACKUPS===\n\n===NODEDECK_META===\n\n/etc/sing-box/config.json\nfalse\n";
+        let response = parse_config_bundle(&node, missing).unwrap();
+        assert_eq!(response["installed"], false);
+        assert_eq!(response["version"], "");
+        assert_eq!(response["configPath"], "/etc/sing-box/config.json");
+        assert_eq!(response["inbounds"], json!([]));
+        assert!(parse_config_bundle(&node, "{}").is_err());
     }
 }

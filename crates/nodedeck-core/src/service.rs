@@ -6,7 +6,7 @@ use crate::accounts::{
 };
 use crate::alpine::{
     close_alpine_conn, configure_alpine_audit, fetch_alpine_audit, fetch_alpine_clash_info,
-    fetch_alpine_config, fetch_alpine_config_fast, fetch_alpine_logs, fetch_alpine_overview,
+    fetch_alpine_config, fetch_alpine_logs, fetch_alpine_overview,
     fetch_nat_exit_latency, fetch_nat_exit_status, manage_alpine_ledger, mutate_alpine_inbound,
     probe_node_capabilities_ssh, probe_vps_capabilities_ssh, restore_alpine_backup,
     run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit, InboundMutateInput,
@@ -26,21 +26,119 @@ use crate::tunnel::{TunnelInfo, TunnelManager, TunnelTarget};
 use nodedeck_domain::constants::{
     DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SERVICE_PORT, DEFAULT_VPS_SINGBOX_CONFIG,
     HOP_PROBE_SAMPLE_COUNT, HOP_PROBE_TIMEOUT_MS, INBOUND_APPLY_TIMEOUT_MS, MAIN_VPS_NODE_ID,
-    MEMBER_NAME_PATTERN, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS,
+    MEMBER_NAME_PATTERN, NODE_SCAN_CONCURRENCY, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS,
 };
 use nodedeck_domain::model::{
     AppConfig, CoreError, ExportPresetConfig, NatNodeConfig, ProviderAccountConfig,
     TerminalSnippet, TrafficSnapshot,
 };
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tokio::sync::{mpsc, Mutex};
+use tokio::task::JoinSet;
 use uuid::Uuid;
 
 static MEMBER_NAME_RE: OnceLock<Regex> = OnceLock::new();
+
+fn antichina_unsupported_error() -> CoreError {
+    CoreError::new("UNSUPPORTED_OPERATION", "当前节点使用 Alpine/无 Python 适配器，暂不支持切换防定位规则；请在 sing-box 配置中管理该规则", None)
+}
+
+fn ensure_antichina_supported(cfg: &AppConfig, node_id: &str) -> Result<(), CoreError> {
+    if node_id != MAIN_VPS_NODE_ID
+        && cfg.nat_nodes.iter().any(|node| node.id == node_id && node.node_role != "vps") {
+        return Err(antichina_unsupported_error());
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodeUsersScanResult {
+    pub node_id: String,
+    pub node_name: String,
+    pub node_role: String,
+    pub host: String,
+    pub is_primary: bool,
+    pub ok: bool,
+    pub error: Option<String>,
+    pub inbounds: Vec<Value>,
+}
+
+pub fn scan_nodes(cfg: &AppConfig) -> Vec<NodeUsersScanResult> {
+    let mut nodes = vec![NodeUsersScanResult {
+        node_id: MAIN_VPS_NODE_ID.into(), node_name: cfg.name.clone(),
+        node_role: "vps".into(), host: cfg.host.clone(), is_primary: true,
+        ok: false, error: None, inbounds: Vec::new(),
+    }];
+    nodes.extend(cfg.nat_nodes.iter().map(|node| NodeUsersScanResult {
+        node_id: node.id.clone(), node_name: node.name.clone(),
+        node_role: node.node_role.clone(), host: node.public_ip.clone(), is_primary: false,
+        ok: false, error: None, inbounds: Vec::new(),
+    }));
+    nodes
+}
+
+pub fn finish_node_scan(mut node: NodeUsersScanResult, result: Result<Value, CoreError>) -> NodeUsersScanResult {
+    match result {
+        Ok(value) if value.get("installed").and_then(Value::as_bool) == Some(false) => {
+            node.error = Some("节点尚未安装 sing-box 或配置文件不存在".into());
+        }
+        Ok(value) => match value.get("inbounds").and_then(Value::as_array) {
+            Some(inbounds) if !inbounds.is_empty() => {
+                node.ok = true;
+                node.inbounds = inbounds.clone();
+            }
+            _ => node.error = Some("节点配置中没有可用入站".into()),
+        },
+        Err(error) => node.error = Some(error.error),
+    }
+    node
+}
+
+async fn scan_nodes_with<F, Fut>(nodes: Vec<NodeUsersScanResult>, fetch: F) -> Vec<NodeUsersScanResult>
+where
+    F: Fn(String) -> Fut,
+    Fut: std::future::Future<Output = Result<Value, CoreError>> + Send + 'static,
+{
+    let mut pending = nodes.into_iter().enumerate();
+    let mut tasks = JoinSet::new();
+    let mut task_nodes = HashMap::new();
+    let mut completed = Vec::new();
+    loop {
+        while tasks.len() < NODE_SCAN_CONCURRENCY {
+            let Some((index, node)) = pending.next() else { break };
+            if node.host.trim().is_empty() {
+                let error = CoreError::validation("节点尚未配置主机地址");
+                completed.push((index, finish_node_scan(node, Err(error))));
+                continue;
+            }
+            let future = fetch(node.node_id.clone());
+            let original = node.clone();
+            let task = tasks.spawn(async move { (index, finish_node_scan(node, future.await)) });
+            task_nodes.insert(task.id(), (index, original));
+        }
+        let Some(result) = tasks.join_next_with_id().await else { break };
+        match result {
+            Ok((id, value)) => {
+                task_nodes.remove(&id);
+                completed.push(value);
+            }
+            Err(error) => {
+                if let Some((index, node)) = task_nodes.remove(&error.id()) {
+                    let failure = CoreError::new("SCAN_TASK_FAILED", format!("节点扫描任务失败：{error}"), None);
+                    completed.push((index, finish_node_scan(node, Err(failure))));
+                }
+            }
+        }
+    }
+    completed.sort_by_key(|(index, _)| *index);
+    completed.into_iter().map(|(_, node)| node).collect()
+}
 
 #[derive(Debug, Clone)]
 pub struct NetSample {
@@ -235,29 +333,40 @@ impl NodeDeckCore {
         load_config_async().await
     }
 
+    /// Settings edits from older clients never replace independently managed collections.
     pub async fn save_config(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
+        self.persist_config(next, false).await
+    }
+
+    /// Desktop clients submit the complete snapshot returned by load_config.
+    pub async fn save_full_config(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
+        next.validate_node_ids()?;
+        self.persist_config(next, true).await
+    }
+
+    async fn persist_config(&self, mut next: AppConfig, full: bool) -> Result<AppConfig, CoreError> {
         let old = load_config_async().await;
         let saved = update_config_async(move |cfg| {
             let old_key = cfg.key_path.clone();
             let new_key = next.key_path.clone();
-            // 保留磁盘最新集合与未知扩展字段，避免与后台订阅同步/节点编辑并发覆盖
-            let keep_nat_nodes = std::mem::take(&mut cfg.nat_nodes);
-            let keep_accounts = std::mem::take(&mut cfg.provider_accounts);
-            let keep_presets = std::mem::take(&mut cfg.export_presets);
-            let keep_quotas = std::mem::take(&mut cfg.member_quotas_gb);
-            let keep_snippets = std::mem::take(&mut cfg.terminal_snippets);
-            let keep_extra = std::mem::take(&mut cfg.extra);
+            if !full {
+                next.nat_nodes = std::mem::take(&mut cfg.nat_nodes);
+                next.provider_accounts = std::mem::take(&mut cfg.provider_accounts);
+                next.export_presets = std::mem::take(&mut cfg.export_presets);
+                next.member_quotas_gb = std::mem::take(&mut cfg.member_quotas_gb);
+                next.terminal_snippets = std::mem::take(&mut cfg.terminal_snippets);
+            } else {
+                cfg.extra.append(&mut next.extra);
+            }
+            next.extra = std::mem::take(&mut cfg.extra);
             *cfg = next;
-            cfg.nat_nodes = keep_nat_nodes;
-            cfg.provider_accounts = keep_accounts;
-            cfg.export_presets = keep_presets;
-            cfg.member_quotas_gb = keep_quotas;
-            cfg.terminal_snippets = keep_snippets;
-            cfg.extra = keep_extra;
             preserve_inherited_ssh_keys(cfg, &old_key, &new_key, None);
         })
         .await
         .map_err(|e| CoreError::new("CONFIG_ERR", e, None))?;
+        if full {
+            self.ssh.reset_non_main().await;
+        }
         if old.host != saved.host || old.ssh_port != saved.ssh_port || old.user != saved.user || old.key_path != saved.key_path {
             self.ssh.reset_node(MAIN_VPS_NODE_ID).await;
         }
@@ -448,15 +557,19 @@ impl NodeDeckCore {
     // ---------- sing-box 引擎、协议与用户 ----------
     pub async fn get_singbox_config(&self, node_id: &str) -> Result<Value, CoreError> {
         let cfg = load_config_async().await;
+        Self::fetch_node_config(&self.ssh, &cfg, node_id).await
+    }
+
+    async fn fetch_node_config(ssh: &PersistentSshClient, cfg: &AppConfig, node_id: &str) -> Result<Value, CoreError> {
         if node_id != MAIN_VPS_NODE_ID && cfg.nat_nodes.iter().any(|n| n.id == node_id && n.node_role != "vps") {
-            let n = Self::find_nat_node(&cfg, node_id)?;
+            let n = Self::find_nat_node(cfg, node_id)?;
             return fetch_alpine_config(n, &cfg.key_path).await;
         }
-        let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        match self.ssh.call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
+        let (target, ..) = Self::resolve_vps_target(cfg, node_id)?;
+        match ssh.call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
             Ok((v, _)) => Ok(v),
             Err(e) if e.code == "NO_PYTHON3" => {
-                let n = Self::vps_as_nat_view(&cfg, node_id)?;
+                let n = Self::vps_as_nat_view(cfg, node_id)?;
                 fetch_alpine_config(&n, &cfg.key_path).await
             }
             Err(e) => Err(e),
@@ -517,9 +630,13 @@ impl NodeDeckCore {
 
     pub async fn toggle_antichina(&self, node_id: &str, enable: bool) -> Result<Value, CoreError> {
         let cfg = load_config_async().await;
+        ensure_antichina_supported(&cfg, node_id)?;
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        let (v, _) = self.ssh.call_target(&target, "mutate", json!({ "action": "toggle_antichina", "enable": enable }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
-        Ok(v)
+        match self.ssh.call_target(&target, "mutate", json!({ "action": "toggle_antichina", "enable": enable }), SSH_MUTATE_CALL_TIMEOUT_MS).await {
+            Ok((value, _)) => Ok(value),
+            Err(error) if error.code == "NO_PYTHON3" => Err(antichina_unsupported_error()),
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn run_service_action(&self, node_id: &str, action: &str) -> Result<Value, CoreError> {
@@ -535,7 +652,7 @@ impl NodeDeckCore {
 
     pub async fn mutate_vps_user(&self, node_id: &str, op: &str, name: &str, uuid_opt: Option<&str>, flow: Option<&str>, new_name: Option<&str>) -> Result<Value, CoreError> {
         let re = MEMBER_NAME_RE.get_or_init(|| Regex::new(MEMBER_NAME_PATTERN).expect("member re"));
-        if !re.is_match(name) {
+        if !re.is_match(name) || new_name.is_some_and(|candidate| !re.is_match(candidate)) {
             return Err(CoreError::validation("成员名仅允许 1–24 位中英文、数字、下划线或短横线"));
         }
         let cfg = load_config_async().await;
@@ -557,44 +674,15 @@ impl NodeDeckCore {
         Ok(v)
     }
 
-    pub async fn get_all_nodes_users(&self) -> Result<Value, CoreError> {
-        let cfg = load_config_async().await;
-        let mut nodes_out = Vec::new();
-        if !cfg.host.trim().is_empty() {
-            let res = self.get_singbox_config(MAIN_VPS_NODE_ID).await;
-            nodes_out.push(json!({
-                "nodeId": MAIN_VPS_NODE_ID,
-                "nodeName": cfg.name,
-                "nodeRole": "vps",
-                "nodeKind": "primary",
-                "topologyRole": cfg.topology_role,
-                "host": cfg.host,
-                "publicKey": cfg.reality_public_key,
-                "ok": res.is_ok(),
-                "error": res.as_ref().err().map(|e| e.error.clone()),
-                "inbounds": res.as_ref().ok().and_then(|v| v.get("inbounds")).cloned().unwrap_or_else(|| json!([])),
-            }));
-        }
-        for n in &cfg.nat_nodes {
-            let res = if n.node_role == "vps" {
-                self.get_singbox_config(&n.id).await
-            } else {
-                fetch_alpine_config_fast(n, &cfg.key_path).await
-            };
-            nodes_out.push(json!({
-                "nodeId": n.id,
-                "nodeName": n.name,
-                "nodeRole": n.node_role,
-                "nodeKind": n.node_role,
-                "topologyRole": n.topology_role,
-                "host": n.public_ip,
-                "publicKey": n.reality_public_key,
-                "ok": res.is_ok(),
-                "error": res.as_ref().err().map(|e| e.error.clone()),
-                "inbounds": res.as_ref().ok().and_then(|v| v.get("inbounds")).cloned().unwrap_or_else(|| json!([])),
-            }));
-        }
-        Ok(json!({ "nodes": nodes_out }))
+    pub async fn scan_all_nodes_users(&self) -> Result<Vec<NodeUsersScanResult>, CoreError> {
+        let cfg = Arc::new(load_config_async().await);
+        let nodes = scan_nodes(&cfg);
+        let ssh = self.ssh.clone();
+        Ok(scan_nodes_with(nodes, move |node_id| {
+            let cfg = cfg.clone();
+            let ssh = ssh.clone();
+            async move { Self::fetch_node_config(&ssh, &cfg, &node_id).await }
+        }).await)
     }
 
     // ---------- 审计、日志、双跳诊断 ----------
@@ -892,5 +980,92 @@ impl NodeDeckCore {
         let dir = exports_root_dir();
         let _ = std::fs::create_dir_all(&dir);
         open::that(&dir).map_err(|e| CoreError::new("OPEN_ERR", format!("打开导出目录失败: {e}"), None))
+    }
+}
+
+#[cfg(test)]
+mod node_scan_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn node_scan_reports_missing_install_empty_config_and_failure() {
+        let cfg = AppConfig::default();
+        let node = scan_nodes(&cfg).remove(0);
+        assert!(node.is_primary);
+        for result in [
+            Ok(json!({ "installed": false, "inbounds": [] })),
+            Ok(json!({ "installed": true, "inbounds": [] })),
+            Ok(json!({ "installed": true })),
+            Err(CoreError::new("SSH_ERROR", "node unreachable", None)),
+        ] {
+            let row = finish_node_scan(node.clone(), result);
+            assert!(!row.ok);
+            assert!(row.error.is_some_and(|error| !error.is_empty()));
+            assert!(row.inbounds.is_empty());
+        }
+        let row = finish_node_scan(node, Ok(json!({ "inbounds": [{ "tag": "demo" }] })));
+        assert!(row.ok);
+        assert!(row.error.is_none());
+        assert_eq!(row.inbounds.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn node_scan_is_bounded_concurrent_ordered_and_retains_errors() {
+        let cfg = AppConfig {
+            nat_nodes: (0..NODE_SCAN_CONCURRENCY * 2).map(|index| NatNodeConfig {
+                id: format!("node-{index}"), name: format!("Node {index}"),
+                public_ip: "192.0.2.1".into(), ..Default::default()
+            }).collect(),
+            ..Default::default()
+        };
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let rows = scan_nodes_with(scan_nodes(&cfg), {
+            let active = active.clone();
+            let peak = peak.clone();
+            move |id| {
+                let active = active.clone();
+                let peak = peak.clone();
+                async move {
+                    let count = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(count, Ordering::SeqCst);
+                    tokio::task::yield_now().await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    if id == "node-0" { return Err(CoreError::validation("unreachable")); }
+                    Ok(json!({ "installed": true, "inbounds": [{ "tag": id }] }))
+                }
+            }
+        }).await;
+        assert_eq!(rows.len(), cfg.nat_nodes.len() + 1);
+        assert!(!rows[0].ok);
+        assert!(rows[0].error.as_deref().unwrap().contains("主机地址"));
+        assert_eq!(rows[1].error.as_deref(), Some("unreachable"));
+        for (row, node) in rows[1..].iter().zip(&cfg.nat_nodes) {
+            assert_eq!(row.node_id, node.id);
+        }
+        assert!(peak.load(Ordering::SeqCst) > 1);
+        assert!(peak.load(Ordering::SeqCst) <= NODE_SCAN_CONCURRENCY);
+    }
+
+    #[tokio::test]
+    async fn node_scan_retains_panicked_node_as_error() {
+        let cfg = AppConfig { host: "192.0.2.1".into(), ..Default::default() };
+        let rows = scan_nodes_with(scan_nodes(&cfg), |_| async { panic!("test task failure") }).await;
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0].ok);
+        assert!(rows[0].error.as_deref().unwrap().contains("节点扫描任务失败"));
+    }
+
+    #[test]
+    fn alpine_antichina_returns_clear_unsupported_error() {
+        let mut cfg = AppConfig::default();
+        cfg.nat_nodes.push(NatNodeConfig { id: "nat-demo".into(), node_role: "nat".into(), ..Default::default() });
+        let error = ensure_antichina_supported(&cfg, "nat-demo").unwrap_err();
+        assert_eq!(error.code, "UNSUPPORTED_OPERATION");
+        assert!(error.error.contains("Alpine/无 Python"));
+        assert!(ensure_antichina_supported(&cfg, MAIN_VPS_NODE_ID).is_ok());
+        cfg.nat_nodes[0].node_role = "vps".into();
+        assert!(ensure_antichina_supported(&cfg, "nat-demo").is_ok());
     }
 }

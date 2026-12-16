@@ -324,13 +324,14 @@ pub struct AppConfig {
     #[serde(alias = "bettboxSecret")]
     pub mihomo_secret: String,
     pub dialer_proxy: String,
+    #[serde(rename = "minimizeToTray", alias = "closeToTray")]
     pub close_to_tray: bool,
     pub nat_nodes: Vec<NatNodeConfig>,
     pub provider_accounts: Vec<ProviderAccountConfig>,
     pub export_presets: Vec<ExportPresetConfig>,
     pub member_quotas_gb: HashMap<String, f64>,
     pub terminal_snippets: Vec<TerminalSnippet>,
-    // v2.0 纯原生桌面偏好（旧 config.json 缺省自动填默认值，绝不破坏兼容）
+    // 桌面偏好（旧 config.json 缺省自动填默认值，绝不破坏兼容）
     pub ui_theme: String,
     pub ui_accent: String,
     pub ui_compact: bool,
@@ -339,6 +340,23 @@ pub struct AppConfig {
     pub term_right_click_paste: bool,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
+}
+
+impl AppConfig {
+    /// Node identifiers key both runtime sessions and per-node audit histories.
+    pub fn validate_node_ids(&self) -> Result<(), CoreError> {
+        let mut ids = std::collections::HashSet::new();
+        if self
+            .nat_nodes
+            .iter()
+            .any(|node| node.id.is_empty() || node.id == crate::constants::MAIN_VPS_NODE_ID || !ids.insert(&node.id))
+        {
+            return Err(CoreError::validation(
+                "节点 ID 必须非空、唯一且不能占用主节点 ID",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Default for AppConfig {

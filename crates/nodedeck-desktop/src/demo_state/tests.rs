@@ -1,0 +1,424 @@
+use super::*;
+use nodedeck_domain::model::{NatNodeConfig, ProviderAccountConfig};
+
+#[test]
+fn configuration_mutations_are_instance_local_and_preserve_extensions() {
+    let mut first = DemoState::default();
+    let second = DemoState::default();
+    let original = second.get_config();
+    let mut next = first.get_config();
+    next.name = "Changed Demo".into();
+    next.extra
+        .insert("futureField".into(), json!({"value":true}));
+    next.provider_accounts.push(ProviderAccountConfig {
+        id: "new-account".into(),
+        name: "Account".into(),
+        ..Default::default()
+    });
+    next.nat_nodes.push(NatNodeConfig {
+        id: "new-node".into(),
+        name: "New Node".into(),
+        node_role: "vps".into(),
+        public_ip: "192.0.2.70".into(),
+        ..Default::default()
+    });
+    first.save_config(next).unwrap();
+    assert_eq!(first.get_config().extra["futureField"]["value"], true);
+    assert_eq!(
+        first.get_config().provider_accounts.len(),
+        original.provider_accounts.len() + 1
+    );
+    assert_eq!(
+        first.get_config().nat_nodes.len(),
+        original.nat_nodes.len() + 1
+    );
+    assert!(first.get_singbox_config("new-node").is_ok());
+    assert_eq!(second.get_config().name, original.name);
+    let mut reduced = first.get_config();
+    reduced.provider_accounts.clear();
+    reduced.nat_nodes.clear();
+    first.save_config(reduced).unwrap();
+    assert!(first.get_config().provider_accounts.is_empty());
+    assert!(first.get_singbox_config("new-node").is_err());
+}
+
+#[test]
+fn primary_promotion_preserves_per_machine_state() {
+    let mut state = DemoState::default();
+    let landing = state
+        .get_config()
+        .nat_nodes
+        .iter()
+        .find(|node| node.node_role == "vps")
+        .unwrap()
+        .id
+        .clone();
+    state.toggle_antichina(&landing, false).unwrap();
+    let original_host = state.get_config().host;
+    let config = state.promote_node_to_primary(landing).unwrap();
+    assert_ne!(config.host, original_host);
+    assert_eq!(
+        state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap()["antichina"],
+        false
+    );
+    assert!(config
+        .nat_nodes
+        .iter()
+        .any(|node| node.public_ip == original_host));
+    state.unbind_primary_vps().unwrap();
+    assert!(state.get_config().host.is_empty());
+    assert!(state.get_singbox_config(MAIN_VPS_NODE_ID).is_err());
+}
+
+#[test]
+fn service_and_antichina_switches_change_reads() {
+    let mut state = DemoState::default();
+    state.toggle_antichina(MAIN_VPS_NODE_ID, false).unwrap();
+    assert_eq!(
+        state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap()["antichina"],
+        false
+    );
+    state.toggle_antichina(MAIN_VPS_NODE_ID, true).unwrap();
+    state.toggle_antichina(MAIN_VPS_NODE_ID, true).unwrap();
+    let config = state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap();
+    assert_eq!(
+        config["routeRules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|rule| rule["domain_suffix"]
+                .as_array()
+                .is_some_and(|domains| domains.len() == EXPORT_ANTI_LOCATION_DOMAINS.len()))
+            .count(),
+        1
+    );
+    state.run_service_action(MAIN_VPS_NODE_ID, "stop").unwrap();
+    assert_eq!(
+        state.get_overview(MAIN_VPS_NODE_ID).unwrap()["service"]["status"],
+        "inactive"
+    );
+    state.run_service_action(MAIN_VPS_NODE_ID, "start").unwrap();
+    assert_eq!(
+        state.get_overview(MAIN_VPS_NODE_ID).unwrap()["service"]["status"],
+        "active"
+    );
+    assert!(state
+        .run_service_action(MAIN_VPS_NODE_ID, "invalid")
+        .is_err());
+    assert!(!state.get_logs(MAIN_VPS_NODE_ID, 1).unwrap()["logs"]
+        .as_str()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn inbound_add_edit_member_upsert_and_delete_are_observable() {
+    let mut state = DemoState::default();
+    let add = InboundMutateInput {
+        op: "add".into(),
+        tag: Some("demo-http".into()),
+        proto: Some("http".into()),
+        port: Some(25001),
+        username: Some("Chris".into()),
+        ..Default::default()
+    };
+    state
+        .mutate_node_inbound(MAIN_VPS_NODE_ID, add.clone())
+        .unwrap();
+    assert!(state.mutate_node_inbound(MAIN_VPS_NODE_ID, add).is_err());
+    state
+        .mutate_node_inbound(
+            MAIN_VPS_NODE_ID,
+            InboundMutateInput {
+                op: "edit".into(),
+                orig_tag: Some("demo-http".into()),
+                port: Some(25002),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .mutate_node_inbound(
+            MAIN_VPS_NODE_ID,
+            InboundMutateInput {
+                op: "upsert_user".into(),
+                tag: Some("demo-http".into()),
+                username: Some("Dana".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let config = state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap();
+    let inbound = config["inbounds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tag"] == "demo-http")
+        .unwrap();
+    assert_eq!(inbound["listenPort"], 25002);
+    assert_eq!(inbound["usersDetail"].as_array().unwrap().len(), 2);
+    state
+        .mutate_node_inbound(
+            MAIN_VPS_NODE_ID,
+            InboundMutateInput {
+                op: "delete_user".into(),
+                tag: Some("demo-http".into()),
+                username: Some("Dana".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    state
+        .mutate_node_inbound(
+            MAIN_VPS_NODE_ID,
+            InboundMutateInput {
+                op: "delete".into(),
+                tag: Some("demo-http".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap()["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["tag"] == "demo-http")
+    );
+}
+
+#[test]
+fn member_lifecycle_and_invalid_input_do_not_leak_between_nodes() {
+    let mut state = DemoState::default();
+    let landing = state.get_config().nat_nodes[0].id.clone();
+    let original = state.get_singbox_config(&landing).unwrap();
+    state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "add", "Chris", None, None, None)
+        .unwrap();
+    assert!(state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "add", "Chris", None, None, None)
+        .is_err());
+    assert!(state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "add", "bad;name", None, None, None)
+        .is_err());
+    state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "pause", "Chris", None, None, None)
+        .unwrap();
+    let config = state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap();
+    let users = config["inbounds"][0]["usersDetail"].as_array().unwrap();
+    assert_eq!(
+        users.iter().find(|row| row["name"] == "Chris").unwrap()["enabled"],
+        false
+    );
+    state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "resume", "Chris", None, None, None)
+        .unwrap();
+    state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "edit", "Chris", None, None, Some("Dana"))
+        .unwrap();
+    state
+        .mutate_vps_user(MAIN_VPS_NODE_ID, "delete", "Dana", None, None, None)
+        .unwrap();
+    assert_eq!(state.get_singbox_config(&landing).unwrap(), original);
+    assert_eq!(state.scan_all_nodes_users().unwrap().len(), 3);
+}
+
+#[test]
+fn scan_exposes_missing_host_and_missing_config_errors() {
+    let mut state = DemoState::default();
+    let landing = state.get_config().nat_nodes[0].id.clone();
+    state.nodes.get_mut(&landing).unwrap().singbox["installed"] = json!(false);
+    let rows = state.scan_all_nodes_users().unwrap();
+    let row = rows.iter().find(|row| row.node_id == landing).unwrap();
+    assert!(!row.ok);
+    assert!(row.error.as_deref().unwrap().contains("配置文件"));
+    state.unbind_primary_vps().unwrap();
+    let rows = state.scan_all_nodes_users().unwrap();
+    assert!(rows[0].is_primary);
+    assert!(!rows[0].ok);
+    assert!(rows[0].error.as_deref().unwrap().contains("主机地址"));
+}
+
+#[test]
+fn member_upsert_without_credentials_preserves_previous_secrets() {
+    let mut state = DemoState::default();
+    let before = state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap();
+    let tag = before["inbounds"][1]["tag"].as_str().unwrap();
+    let password = before["inbounds"][1]["usersDetail"][0]["password"].clone();
+    state
+        .mutate_node_inbound(
+            MAIN_VPS_NODE_ID,
+            InboundMutateInput {
+                op: "upsert_user".into(),
+                tag: Some(tag.into()),
+                orig_name: Some("Alice".into()),
+                username: Some("Dana".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let after = state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap();
+    assert_eq!(after["inbounds"][1]["usersDetail"][0]["name"], "Dana");
+    assert_eq!(after["inbounds"][1]["usersDetail"][0]["password"], password);
+}
+
+#[test]
+fn audit_connections_and_ledger_are_mutable() {
+    let mut state = DemoState::default();
+    let before = state.get_audit(MAIN_VPS_NODE_ID).unwrap();
+    state.close_vps_conn(MAIN_VPS_NODE_ID, "c1").unwrap();
+    assert!(state.close_vps_conn(MAIN_VPS_NODE_ID, "missing").is_err());
+    let after = state.get_audit(MAIN_VPS_NODE_ID).unwrap();
+    assert_eq!(
+        after["connections"].as_array().unwrap().len() + 1,
+        before["connections"].as_array().unwrap().len()
+    );
+    assert!(after["uploadTotal"].as_u64().unwrap() > before["uploadTotal"].as_u64().unwrap());
+    state.configure_audit(MAIN_VPS_NODE_ID, false).unwrap();
+    assert!(state.get_audit(MAIN_VPS_NODE_ID).unwrap()["connections"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+    state.configure_audit(MAIN_VPS_NODE_ID, true).unwrap();
+    state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_user", Some("Alice"), Some("month"))
+        .unwrap();
+    assert_eq!(
+        state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"]["upload"],
+        0
+    );
+    state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "disable", None, None)
+        .unwrap();
+    assert_eq!(
+        state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["active"],
+        false
+    );
+}
+
+#[test]
+fn nat_and_mihomo_actions_update_followup_reads() {
+    let mut state = DemoState::default();
+    let nat = state
+        .get_config()
+        .nat_nodes
+        .iter()
+        .find(|node| node.node_role == "nat")
+        .unwrap()
+        .id
+        .clone();
+    assert!(state.switch_nat_exit(&nat, "missing").is_err());
+    state.switch_nat_exit(&nat, "us").unwrap();
+    assert_eq!(state.get_nat_exit_status(&nat).unwrap()["current"], "us");
+    state.get_nat_exit_latency(&nat).unwrap();
+    assert_eq!(
+        state.get_nat_exit_status(&nat).unwrap()["exits"][0]["latencyMs"],
+        DEMO_LATENCY_MS
+    );
+    let status = state.get_mihomo_status();
+    let group = status["groups"][0]["name"].as_str().unwrap();
+    let proxy = status["groups"][0]["all"][1]["name"].as_str().unwrap();
+    state.select_mihomo_node(group, proxy).unwrap();
+    state.set_mihomo_mode("global").unwrap();
+    state.test_mihomo_delay(proxy, None, None).unwrap();
+    state.test_mihomo_group_delay(group, None, None).unwrap();
+    state.close_mihomo_conn("m1").unwrap();
+    let after = state.get_mihomo_status();
+    assert_eq!(after["mode"], "global");
+    assert_eq!(after["groups"][0]["now"], proxy);
+    assert!(after["connections"].as_array().unwrap().is_empty());
+    assert_eq!(state.probe_connectivity()["ok"], true);
+}
+
+#[test]
+fn sandbox_helpers_keep_exports_profiles_panels_and_terminal_in_memory() {
+    let mut state = DemoState::default();
+    let export = state.save_export_file("demo.yaml", "demo: true").unwrap();
+    assert!(export.to_string_lossy().starts_with(DEMO_EXPORT_ROOT));
+    assert_eq!(state.exports["demo.yaml"], "demo: true");
+    assert!(state.save_export_file("../escape.yaml", "bad").is_err());
+    state.open_export_folder().unwrap();
+    state
+        .open_account_browser("account", "https://example.com")
+        .unwrap();
+    assert_eq!(state.profiles["account"], "https://example.com");
+    state.clear_account_session("account").unwrap();
+    assert!(!state.profiles.contains_key("account"));
+    state.open_remote_panel(MAIN_VPS_NODE_ID).unwrap();
+    assert_eq!(
+        state.poll_remote_panel(MAIN_VPS_NODE_ID, true).unwrap()["ok"],
+        true
+    );
+    state.close_remote_panel(MAIN_VPS_NODE_ID);
+    assert!(state.poll_remote_panel(MAIN_VPS_NODE_ID, false).is_err());
+    let (info, events) = state.open_pty(MAIN_VPS_NODE_ID, 80, 24).unwrap();
+    assert!(matches!(&events[0], PtyEvent::Data { .. }));
+    state.resize_pty(&info.session_id, 120, 30).unwrap();
+    assert_eq!(state.terminals[&info.session_id].cols, 120);
+    let events = state.write_pty(&info.session_id, b"echo hello\r").unwrap();
+    match &events[0] {
+        PtyEvent::Data { bytes, .. } => assert!(String::from_utf8_lossy(bytes).contains("hello")),
+        _ => panic!("expected output"),
+    }
+    let events = state.write_pty(&info.session_id, b"exit\r").unwrap();
+    assert!(events
+        .iter()
+        .any(|event| matches!(event, PtyEvent::Exit { .. })));
+    assert!(state.write_pty(&info.session_id, b"ls\r").is_err());
+    let (info, _) = state.open_pty(MAIN_VPS_NODE_ID, 80, 24).unwrap();
+    assert!(matches!(
+        state.kill_pty(&info.session_id).unwrap()[0],
+        PtyEvent::Exit { .. }
+    ));
+}
+
+#[test]
+fn wizard_and_probe_helpers_produce_offline_reports() {
+    let mut state = DemoState::default();
+    assert!(
+        state
+            .preflight_setup_node(MAIN_VPS_NODE_ID)
+            .unwrap()
+            .supports_anytls
+    );
+    assert!(
+        !state
+            .install_singbox_node(MAIN_VPS_NODE_ID, InstallSingboxRequest { upgrade: true })
+            .unwrap()
+            .skipped
+    );
+    let report = state
+        .verify_domain_dns("node.example.com", "192.0.2.42", false, &[443])
+        .unwrap();
+    assert!(report.matches && report.ports[0].reachable);
+    assert!(state
+        .verify_domain_dns("node.example.com", "invalid", false, &[])
+        .is_err());
+    let target = SshTarget {
+        node_id: MAIN_VPS_NODE_ID.into(),
+        host: "192.0.2.42".into(),
+        ssh_port: 22,
+        user: "demo".into(),
+        key_path: String::new(),
+    };
+    assert_eq!(state.probe_ssh_quick_fill(&target).unwrap()["demo"], true);
+    assert_eq!(state.launch_ssh_wizard(&target).unwrap()["demo"], true);
+    assert_eq!(
+        state.tcp_ping_host("192.0.2.42", 443).unwrap()["reachable"],
+        true
+    );
+    let landing = state.get_config().nat_nodes[0].id.clone();
+    assert_eq!(
+        state.probe_hop_latency(MAIN_VPS_NODE_ID, &landing).unwrap()["avgMs"],
+        DEMO_LATENCY_MS
+    );
+    assert!(
+        state
+            .sync_subscription_traffic("https://example.com/sub", false)
+            .unwrap()
+            .0
+            .total_bytes
+            > 0
+    );
+    assert_eq!(state.check_vps_ip(MAIN_VPS_NODE_ID).unwrap()["demo"], true);
+}

@@ -1,0 +1,55 @@
+.overview-rings, .overview-pair { display: grid; gap: var(--gap); grid-auto-rows: 1fr; min-width: 0; }
+.overview-rings, [data-pair] .overview-pair { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+[data-four] .overview-rings { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.overview-pair { grid-template-columns: minmax(0, 1fr); }
+.overview h2 > svg, .overview h3 > svg { color: var(--accent-ink); }
+.quick-actions { gap: 8px; }
+.quick-actions .glass-btn:not(.btn-primary) { background: var(--card-tint); }
+.ring-card {
+  display: flex; flex-direction: column; justify-content: space-between; gap: 11px; padding: var(--gap);
+  background: radial-gradient(ellipse at 15% 95%, color-mix(in srgb, var(--ring) 11%, transparent), transparent 75%), var(--card-tint);
+}
+.ring-card h3 { font-size: 14px; white-space: nowrap; }
+.ring-body { display: flex; align-items: center; gap: clamp(10px, 1.1vw, 20px); }
+.ring-gauge { display: grid; width: min(40%, 79px); aspect-ratio: 1; place-items: center; color: var(--ring); }
+.ring-gauge > * { grid-area: 1 / 1; }
+.ring-gauge > svg:first-child { transform: rotate(-90deg); width: 100%; fill: none; stroke-width: 6; overflow: visible; }
+.ring-arc { filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ring) 34%, var(--accent-soft))); transition: stroke-dashoffset var(--normal) var(--spring); }
+.ring-gauge > .lucide { width: 36%; height: 36%; }
+.ring-body strong { font-size: clamp(27px, 2.4vw, 39px); font-weight: 600; line-height: 1; letter-spacing: -.04em; }
+.ring-body small { font-size: .55em; color: var(--muted); margin-left: 2px; }
+.ring-caption { white-space: nowrap; font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.chart-card { justify-content: space-between; }
+.chart-head { gap: 8px; }
+.chart-legend { flex-wrap: wrap; gap: 10px; font-size: 11px; color: var(--muted); }
+.chart-legend > span { display: inline-flex; gap: 5px; align-items: center; white-space: nowrap; }
+.chart-legend i { width: 7px; height: 7px; border-radius: var(--pill-radius); }
+.chart-legend b { color: var(--ink); font-size: 12px; }
+.chart-frame { height: var(--chart-height); position: relative; cursor: crosshair; touch-action: pan-y; }
+.chart-frame text { font: 10px var(--font); font-variant-numeric: tabular-nums; fill: var(--muted); }
+.chart-wait { position: absolute; left: 50%; top: 44%; transform: translateX(-50%); font-size: 12px; }
+.chart-float { position: absolute; pointer-events: none; top: 10px; width: 150px; padding: 10px 12px; font-size: 12px; border-radius: var(--control-radius); background: var(--capsule-tint), color-mix(in srgb, var(--panel) 70%, transparent); }
+.chart-float time { display: block; margin-bottom: 4px; color: var(--muted); }
+.member-grid, .exit-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 11px; }
+.live-member { gap: 12px; text-align: left; font-size: 13px; }
+.live-member:hover { background: var(--hover); transform: translateY(-2px); }
+.live-member > :first-child b { margin-right: auto; font-size: 15px; }
+.live-member > :first-child svg:first-child, .live-member > :nth-child(2) b { color: var(--accent-ink); }
+.live-member > :nth-child(2) .row { gap: 4px; font-size: 12px; }
+.live-member > :nth-child(2) svg:first-child { color: var(--aqua); }
+.live-member > :nth-child(2) svg:last-child { color: var(--accent); margin-left: 5px; }
+.exit-choice { min-width: 0; justify-content: flex-start; gap: 8px; border-radius: var(--control-radius); padding: 12px; }
+.exit-choice[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); box-shadow: 0 5px 14px var(--accent-soft); opacity: 1; }
+.exit-choice .glass-pill { margin-left: auto; }
+.facts { margin: 0; display: grid; gap: 10px; font-size: 13px; }
+.fact { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }
+.fact dt { color: var(--muted); flex-shrink: 0; }
+.fact dd { overflow-wrap: anywhere; margin: 0; text-align: right; font-weight: 500; }
+.firewall-rules .glass-pill { white-space: normal; overflow-wrap: anywhere; }
+:root[data-layout="mobile"] .ring-body { gap: 6px; }
+:root[data-layout="mobile"] .ring-body strong { font-size: clamp(21px, 6vw, 28px); }
+:root[data-layout="mobile"] .ring-card h3 { font-size: 12px; }
+:root[data-layout="mobile"] .ring-card .glass-pill { padding: 3px 6px; font-size: 10px; }
+:root[data-layout="mobile"] .ring-caption { font-size: 11px; }
+:root[data-layout="mobile"] .quick-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+:root[data-layout="mobile"] .quick-actions .glass-btn { padding-inline: 6px; }

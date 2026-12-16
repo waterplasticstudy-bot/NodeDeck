@@ -1,4 +1,4 @@
-# NodeDeck 工程规范与防坑铁律（v2.0 Pure-Rust 长期迭代宪章）
+# NodeDeck 工程规范与防坑铁律（v2.1 Rust 核心与桌面壳）
 
 > 本文档为仓库唯一工程规则真源。每次开启新会话或启动任何功能迭代、重构、Bug 修复前，AI 与开发者必须先通读并严格遵守以下 5 条铁律与 2 阶段工作流。
 
@@ -7,8 +7,8 @@
 ## 一、 必须强制执行的 5 条工程防坑铁律
 
 ### 铁律 1：统一样式与交互标准
-- **唯一视觉基准**：所有视图与弹窗必须消费 `crates/nodedeck-ui-kit/src/tokens.rs` 中定义的 `ThemeTokens`（Apple HIG 浅色/深色 + 6 强调色 + 紧凑密度）。
-- **公共组件复用**：统一调用 `nodedeck_ui_kit::widgets`（`card`、`sub_panel`、`pill`、`primary_btn`、`secondary_btn`、`danger_btn`、`ring_card`、`area_chart`、`qr_matrix_widget`、`notice_box`、`empty_state`），禁止在视图内私自硬编码不兼容双主题的颜色值。
+- **唯一视觉基准**：Phase A 在 `frontend/src/shell.css` 集中定义明暗主题、颜色、字重、间距、圆角和焦点。Phase B 在这一入口扩展共享 Design Tokens。
+- **公共组件复用**：窗口操作统一走 `frontend/src/services/api.ts` 的 `windowControls`。按钮、对话、空态、提示、图表和表格在前端公共层实现，视图复用统一的键盘、重试与禁用行为。
 
 ### 铁律 2：严禁散落硬编码
 - **单一常量真源**：所有超时阈值、默认端口/路径、协议元数据表、安全校验正则、13 域防送中、AI 规则集、MRS 镜像与外链统一集中声明在 `crates/nodedeck-domain/src/constants.rs` 并带用途注释。
@@ -18,10 +18,11 @@
 - 增删改公共模块或 API 后，同次提交原地同步 `docs/MODULE_INDEX.md`。
 
 ### 铁律 4：零冗余代码残留
-- 全部 4 个 Crate 顶部强制 `#![deny(dead_code, unused_imports)]`。
+- 全部 3 个 Crate 顶部强制 `#![deny(dead_code, unused_imports)]`。
 - 交付前必须全部通过：
-  1. `cargo clippy --workspace --all-targets -- -D warnings`
-  2. `cargo test --workspace`（含压力基准、远端脚本 LF 检验与全仓隐私防泄漏门禁）
+  1. `npm --prefix frontend run typecheck` 和 `npm --prefix frontend run build`（桌面壳编译前生成本地资源）
+  2. `cargo clippy --workspace --all-targets -- -D warnings`
+  3. `cargo test --workspace`（含压力基准、远端脚本 LF 检验与全仓隐私防泄漏门禁）
 
 ### 铁律 5：文档克制与生命周期管理
 - 仓库只维护 4 份活跃核心文档（`README.md` / `README_EN.md`、`CONTRIBUTING.md`、`docs/ENGINEERING_RULES.md`、`docs/MODULE_INDEX.md`），严禁无限新建零散 `.md`，所有变更原地修订覆盖。

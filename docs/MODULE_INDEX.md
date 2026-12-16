@@ -1,16 +1,16 @@
-# NodeDeck v2.0 模块与公共能力索引（Pure-Rust Workspace 唯一真源）
+# NodeDeck v2.1 模块与公共能力索引
 
-> **维护准则（铁律 #3 & #5）**：本仓库为 **100% 纯 Rust 零 WebView** 四 Crate Workspace（`#![deny(dead_code, unused_imports)]`）。开发任何新功能前必须先查本索引，严禁重复造轮子；增删改公共能力后必须同次原地修订本文件。
+开发前按职责查阅本索引。Rust Workspace 包含三个 crate，NodeDeck 桌面应用由 Tauri v2 承载本地 React 资源。新增、迁移或删除公共能力时同步修订本页。
 
----
+活跃文档为中英文 README（使用、网络与构建入口）、CONTRIBUTING.md（开发依赖与门禁）、docs/ENGINEERING_RULES.md（工程铁律）和本索引（架构、接口与验证）。安全相关源文件改动后同步 SHA256SUMS-source.txt。
 
 ## 1. 领域层 `crates/nodedeck-domain`（零 I/O · 零 GUI · 单一真源）
 
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
 | `crates/nodedeck-domain/src/constants.rs` | 全仓唯一集中常量与注册表：端口/超时/安全校验正则、11 协议元数据、DoH/CF 前缀、13 域防送中、AI 4 份规则集、MRS 镜像、健康阈值、终端快捷键与官方外链 | `MAIN_VPS_NODE_ID`, `ENV_DATA_DIR`, `PROTOCOL_SPECS`, `EXPORT_ANTI_LOCATION_DOMAINS`, `EXPORT_AI_RULE_PROVIDERS`, `MRS_MIRRORS`, `DEFAULT_TERMINAL_SNIPPETS` |
-| `crates/nodedeck-domain/src/model.rs` | 与 v1.x `config.json` 100% 向后兼容的数据模型（内置 `#[serde(flatten)] extra` 无损保留任意未知字段，新增 v2.0 外观/轮询/终端偏好） | `AppConfig`, `NatNodeConfig`, `ProviderAccountConfig`, `ExportPresetConfig`, `AppRouteRuleConfig`, `TerminalSnippet`, `TrafficSnapshot`, `ManagedNode`, `CoreError` |
-| `crates/nodedeck-domain/src/node_pool.rs` | 统一多机多厂家节点池归一化、筛选、按厂分组、月费账单去重、7 协议分享链接与 SSH 智能粘贴解析、导出方案引用扫描、动态出口旗帜推断 | `normalize_node_pool()`, `get_managed_node()`, `filter_node_pool()`, `group_nodes_by_provider()`, `calc_deduplicated_monthly_cost()`, `parse_quick_import_text()`, `find_presets_referencing_node()`, `suggest_profile_slug()`, `infer_exit_flag()` |
+| `crates/nodedeck-domain/src/model.rs` | 与 v1.x `config.json` 100% 向后兼容的数据模型（内置 `#[serde(flatten)] extra` 无损保留任意未知字段，外观/轮询/终端偏好，minimizeToTray 兼容旧 closeToTray） | `AppConfig`, `NatNodeConfig`, `ProviderAccountConfig`, `ExportPresetConfig`, `AppRouteRuleConfig`, `TerminalSnippet`, `TrafficSnapshot`, `ManagedNode`, `CoreError` |
+| `crates/nodedeck-domain/src/node_pool.rs` | 统一多机多厂家节点池归一化、筛选、按厂分组、月费账单去重、7 协议分享链接与 SSH 智能粘贴解析、导出方案引用扫描、动态出口旗帜推断 | `normalize_node_pool()`, `get_managed_node()`, `filter_node_pool()`, `group_nodes_by_provider()`, `calc_deduplicated_monthly_cost()`, `cost_for_pool()`, `parse_quick_import_text()`, `find_presets_referencing_node()`, `suggest_profile_slug()`, `infer_exit_flag()` |
 | `crates/nodedeck-domain/src/format.rs` | 字节/速率/延迟/运行时间格式化、到期评估、11 协议标准分享链接生成、根域名提取、UFW 端口/域名/sing-box 规则语义标注、剪贴板流量文本解析 | `fmt_bytes()`, `fmt_rate()`, `fmt_mbps()`, `get_expiry_meta()`, `build_standard_node_link()`, `resolve_single_node_dialer()`, `extract_root_domain()`, `annotate_port()`, `annotate_host()`, `describe_singbox_rule()`, `parse_traffic_text()` |
 | `crates/nodedeck-domain/src/client_export.rs` | 纯本地三形态离线配置生成器（全平台含订阅 `.yaml` / 纯自建无订阅 `.yaml` / Bettbox 覆写 `.js`）、单节点 YAML 唯一真源、4 场景模板、草稿校验与成品结构护栏 | `render_single_proxy_yaml()`, `build_all_platform_yaml()`, `build_standalone_yaml()`, `build_bettbox_universal_js()`, `validate_export_draft()`, `lint_generated_export()`, `EXPORT_SCENARIO_TEMPLATES` |
 | `crates/nodedeck-domain/src/audit_engine.rs` | 零抖动连接审计引擎：增量速率计算、60 秒有界连接留存（`select_nth_unstable`）、高风险定位上报与国内绕流检测 | `AuditTracker`, `AuditConnRow`, `AuditRates`, `parse_conn_rows()`, `is_suspicious_location_domain()`, `is_domestic_leak_domain()` |
@@ -23,7 +23,7 @@
 
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
-| `crates/nodedeck-core/src/service.rs` | 统一纯 Rust 异步业务门面（替代旧版 2,301 行 Tauri IPC 胶水），收口全部运维、配置、引擎、成员、审计、Mihomo、隧道、终端与导出接口 | `NodeDeckCore`, `compute_net_deltas()` |
+| `crates/nodedeck-core/src/service.rs` | 统一纯 Rust 异步业务门面，收口全部运维、配置、引擎、成员、审计、Mihomo、隧道、终端与导出接口 | `NodeDeckCore`, `compute_net_deltas()`, `save_full_config()`, `scan_all_nodes_users()`, `NodeUsersScanResult` |
 | `crates/nodedeck-core/src/config_store.rs` | `RwLock` 内存缓存 + `mtime` 校验的高性能配置存储（49µs/读）、`NODEDECK_DATA_DIR` 隔离覆盖、Windows 重试原子替换与主副机互换事务 | `load_config()`, `load_config_async()`, `update_config_async()`, `try_update_config_async()`, `promote_primary_binding()`, `clear_primary_binding()`, `preserve_inherited_ssh_keys()` |
 | `crates/nodedeck-core/src/ssh_client.rs` | **并发多路复用**持久 SSH JSON-RPC 客户端（后台读任务按 `id` 异步分发，彻底消除队头阻塞）、固定 `sh -s` stdin 脚本执行、SSH 只读快填与免密向导 | `PersistentSshClient`, `SshTarget`, `exec_ssh_script()`, `validate_ssh_target()`, `probe_ssh_target_quick_fill()`, `launch_ssh_key_wizard()` |
 | `crates/nodedeck-core/src/terminal.rs` | 跨平台 `portable-pty` 交互终端管理：64 KB 有界帧合并背压、Windows ConPTY 子进程退出自动回收句柄防止 EOF 挂死 | `TerminalManager`, `PtyTarget`, `PtyEvent`, `PtySessionInfo` |
@@ -37,44 +37,38 @@
 
 ---
 
-## 3. 原生 UI 组件库 `crates/nodedeck-ui-kit`（Apple HIG Design Tokens）
+## 3. 桌面壳 `crates/nodedeck-desktop`
 
-Stage 1 与 Stage 2 以 `3d2469a` 的 tokens、layout、components 和 `docs/screenshots/` 五张原版截图为视觉基线。Mihomo 的工具条、排序和暂停交互参考同版本 `src/pages/mihomo.js`。表格复用 [egui 官方 egui_extras 0.38.1](https://docs.rs/egui_extras/0.38.1/egui_extras/)（MIT 或 Apache-2.0，发布包 75,152 字节），与 eframe 共用 egui 0.38.1，由 UI Kit 重导出。等高卡片需要逐行自然高度和同桶缩放失效，使用 egui 原生子布局与临时缓存。
+| 模块 | 职责与调用入口 |
+| --- | --- |
+| `tauri.conf.json`、`capabilities/default.json`、`icons/` | 无边框主窗 1320×840，最小 390×560。Tauri 从 crate 所在目录解析 `../../frontend/dist`。主窗口权限限定为窗口控制、订阅事件与保存对话框。图标来自历史版本 `3d2469a`。 |
+| `src/main.rs`、`src/tray.rs` | `NodeDeck` 二进制。常规启动启用单实例。`--demo` 或设置 `NODEDECK_DATA_DIR` 时跳过单实例并启用隐私 WebView。托盘负责重显、三种 Mihomo 模式和退出。关闭以 `minimizeToTray` 为准。 |
+| `src/state.rs`、`src/demo_state.rs`、`src/demo_state/operations.rs` | 请求持有会话读锁，切换模式等待在途操作，回收旧 SSH、PTY 和隧道，重建独立审计状态。`--demo` 将进程锁定在内存模式，`dataDir` 为 `memory://`。隔离目录单独使用时仍允许真实操作。 |
+| `src/commands.rs`、`src/wire.rs` | 56 个 Tauri 命令。Rust 验证远端稳定字段、保留协议扩展、生成分享链接/二维码和导出预览。`fetch_audit` 返回节点速率、活动连接和最近 60 秒至多 200 行，附 `suspiciousLocation`、`domesticLeak`。 |
+| `src/tests.rs`、`src/demo_state/tests.rs` | 模拟 Tauri 运行时逐一调用 IPC、校验 TS 注册表、事件与沙箱，在独立子进程验证配置切换。 |
 
-| 模块路径 | 职责说明 | 核心导出 |
-| :--- | :--- | :--- |
-| `crates/nodedeck-ui-kit/src/ui_config.rs` | 全站 UI 参数入口，窗口、主壳、视图与公共组件共用。Toast 时长与上限只改 timing。模型默认字号及内核共用的测速范围引用 domain/constants，避免两份默认值 | `timing`, `window`, `layout`, `typography`, `components`, `chart`, `demo`, `elevation`, `monitor`, `management`, `mihomo` |
-| `crates/nodedeck-ui-kit/src/layout.rs` | 总览、审计、Mihomo 和资产按总宽、列数及 16px 宽度桶缓存各行自然高度，同桶宽度变化或内容变短时重新测量。导出器按比例分栏，窄窗纵向排列。确认、二维码、机器与账号编辑、入站、向导、终端粘贴和隧道面板共用居中阻断式模态框 | `responsive_cols()`, `equal_height_grid()`, `responsive_pair()`, `split_row()`, `centered_modal()` |
-| `crates/nodedeck-ui-kit/src/tokens.rs` | 全站唯一 Apple HIG Design Tokens（浅色/深色 + 6 强调色 + 紧凑密度 + eframe 0.38 零拷贝系统字体） | `ThemeTokens`, `AccentPreset`, `apply_theme()`, `install_cjk_fonts()` |
-| `crates/nodedeck-ui-kit/src/widgets.rs` | 通栏卡片、子面板、语义徽标、四态按钮、分段选项、进度、提示、重试和空态行动 | `card()`, `card_with_min_h()`, `sub_panel()`, `sub_panel_interactive()`, `selectable_tile()`, `pill()`, `primary_btn()`, `secondary_btn()`, `danger_btn()`, `pill_primary_btn()`, `pill_secondary_btn()`, `action_btn()`, `ButtonStyle`, `segmented_toggle()`, `inline_segments()`, `progress_bar()`, `toast_card()`, `qr_matrix_widget()`, `notice_box()`, `notice_box_with_action()`, `empty_state()`, `empty_state_with_cta()` |
-| `crates/nodedeck-ui-kit/src/widgets/charts.rs` | 由 widgets 重导出，供总览渲染等高仪表、CPU 与内存、双向吞吐历史，支持时间轴及悬浮读数 | `ring_card()`, `ring_card_with_min_h()`, `RingCardSpec`, `area_chart()`, `dual_area_chart()`, `ChartSpec`, `ChartSeries` |
-| `crates/nodedeck-ui-kit/src/terminal_view.rs` | 基于 `vt100` crate 的纯 Rust ANSI/256色/真彩色终端画布（键盘编码、光标、动态缩放与粘贴拦截钩子） | `TerminalEmulator`, `render_terminal_canvas()`, `TerminalUiOutput` |
+### 后端兼容与失败路径
 
----
+- `fetch_singbox_config` 统一返回 `version`、`configPath`、`installed`、`rules`。Python 探针识别 reject 和旧 block，首域或至少三个不同定位域命中时启用。开关返回更新后的状态。Alpine 及无 Python 适配器拒绝切换，返回 `UNSUPPORTED_OPERATION`。规则语义标注使用单独的双域门槛，自定义条件仅列键和计数。
+- `scan_all_nodes_users` 在同一配置快照上按 `NODE_SCAN_CONCURRENCY` 限流，按配置顺序返回主机、角色、入站和逐节点的 `ok/error`。无主机、无配置、空入站及 SSH 失败都有原因。
+- 桌面 `save_config` 接收 `load_config` 返回的完整快照，含节点、账号、预设和偏好。内核 `NodeDeckCore::save_config` 供局部设置调用，保留独立集合。两者共用原子写入与旧字段兼容逻辑。
 
-## 4. 原生桌面应用 `crates/nodedeck-app`（单文件零 WebView 二进制 `NodeDeck.exe`）
+## 4. 液体玻璃前端 `frontend/`（React 19 + TypeScript + Vite 6 + Lucide + xterm.js）
 
-| 模块路径 | 职责说明 |
-| :--- | :--- |
-| `crates/nodedeck-app/src/main.rs` | 应用入口、Windows 单实例命名互斥量守护、Tokio 多线程运行时、`--demo` 隔离沙箱开关与 `eframe` 窗口装配 |
-| `crates/nodedeck-app/src/app.rs` | 响应式分组侧栏、画布统一页头、节点与主题切换。Ctrl+R 刷新，Esc 关闭浮层。轮询 0 表示手动，选择即时生效，随设置保存。远端隧道面板独立轮询 |
-| `crates/nodedeck-app/src/state.rs` | `AsyncEvent` 回传与演示模式切换隔离、`is_busy()` / `is_any_prefix_busy()` / `refresh_busy()` 防重入、`ConfirmDialog` / `ConfirmAction`、限量 Toast、Mihomo 偏好、终端目标、按节点同步的 CPU / 内存 / 双向吞吐及采集时刻的本机时间轴（Windows GetLocalTime，其他平台 UTC 回退）。`sync_export_protocols()` 按节点去重同步，`merge_exit_status()` 合并 NAT 状态与独立延迟回包 |
-| `crates/nodedeck-app/src/tray.rs` | 原生 Windows 系统托盘（最小化常驻、Rule/Global/Direct 快捷切换、刷新与安全退出） |
-| `crates/nodedeck-app/src/views/{overview,audit}.rs` | 总览四仪表、双图、成员分布、NAT 出口选择、网络与安全体检。共用 `member_summaries()` 汇总本月账本和当前连接，成员卡跳转审计并预填搜索。审计用 TableBuilder 展示有界近期连接 |
-| `crates/nodedeck-app/src/views/mihomo.rs` | 策略组完整网格、三档密度、节点过滤排序、单节点与整组测速、暂停刷新和连接排序。活动连接与分流规则采用固定表头虚拟行 |
-| `crates/nodedeck-app/src/views/{assets,users,singbox}.rs` | 服务商等高网格、流量输入缓冲和解析预览、成员矩阵、协议入站。删除账号、移除机器、解绑主机、删除成员或入站由主壳统一确认后派发至各页 `execute_confirm()` |
-| `crates/nodedeck-app/src/views/{exporter,setup_wizard}.rs` | 真实模式按需读取缺失协议，手动全量同步，失败可重试。向导与导出器共用 `export_inbound()` 读取启用成员与真实传输参数。预览区按视口调高，窄窗上下排列 |
-| `crates/nodedeck-app/src/views/{terminal,logs,settings,remote_panel}.rs` | 独立 SSH 目标、按会话确认粘贴、可调日志行数和视口高度、铺展设置表单、隧道独立轮询与连接表 |
+| 模块 | 职责与调用入口 |
+| --- | --- |
+| `frontend/src/config/uiConfig.ts`、`styles/{tokens,liquid-glass}.css` | 全站唯一 UI 参数与 Liquid Glass 样式真源：`timing`（含 Toast 驻留毫秒数与轮询选项）、`breakpoints`（640px 移动 Dock / 1040px 半屏图标轨 / 920px 导出分栏）、`glass`（毛玻璃模糊/饱和度/超椭圆圆角）、`motion`、`layout`、`thresholds`、`logs`、`terminal`、`demoTelemetry`；启动时自动同步 `:root` CSS 变量与视口属性。 |
+| `frontend/src/types/{ipc,models}.ts`、`services/api.ts` | 与 Rust 56 条 Tauri 命令 1:1 对齐的强类型契约；`createApi(transport)` 预留跨端传输抽象（便于后续扩展手机端）；`windowControls` 驱动无边框窗口控制。 |
+| `frontend/src/context/{AppContext,resources}.ts`、`utils/{format,share}.ts` | 全局会话、节点池、统一写队列、外观偏好、演示模式切换（保留主题/强调色）、按节点采样历史、自动/手动轮询、`Ctrl+R`/`Esc` 快捷键、Toast 与确认弹窗状态。 |
+| `frontend/src/components/glass/{Controls,Charts,Overlays,index}.ts` | 公共液体玻璃组件库：`GlassCard`、`GlassButton`（`nowrap` + 忙态转圈）、`GlassSegmented`（真实滑块）、`GlassPill`（呼吸脉冲点）、`GlassModal`、`GlassConfirmModal`、`GlassToastStack`（实时倒计时条）、`GlassRingCard`、`GlassDualAreaChart`（悬浮十字准星读数）、`GlassProgressBar`、`GlassEmptyState`、`GlassNoticeBanner`、`QrCodeCanvas`。 |
+| `frontend/src/App.tsx`、`shell.css`、`components/{Appearance,ShareModal,AccountEditorModal,MachineEditorModal,InboundEditorModal,ProtocolFields,SetupWizardModal,RemotePanelModal}.tsx` | 无边框玻璃顶栏、桌面悬浮导航胶囊、半屏 76px 悬浮图标轨、`<640px` 底部悬浮胶囊 Dock（含「更多」菜单抽屉）、顶部动态岛式状态悬浮胶囊与全部居中液体玻璃编辑器/向导/隧道弹窗。 |
+| `frontend/src/views/{Overview,Mihomo,Singbox,Audit,Users,Assets,Exporter,Terminal,Logs,Settings}View.tsx` | 全部 10 个业务视图（`TerminalView` 按需懒加载 xterm.js 并在跨页切换时保持会话存活；`ExporterView` 与 `exportDraft.ts` 自动按需同步真实协议并护栏自检；`UsersView` 透传逐节点异常状态与重试入口；`SingboxView` 完整语义展示防护规则与真实版本/13 域开关）。 |
+| `frontend/package-lock.json`、`Cargo.lock` | 锁定依赖。Tauri 2.13.1、dialog 2.9.0、single-instance 2.5.5 官方维护，MIT 或 Apache-2.0。React 19、Vite 6、xterm 为 MIT，Lucide 为 ISC，TypeScript 5 为 Apache-2.0。锁文件与实测构建为准。 |
 
+依赖来源见 [Tauri](https://github.com/tauri-apps/tauri)、[官方插件](https://github.com/tauri-apps/plugins-workspace)、[React](https://github.com/facebook/react)、[Vite](https://github.com/vitejs/vite)、[xterm.js](https://github.com/xtermjs/xterm.js)、[Lucide](https://github.com/lucide-icons/lucide) 和 [TypeScript](https://github.com/microsoft/TypeScript)。
 
----
+## 5. 验证入口
 
-## 5. 自动化测试、压力基准与隐私门禁
-
-| 测试入口 | 验证内容 |
-| :--- | :--- |
-| `cargo test -p nodedeck-ui-kit --lib` | 布局断点、真实卡片齐底与缩小、嵌套网格、两端折行、模态框与按钮指针状态 |
-| `cargo test -p nodedeck-app` | `src/app/tests.rs` 在隔离 Demo 中使用系统字体和 egui 布局输出，覆盖明暗主题、860 / 1280 / 1920 / 2560 / 3840 窗宽、全部 10 个 Tab 的 860×600 / 1280×820 / 1920×1080 页头及操作区、成员与出口点击、终端选点、三列账号布局、删除确认、粘贴解析、导出同步与折行、向导和浮层。`state.rs` 检查本地时钟、历史采样、NAT 测速合并、模式隔离、Toast 及配置边界。`views` 单测覆盖 Mihomo 排序与隐藏超时、账本兼容、成员删除范围、粘贴缓冲与导出参数 |
-| `cargo test --workspace` | 全量领域单测（config 无损往返、11 协议链接/QR、3 形态导出护栏、节点池与月费去重、有界审计）+ 内核单测（10 协议事务、UFW SSH 保护、DoH/CF、官方源安装、Mihomo 链式拓扑、Alpine 账单） |
-| `crates/nodedeck-core/tests/stress_and_privacy.rs` | 50 并发原子写 + 500 缓存读压测、ConPTY 高吞吐突发背压测试、1,000 节点三形态导出 / 2,001 节点池 / 200 QR / 5,000×50 审计规模基准、远端脚本严禁 CRLF 与并发池校验、`config.example.json` 兼容校验与全仓零密钥/零私配隐私门禁 |
-| `cargo clippy --workspace --all-targets -- -D warnings` | 全 Workspace 零警告与 `#![deny(dead_code, unused_imports)]` 硬门禁 |
+1. `npm --prefix frontend ci`、`npm --prefix frontend run typecheck`、`npm --prefix frontend run build`。生成资源后再执行 Cargo 命令。
+2. `cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace`。`remote_agent_regressions.rs` 调用 Python 3 离线执行真实探针函数。`stress_and_privacy.rs` 覆盖并发配置、ConPTY 背压、千节点导出、审计、QR、LF、旧配置与 Rust/前端隐私检查。
+3. `cargo build -p nodedeck-desktop` 和 `cargo build --release -p nodedeck-desktop` 默认内嵌静态资源。`.github/workflows/release.yml` 先构建前端再打包 Windows 和 macOS。开发时按 README 启动 Vite 并传 `--no-default-features`。

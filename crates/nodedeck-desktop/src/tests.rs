@@ -1,0 +1,363 @@
+use crate::{commands, single_instance, state::DesktopState, window_title, wire::AuditView};
+use nodedeck_domain::{
+    audit_engine::AuditTracker,
+    constants::{
+        AUDIT_RECENT_TTL_MS, CONFIG_FILE_NAME, DEMO_DATA_DIR, ENV_DATA_DIR, MAIN_VPS_NODE_ID,
+        MAIN_WINDOW, PTY_EVENT,
+    },
+    model::AppConfig,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+};
+use tauri::{
+    ipc::{CallbackFn, InvokeBody},
+    test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY},
+    webview::InvokeRequest,
+    Listener, Manager, WebviewWindow, WebviewWindowBuilder,
+};
+
+fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+    get_ipc_response(
+        window,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "http://tauri.localhost".parse().unwrap(),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.into(),
+        },
+    )
+    .map(|body| body.deserialize().unwrap())
+}
+
+#[test]
+fn launch_policy_and_legacy_tray_preference() {
+    assert!(single_instance(false, false));
+    for (demo, isolated) in [(true, false), (true, true), (false, true)] {
+        assert!(!single_instance(demo, isolated));
+    }
+    assert_eq!(window_title(true), "NodeDeck v2.1 (Demo)");
+    let old: AppConfig = serde_json::from_value(json!({"closeToTray":false})).unwrap();
+    assert!(!old.close_to_tray);
+    assert_eq!(json!(old)["minimizeToTray"], false);
+}
+
+#[test]
+fn audit_retains_ended_rows_reports_rates_and_clears_by_node() {
+    let mut tracker = AuditTracker::default();
+    let mut raw = json!({"uploadTotal":10, "downloadTotal":20, "connections":[
+        {"id":"a","host":"timeline.google.com","user":"Alice","upload":10,"port":"443"},
+        {"id":"b","host":"example.cn","user":"Bob","download":20}
+    ]});
+    let sample =
+        |t: &mut AuditTracker, id, raw, now| json!(AuditView::sample(t, id, raw, now).unwrap());
+    let first = sample(&mut tracker, "one", raw.clone(), 1000);
+    assert_eq!(first["connections"][0]["suspiciousLocation"], true);
+    assert_eq!(first["connections"][0]["port"], 443);
+    assert_eq!(first["connections"][1]["domesticLeak"], true);
+    for now in [1100, 1250, 1300] {
+        sample(&mut tracker, "one", raw.clone(), now);
+    }
+    raw["uploadTotal"] = json!(110);
+    raw["connections"][0]["upload"] = json!(110);
+    let second = sample(&mut tracker, "one", raw.clone(), 2000);
+    assert_eq!(second["rates"]["totalUpBps"], 100);
+    assert_eq!(second["rates"]["users"]["Alice"]["upBps"], 100);
+    raw["connections"] = json!([]);
+    assert_eq!(
+        sample(&mut tracker, "two", raw.clone(), 2100)["recent"],
+        json!([])
+    );
+    assert_eq!(
+        sample(&mut tracker, "one", raw.clone(), 2100)["recent"][0]["ended"],
+        true
+    );
+    assert_eq!(
+        sample(&mut tracker, "one", raw, 2001 + AUDIT_RECENT_TTL_MS)["recent"],
+        json!([])
+    );
+}
+
+#[test]
+fn every_typescript_command_roundtrips_through_demo_ipc() {
+    let app = mock_builder()
+        .manage(DesktopState::new(true))
+        .invoke_handler(commands::handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
+        .build()
+        .unwrap();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    app.listen(PTY_EVENT, move |event| {
+        sink.lock()
+            .unwrap()
+            .push(serde_json::from_str(event.payload()).unwrap());
+    });
+    let mut seen = BTreeSet::new();
+    let mut call = |name: &'static str, args: Value| {
+        seen.insert(name);
+        invoke(&window, name, args).unwrap_or_else(|err| panic!("{name}: {err}"))
+    };
+    let empty = json!({});
+    let node = json!({"nodeId":MAIN_VPS_NODE_ID});
+    let meta = call("get_app_meta", empty.clone());
+    assert_eq!(meta["dataDir"], DEMO_DATA_DIR);
+    assert_eq!(meta["demoLocked"], true);
+    assert_eq!(
+        call("set_demo_mode", json!({"enabled":true}))["demoMode"],
+        true
+    );
+    assert!(invoke(&window, "set_demo_mode", json!({"enabled":false})).is_err());
+    let mut cfg = call("load_config", empty.clone());
+    cfg["minimizeToTray"] = json!(false);
+    cfg["providerAccounts"] = json!([]);
+    call("save_config", json!({"config":cfg}));
+    assert!(!app.state::<DesktopState>().should_hide());
+    assert_eq!(
+        call("load_config", empty.clone())["providerAccounts"],
+        json!([])
+    );
+
+    let constants = call("domain_get_constants", empty.clone());
+    assert_eq!(
+        constants["antiLocationDomains"].as_array().unwrap().len(),
+        13
+    );
+    let pool = call("domain_normalize_pool", json!({"config":cfg}));
+    assert!(pool["nodes"][0]["expiry"]["text"].is_string());
+    assert_eq!(pool["cost"]["yearlyTotal"], 1536.0);
+    assert_eq!(
+        call(
+            "domain_parse_quick_import",
+            json!({"text":"ssh user@192.0.2.11"})
+        )["matched"],
+        true
+    );
+    assert!(
+        call("domain_parse_traffic_text", json!({"text":"1 GB / 2 GB"}))["percent"].is_number()
+    );
+    let link = json!({"proto":"vless","host":"192.0.2.18","port":443,"uuid":"11111111-4444-4aaa-8bbb-000000000001"});
+    let share = call("domain_build_share_link_and_qr", json!({"input":link}));
+    let width = share["qr"]["width"].as_u64().unwrap() as usize;
+    assert_eq!(
+        share["qr"]["modules"].as_array().unwrap().len(),
+        width * width
+    );
+    let invalid = call(
+        "domain_build_export_preview",
+        json!({"nodes":[],"options":{"format":"standalone_yaml"}}),
+    );
+    assert_eq!(invalid["validation"]["ok"], false);
+    assert_eq!(invalid["sizeBytes"], 0);
+    let export = call(
+        "domain_build_export_preview",
+        json!({"nodes":[{"proto":"socks","host":"192.0.2.1","port":1080,"nodeName":"演示"}],"options":{"format":"standalone_yaml"}}),
+    );
+    assert_eq!(export["lint"]["ok"], true);
+    assert_eq!(
+        export["sizeBytes"],
+        export["content"].as_str().unwrap().len()
+    );
+    for command in ["save_export_file", "save_export_as"] {
+        let saved = call(
+            command,
+            json!({"filename":"demo.yaml","content":export["content"]}),
+        );
+        assert!(saved.as_str().unwrap().starts_with(DEMO_DATA_DIR));
+    }
+    call("open_exports_dir", empty.clone());
+
+    let nat = &cfg["natNodes"][1]["id"];
+    call("fetch_overview", node.clone());
+    call("run_ipcheck", node.clone());
+    call("switch_nat_exit", json!({"nodeId":nat,"code":"us"}));
+    assert_eq!(
+        call("fetch_nat_exits", json!({"nodeId":nat}))["current"],
+        "us"
+    );
+    call("test_nat_exit_latency", json!({"nodeId":nat}));
+    let sb = call("fetch_singbox_config", node.clone());
+    let rules = call("domain_describe_rules", json!({"rules":sb["rules"]}));
+    assert!(rules[0]["title"].as_str().unwrap().contains("sniff"));
+    call(
+        "mutate_inbound",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"request":{"op":"add","proto":"mixed","tag":"mixed-new"}}),
+    );
+    call(
+        "service_action",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"check"}),
+    );
+    assert_eq!(
+        call(
+            "toggle_antichina",
+            json!({"nodeId":MAIN_VPS_NODE_ID,"enable":false})
+        )["antichina"],
+        false
+    );
+    call(
+        "mutate_user",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"op":"add","name":"Charlie"}),
+    );
+    assert_eq!(
+        call("scan_all_nodes_users", empty.clone())[0]["inbounds"][0]["usersDetail"][2]["name"],
+        "Charlie"
+    );
+    call(
+        "configure_audit",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"enable":true}),
+    );
+    call(
+        "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"install"}),
+    );
+    call("fetch_audit", node.clone());
+    call(
+        "kill_audit_connection",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"connId":"c1"}),
+    );
+    let audit = call("fetch_audit", node.clone());
+    assert!(audit["recent"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "c1" && row["ended"] == true));
+    call(
+        "probe_tcp_hop",
+        json!({"fromNodeId":MAIN_VPS_NODE_ID,"toNodeId":nat}),
+    );
+    let status = call("fetch_mihomo_status", empty.clone());
+    let group = &status["groups"][0];
+    let proxy = &group["nodes"][1]["name"];
+    call(
+        "mihomo_switch_proxy",
+        json!({"group":group["name"],"node":proxy}),
+    );
+    call("mihomo_test_delay", json!({"node":proxy}));
+    call("mihomo_test_group_delay", json!({"group":group["name"]}));
+    call("mihomo_set_mode", json!({"mode":"direct"}));
+    call("mihomo_close_connection", json!({"connId":"m1"}));
+    call("mihomo_run_probes", empty.clone());
+    call("fetch_logs", json!({"nodeId":MAIN_VPS_NODE_ID,"lines":20}));
+    call(
+        "open_isolated_browser",
+        json!({"profileId":"demo","url":"https://example.com"}),
+    );
+    call("clear_isolated_session", json!({"profileId":"demo"}));
+    call(
+        "fetch_subscription_snapshot",
+        json!({"subUrl":"https://example.com","useProxy":false}),
+    );
+    call("tcp_ping_node", json!({"host":"192.0.2.1","port":443}));
+    let target = json!({"nodeId":MAIN_VPS_NODE_ID,"host":"192.0.2.1","sshPort":22,"user":"demo","keyPath":"demo"});
+    call("probe_ssh_quick_fill", json!({"target":target}));
+    call("launch_ssh_key_wizard", json!({"target":target}));
+    call("preflight_machine", node.clone());
+    call(
+        "verify_domain_dns",
+        json!({"domain":"example.com","expectedIp":"192.0.2.1","requireGrayCloud":true,"checkPorts":[443]}),
+    );
+    call(
+        "install_singbox_official",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"request":{"upgrade":true}}),
+    );
+    call("start_remote_panel", node.clone());
+    call(
+        "poll_remote_panel",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"includeRules":true}),
+    );
+    call("stop_remote_panel", node);
+    let pty = call(
+        "pty_spawn",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"cols":80,"rows":24}),
+    );
+    let sid = &pty["sessionId"];
+    call("pty_resize", json!({"sessionId":sid,"cols":100,"rows":30}));
+    call("pty_write", json!({"sessionId":sid,"data":"stty size\r"}));
+    call("pty_kill", json!({"sessionId":sid}));
+    let received = events.lock().unwrap();
+    assert_eq!(received[0]["type"], "data");
+    assert_eq!(received[2]["type"], "exit");
+    assert_eq!(received[2]["sessionId"], *sid);
+    call(
+        "promote_primary_node",
+        json!({"nodeId":cfg["natNodes"][0]["id"]}),
+    );
+    call("unbind_primary_node", empty);
+    let schema = include_str!("../../../frontend/src/types/ipc.ts");
+    let api = include_str!("../../../frontend/src/services/api.ts");
+    let declared: BTreeSet<_> = schema
+        .lines()
+        .filter_map(|line| line.trim().split_once(": Command<").map(|(name, _)| name))
+        .collect();
+    assert_eq!(seen, declared);
+    for name in seen {
+        assert!(api.contains(&format!("bind(\"{name}\")")));
+    }
+}
+
+// Run data-directory overrides in a child process so parallel tests cannot observe them.
+#[test]
+fn mode_switch_keeps_live_and_memory_snapshots_separate() {
+    const CHILD: &str = "NODEDECK_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let dir = std::env::temp_dir().join(format!("nodedeck-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::mode_switch_keeps_live_and_memory_snapshots_separate",
+            ])
+            .env(CHILD, "1")
+            .env(ENV_DATA_DIR, &dir)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+    let dir = std::path::PathBuf::from(std::env::var_os(ENV_DATA_DIR).unwrap());
+    assert!(dir.starts_with(std::env::temp_dir()));
+    let app = mock_builder()
+        .manage(DesktopState::new(false))
+        .invoke_handler(commands::handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
+        .build()
+        .unwrap();
+    let config = json!({"name":"isolated","providerAccounts":[{"id":"offline"}],"extension":42});
+    invoke(&window, "save_config", json!({"config":config})).unwrap();
+    let before = std::fs::read(dir.join(CONFIG_FILE_NAME)).unwrap();
+    invoke(&window, "set_demo_mode", json!({"enabled":true})).unwrap();
+    invoke(
+        &window,
+        "save_config",
+        json!({"config":{"name":"demo-only"}}),
+    )
+    .unwrap();
+    invoke(
+        &window,
+        "save_export_as",
+        json!({"filename":"test.yaml","content":"demo"}),
+    )
+    .unwrap();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(before, std::fs::read(dir.join(CONFIG_FILE_NAME)).unwrap());
+    invoke(&window, "set_demo_mode", json!({"enabled":false})).unwrap();
+    let restored = invoke(&window, "load_config", json!({})).unwrap();
+    assert_eq!(restored["name"], "isolated");
+    assert_eq!(restored["extension"], 42);
+    assert_eq!(restored["providerAccounts"][0]["id"], "offline");
+}

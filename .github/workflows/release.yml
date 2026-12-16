@@ -1,4 +1,4 @@
-name: Build & Release NodeDeck (Pure Rust v2.0)
+name: Build & Release NodeDeck (Tauri v2)
 
 on:
   push:
@@ -11,20 +11,31 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows (x64 · Pure Rust)
+    name: Build Windows (x64 · Tauri v2)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run typecheck
+      - run: npm --prefix frontend run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
       - uses: swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
       - name: Run Workspace Unit, Stress & Privacy Tests
         run: cargo test --workspace
       - name: Run Strict Clippy (-D warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build Pure-Rust Windows Release Binary
-        run: cargo build --release -p nodedeck-app
+      - name: Build Windows Release Binary
+        run: cargo build --release -p nodedeck-desktop
       - name: Package Windows Portable Artifacts
         shell: pwsh
         run: |
@@ -42,7 +53,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (${{ matrix.arch_label }} · Pure Rust)
+    name: Build macOS (${{ matrix.arch_label }} · Tauri v2)
     runs-on: macos-latest
     strategy:
       fail-fast: false
@@ -56,6 +67,14 @@ jobs:
             bin_name: NodeDeck-macos-x64.tar.gz
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm --prefix frontend ci
+      - run: npm --prefix frontend run typecheck
+      - run: npm --prefix frontend run build
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -65,8 +84,8 @@ jobs:
           key: macos-${{ matrix.arch_label }}
       - name: Run Clippy (-D warnings)
         run: cargo clippy --workspace --target ${{ matrix.target }} --all-targets -- -D warnings
-      - name: Build Pure-Rust macOS Binary
-        run: cargo build --release -p nodedeck-app --target ${{ matrix.target }}
+      - name: Build macOS Binary
+        run: cargo build --release -p nodedeck-desktop --target ${{ matrix.target }}
       - name: Package macOS Tarball
         shell: bash
         run: |

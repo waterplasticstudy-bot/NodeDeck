@@ -149,15 +149,21 @@ if [ "$ACTION" = "config" ] || [ "$ACTION" = "config_snapshot" ]; then
 fi
 
 if [ "$ACTION" = "config_bundle" ]; then
-  if [ ! -f "$SB_CFG" ]; then
-    echo "ERROR: 配置文件不存在 ($SB_CFG)" >&2
-    exit 1
+  CONFIG_INSTALLED=false
+  if [ -f "$SB_CFG" ]; then
+    cat "$SB_CFG" || exit 1
+    CONFIG_INSTALLED=true
+  else
+    printf '{}'
   fi
-  cat "$SB_CFG"
   printf '\n===NODEDECK_BACKUPS===\n'
   ls -1r "$SB_DIR"/config.json.bak.* 2>/dev/null | head -n 12 | while read -r f; do
     basename "$f"
   done
+  SB_BIN=$(find_sb_bin)
+  SB_VER=""
+  [ -n "$SB_BIN" ] && SB_VER=$("$SB_BIN" version 2>/dev/null | head -n 1)
+  printf '\n===NODEDECK_META===\n%s\n%s\n%s\n' "$SB_VER" "$SB_CFG" "$CONFIG_INSTALLED"
   exit 0
 fi
 

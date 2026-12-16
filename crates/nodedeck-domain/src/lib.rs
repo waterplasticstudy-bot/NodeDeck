@@ -1,4 +1,4 @@
-//! NodeDeck v2.0 纯 Rust 领域层（零 I/O、零 Tauri、零 UI，编译器硬拒死代码与未使用导入）
+//! NodeDeck 纯 Rust 领域层（零 I/O、零 Tauri、零 UI，编译器硬拒死代码与未使用导入）
 
 #![deny(dead_code, unused_imports)]
 

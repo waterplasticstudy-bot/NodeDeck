@@ -1,0 +1,50 @@
+.mihomo-view { min-width: 0; }
+.mihomo-header, .mihomo-group, .mihomo-tools, .mihomo-table-card, .mihomo-probes { display: grid; gap: var(--gap); min-width: 0; }
+.mihomo-wrap { flex-wrap: wrap; }
+.mihomo-emblem { display: grid; place-items: center; width: 48px; height: 48px; color: var(--accent-ink); background: var(--accent-soft); border-radius: var(--radius); flex-shrink: 0; }
+.mihomo-header p { margin-top: 4px; }
+.mihomo-tabs-row { padding-top: 6px; }
+.mihomo-chain { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; padding: 12px 16px; }
+.mihomo-chain strong { overflow-wrap: anywhere; }
+.mihomo-search { display: flex; align-items: center; gap: 8px; flex: 1 1 240px; min-width: 0; color: var(--muted); }
+.mihomo-search input { width: 100%; min-width: 0; }
+.mihomo-check { display: inline-flex; align-items: center; gap: 8px; white-space: nowrap; }
+.mihomo-check input { accent-color: var(--accent); width: 16px; min-height: 16px; }
+.mihomo-test-options { display: flex; flex-wrap: wrap; gap: 12px; }
+.mihomo-test-options label { display: grid; gap: 6px; flex: 1 1 280px; min-width: 0; }
+.mihomo-test-options label:last-child { flex: 0 1 130px; }
+.mihomo-test-options span { font-size: 12px; color: var(--muted); }
+.mihomo-test-options input { width: 100%; min-width: 0; }
+.mihomo-group-title { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; min-width: 0; }
+.mihomo-group-title h3 { overflow-wrap: anywhere; }
+.mihomo-group-title > svg { color: var(--accent); flex-shrink: 0; }
+.mihomo-node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr)); gap: 12px; }
+.mihomo-node { display: flex; flex-direction: column; gap: 16px; padding: 16px; min-width: 0; position: relative; transition: transform var(--fast) var(--spring), box-shadow var(--fast) var(--spring); }
+.mihomo-node:hover { transform: translateY(-2px); }
+.mihomo-node.is-selected { background: linear-gradient(140deg, var(--accent-soft), transparent), var(--surface); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 54%, transparent), 0 5px 22px color-mix(in srgb, var(--accent) 10%, transparent); }
+.mihomo-selected { color: var(--accent); }
+.mihomo-node-copy { display: grid; gap: 5px; flex: 1; }
+.mihomo-node-copy strong { font-size: 14px; font-weight: 600; line-height: 1.55; overflow-wrap: anywhere; }
+.mihomo-node-copy span { font-size: 11px; }
+.mihomo-node-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.mihomo-node-actions > button:first-child { flex: 1; }
+[data-density="compact"] .mihomo-node-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 195px), 1fr)); gap: 8px; }
+[data-density="compact"] .mihomo-node { padding: 12px; gap: 10px; }
+[data-density="comfortable"] .mihomo-node-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 296px), 1fr)); gap: 16px; }
+[data-density="comfortable"] .mihomo-node { padding: 22px; gap: 20px; }
+.mihomo-table { max-height: 540px; }
+.mihomo-table th { position: sticky; top: 0; z-index: 1; }
+.mihomo-table td { max-width: 330px; overflow-wrap: anywhere; }
+.mihomo-table td small { display: block; margin-top: 5px; color: var(--muted); }
+.mihomo-number { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.mihomo-probe-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr)); gap: 10px; }
+.mihomo-probe { display: flex; align-items: flex-start; flex-direction: column; gap: 12px; min-width: 0; padding: 15px; }
+.mihomo-probe strong, .mihomo-probe small { overflow-wrap: anywhere; }
+.mihomo-dot { width: 7px; height: 7px; border-radius: var(--pill-radius); flex-shrink: 0; }
+.mihomo-dot.is-good { background: var(--good); box-shadow: 0 0 10px color-mix(in srgb, var(--good) 45%, transparent); }
+.mihomo-dot.is-failed { background: var(--danger); }
+:root[data-layout="mobile"] .mihomo-node-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+:root[data-layout="mobile"] .mihomo-node { padding: 12px; }
+:root[data-layout="mobile"] .mihomo-node-actions { flex-wrap: wrap; }
+:root[data-layout="mobile"] .mihomo-emblem { display: none; }
+:root[data-layout="mobile"] .mihomo-chain { padding: 12px; gap: 8px; }

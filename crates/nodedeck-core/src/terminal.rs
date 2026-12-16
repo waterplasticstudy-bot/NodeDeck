@@ -1,7 +1,9 @@
 //! 零 Tauri 跨平台原生 PTY 交互终端管理（带 64KB 有界帧合并背压，防止高吞吐洪峰冻结界面）
 
+use crate::ssh_client::validate_ssh_fields;
 use crate::config_store::{get_ssh_bin, resolve_key_path};
 use nodedeck_domain::constants::{
+    DEFAULT_SSH_USER,
     PTY_CHANNEL_CAPACITY, PTY_COALESCE_MAX_BYTES, SSH_CONNECT_TIMEOUT_SECS,
     SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL,
 };
@@ -14,7 +16,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase", tag = "type", rename_all_fields = "camelCase")]
 pub enum PtyEvent {
     Data { session_id: String, bytes: Vec<u8> },
     Exit { session_id: String },
@@ -29,7 +32,8 @@ pub struct PtyTarget {
     pub key_path: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PtySessionInfo {
     pub session_id: String,
     pub node_id: String,
@@ -71,6 +75,8 @@ impl TerminalManager {
         if host.is_empty() || target.port == 0 {
             return Err(CoreError::validation("目标节点尚未配置公网 IP 或 SSH 端口"));
         }
+        let user = if target.user.trim().is_empty() { DEFAULT_SSH_USER } else { target.user.trim() };
+        validate_ssh_fields(host, target.port, user, &target.key_path)?;
         let key_file = resolve_key_path(&target.key_path);
         if key_file.as_os_str().is_empty() || !key_file.exists() {
             return Err(CoreError::new(
@@ -80,7 +86,6 @@ impl TerminalManager {
             ));
         }
 
-        let user = if target.user.trim().is_empty() { "root" } else { target.user.trim() };
         let mut cmd = CommandBuilder::new(get_ssh_bin());
         cmd.args([
             "-tt", "-i", &key_file.to_string_lossy(), "-p", &target.port.to_string(),

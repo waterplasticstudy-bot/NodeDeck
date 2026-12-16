@@ -99,7 +99,8 @@ impl Default for ExportOptions {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportValidation {
     pub ok: bool,
     pub errors: Vec<String>,
@@ -107,7 +108,8 @@ pub struct ExportValidation {
     pub node_count: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ScenarioTemplate {
     pub id: &'static str,
     pub label: &'static str,
@@ -659,7 +661,7 @@ pub fn build_all_platform_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> 
     let final_rules = dedupe_rules(rules);
 
     let mut out = String::with_capacity(16_384);
-    out.push_str("# NodeDeck v2.0 纯 Rust 离线全平台配置\nmode: rule\nallow-lan: false\nlog-level: error\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:\n");
+    out.push_str("# NodeDeck 纯 Rust 离线全平台配置\nmode: rule\nallow-lan: false\nlog-level: error\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:\n");
     for p in front_list.iter().chain(landing_list.iter()) {
         out.push_str(&render_proxy_yaml_block(p));
         out.push_str("\n\n");
@@ -790,7 +792,7 @@ pub fn build_standalone_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
     let final_rules = dedupe_rules(rules);
 
     let mut out = String::with_capacity(12_288);
-    let _ = writeln!(out, "# NodeDeck v2.0 纯自建无订阅配置 · {}\nmode: rule\nallow-lan: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:", opts.standalone_layout);
+    let _ = writeln!(out, "# NodeDeck 纯自建无订阅配置 · {}\nmode: rule\nallow-lan: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:", opts.standalone_layout);
     for p in front_list.iter().chain(landing_list.iter()) {
         out.push_str(&render_proxy_yaml_block(p));
         out.push_str("\n\n");
@@ -891,7 +893,7 @@ pub fn build_bettbox_universal_js(ctxs: &[ExportNodeCtx], opts: &ExportOptions) 
         "snifferSkipCidrs": EXPORT_SNIFFER_SKIP_CIDRS,
     });
     format!(
-        "// NodeDeck v2.0 万能覆写脚本（Bettbox / Clash Verge Rev / FlClash）\nconst MEMBER_CONFIG = {};\n\nfunction main(config) {{\n  config = config || {{}};\n  config.ipv6 = false;\n  config.dns = Object.assign({{}}, config.dns || {{}}, {{\n    enable: true, ipv6: false, \"enhanced-mode\": \"fake-ip\", \"fake-ip-filter-mode\": \"blacklist\",\n    \"fake-ip-filter\": [\"rule-set:private_domain\", \"rule-set:cn_domain\", \"*.cn\", \"+.cn\", ...MEMBER_CONFIG.extraDirectDomains.map((d) => \"+.\" + d), \"+.lan\", \"+.local\"],\n  }});\n  const existing = (config.proxies || []).filter((p) => p && p.name);\n  const injectNames = new Set([...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes].map((p) => p.name));\n  config.proxies = [...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes, ...existing.filter((p) => !injectNames.has(p.name))];\n  const airportNames = existing.filter((p) => !injectNames.has(p.name)).map((p) => p.name);\n  const frontNames = [...MEMBER_CONFIG.frontNodes.map((p) => p.name), ...airportNames];\n  const landingNames = MEMBER_CONFIG.landingNodes.map((p) => p.name);\n  config[\"proxy-groups\"] = [\n    {{ name: \"前置代理\", type: \"select\", proxies: frontNames.length ? frontNames : [\"DIRECT\"] }},\n    {{ name: \"落地出口\", type: \"select\", proxies: landingNames.length ? landingNames : [\"前置代理\"] }},\n    {{ name: \"🤖 AI 服务\", type: \"select\", proxies: [\"落地出口\", \"前置代理\"] }},\n    {{ name: \"🐟 漏网之鱼\", type: \"select\", proxies: MEMBER_CONFIG.defaultOutboundMode === \"airport\" ? [\"前置代理\", \"落地出口\", \"DIRECT\"] : [\"落地出口\", \"前置代理\", \"DIRECT\"] }},\n  ];\n  config.rules = [\n    ...MEMBER_CONFIG.directFrontIps.map((ip) => \"IP-CIDR,\" + ip + \"/32,DIRECT,no-resolve\"),\n    ...MEMBER_CONFIG.managedServerIps.map((ip) => \"IP-CIDR,\" + ip + \"/32,前置代理,no-resolve\"),\n    ...MEMBER_CONFIG.compatibilityRules,\n    MEMBER_CONFIG.quicBlockRule,\n    ...MEMBER_CONFIG.serviceRules,\n    ...MEMBER_CONFIG.cnFallbackDomains.map((d) => \"DOMAIN-SUFFIX,\" + d + \",DIRECT\"),\n    \"RULE-SET,cn_domain,DIRECT\",\n    \"RULE-SET,cn_ip,DIRECT\",\n    \"MATCH,🐟 漏网之鱼\",\n  ];\n  return config;\n}}\n",
+        "// NodeDeck 万能覆写脚本（Bettbox / Clash Verge Rev / FlClash）\nconst MEMBER_CONFIG = {};\n\nfunction main(config) {{\n  config = config || {{}};\n  config.ipv6 = false;\n  config.dns = Object.assign({{}}, config.dns || {{}}, {{\n    enable: true, ipv6: false, \"enhanced-mode\": \"fake-ip\", \"fake-ip-filter-mode\": \"blacklist\",\n    \"fake-ip-filter\": [\"rule-set:private_domain\", \"rule-set:cn_domain\", \"*.cn\", \"+.cn\", ...MEMBER_CONFIG.extraDirectDomains.map((d) => \"+.\" + d), \"+.lan\", \"+.local\"],\n  }});\n  const existing = (config.proxies || []).filter((p) => p && p.name);\n  const injectNames = new Set([...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes].map((p) => p.name));\n  config.proxies = [...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes, ...existing.filter((p) => !injectNames.has(p.name))];\n  const airportNames = existing.filter((p) => !injectNames.has(p.name)).map((p) => p.name);\n  const frontNames = [...MEMBER_CONFIG.frontNodes.map((p) => p.name), ...airportNames];\n  const landingNames = MEMBER_CONFIG.landingNodes.map((p) => p.name);\n  config[\"proxy-groups\"] = [\n    {{ name: \"前置代理\", type: \"select\", proxies: frontNames.length ? frontNames : [\"DIRECT\"] }},\n    {{ name: \"落地出口\", type: \"select\", proxies: landingNames.length ? landingNames : [\"前置代理\"] }},\n    {{ name: \"🤖 AI 服务\", type: \"select\", proxies: [\"落地出口\", \"前置代理\"] }},\n    {{ name: \"🐟 漏网之鱼\", type: \"select\", proxies: MEMBER_CONFIG.defaultOutboundMode === \"airport\" ? [\"前置代理\", \"落地出口\", \"DIRECT\"] : [\"落地出口\", \"前置代理\", \"DIRECT\"] }},\n  ];\n  config.rules = [\n    ...MEMBER_CONFIG.directFrontIps.map((ip) => \"IP-CIDR,\" + ip + \"/32,DIRECT,no-resolve\"),\n    ...MEMBER_CONFIG.managedServerIps.map((ip) => \"IP-CIDR,\" + ip + \"/32,前置代理,no-resolve\"),\n    ...MEMBER_CONFIG.compatibilityRules,\n    MEMBER_CONFIG.quicBlockRule,\n    ...MEMBER_CONFIG.serviceRules,\n    ...MEMBER_CONFIG.cnFallbackDomains.map((d) => \"DOMAIN-SUFFIX,\" + d + \",DIRECT\"),\n    \"RULE-SET,cn_domain,DIRECT\",\n    \"RULE-SET,cn_ip,DIRECT\",\n    \"MATCH,🐟 漏网之鱼\",\n  ];\n  return config;\n}}\n",
         serde_json::to_string_pretty(&member_cfg).unwrap_or_default()
     )
 }

@@ -1,0 +1,130 @@
+import type * as M from "./models"
+
+export type * from "./models"
+
+export interface AppMeta {
+  version: string
+  demoMode: boolean
+  demoLocked: boolean
+  dataDir: string
+  platform: string
+}
+
+export interface DomainConstants {
+  mainVpsNodeId: string
+  protocols: M.ProtocolSpec[]
+  antiLocationDomains: string[]
+  aiRuleProviders: [string, string][]
+  mrsMirrors: [string, string, string][]
+  terminalSnippets: [string, string, string][]
+  exportTemplates: M.ScenarioTemplate[]
+  defaultConfig: M.AppConfig
+  defaultExportOptions: M.ExportOptions
+  auditRecentTtlMs: number
+  auditRecentLimit: number
+  natMinPollMs: number
+  ptyScrollbackLines: number
+  ptyFrameBytes: number
+  mihomoDelayMs: number
+  mihomoDelayUrl: string
+}
+
+export interface NodePool {
+  nodes: (M.ManagedNode & { expiry: M.ExpiryMeta })[]
+  cost: M.CostSummary
+}
+
+export interface RuleDescription { title: string; detail: string; tone: string }
+export type ShareInput = Pick<M.NodeLinkInput, "proto" | "host" | "port"> & Partial<M.NodeLinkInput>
+export interface ShareLink { link: string; qr: M.QrMatrix }
+export type ExportNodeInput = Pick<M.ExportNodeCtx, "proto" | "host" | "port"> & Partial<M.ExportNodeCtx>
+export type ExportInput = Pick<M.ExportOptions, "format"> & Partial<M.ExportOptions>
+export interface ExportPreview {
+  content: string
+  sizeBytes: number
+  validation: M.ExportValidation
+  lint: M.ExportValidation | null
+}
+
+export type MihomoMode = "rule" | "global" | "direct"
+export type MemberAction = "add" | "edit" | "pause" | "resume" | "delete"
+export type ServiceAction = "restart" | "reload" | "check" | "ports"
+export type LedgerAction = "install" | "disable" | "reset_user"
+export interface Subscription { snapshot: M.TrafficSnapshot; usedProxy: boolean }
+export interface HopLatency {
+  ok: boolean
+  host: string
+  port: number
+  samplesMs: (number | null)[]
+  avgMs: number | null
+  lossPct: number
+  error: string
+}
+
+interface Command<Args, Result> { args: Args; result: Result }
+
+/** Wire names match the registered Tauri commands. Arguments use camelCase. */
+export interface IpcCommands {
+  get_app_meta: Command<void, AppMeta>
+  set_demo_mode: Command<{ enabled: boolean }, AppMeta>
+  domain_get_constants: Command<void, DomainConstants>
+  domain_normalize_pool: Command<{ config: M.AppConfig }, NodePool>
+  domain_parse_quick_import: Command<{ text: string }, M.QuickImportParsed>
+  domain_parse_traffic_text: Command<{ text: string }, M.TrafficSnapshot | null>
+  domain_describe_rules: Command<{ rules: M.SingboxRule[] }, RuleDescription[]>
+  domain_build_share_link_and_qr: Command<{ input: ShareInput }, ShareLink>
+  domain_build_export_preview: Command<{ nodes: ExportNodeInput[]; options: ExportInput }, ExportPreview>
+  load_config: Command<void, M.AppConfig>
+  save_config: Command<{ config: M.AppConfig }, M.AppConfig>
+  promote_primary_node: Command<{ nodeId: string }, M.AppConfig>
+  unbind_primary_node: Command<void, M.AppConfig>
+  fetch_audit: Command<{ nodeId: string }, M.AuditSnapshot>
+  mihomo_set_mode: Command<{ mode: MihomoMode }, M.OperationResult>
+  fetch_subscription_snapshot: Command<{ subUrl: string; useProxy: boolean }, Subscription>
+  fetch_overview: Command<{ nodeId: string }, M.Overview>
+  run_ipcheck: Command<{ nodeId: string }, M.IpCheckResult>
+  fetch_nat_exits: Command<{ nodeId: string }, M.NatExits>
+  switch_nat_exit: Command<{ nodeId: string; code: string }, M.NatExits>
+  test_nat_exit_latency: Command<{ nodeId: string }, M.NatLatencyResult>
+  fetch_singbox_config: Command<{ nodeId: string }, M.SingboxConfig>
+  mutate_inbound: Command<{ nodeId: string; request: M.InboundMutateInput }, M.OperationResult>
+  service_action: Command<{ nodeId: string; action: ServiceAction }, M.OperationResult>
+  toggle_antichina: Command<{ nodeId: string; enable: boolean }, M.OperationResult & { antichina: boolean }>
+  scan_all_nodes_users: Command<void, M.NodeUsersResult[]>
+  mutate_user: Command<{ nodeId: string; op: MemberAction; name: string; uuid?: string | null; flow?: string | null; newName?: string | null }, M.OperationResult>
+  configure_audit: Command<{ nodeId: string; enable: boolean }, M.OperationResult>
+  manage_ledger: Command<{ nodeId: string; action: LedgerAction; username?: string | null; scope?: string | null }, M.OperationResult>
+  kill_audit_connection: Command<{ nodeId: string; connId: string }, M.OperationResult>
+  probe_tcp_hop: Command<{ fromNodeId: string; toNodeId: string }, HopLatency>
+  fetch_mihomo_status: Command<void, M.MihomoStatus>
+  mihomo_switch_proxy: Command<{ group: string; node: string }, M.OperationResult>
+  mihomo_test_delay: Command<{ node: string; testUrl?: string | null; timeoutMs?: number | null }, M.MihomoDelayResult>
+  mihomo_test_group_delay: Command<{ group: string; testUrl?: string | null; timeoutMs?: number | null }, M.MihomoGroupDelayResult>
+  mihomo_close_connection: Command<{ connId: string }, M.OperationResult>
+  mihomo_run_probes: Command<void, { ok: boolean; results: M.ConnectivityProbe[] }>
+  fetch_logs: Command<{ nodeId: string; lines: number }, M.LogsResult>
+  open_isolated_browser: Command<{ profileId: string; url: string }, M.BrowserLaunchResult>
+  clear_isolated_session: Command<{ profileId: string }, M.OperationResult>
+  tcp_ping_node: Command<{ host: string; port: number }, M.TcpPingResult>
+  probe_ssh_quick_fill: Command<{ target: M.SshTarget }, M.SshQuickFillResult>
+  launch_ssh_key_wizard: Command<{ target: M.SshTarget }, M.SshWizardResult>
+  save_export_file: Command<{ filename: string; content: string }, string>
+  open_exports_dir: Command<void, void>
+  preflight_machine: Command<{ nodeId: string }, M.PreflightReport>
+  verify_domain_dns: Command<{ domain: string; expectedIp: string; requireGrayCloud: boolean; checkPorts: number[] }, M.DnsVerifyReport>
+  install_singbox_official: Command<{ nodeId: string; request: M.InstallSingboxRequest }, M.InstallReport>
+  start_remote_panel: Command<{ nodeId: string }, M.TunnelInfo>
+  poll_remote_panel: Command<{ nodeId: string; includeRules: boolean }, M.RemotePanelSnapshot>
+  stop_remote_panel: Command<{ nodeId: string }, void>
+  save_export_as: Command<{ filename: string; content: string }, string | null>
+  pty_spawn: Command<{ nodeId: string; cols: number; rows: number }, M.PtySessionInfo>
+  pty_write: Command<{ sessionId: string; data: string }, void>
+  pty_resize: Command<{ sessionId: string; cols: number; rows: number }, void>
+  pty_kill: Command<{ sessionId: string }, void>
+}
+
+export type CommandName = keyof IpcCommands
+export type Args<K extends CommandName> = IpcCommands[K]["args"] extends void
+  ? []
+  : [args: IpcCommands[K]["args"]]
+export type ResultOf<K extends CommandName> = IpcCommands[K]["result"]

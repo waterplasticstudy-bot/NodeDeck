@@ -1,6 +1,6 @@
 //! 零分配抖动的连接审计引擎：增量速率计算、60 秒有界连接留存、国内绕流与定位风险检测
 
-use crate::constants::{AUDIT_RECENT_LIMIT, AUDIT_RECENT_TTL_MS, SUSPICIOUS_LOCATION_DOMAINS};
+use crate::constants::{AUDIT_MIN_SAMPLE_MS, AUDIT_RECENT_LIMIT, AUDIT_RECENT_TTL_MS, SUSPICIOUS_LOCATION_DOMAINS};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -22,13 +22,15 @@ pub struct AuditConnRow {
     pub ended: bool,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UserRate {
     pub up_bps: u64,
     pub down_bps: u64,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AuditRates {
     pub has_sample: bool,
     pub total_up_bps: u64,
@@ -72,43 +74,43 @@ impl AuditTracker {
             }
         }
         if let Some(prev) = self.prev_rates.get(node_id) {
-            if now_ms > prev.ts_ms {
-                let dt = (now_ms - prev.ts_ms) as f64 / 1000.0;
-                if dt >= 0.4 {
-                    out.has_sample = true;
-                    if upload_total >= prev.upload_total {
-                        out.total_up_bps = ((upload_total - prev.upload_total) as f64 / dt).round() as u64;
-                    }
-                    if download_total >= prev.download_total {
-                        out.total_down_bps = ((download_total - prev.download_total) as f64 / dt).round() as u64;
-                    }
-                    let mut acc: HashMap<&str, (f64, f64)> = HashMap::new();
-                    for c in conns {
-                        if c.id.is_empty() {
-                            continue;
-                        }
-                        let (du, dd) = match prev.conns.get(&c.id) {
-                            Some(&(pu, pd)) => (
-                                if c.upload >= pu { c.upload - pu } else { c.upload },
-                                if c.download >= pd { c.download - pd } else { c.download },
-                            ),
-                            None => (c.upload, c.download),
-                        };
-                        let user = if c.user.is_empty() { "未标注" } else { &c.user };
-                        let slot = acc.entry(user).or_insert((0.0, 0.0));
-                        slot.0 += du as f64 / dt;
-                        slot.1 += dd as f64 / dt;
-                    }
-                    for (u, (up, dn)) in acc {
-                        out.users.insert(
-                            u.to_string(),
-                            UserRate {
-                                up_bps: up.round() as u64,
-                                down_bps: dn.round() as u64,
-                            },
-                        );
-                    }
+            // Frequent IPC polling must not keep replacing the baseline before a sample matures.
+            if now_ms.saturating_sub(prev.ts_ms) < AUDIT_MIN_SAMPLE_MS {
+                return out;
+            }
+            let dt = (now_ms - prev.ts_ms) as f64 / 1000.0;
+            out.has_sample = true;
+            if upload_total >= prev.upload_total {
+                out.total_up_bps = ((upload_total - prev.upload_total) as f64 / dt).round() as u64;
+            }
+            if download_total >= prev.download_total {
+                out.total_down_bps = ((download_total - prev.download_total) as f64 / dt).round() as u64;
+            }
+            let mut acc: HashMap<&str, (f64, f64)> = HashMap::new();
+            for c in conns {
+                if c.id.is_empty() {
+                    continue;
                 }
+                let (du, dd) = match prev.conns.get(&c.id) {
+                    Some(&(pu, pd)) => (
+                        if c.upload >= pu { c.upload - pu } else { c.upload },
+                        if c.download >= pd { c.download - pd } else { c.download },
+                    ),
+                    None => (c.upload, c.download),
+                };
+                let user = if c.user.is_empty() { "未标注" } else { &c.user };
+                let slot = acc.entry(user).or_insert((0.0, 0.0));
+                slot.0 += du as f64 / dt;
+                slot.1 += dd as f64 / dt;
+            }
+            for (u, (up, dn)) in acc {
+                out.users.insert(
+                    u.to_string(),
+                    UserRate {
+                        up_bps: up.round() as u64,
+                        down_bps: dn.round() as u64,
+                    },
+                );
             }
         }
         self.prev_rates.insert(
@@ -135,31 +137,30 @@ impl AuditTracker {
             row.ended = true;
         }
         for c in conns {
-            let key = if !c.id.is_empty() {
-                c.id.clone()
-            } else {
-                format!("{}|{}|{}|{}|{}|{}", c.user, c.source_ip, c.dest_ip, c.host, c.port, c.network)
-            };
             let mut next = c.clone();
             next.last_seen_ms = now_ms;
             next.ended = false;
-            entry.insert(key, next);
+            entry.insert(connection_key(c), next);
         }
         let mut rows: Vec<AuditConnRow> = entry.values().cloned().collect();
         if rows.len() > AUDIT_RECENT_LIMIT {
             rows.select_nth_unstable_by(AUDIT_RECENT_LIMIT, |a, b| b.last_seen_ms.cmp(&a.last_seen_ms));
             rows.truncate(AUDIT_RECENT_LIMIT);
-            rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
             entry.clear();
-            for r in &rows {
-                let k = if !r.id.is_empty() { r.id.clone() } else { format!("{}|{}", r.user, r.host) };
-                entry.insert(k, r.clone());
+            for row in &rows {
+                entry.insert(connection_key(row), row.clone());
             }
-        } else {
-            rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
         }
+        rows.sort_unstable_by_key(|a| std::cmp::Reverse(a.last_seen_ms));
         rows
     }
+}
+
+fn connection_key(row: &AuditConnRow) -> String {
+    if !row.id.is_empty() {
+        return row.id.clone();
+    }
+    format!("{}|{}|{}|{}|{}|{}", row.user, row.source_ip, row.dest_ip, row.host, row.port, row.network)
 }
 
 pub fn is_suspicious_location_domain(host: &str) -> bool {
@@ -198,7 +199,13 @@ pub fn parse_conn_rows(val: &Value) -> Vec<AuditConnRow> {
             host: c.get("host").and_then(Value::as_str).unwrap_or("").to_string(),
             source_ip: c.get("sourceIP").or_else(|| c.get("srcIp")).and_then(Value::as_str).unwrap_or("").to_string(),
             dest_ip: c.get("destIP").or_else(|| c.get("dstIp")).and_then(Value::as_str).unwrap_or("").to_string(),
-            port: c.get("port").or_else(|| c.get("dstPort")).and_then(Value::as_u64).unwrap_or(0) as u16,
+            port: c.get("port").or_else(|| c.get("dstPort")).and_then(|v| {
+                if let Some(port) = v.as_str() {
+                    port.parse().ok()
+                } else {
+                    u16::try_from(v.as_u64()?).ok()
+                }
+            }).unwrap_or_default(),
             network: c.get("network").and_then(Value::as_str).unwrap_or("tcp").to_string(),
             upload: c.get("upload").and_then(Value::as_u64).unwrap_or(0),
             download: c.get("download").and_then(Value::as_u64).unwrap_or(0),
@@ -207,4 +214,23 @@ pub fn parse_conn_rows(val: &Value) -> Vec<AuditConnRow> {
             ended: false,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pruning_idless_connections_preserves_distinct_ports() {
+        let mut tracker = AuditTracker::default();
+        let conns = (0..=AUDIT_RECENT_LIMIT).map(|index| AuditConnRow {
+            host: "example.com".into(),
+            port: (index + 1) as u16,
+            ..Default::default()
+        }).collect::<Vec<_>>();
+        tracker.merge_recent("demo", &conns, 1000);
+        let retained = tracker.merge_recent("demo", &[], 1100);
+        assert_eq!(retained.len(), AUDIT_RECENT_LIMIT);
+        assert!(retained.iter().all(|row| row.ended));
+    }
 }

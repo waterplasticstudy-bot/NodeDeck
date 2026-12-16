@@ -13,8 +13,8 @@ id_rsa*
 *.msi
 *.nsis
 target/
-src-tauri/target/
-src-tauri/gen/
+crates/nodedeck-desktop/gen/
+frontend/dist/
 .cargo/config.toml
 
 # Python & Node caches
