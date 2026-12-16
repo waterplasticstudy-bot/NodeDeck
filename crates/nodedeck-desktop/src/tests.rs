@@ -175,6 +175,22 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     call("open_exports_dir", empty.clone());
 
     let nat = &cfg["natNodes"][1]["id"];
+    let cached = call("load_telemetry_cache", empty.clone());
+    assert!(cached["nodes"][MAIN_VPS_NODE_ID]["samples"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty()));
+    let scanned = call("scan_all_nodes_overview", empty.clone());
+    assert_eq!(scanned.as_array().unwrap().len(), 3);
+    assert_eq!(scanned[0]["sharing"]["highRiskMembers"], 1);
+    let hist = call(
+        "fetch_node_history",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"hours":24}),
+    );
+    assert!(!hist["samples"].as_array().unwrap().is_empty());
+    call(
+        "clear_telemetry_cache",
+        json!({"nodeId":MAIN_VPS_NODE_ID}),
+    );
     call("fetch_overview", node.clone());
     call("run_ipcheck", node.clone());
     call("switch_nat_exit", json!({"nodeId":nat,"code":"us"}));
@@ -217,7 +233,25 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         "manage_ledger",
         json!({"nodeId":MAIN_VPS_NODE_ID,"action":"install"}),
     );
-    call("fetch_audit", node.clone());
+    call(
+        "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"set_policy","retentionDays":3}),
+    );
+    let audit_before = call("fetch_audit", node.clone());
+    assert_eq!(audit_before["memberSharing"]["Alice"]["riskLevel"], "high");
+    assert_eq!(audit_before["sharingSummary"]["highRiskMembers"], 1);
+    call(
+        "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"clear_ip_history"}),
+    );
+    call(
+        "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"prune_metrics"}),
+    );
+    call(
+        "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"purge_history"}),
+    );
     call(
         "kill_audit_connection",
         json!({"nodeId":MAIN_VPS_NODE_ID,"connId":"c1"}),

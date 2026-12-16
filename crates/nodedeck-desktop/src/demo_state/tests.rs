@@ -281,14 +281,31 @@ fn audit_connections_and_ledger_are_mutable() {
         .is_empty());
     state.configure_audit(MAIN_VPS_NODE_ID, true).unwrap();
     state
-        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_user", Some("Alice"), Some("month"))
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_user", Some("Alice"), Some("month"), None)
         .unwrap();
     assert_eq!(
         state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"]["upload"],
         0
     );
     state
-        .manage_node_ledger(MAIN_VPS_NODE_ID, "disable", None, None)
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "set_policy", None, None, Some(14))
+        .unwrap();
+    assert_eq!(
+        state.get_audit(MAIN_VPS_NODE_ID).unwrap()["storageHealth"]["retentionDays"],
+        14
+    );
+    state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "prune_metrics", None, None, None)
+        .unwrap();
+    assert!(
+        state
+            .fetch_node_history(MAIN_VPS_NODE_ID, 24)
+            .unwrap()
+            .samples
+            .is_empty()
+    );
+    state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "disable", None, None, None)
         .unwrap();
     assert_eq!(
         state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["active"],

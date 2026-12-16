@@ -27,6 +27,11 @@ export interface DomainConstants {
   ptyFrameBytes: number
   mihomoDelayMs: number
   mihomoDelayUrl: string
+  telemetryGapBreakMs: number
+  remoteHistoryAllowedDays: number[]
+  remoteHistoryAllowedHours: number[]
+  remoteLedgerSchemaVersion: number
+  memberSharingSubnetThreshold: number
 }
 
 export interface NodePool {
@@ -49,7 +54,14 @@ export interface ExportPreview {
 export type MihomoMode = "rule" | "global" | "direct"
 export type MemberAction = "add" | "edit" | "pause" | "resume" | "delete"
 export type ServiceAction = "restart" | "reload" | "check" | "ports"
-export type LedgerAction = "install" | "disable" | "reset_user"
+export type LedgerAction =
+  | "install"
+  | "disable"
+  | "reset_user"
+  | "prune_metrics"
+  | "clear_ip_history"
+  | "purge_history"
+  | "set_policy"
 export interface Subscription { snapshot: M.TrafficSnapshot; usedProxy: boolean }
 export interface HopLatency {
   ok: boolean
@@ -82,6 +94,10 @@ export interface IpcCommands {
   mihomo_set_mode: Command<{ mode: MihomoMode }, M.OperationResult>
   fetch_subscription_snapshot: Command<{ subUrl: string; useProxy: boolean }, Subscription>
   fetch_overview: Command<{ nodeId: string }, M.Overview>
+  load_telemetry_cache: Command<void, M.TelemetryCacheSnapshot>
+  clear_telemetry_cache: Command<{ nodeId?: string | null }, M.TelemetryCacheSnapshot>
+  scan_all_nodes_overview: Command<void, M.NodeOverviewScanResult[]>
+  fetch_node_history: Command<{ nodeId: string; hours: number }, M.NodeHistoryResult>
   run_ipcheck: Command<{ nodeId: string }, M.IpCheckResult>
   fetch_nat_exits: Command<{ nodeId: string }, M.NatExits>
   switch_nat_exit: Command<{ nodeId: string; code: string }, M.NatExits>
@@ -93,7 +109,7 @@ export interface IpcCommands {
   scan_all_nodes_users: Command<void, M.NodeUsersResult[]>
   mutate_user: Command<{ nodeId: string; op: MemberAction; name: string; uuid?: string | null; flow?: string | null; newName?: string | null }, M.OperationResult>
   configure_audit: Command<{ nodeId: string; enable: boolean }, M.OperationResult>
-  manage_ledger: Command<{ nodeId: string; action: LedgerAction; username?: string | null; scope?: string | null }, M.OperationResult>
+  manage_ledger: Command<{ nodeId: string; action: LedgerAction; username?: string | null; scope?: string | null; retentionDays?: number | null }, M.OperationResult>
   kill_audit_connection: Command<{ nodeId: string; connId: string }, M.OperationResult>
   probe_tcp_hop: Command<{ fromNodeId: string; toNodeId: string }, HopLatency>
   fetch_mihomo_status: Command<void, M.MihomoStatus>

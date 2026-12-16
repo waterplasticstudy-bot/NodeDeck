@@ -37,6 +37,40 @@
 .live-member > :nth-child(2) .row { gap: 4px; font-size: 12px; }
 .live-member > :nth-child(2) svg:first-child { color: var(--muted); }
 .live-member > :nth-child(2) svg:last-child { color: var(--muted); margin-left: 5px; }
+.live-member.is-flagged { border-color: color-mix(in srgb, var(--danger) 42%, var(--line)); }
+.live-member-foot { font-size: 11px; gap: 8px; font-variant-numeric: tabular-nums; }
+.overview-hint { margin: 0; font-size: 12px; }
+.overview-mode-bar, .history-toolbar { flex-wrap: wrap; gap: 10px; }
+.fleet-summary { flex-wrap: wrap; gap: 12px; padding: 14px 16px; }
+.fleet-pills, .fleet-actions { flex-wrap: wrap; gap: 8px; }
+.fleet-cache-meta { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+.fleet-row {
+  display: grid;
+  grid-template-columns: minmax(170px, 1.35fr) minmax(135px, 1fr) minmax(130px, 1fr) minmax(170px, 1.25fr) minmax(120px, .9fr) auto;
+  align-items: center;
+  gap: 14px;
+  padding: 15px 18px;
+}
+.fleet-row.is-flagged { border-color: color-mix(in srgb, var(--danger) 42%, var(--line)); }
+.fleet-col-main, .fleet-col-metric, .fleet-col-traffic, .fleet-col-members {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+}
+.fleet-col-main p { margin: 0; font-size: 12px; }
+.fleet-col-main strong { font-size: 14px; }
+.fleet-err { color: var(--danger); }
+.fleet-age { gap: 4px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.fleet-col-actions { gap: 6px; justify-content: flex-end; }
+:root[data-layout="compact"] .fleet-row,
+:root[data-layout="mobile"] .fleet-row {
+  grid-template-columns: 1fr;
+  gap: 10px;
+}
+:root[data-layout="compact"] .fleet-col-actions,
+:root[data-layout="mobile"] .fleet-col-actions { justify-content: flex-start; }
 .exit-choice { min-width: 0; justify-content: flex-start; gap: 8px; border-radius: var(--control-radius); padding: 12px; }
 .exit-choice[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); opacity: 1; }
 .exit-choice .glass-pill { margin-left: auto; }

@@ -1,6 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
 import type { LucideIcon } from "lucide-react"
-import { clampPct, formatTime, type Sample } from "../../utils/format"
+import { uiConfig } from "../../config/uiConfig"
+import { clampPct, formatDateTime, formatTime, type Sample } from "../../utils/format"
 import { GlassCard, GlassPill, type Tone } from "./Controls"
 
 interface RingProps {
@@ -57,10 +58,13 @@ interface ChartProps {
   series: [Series, Series]
   format: (value: number) => string
   maximum?: number
+  gapBreakMs?: number
+  badge?: ReactNode
 }
 interface Point {
   x: number
   y: number
+  time: number
 }
 
 // 在相邻采样点之间用水平切线插值，避免过冲产生负速率或大于 100% 的占用率。
@@ -77,7 +81,34 @@ function curve(points: Point[]) {
   return d
 }
 
-export function GlassDualAreaChart({ title, icon: Icon, samples, series, format, maximum }: ChartProps) {
+function splitSegments(points: Point[], gapBreakMs: number): Point[][] {
+  if (!points.length) return []
+  const segments: Point[][] = []
+  let current: Point[] = [points[0]!]
+  for (let i = 1; i < points.length; i++) {
+    const prev = points[i - 1]!
+    const next = points[i]!
+    if (gapBreakMs > 0 && next.time - prev.time > gapBreakMs) {
+      segments.push(current)
+      current = [next]
+    } else {
+      current.push(next)
+    }
+  }
+  segments.push(current)
+  return segments
+}
+
+export function GlassDualAreaChart({
+  title,
+  icon: Icon,
+  samples,
+  series,
+  format,
+  maximum,
+  gapBreakMs = 120_000,
+  badge,
+}: ChartProps) {
   const id = useId()
   const frame = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
@@ -89,35 +120,67 @@ export function GlassDualAreaChart({ title, icon: Icon, samples, series, format,
     observer.observe(frame.current!)
     return () => observer.disconnect()
   }, [])
-  const latest = samples.at(-1)
-  const start = samples[0]?.time ?? 0
+  const ordered = [...samples].sort((a, b) => a.time - b.time)
+  const latest = ordered.at(-1)
+  const start = ordered[0]?.time ?? 0
   const span = (latest?.time ?? start) - start
-  const maxValue = Math.max(1, ...samples.flatMap((sample) => series.map((line) => sample[line.key] ?? 0)))
+  const longSpan = span >= 12 * 3_600_000
+  const formatAxisTime = (ts: number) => (longSpan ? formatDateTime(ts) : formatTime(ts))
+  const maxValue = Math.max(1, ...ordered.flatMap((sample) => series.map((line) => sample[line.key] ?? 0)))
   const top = maximum ?? 2 ** Math.ceil(Math.log2(maxValue))
   const left = maximum ? 37 : 68
   const right = Math.max(left, size.width - 8)
   const bottom = size.height - 26
   const xAt = (time: number) => (span ? left + ((time - start) / span) * (right - left) : right)
   const yAt = (v: number) => bottom - ((bottom - 11) * v) / top
-  const selected =
-    hover == null
-      ? undefined
-      : samples.reduce<Sample | undefined>(
-          (prev, sample) =>
-            !prev || Math.abs(xAt(sample.time) - hover) < Math.abs(xAt(prev.time) - hover) ? sample : prev,
-          undefined,
-        )
+
+  // 统计有效采样间隙（超过断档阈值自动渲染“未采集空档”底带，避免跨 40 分钟拉假直线）
+  const gaps: { x1: number; x2: number }[] = []
+  if (span > 0 && gapBreakMs > 0) {
+    for (let i = 1; i < ordered.length; i++) {
+      const prev = ordered[i - 1]!
+      const next = ordered[i]!
+      if (next.time - prev.time > gapBreakMs) {
+        gaps.push({ x1: xAt(prev.time), x2: xAt(next.time) })
+      }
+    }
+  }
+
+  let selected: Sample | undefined
+  let hoverGapTime: number | undefined
+  if (hover != null && ordered.length > 0) {
+    let closest = ordered[0]!
+    let minDist = Math.abs(xAt(closest.time) - hover)
+    for (let i = 1; i < ordered.length; i++) {
+      const cand = ordered[i]!
+      const dist = Math.abs(xAt(cand.time) - hover)
+      if (dist < minDist) {
+        minDist = dist
+        closest = cand
+      }
+    }
+    const inGap = gaps.some((g) => hover > g.x1 + 6 && hover < g.x2 - 6)
+    if (inGap && minDist > uiConfig.timing.chartHoverSnapPx) {
+      const ratio = right > left ? Math.max(0, Math.min(1, (hover - left) / (right - left))) : 1
+      hoverGapTime = start + span * ratio
+    } else {
+      selected = closest
+    }
+  }
+
   const read = (sample: Sample | undefined, key: Series["key"]) => {
     const value = sample?.[key]
     return value == null ? "—" : format(value)
   }
-  const tickCount = Math.min(samples.length, Math.max(2, Math.floor((right - left) / 78)))
+  const tickCount = Math.min(Math.max(ordered.length, 1), Math.max(2, Math.floor((right - left) / 84)))
+  const validSeriesCount = ordered.filter((s) => series.some((line) => s[line.key] != null)).length
   return (
     <GlassCard className="chart-card stack">
       <div className="toolbar between chart-head">
         <h3 className="row">
           <Icon size={17} />
           {title}
+          {badge}
         </h3>
         <div className="row chart-legend">
           {series.map((line) => (
@@ -155,29 +218,45 @@ export function GlassDualAreaChart({ title, icon: Icon, samples, series, format,
                 </g>
               )
             })}
-            {Array.from({ length: tickCount }, (_, i) => {
-              const fraction = tickCount === 1 ? 1 : i / (tickCount - 1)
-              const time = start + span * fraction
-              return (
-                <text
-                  key={i}
-                  x={xAt(time)}
-                  y={size.height - 3}
-                  textAnchor={fraction === 1 ? "end" : fraction === 0 ? "start" : "middle"}
-                >
-                  {formatTime(time)}
-                </text>
-              )
-            })}
+            {gaps.map((g, idx) => (
+              <g key={`gap-${idx}`}>
+                <rect
+                  x={g.x1}
+                  y={11}
+                  width={Math.max(1, g.x2 - g.x1)}
+                  height={Math.max(0, bottom - 11)}
+                  fill="var(--line)"
+                  fillOpacity="0.28"
+                />
+                {g.x2 - g.x1 >= 64 && (
+                  <text x={(g.x1 + g.x2) / 2} y={Math.max(24, (11 + bottom) / 2)} textAnchor="middle" opacity="0.72">
+                    未采集空档
+                  </text>
+                )}
+              </g>
+            ))}
+            {ordered.length > 0 &&
+              Array.from({ length: tickCount }, (_, i) => {
+                const fraction = tickCount === 1 ? 1 : i / (tickCount - 1)
+                const time = start + span * fraction
+                return (
+                  <text
+                    key={i}
+                    x={xAt(time)}
+                    y={size.height - 3}
+                    textAnchor={fraction === 1 ? "end" : fraction === 0 ? "start" : "middle"}
+                  >
+                    {formatAxisTime(time)}
+                  </text>
+                )
+              })}
             {series.map((line) => {
-              const points = samples.flatMap((sample) => {
+              const points: Point[] = ordered.flatMap((sample) => {
                 const value = sample[line.key]
-                return value == null ? [] : [{ x: xAt(sample.time), y: yAt(value) }]
+                return value == null ? [] : [{ x: xAt(sample.time), y: yAt(value), time: sample.time }]
               })
-              const first = points[0]
-              const last = points.at(-1)
-              if (!first || !last) return null
-              const d = curve(points)
+              if (!points.length) return null
+              const segments = splitSegments(points, gapBreakMs)
               const gradient = id + line.key
               return (
                 <g key={line.key}>
@@ -187,9 +266,21 @@ export function GlassDualAreaChart({ title, icon: Icon, samples, series, format,
                       <stop offset="1" stopColor={line.color} stopOpacity=".01" />
                     </linearGradient>
                   </defs>
-                  <path d={d + " V" + bottom + " H" + first.x + " Z"} fill={"url(#" + gradient + ")"} />
-                  <path d={d} fill="none" stroke={line.color} strokeWidth="2" strokeLinecap="round" />
-                  <circle cx={last.x} cy={last.y} r="3" fill={line.color} />
+                  {segments.map((seg, segIdx) => {
+                    const first = seg[0]!
+                    const last = seg.at(-1)!
+                    if (seg.length === 1) {
+                      return <circle key={segIdx} cx={first.x} cy={first.y} r="3.2" fill={line.color} />
+                    }
+                    const d = curve(seg)
+                    return (
+                      <g key={segIdx}>
+                        <path d={d + " V" + bottom + " H" + first.x + " Z"} fill={"url(#" + gradient + ")"} />
+                        <path d={d} fill="none" stroke={line.color} strokeWidth="2" strokeLinecap="round" />
+                        <circle cx={last.x} cy={last.y} r="2.8" fill={line.color} />
+                      </g>
+                    )
+                  })}
                 </g>
               )
             })}
@@ -219,23 +310,37 @@ export function GlassDualAreaChart({ title, icon: Icon, samples, series, format,
                 })}
               </g>
             )}
+            {hoverGapTime != null && hover != null && (
+              <line x1={hover} x2={hover} y1="8" y2={bottom} stroke="var(--muted)" strokeDasharray="2 4" opacity="0.6" />
+            )}
           </svg>
         )}
-        {samples.length < 2 && !selected && (
-          <span className="chart-wait muted">{latest ? "等待下一次采样" : "等待节点数据"}</span>
+        {validSeriesCount < 2 && !selected && hoverGapTime == null && (
+          <span className="chart-wait muted">
+            {validSeriesCount === 1 ? "已采集首点，等待下一次采样" : "等待节点数据"}
+          </span>
         )}
         {selected && (
           <div
             className="glass chart-float"
-            style={{ left: Math.max(0, Math.min(size.width - 150, xAt(selected.time) + 10)) }}
+            style={{ left: Math.max(0, Math.min(size.width - 158, xAt(selected.time) + 10)) }}
           >
-            <time>{formatTime(selected.time)}</time>
+            <time>{formatAxisTime(selected.time)}</time>
             {series.map((line) => (
               <div className="row between" key={line.key}>
                 <span>{line.label}</span>
                 <b style={{ color: line.color }}>{read(selected, line.key)}</b>
               </div>
             ))}
+          </div>
+        )}
+        {hoverGapTime != null && hover != null && (
+          <div
+            className="glass chart-float"
+            style={{ left: Math.max(0, Math.min(size.width - 158, hover + 10)) }}
+          >
+            <time>{formatAxisTime(hoverGapTime)}</time>
+            <span className="muted">该时段未采集数据</span>
           </div>
         )}
       </div>

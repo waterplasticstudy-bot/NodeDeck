@@ -11,14 +11,30 @@
 .audit-section-heading p, .audit-hop p { margin: 4px 0 0; font-size: 12px; }
 .audit-section-icon { display: grid; place-items: center; flex-shrink: 0; width: 39px; height: 39px; border-radius: var(--control-radius); color: var(--accent); background: var(--accent-soft); }
 .audit-controls { flex-wrap: wrap; gap: 8px; }
-.audit-member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 235px), 1fr)); gap: 12px; }
-.audit-member { display: flex; flex-direction: column; align-items: stretch; gap: 12px; padding: 17px; text-align: left; font: inherit; color: var(--ink); cursor: pointer; transition: transform var(--fast) var(--spring), background var(--fast) var(--spring); }
-.audit-member:hover { transform: translateY(-2px); background: var(--hover); }
+.audit-member-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); gap: 12px; }
+.audit-member { display: flex; flex-direction: column; align-items: stretch; gap: 11px; padding: 16px; text-align: left; font: inherit; color: var(--ink); transition: transform var(--fast) var(--spring), background var(--fast) var(--spring), border-color var(--fast) var(--spring); }
+.audit-member:hover { transform: translateY(-1px); background: var(--hover); }
 .audit-member.is-selected { outline: 1px solid var(--accent); background: var(--accent-soft); }
-.audit-member-name { min-width: 0; }
+.audit-member.is-risk { border-color: color-mix(in srgb, var(--danger) 46%, var(--line)); }
+.audit-member-title-btn { display: inline-flex; align-items: center; gap: 9px; min-width: 0; border: 0; background: transparent; padding: 0; font: inherit; color: inherit; cursor: pointer; }
 .audit-avatar { display: grid; place-items: center; flex-shrink: 0; height: 34px; width: 34px; border-radius: var(--pill-radius); color: var(--accent); background: var(--accent-soft); }
-.audit-member-total { font-size: 26px; letter-spacing: -.025em; font-weight: 600; font-variant-numeric: tabular-nums; }
+.audit-member-valrow { align-items: baseline; flex-wrap: wrap; gap: 8px; }
+.audit-member-total { font-size: 24px; letter-spacing: -.025em; font-weight: 600; font-variant-numeric: tabular-nums; }
+.audit-member-speed { font-size: 11px; color: var(--accent-ink); font-variant-numeric: tabular-nums; }
 .audit-member-meta { flex-wrap: wrap; gap: 4px; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.audit-ip-strip { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--line); font-size: 11px; }
+.audit-ip-chips { flex-wrap: wrap; gap: 6px; }
+.audit-ip-chips code { padding: 2px 7px; border-radius: 6px; background: var(--surface); border: 1px solid var(--line); font-size: 11px; font-variant-numeric: tabular-nums; }
+.audit-member-actions { flex-wrap: wrap; gap: 6px; padding-top: 4px; }
+.audit-member-actions .glass-btn { padding: 5px 9px; font-size: 12px; }
+.audit-timeline { padding: 15px 16px; gap: 12px; }
+.audit-ip-table table { width: 100%; min-width: 680px; }
+.audit-storage-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 12px; }
+.audit-storage-box { padding: 14px 15px; gap: 9px; font-size: 12px; }
+.audit-storage-box strong { font-size: 13px; font-variant-numeric: tabular-nums; }
+.audit-storage-sub { font-size: 11px; font-variant-numeric: tabular-nums; }
+.audit-storage-controls { flex-wrap: wrap; gap: 10px; padding-top: 4px; }
+.audit-policy-row { flex-wrap: wrap; gap: 10px; font-size: 12px; }
 .audit-hop { display: flex; flex-direction: column; gap: 17px; }
 .audit-hop-controls { flex-wrap: wrap; gap: 10px; }
 .audit-hop-controls label { flex: 1; min-width: 120px; max-width: 320px; }

@@ -379,3 +379,30 @@ pub const MAIN_WINDOW: &str = "main";
 pub const PTY_EVENT: &str = "pty-event";
 /// 避免短于 400 毫秒的重复轮询覆盖速率基准。
 pub const AUDIT_MIN_SAMPLE_MS: u64 = 400;
+
+/// 本机监控快照与历史曲线持久化缓存（与 config.json 物理隔离，重启与断网仍可查看上次记录）
+pub const TELEMETRY_CACHE_FILE_NAME: &str = "telemetry_cache.json";
+/// 本机缓存单节点最多保留的采样点数，控制内存与文件体积上限。
+pub const TELEMETRY_LOCAL_MAX_SAMPLES: usize = 360;
+/// 本机缓存单文件体积硬上限（4 MB），超限时自动按时间裁剪最旧采样点。
+pub const TELEMETRY_LOCAL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// 网卡相邻计数推算速率的最大有效时间差（秒）；跨长断档不推算失真平均速率。
+pub const TELEMETRY_MAX_RATE_DELTA_SEC: f64 = 120.0;
+/// 趋势曲线断档切段阈值（毫秒）；超过该间隔自动断线不画假直线，前后端共用。
+pub const TELEMETRY_GAP_BREAK_MS: u64 = 120_000;
+
+/// VPS 硬盘持久化历史存储、自动清理与健康监测统一阈值（前后端与远端探针同源）。
+pub const REMOTE_HISTORY_ALLOWED_RETENTION_DAYS: &[u32] = &[1, 3, 7, 14, 30];
+pub const REMOTE_HISTORY_DEFAULT_RETENTION_DAYS: u32 = 7;
+pub const REMOTE_HISTORY_MAX_BYTES: u64 = 2 * 1024 * 1024;
+pub const REMOTE_LEDGER_SCHEMA_VERSION: u32 = 2;
+/// 远端守护进程超过该秒数未落盘时判定为疑似卡死告警。
+pub const REMOTE_LEDGER_STALE_SEC: u64 = 180;
+/// 远端单次历史曲线查询允许的时间跨度（小时）白名单。
+pub const REMOTE_HISTORY_ALLOWED_HOURS: &[u32] = &[1, 6, 24, 168];
+
+/// 成员多人共用风险判定阈值（基于公网 IPv4 /24 与 IPv6 /64 网段，防单人切网/双栈误报）。
+pub const MEMBER_SHARING_CONCURRENT_SUBNET_THRESHOLD: usize = 2;
+pub const MEMBER_SHARING_ROAMING_SUBNET_THRESHOLD: usize = 2;
+pub const MEMBER_SHARING_WINDOW_SEC: u64 = 86_400;
+pub const MEMBER_IP_HISTORY_MAX_ENTRIES: usize = 24;

@@ -77,9 +77,22 @@ CONFIG_LOCK_DEPTH = 0                         # 单线程 RPC 的可重入配置
 LEDGER_DIR = "/var/lib/nodedeck"                 # 持久化成员流量账本目录
 LEDGER_JSON_PATH = "/var/lib/nodedeck/traffic_ledger.json"  # 持久化流量账本文件
 LEDGER_FALLBACK_JSON_PATH = "/etc/sing-box/traffic_ledger.json"  # POSIX 账本兼容路径
+METRICS_HISTORY_PATH = "/var/lib/nodedeck/metrics_history.jsonl"  # 持久化系统时序环形历史（1 分钟粒度）
+STORAGE_POLICY_PATH = "/var/lib/nodedeck/storage_policy.json"     # 历史保留与自动清理策略
 LEDGER_BIN_PATH = "/usr/local/bin/nodedeck-ledger.py"       # Python 账本后台守护脚本
 LEDGER_SH_BIN_PATH = "/usr/local/bin/nodedeck-ledger.sh"    # POSIX sh 账本后台守护脚本
 LEDGER_SERVICE_PATH = "/etc/systemd/system/nodedeck-ledger.service"  # systemd 服务单元
+LEDGER_SCHEMA_VERSION = 2                        # 支持 24h 时序与成员 IP 并发轨迹的守护版本
+HISTORY_DEFAULT_RETENTION_DAYS = 7               # 默认保留天数（1–30）
+HISTORY_ALLOWED_RETENTION_DAYS = (1, 3, 7, 14, 30)  # 允许设置的保留天数白名单
+HISTORY_MAX_BYTES = 2 * 1024 * 1024              # 历史存储目录硬上限（2 MB）
+HISTORY_MAX_SAMPLES = 10080                      # 最大保留采样点数（7 天 × 1440 分钟）
+HISTORY_MAX_RESPONSE_POINTS = 360                # 单次返回给桌面端的最大降采样点数
+LOW_DISK_FREE_BYTES = 512 * 1024 * 1024          # 根分区剩余空间低于 512 MB 触发低盘保护
+HIGH_DISK_USED_PCT = 92.0                        # 根分区占用 >= 92% 触发低盘保护
+LEDGER_STALE_SEC = 180                           # 守护进程超过 180 秒未落盘触发异常告警
+MAX_RECENT_IPS_PER_USER = 24                     # 单成员最多保留的最近来源 IP 条数
+MAX_CONCURRENT_EVENTS = 50                       # 远端最多保留的并发共用事件条数
 IPINFO_URL = "https://ipinfo.io/json"            # 出口 IP 主查询接口
 IPAPI_URL = (
     "http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,"
@@ -917,6 +930,7 @@ def handle_overview(params):
         },
         "wgTunnel": wg_tunnel,
         "memberLive": member_live,
+        "storageHealth": _read_vps_storage_health(),
         "security": get_security_info(force=bool(params.get("forceSecurity"))),
     }
 
@@ -1104,6 +1118,55 @@ def handle_mutate(args):
     }
 
 
+def _load_storage_policy():
+    policy = {
+        "retentionDays": HISTORY_DEFAULT_RETENTION_DAYS,
+        "maxBytes": HISTORY_MAX_BYTES,
+        "lastPruneAt": 0,
+        "lowDiskGuard": False,
+    }
+    if os.path.exists(STORAGE_POLICY_PATH):
+        try:
+            with open(STORAGE_POLICY_PATH, "r", encoding="utf-8") as pf:
+                loaded = json.load(pf)
+            if isinstance(loaded, dict):
+                rd = int(loaded.get("retentionDays", HISTORY_DEFAULT_RETENTION_DAYS) or HISTORY_DEFAULT_RETENTION_DAYS)
+                if rd in HISTORY_ALLOWED_RETENTION_DAYS:
+                    policy["retentionDays"] = rd
+                mb = int(loaded.get("maxBytes", HISTORY_MAX_BYTES) or HISTORY_MAX_BYTES)
+                if 262144 <= mb <= 8 * 1024 * 1024:
+                    policy["maxBytes"] = mb
+                policy["lastPruneAt"] = int(loaded.get("lastPruneAt", 0) or 0)
+                policy["lowDiskGuard"] = bool(loaded.get("lowDiskGuard", False))
+        except Exception:
+            pass
+    return policy
+
+
+def _save_storage_policy(policy):
+    os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+    tmp = STORAGE_POLICY_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as pf:
+        json.dump(policy, pf, ensure_ascii=False, separators=(",", ":"))
+        pf.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, STORAGE_POLICY_PATH)
+
+
+def _installed_ledger_schema_version():
+    for bin_path in (LEDGER_BIN_PATH, LEDGER_SH_BIN_PATH):
+        if os.path.exists(bin_path):
+            try:
+                with open(bin_path, "r", encoding="utf-8", errors="ignore") as f:
+                    head = f.read(512)
+                if "NODEDECK_LEDGER_SCHEMA=2" in head:
+                    return 2
+                return 1
+            except Exception:
+                return 1
+    return 0
+
+
 def _read_vps_ledger_status():
     installed = (
         os.path.exists(LEDGER_BIN_PATH) or os.path.exists(LEDGER_SH_BIN_PATH)
@@ -1123,18 +1186,225 @@ def _read_vps_ledger_status():
         except Exception:
             data = {}
     return {
+        "version": int(data.get("version", 1) or 1),
         "installed": installed,
         "active": active,
         "day": data.get("day", ""),
         "month": data.get("month", ""),
         "updatedAt": int(data.get("updatedAt", 0) or 0),
         "users": data.get("users") if isinstance(data.get("users"), dict) else {},
+        "concurrentEvents": data.get("concurrentEvents") if isinstance(data.get("concurrentEvents"), list) else [],
+    }
+
+
+def _read_vps_storage_health(ledger_status=None):
+    st = ledger_status if isinstance(ledger_status, dict) else _read_vps_ledger_status()
+    policy = _load_storage_policy()
+    now_sec = int(time.time())
+    installed = bool(st.get("installed"))
+    active = bool(st.get("active"))
+    updated_at = int(st.get("updatedAt", 0) or 0)
+    stale_sec = max(0, now_sec - updated_at) if updated_at > 0 else 0
+    schema_ver = max(int(st.get("version", 0) or 0), _installed_ledger_schema_version())
+
+    ledger_bytes = os.path.getsize(LEDGER_JSON_PATH) if os.path.isfile(LEDGER_JSON_PATH) else (
+        os.path.getsize(LEDGER_FALLBACK_JSON_PATH) if os.path.isfile(LEDGER_FALLBACK_JSON_PATH) else 0
+    )
+    metrics_bytes = os.path.getsize(METRICS_HISTORY_PATH) if os.path.isfile(METRICS_HISTORY_PATH) else 0
+    policy_bytes = os.path.getsize(STORAGE_POLICY_PATH) if os.path.isfile(STORAGE_POLICY_PATH) else 0
+    used_bytes = ledger_bytes + metrics_bytes + policy_bytes
+
+    sample_count = 0
+    oldest_ts = 0
+    newest_ts = 0
+    if os.path.isfile(METRICS_HISTORY_PATH):
+        try:
+            with open(METRICS_HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as mf:
+                first_line = ""
+                last_line = ""
+                for line in mf:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    sample_count += 1
+                    if not first_line:
+                        first_line = s
+                    last_line = s
+            if first_line:
+                oldest_ts = int(json.loads(first_line).get("t", 0) or 0)
+            if last_line:
+                newest_ts = int(json.loads(last_line).get("t", 0) or 0)
+        except Exception:
+            pass
+
+    disk_free = 0
+    disk_total = 0
+    disk_pct = 0.0
+    try:
+        du = shutil.disk_usage("/")
+        disk_free = int(du.free)
+        disk_total = int(du.total)
+        disk_pct = round(100.0 * du.used / max(1, du.total), 1)
+    except Exception:
+        pass
+
+    max_bytes = int(policy["maxBytes"])
+    low_disk = (disk_total > 0 and (disk_free < LOW_DISK_FREE_BYTES or disk_pct >= HIGH_DISK_USED_PCT)) or bool(policy.get("lowDiskGuard"))
+    near_limit = max_bytes > 0 and (used_bytes * 100 >= max_bytes * 85)
+
+    if not installed or not active:
+        guard_status = "inactive"
+        guard_msg = "远端持久化采集守护未运行，关闭软件后无法记录历史曲线与离线共用"
+    elif schema_ver < LEDGER_SCHEMA_VERSION:
+        guard_status = "legacy_v1"
+        guard_msg = "当前为旧版 v1 账本，一键升级 v2 后可开启 24h 时序与离线防共用"
+    elif low_disk:
+        guard_status = "low_disk_guard"
+        guard_msg = f"VPS 磁盘空间偏紧（已用 {disk_pct}%），已自动触发低盘裁剪保护"
+    elif updated_at > 0 and stale_sec > LEDGER_STALE_SEC:
+        guard_status = "stale"
+        guard_msg = f"守护进程已 {stale_sec} 秒未写入，建议重启或重新安装采集守护"
+    elif near_limit:
+        guard_status = "near_limit"
+        guard_msg = "历史文件接近配额上限，守护进程将按保留策略自动滚动清理"
+    else:
+        guard_status = "ok"
+        guard_msg = "VPS 硬盘时序与防共用守护运行正常"
+
+    return {
+        "schemaVersion": schema_ver,
+        "ledgerInstalled": installed,
+        "ledgerActive": active,
+        "updatedAt": updated_at,
+        "staleSec": stale_sec,
+        "usedBytes": used_bytes,
+        "metricsBytes": metrics_bytes,
+        "ledgerBytes": ledger_bytes,
+        "maxBytes": max_bytes,
+        "retentionDays": int(policy["retentionDays"]),
+        "sampleCount": sample_count,
+        "oldestTs": oldest_ts,
+        "newestTs": newest_ts,
+        "diskFreeBytes": disk_free,
+        "diskTotalBytes": disk_total,
+        "diskUsedPct": disk_pct,
+        "guardStatus": guard_status,
+        "guardMessage": guard_msg,
+        "lastPruneAt": int(policy.get("lastPruneAt", 0) or 0),
+    }
+
+
+def _prune_vps_metrics_file(retention_days, max_bytes, keep_hours=None):
+    now_sec = int(time.time())
+    if keep_hours == 0:
+        if os.path.isfile(METRICS_HISTORY_PATH):
+            os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+            tmp = METRICS_HISTORY_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8"):
+                pass
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, METRICS_HISTORY_PATH)
+        return 0
+    if not os.path.isfile(METRICS_HISTORY_PATH):
+        return 0
+    cutoff = now_sec - (int(keep_hours) * 3600 if keep_hours is not None else int(retention_days) * 86400)
+    kept = []
+    try:
+        with open(METRICS_HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as mf:
+            for line in mf:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    ts = int(json.loads(s).get("t", 0) or 0)
+                except Exception:
+                    continue
+                if ts >= cutoff:
+                    kept.append(s)
+    except Exception:
+        return 0
+    if len(kept) > HISTORY_MAX_SAMPLES:
+        kept = kept[-HISTORY_MAX_SAMPLES:]
+    # 按字节上限倒序保留最新记录，防止撑爆硬盘
+    budget = max(65536, int(max_bytes) - 131072)
+    trimmed = []
+    acc = 0
+    for s in reversed(kept):
+        ln = len(s.encode("utf-8")) + 1
+        if acc + ln > budget and trimmed:
+            break
+        trimmed.append(s)
+        acc += ln
+    trimmed.reverse()
+    os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+    tmp = METRICS_HISTORY_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as tf:
+        for s in trimmed:
+            tf.write(s + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, METRICS_HISTORY_PATH)
+    return len(trimmed)
+
+
+def handle_history(params):
+    hours = int(params.get("hours", 24) or 24)
+    if hours < 1:
+        hours = 1
+    if hours > 168:
+        hours = 168
+    now_sec = int(time.time())
+    cutoff = now_sec - hours * 3600
+    rows = []
+    if os.path.isfile(METRICS_HISTORY_PATH):
+        try:
+            with open(METRICS_HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as mf:
+                for line in mf:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    ts = int(rec.get("t", 0) or 0)
+                    if ts >= cutoff:
+                        rows.append(rec)
+        except Exception:
+            rows = []
+    rows.sort(key=lambda r: int(r.get("t", 0) or 0))
+    if len(rows) > HISTORY_MAX_RESPONSE_POINTS:
+        step = len(rows) / float(HISTORY_MAX_RESPONSE_POINTS)
+        sampled = []
+        idx = 0.0
+        while int(idx) < len(rows) and len(sampled) < HISTORY_MAX_RESPONSE_POINTS - 1:
+            sampled.append(rows[int(idx)])
+            idx += step
+        if rows and (not sampled or sampled[-1] is not rows[-1]):
+            sampled.append(rows[-1])
+        rows = sampled
+    samples = []
+    for r in rows:
+        item = {
+            "time": int(r.get("t", 0) or 0) * 1000,
+            "cpu": r.get("c"),
+            "mem": r.get("m"),
+            "disk": r.get("d"),
+        }
+        if r.get("rx") is not None:
+            item["rx"] = int(r["rx"])
+        if r.get("tx") is not None:
+            item["tx"] = int(r["tx"])
+        samples.append(item)
+    return {
+        "samples": samples,
+        "storageHealth": _read_vps_storage_health(),
     }
 
 
 def handle_audit(_params):
     wg_tunnel = get_wg_tunnel_info()
     if not os.path.isfile(CONFIG_PATH):
+        ledger_st = _read_vps_ledger_status()
         return {
             "installed": False,
             "enabled": False,
@@ -1146,7 +1416,8 @@ def handle_audit(_params):
             "connections": [],
             "userSummary": {},
             "recentLogSummary": {},
-            "ledger": _read_vps_ledger_status(),
+            "ledger": ledger_st,
+            "storageHealth": _read_vps_storage_health(ledger_st),
             "wgTunnel": wg_tunnel,
         }
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
@@ -1175,6 +1446,7 @@ def handle_audit(_params):
         "ledger": _read_vps_ledger_status(),
         "wgTunnel": wg_tunnel,
     }
+    out["storageHealth"] = _read_vps_storage_health(out["ledger"])
     for uname in users_list:
         out["userSummary"][uname] = {
             "activeConnections": 0,
@@ -2044,21 +2316,38 @@ def handle_service(params):
 
 
 VPS_LEDGER_SCRIPT = r'''#!/usr/bin/env python3
-"""NodeDeck VPS Per-Member Persistent Traffic Ledger Daemon (100% stdlib, ~8MB RAM)."""
+# NODEDECK_LEDGER_SCHEMA=2
+"""NodeDeck VPS Persistent Traffic Ledger + 24/7 Metrics History + Multi-IP Sharing Daemon (stdlib only, ~10MB RAM)."""
 import datetime
+import ipaddress
 import json
 import os
 import re
+import shutil
 import signal
-import sys
+import subprocess
 import time
 import urllib.request
 
 CONFIG_PATH = "/etc/sing-box/config.json"
 LEDGER_DIR = "/var/lib/nodedeck"
 LEDGER_PATH = "/var/lib/nodedeck/traffic_ledger.json"
+METRICS_PATH = "/var/lib/nodedeck/metrics_history.jsonl"
+POLICY_PATH = "/var/lib/nodedeck/storage_policy.json"
 POLL_SEC = 10
 FLUSH_SEC = 30
+METRICS_INTERVAL_SEC = 60
+PRUNE_INTERVAL_SEC = 600
+DEFAULT_RETENTION_DAYS = 7
+ALLOWED_RETENTION_DAYS = (1, 3, 7, 14, 30)
+DEFAULT_MAX_BYTES = 2 * 1024 * 1024
+MAX_METRICS_SAMPLES = 10080
+LOW_DISK_FREE_BYTES = 512 * 1024 * 1024
+HIGH_DISK_USED_PCT = 92.0
+MAX_RECENT_IPS = 24
+MAX_CONCURRENT_EVENTS = 50
+CONCURRENT_EVENT_COOLDOWN_SEC = 300
+VIRTUAL_IFACE_PREFIXES = ("lo", "wg", "usvpswg", "tun", "tap", "docker", "veth", "br-", "virbr", "tailscale")
 
 RUNNING = True
 
@@ -2070,6 +2359,65 @@ def _stop_handler(_signum, _frame):
 
 signal.signal(signal.SIGTERM, _stop_handler)
 signal.signal(signal.SIGINT, _stop_handler)
+
+
+def load_policy():
+    policy = {
+        "retentionDays": DEFAULT_RETENTION_DAYS,
+        "maxBytes": DEFAULT_MAX_BYTES,
+        "lastPruneAt": 0,
+        "lowDiskGuard": False,
+    }
+    if os.path.exists(POLICY_PATH):
+        try:
+            with open(POLICY_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                rd = int(raw.get("retentionDays", DEFAULT_RETENTION_DAYS) or DEFAULT_RETENTION_DAYS)
+                if rd in ALLOWED_RETENTION_DAYS:
+                    policy["retentionDays"] = rd
+                mb = int(raw.get("maxBytes", DEFAULT_MAX_BYTES) or DEFAULT_MAX_BYTES)
+                if 262144 <= mb <= 8 * 1024 * 1024:
+                    policy["maxBytes"] = mb
+                policy["lastPruneAt"] = int(raw.get("lastPruneAt", 0) or 0)
+                policy["lowDiskGuard"] = bool(raw.get("lowDiskGuard", False))
+        except Exception:
+            pass
+    return policy
+
+
+def save_policy(policy):
+    os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+    tmp = POLICY_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(policy, f, ensure_ascii=False, separators=(",", ":"))
+        f.write("\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, POLICY_PATH)
+
+
+def normalize_ip(raw):
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    if s.startswith("["):
+        s = s[1:].split("]", 1)[0]
+    elif s.count(":") == 1:
+        s = s.split(":", 1)[0]
+    try:
+        addr = ipaddress.ip_address(s)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
+    if addr.is_loopback or addr.is_unspecified:
+        return None
+    if isinstance(addr, ipaddress.IPv4Address):
+        parts = str(addr).split(".")
+        return str(addr), f"{parts[0]}.{parts[1]}.{parts[2]}.0/24", False
+    segs = addr.exploded.split(":")
+    short_prefix = ":".join(str(int(x, 16)) if False else f"{int(x, 16):x}" for x in segs[:4])
+    return str(addr), f"{short_prefix}::/64", True
 
 
 def load_clash_conf():
@@ -2097,17 +2445,19 @@ def load_ledger():
             with open(LEDGER_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict) and isinstance(data.get("users"), dict):
+                data["version"] = 2
                 data.setdefault("day", day)
                 data.setdefault("month", mon)
+                data.setdefault("concurrentEvents", [])
                 return data
         except Exception:
             pass
-    return {"version": 1, "updatedAt": int(time.time()), "day": day, "month": mon, "users": {}}
+    return {"version": 2, "updatedAt": int(time.time()), "day": day, "month": mon, "users": {}, "concurrentEvents": []}
 
 
 def save_ledger(data):
     os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
-    data["version"] = 1
+    data["version"] = 2
     data["updatedAt"] = int(time.time())
     tmp = LEDGER_PATH + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
@@ -2136,6 +2486,183 @@ def rollover(data):
     return changed
 
 
+def prune_ledger_ips(data, retention_days):
+    now_sec = int(time.time())
+    cutoff = now_sec - max(1, int(retention_days)) * 86400
+    day_cutoff = now_sec - 86400
+    changed = False
+    for st in data.get("users", {}).values():
+        if not isinstance(st, dict):
+            continue
+        raw_ips = st.get("recentIps")
+        if isinstance(raw_ips, list):
+            kept = [item for item in raw_ips if isinstance(item, dict) and int(item.get("lastSeen", 0) or 0) >= cutoff]
+            kept.sort(key=lambda x: int(x.get("lastSeen", 0) or 0), reverse=True)
+            kept = kept[:MAX_RECENT_IPS]
+            if len(kept) != len(raw_ips):
+                st["recentIps"] = kept
+                changed = True
+        last_conc = int(st.get("lastConcurrentAt", 0) or 0)
+        if last_conc > 0 and last_conc < day_cutoff:
+            st["peakConcurrentSubnets24h"] = 0
+            st["lastConcurrentAt"] = 0
+            st["lastConcurrentIps"] = []
+            changed = True
+    events = data.get("concurrentEvents")
+    if isinstance(events, list):
+        kept_ev = [e for e in events if isinstance(e, dict) and int(e.get("ts", 0) or 0) >= cutoff][-MAX_CONCURRENT_EVENTS:]
+        if len(kept_ev) != len(events):
+            data["concurrentEvents"] = kept_ev
+            changed = True
+    return changed
+
+
+def prune_metrics_history(retention_days, max_bytes, trim_to_hours=None):
+    if not os.path.isfile(METRICS_PATH):
+        return
+    now_sec = int(time.time())
+    window_sec = int(trim_to_hours) * 3600 if trim_to_hours is not None else max(1, int(retention_days)) * 86400
+    cutoff = now_sec - window_sec
+    kept = []
+    try:
+        with open(METRICS_PATH, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    ts = int(json.loads(s).get("t", 0) or 0)
+                except Exception:
+                    continue
+                if ts >= cutoff:
+                    kept.append(s)
+    except Exception:
+        return
+    if len(kept) > MAX_METRICS_SAMPLES:
+        kept = kept[-MAX_METRICS_SAMPLES:]
+    budget = max(65536, int(max_bytes) - 131072)
+    trimmed = []
+    acc = 0
+    for s in reversed(kept):
+        ln = len(s.encode("utf-8")) + 1
+        if acc + ln > budget and trimmed:
+            break
+        trimmed.append(s)
+        acc += ln
+    trimmed.reverse()
+    os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+    tmp = METRICS_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        for s in trimmed:
+            f.write(s + "\n")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, METRICS_PATH)
+
+
+def detect_physical_iface():
+    try:
+        proc = subprocess.run(["ip", "-4", "route", "show", "table", "main", "default"], capture_output=True, text=True, timeout=3)
+        if proc.returncode == 0:
+            for line in proc.stdout.splitlines():
+                m = re.search(r"\bdev\s+(\S+)", line)
+                if m and not any(m.group(1).startswith(p) for p in VIRTUAL_IFACE_PREFIXES):
+                    return m.group(1)
+    except Exception:
+        pass
+    try:
+        with open("/proc/net/dev", "r", encoding="utf-8") as f:
+            for line in f.readlines()[2:]:
+                if ":" in line:
+                    cand = line.split(":", 1)[0].strip()
+                    if cand and not any(cand.startswith(p) for p in VIRTUAL_IFACE_PREFIXES):
+                        return cand
+    except Exception:
+        pass
+    return ""
+
+
+def read_cpu_raw():
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        parts = [int(x) for x in f.readline().split()[1:9]]
+    return parts[3] + parts[4], sum(parts)
+
+
+def read_net_raw(iface):
+    with open("/proc/net/dev", "r", encoding="utf-8") as f:
+        for line in f.readlines()[2:]:
+            if ":" not in line:
+                continue
+            name, rest = line.split(":", 1)
+            name = name.strip()
+            if (iface and name == iface) or (not iface and name != "lo"):
+                cols = rest.split()
+                if len(cols) >= 10:
+                    return name, int(cols[0]), int(cols[8])
+    return iface, 0, 0
+
+
+def append_metric_sample(sys_state, active_conns, online_members, policy):
+    try:
+        du = shutil.disk_usage("/")
+        disk_pct = round(100.0 * du.used / max(1, du.total), 1)
+        low_disk = du.free < LOW_DISK_FREE_BYTES or disk_pct >= HIGH_DISK_USED_PCT
+        if low_disk:
+            if not policy.get("lowDiskGuard"):
+                policy["lowDiskGuard"] = True
+                policy["lastPruneAt"] = int(time.time())
+                save_policy(policy)
+            prune_metrics_history(1, min(policy["maxBytes"], 262144), trim_to_hours=12)
+            return
+        elif policy.get("lowDiskGuard"):
+            policy["lowDiskGuard"] = False
+            save_policy(policy)
+
+        cpu_now = read_cpu_raw()
+        cpu_prev = sys_state.get("cpu")
+        sys_state["cpu"] = cpu_now
+        cpu_pct = 0.0
+        if cpu_prev is not None:
+            dt = max(1, cpu_now[1] - cpu_prev[1])
+            cpu_pct = round(100.0 * (1.0 - (cpu_now[0] - cpu_prev[0]) / dt), 1)
+
+        mem = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mem[k] = int(v.strip().split()[0]) * 1024
+        mem_total = max(1, mem.get("MemTotal", 0))
+        mem_used = max(0, mem_total - mem.get("MemAvailable", mem.get("MemFree", 0)))
+        mem_pct = round(100.0 * mem_used / mem_total, 1)
+
+        iface = sys_state.get("iface") or detect_physical_iface()
+        iface, rx_b, tx_b = read_net_raw(iface)
+        sys_state["iface"] = iface
+        now_t = time.time()
+        net_prev = sys_state.get("net")
+        sys_state["net"] = (now_t, iface, rx_b, tx_b)
+        rec = {
+            "t": int(now_t),
+            "c": cpu_pct,
+            "m": mem_pct,
+            "d": disk_pct,
+            "conns": int(active_conns),
+            "online": int(online_members),
+        }
+        if net_prev is not None and net_prev[1] == iface and 1.0 <= (now_t - net_prev[0]) <= 300.0:
+            dt_net = now_t - net_prev[0]
+            if rx_b >= net_prev[2]:
+                rec["rx"] = int(round((rx_b - net_prev[2]) / dt_net))
+            if tx_b >= net_prev[3]:
+                rec["tx"] = int(round((tx_b - net_prev[3]) / dt_net))
+
+        os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+        with open(METRICS_PATH, "a", encoding="utf-8") as mf:
+            mf.write(json.dumps(rec, separators=(",", ":")) + "\n")
+        os.chmod(METRICS_PATH, 0o600)
+    except Exception:
+        pass
+
+
 def extract_user(conn, users_list):
     meta = conn.get("metadata") or {}
     u = (
@@ -2156,22 +2683,38 @@ def extract_user(conn, users_list):
 
 
 def main():
+    policy = load_policy()
     ledger = load_ledger()
     seed_only = bool(ledger.get("users")) and (0 <= int(time.time()) - int(ledger.get("updatedAt") or 0) < 120)
     rollover(ledger)
+    prune_ledger_ips(ledger, policy["retentionDays"])
+    prune_metrics_history(policy["retentionDays"], policy["maxBytes"])
+    policy["lastPruneAt"] = int(time.time())
+    save_policy(policy)
     save_ledger(ledger)
 
     prev = {}
     dirty = False
     last_flush = time.time()
+    last_metric = 0.0
+    last_prune = time.time()
+    last_conc_event_by_user = {}
+    sys_state = {"cpu": read_cpu_raw(), "iface": detect_physical_iface()}
+    iface0, rx0, tx0 = read_net_raw(sys_state["iface"])
+    sys_state["iface"] = iface0
+    sys_state["net"] = (time.time(), iface0, rx0, tx0)
     ticks = 0
 
     while RUNNING:
+        now_ts = time.time()
+        now_sec = int(now_ts)
         if rollover(ledger):
             save_ledger(ledger)
-            last_flush = time.time()
+            last_flush = now_ts
             dirty = False
 
+        active_conns_count = 0
+        online_users_now = set()
         ctrl, sec, users_list = load_clash_conf()
         if ctrl:
             try:
@@ -2181,13 +2724,23 @@ def main():
                 with urllib.request.urlopen(req, timeout=4) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
                 next_prev = {}
-                for conn in payload.get("connections") or []:
+                tick_user_ips = {}
+                conns = payload.get("connections") or []
+                active_conns_count = len(conns)
+                for conn in conns:
                     cid = conn.get("id") or ""
                     if not cid:
                         continue
                     cu = int(conn.get("upload") or 0)
                     cd = int(conn.get("download") or 0)
                     next_prev[cid] = (cu, cd)
+                    uname = extract_user(conn, users_list)
+                    online_users_now.add(uname)
+                    meta = conn.get("metadata") or {}
+                    norm = normalize_ip(meta.get("sourceIP") or "")
+                    if norm:
+                        tick_user_ips.setdefault(uname, {})[norm[0]] = norm
+
                     if seed_only:
                         continue
                     if cid in prev:
@@ -2197,7 +2750,6 @@ def main():
                     else:
                         du, dd = cu, cd
                     if du > 0 or dd > 0:
-                        uname = extract_user(conn, users_list)
                         st = ledger["users"].setdefault(
                             uname,
                             {
@@ -2207,23 +2759,106 @@ def main():
                                 "monthDown": 0,
                                 "totalUp": 0,
                                 "totalDown": 0,
+                                "recentIps": [],
+                                "peakConcurrentSubnets24h": 0,
+                                "lastConcurrentAt": 0,
+                                "lastConcurrentIps": [],
                             },
                         )
-                        st["todayUp"] += du
-                        st["todayDown"] += dd
-                        st["monthUp"] += du
-                        st["monthDown"] += dd
-                        st["totalUp"] += du
-                        st["totalDown"] += dd
+                        st["todayUp"] = int(st.get("todayUp", 0) or 0) + du
+                        st["todayDown"] = int(st.get("todayDown", 0) or 0) + dd
+                        st["monthUp"] = int(st.get("monthUp", 0) or 0) + du
+                        st["monthDown"] = int(st.get("monthDown", 0) or 0) + dd
+                        st["totalUp"] = int(st.get("totalUp", 0) or 0) + du
+                        st["totalDown"] = int(st.get("totalDown", 0) or 0) + dd
                         dirty = True
+
+                for uname, ip_map in tick_user_ips.items():
+                    st = ledger["users"].setdefault(
+                        uname,
+                        {
+                            "todayUp": 0,
+                            "todayDown": 0,
+                            "monthUp": 0,
+                            "monthDown": 0,
+                            "totalUp": 0,
+                            "totalDown": 0,
+                            "recentIps": [],
+                            "peakConcurrentSubnets24h": 0,
+                            "lastConcurrentAt": 0,
+                            "lastConcurrentIps": [],
+                        },
+                    )
+                    existing = {
+                        item.get("ip"): item
+                        for item in (st.get("recentIps") or [])
+                        if isinstance(item, dict) and item.get("ip")
+                    }
+                    v4_subnets = set()
+                    v6_subnets = set()
+                    for ip_str, (_, subnet, is_v6) in ip_map.items():
+                        if is_v6:
+                            v6_subnets.add(subnet)
+                        else:
+                            v4_subnets.add(subnet)
+                        rec = existing.get(ip_str)
+                        if rec is None:
+                            existing[ip_str] = {
+                                "ip": ip_str,
+                                "subnet": subnet,
+                                "isIpv6": is_v6,
+                                "firstSeen": now_sec,
+                                "lastSeen": now_sec,
+                                "hits": 1,
+                            }
+                        else:
+                            rec["lastSeen"] = now_sec
+                            rec["hits"] = int(rec.get("hits", 0) or 0) + 1
+                    sorted_ips = sorted(existing.values(), key=lambda x: int(x.get("lastSeen", 0) or 0), reverse=True)[:MAX_RECENT_IPS]
+                    st["recentIps"] = sorted_ips
+                    all_subnets = sorted(v4_subnets | v6_subnets)
+                    total_sub = len(all_subnets)
+                    is_multi_concurrent = len(v4_subnets) >= 2 or len(v6_subnets) >= 2 or total_sub >= 3
+                    if is_multi_concurrent:
+                        st["peakConcurrentSubnets24h"] = max(int(st.get("peakConcurrentSubnets24h", 0) or 0), total_sub)
+                        st["lastConcurrentAt"] = now_sec
+                        st["lastConcurrentIps"] = sorted(ip_map.keys())
+                        if now_sec - last_conc_event_by_user.get(uname, 0) >= CONCURRENT_EVENT_COOLDOWN_SEC:
+                            last_conc_event_by_user[uname] = now_sec
+                            ev_list = ledger.setdefault("concurrentEvents", [])
+                            ev_list.append({
+                                "ts": now_sec,
+                                "user": uname,
+                                "ips": sorted(ip_map.keys()),
+                                "subnets": all_subnets,
+                            })
+                            if len(ev_list) > MAX_CONCURRENT_EVENTS:
+                                ledger["concurrentEvents"] = ev_list[-MAX_CONCURRENT_EVENTS:]
+                    elif total_sub > 0:
+                        st["peakConcurrentSubnets24h"] = max(int(st.get("peakConcurrentSubnets24h", 0) or 0), 1)
+                    dirty = True
+
                 prev = next_prev
                 seed_only = False
             except Exception:
                 pass
 
+        if now_ts - last_metric >= METRICS_INTERVAL_SEC:
+            policy = load_policy()
+            append_metric_sample(sys_state, active_conns_count, len(online_users_now), policy)
+            last_metric = now_ts
+
+        if now_ts - last_prune >= PRUNE_INTERVAL_SEC:
+            policy = load_policy()
+            if prune_ledger_ips(ledger, policy["retentionDays"]):
+                dirty = True
+            prune_metrics_history(policy["retentionDays"], policy["maxBytes"])
+            policy["lastPruneAt"] = int(now_ts)
+            save_policy(policy)
+            last_prune = now_ts
+
         ticks += 1
-        now_ts = time.time()
-        if dirty and (ticks <= 2 or (now_ts - last_flush) >= FLUSH_SEC):
+        if (dirty and (ticks <= 2 or (now_ts - last_flush) >= FLUSH_SEC)) or (now_ts - last_flush) >= 60:
             save_ledger(ledger)
             last_flush = now_ts
             dirty = False
@@ -2284,11 +2919,77 @@ def handle_ledger_manage(params):
         if rc != 0:
             raise RuntimeError(f"启动 nodedeck-ledger 失败: {err or out}")
         run_cmd(["systemctl", "restart", "nodedeck-ledger"], timeout=8)
-        return {"ok": True, "message": "已开启当前 VPS 持久化流量账本（重启不丢失，~8 MB 内存）"}
+        return {
+            "ok": True,
+            "message": "已安装/升级 v2 持久化监控与防共用守护（1 分钟时序 + 24h 来源 IP 并发追踪，默认 7 天自动清理，上限 2 MB）",
+            "storageHealth": _read_vps_storage_health(),
+        }
 
     if action == "disable":
         run_cmd(["systemctl", "disable", "--now", "nodedeck-ledger"], timeout=10)
-        return {"ok": True, "message": "已停用当前 VPS 持久化流量账本（历史统计数据已保留）"}
+        return {
+            "ok": True,
+            "message": "已停用当前 VPS 持久化守护（历史统计与曲线文件已保留）",
+            "storageHealth": _read_vps_storage_health(),
+        }
+
+    if action in ("prune_metrics", "clear_ip_history", "purge_history", "set_policy"):
+        act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-ledger"], timeout=3)
+        was_active = act_rc == 0 and act_out.strip() == "active"
+        policy = _load_storage_policy()
+        if action == "set_policy":
+            days = int(params.get("retentionDays") or HISTORY_DEFAULT_RETENTION_DAYS)
+            if days not in HISTORY_ALLOWED_RETENTION_DAYS:
+                raise ValueError(f"保留天数仅支持 {list(HISTORY_ALLOWED_RETENTION_DAYS)}")
+            policy["retentionDays"] = days
+        if was_active and action in ("prune_metrics", "clear_ip_history", "purge_history"):
+            run_cmd(["systemctl", "stop", "nodedeck-ledger"], timeout=8)
+        try:
+            msg = "已完成存储维护"
+            if action in ("prune_metrics", "purge_history"):
+                _prune_vps_metrics_file(policy["retentionDays"], policy["maxBytes"], keep_hours=0)
+                policy["lastPruneAt"] = int(time.time())
+                policy["lowDiskGuard"] = False
+                _save_storage_policy(policy)
+                msg = "已清空 VPS 历史资源曲线（成员流量账本已保留）"
+            if action in ("clear_ip_history", "purge_history"):
+                if os.path.exists(LEDGER_JSON_PATH):
+                    try:
+                        with open(LEDGER_JSON_PATH, "r", encoding="utf-8") as f:
+                            loaded = json.load(f)
+                        if isinstance(loaded, dict):
+                            for st in (loaded.get("users") or {}).values():
+                                if isinstance(st, dict):
+                                    st["recentIps"] = []
+                                    st["peakConcurrentSubnets24h"] = 0
+                                    st["lastConcurrentAt"] = 0
+                                    st["lastConcurrentIps"] = []
+                            loaded["concurrentEvents"] = []
+                            loaded["updatedAt"] = int(time.time())
+                            tmp = LEDGER_JSON_PATH + ".tmp"
+                            with open(tmp, "w", encoding="utf-8") as wf:
+                                json.dump(loaded, wf, ensure_ascii=False, separators=(",", ":"))
+                                wf.write("\n")
+                            os.chmod(tmp, 0o600)
+                            os.replace(tmp, LEDGER_JSON_PATH)
+                    except Exception:
+                        pass
+                policy["lastPruneAt"] = int(time.time())
+                _save_storage_policy(policy)
+                msg = (
+                    "已清空 VPS 历史曲线与成员 IP 轨迹（累计流量账本已保留）"
+                    if action == "purge_history"
+                    else "已清空成员来源 IP 与并发共用历史（累计流量账本已保留）"
+                )
+            if action == "set_policy":
+                _prune_vps_metrics_file(policy["retentionDays"], policy["maxBytes"])
+                policy["lastPruneAt"] = int(time.time())
+                _save_storage_policy(policy)
+                msg = f"已更新历史保留策略为 {policy['retentionDays']} 天并完成即时滚动清理"
+        finally:
+            if was_active and action in ("prune_metrics", "clear_ip_history", "purge_history"):
+                run_cmd(["systemctl", "start", "nodedeck-ledger"], timeout=8)
+        return {"ok": True, "message": msg, "storageHealth": _read_vps_storage_health()}
 
     if action == "reset_user":
         uname = (params.get("username") or "__ALL__").strip()
@@ -2392,6 +3093,7 @@ HANDLERS = {
     "service": handle_service,
     "clash_info": handle_clash_info,
     "ledger_manage": handle_ledger_manage,
+    "history": handle_history,
     "probe_tcp_hop": handle_probe_tcp_hop,
 }
 

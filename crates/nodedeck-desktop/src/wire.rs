@@ -3,8 +3,9 @@
 use crate::state::IpcResult;
 use nodedeck_domain::{
     audit_engine::{
-        is_domestic_leak_domain, is_suspicious_location_domain, parse_conn_rows, AuditConnRow,
-        AuditRates, AuditTracker,
+        assess_all_members_sharing, is_domestic_leak_domain, is_suspicious_location_domain,
+        parse_conn_rows, summarize_node_sharing, AuditConnRow, AuditRates, AuditTracker,
+        MemberSharingAssessment, NodeSharingSummary,
     },
     client_export::{ExportOptions, ExportValidation, ScenarioTemplate},
     constants::ProtocolSpec,
@@ -48,7 +49,15 @@ macro_rules! action_type {
 action_type!(MihomoMode { Rule => "rule", Global => "global", Direct => "direct" });
 action_type!(ServiceAction { Restart => "restart", Reload => "reload", Check => "check", Ports => "ports" });
 action_type!(MemberAction { Add => "add", Edit => "edit", Pause => "pause", Resume => "resume", Delete => "delete" });
-action_type!(LedgerAction { Install => "install", Disable => "disable", ResetUser => "reset_user" });
+action_type!(LedgerAction {
+    Install => "install",
+    Disable => "disable",
+    ResetUser => "reset_user",
+    PruneMetrics => "prune_metrics",
+    ClearIpHistory => "clear_ip_history",
+    PurgeHistory => "purge_history",
+    SetPolicy => "set_policy"
+});
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -69,6 +78,11 @@ pub struct DomainConstants {
     pub pty_frame_bytes: usize,
     pub mihomo_delay_ms: u64,
     pub mihomo_delay_url: &'static str,
+    pub telemetry_gap_break_ms: u64,
+    pub remote_history_allowed_days: &'static [u32],
+    pub remote_history_allowed_hours: &'static [u32],
+    pub remote_ledger_schema_version: u32,
+    pub member_sharing_subnet_threshold: usize,
 }
 
 #[derive(Serialize)]
@@ -374,8 +388,10 @@ pub struct AuditView {
     rates: AuditRates,
     connections: Vec<FlaggedConnection>,
     recent: Vec<FlaggedConnection>,
+    pub member_sharing: BTreeMap<String, MemberSharingAssessment>,
+    pub sharing_summary: NodeSharingSummary,
     #[serde(flatten)]
-    details: Fields,
+    pub details: Fields,
 }
 
 #[derive(Serialize)]
@@ -407,6 +423,24 @@ impl AuditView {
         for row in &mut rows {
             row.last_seen_ms = now;
         }
+        let configured_users: Vec<String> = details
+            .get("configuredUsers")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let member_sharing = assess_all_members_sharing(
+            &configured_users,
+            &rows,
+            details.get("userSummary"),
+            details.get("ledger"),
+            now / 1000,
+        );
+        let sharing_summary = summarize_node_sharing(&member_sharing);
         Ok(Self {
             upload_total,
             download_total,
@@ -414,6 +448,8 @@ impl AuditView {
             details,
             connections: rows.into_iter().map(flag).collect(),
             recent: recent.into_iter().map(flag).collect(),
+            member_sharing,
+            sharing_summary,
         })
     }
 }

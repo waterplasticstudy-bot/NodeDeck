@@ -4,24 +4,30 @@ use nodedeck_core::alpine::InboundMutateInput;
 use nodedeck_core::config_store::{clear_primary_binding, promote_primary_binding};
 use nodedeck_core::dns_check::{DnsVerifyReport, PortResult};
 use nodedeck_core::provision::{InstallReport, InstallSingboxRequest, PreflightReport};
-use nodedeck_core::service::NodeUsersScanResult;
+use nodedeck_core::service::{NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult};
 use nodedeck_core::ssh_client::SshTarget;
+use nodedeck_core::telemetry_store::{
+    now_ms, CachedNodeTelemetry, TelemetryCacheSnapshot, TelemetrySample,
+};
 use nodedeck_core::terminal::{PtyEvent, PtySessionInfo};
 use nodedeck_core::tunnel::TunnelInfo;
+use nodedeck_domain::audit_engine::{assess_all_members_sharing, summarize_node_sharing};
 use nodedeck_domain::constants::{
     DEFAULT_CLASH_API_PORT, DEFAULT_VPS_SINGBOX_CONFIG, DEMO_EXPORT_ROOT, DEMO_LATENCY_MS,
     DEMO_TERMINAL_GREETING, DEMO_TERMINAL_UNSUPPORTED, DEMO_TRAFFIC_INCREMENT_BYTES, DEMO_VERSION,
     EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID, MEMBER_NAME_PATTERN, PROTOCOL_SPECS,
-    PTY_COALESCE_MAX_BYTES,
+    PTY_COALESCE_MAX_BYTES, REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
+    REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
 };
 use nodedeck_domain::demo_data::{
-    demo_audit, demo_config, demo_mihomo_status, demo_nat_exits, demo_overview, demo_singbox_config,
+    demo_audit, demo_config, demo_metrics_history, demo_mihomo_status, demo_nat_exits,
+    demo_overview, demo_singbox_config, demo_storage_health,
 };
 use nodedeck_domain::model::{AppConfig, CoreError, ManagedNode, TrafficSnapshot};
 use nodedeck_domain::node_pool::normalize_node_pool;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::LazyLock;
 use uuid::Uuid;
@@ -37,6 +43,9 @@ struct DemoNode {
     audit: Value,
     exits: Value,
     logs: Vec<String>,
+    retention_days: u32,
+    metrics_cleared: bool,
+    cache_cleared: bool,
 }
 
 impl DemoNode {
@@ -54,6 +63,9 @@ impl DemoNode {
             audit: demo_audit(),
             exits: demo_nat_exits(),
             logs,
+            retention_days: REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
+            metrics_cleared: false,
+            cache_cleared: false,
         }
     }
 }
@@ -168,9 +180,125 @@ impl DemoState {
     }
 
     pub fn get_overview(&self, node_id: &str) -> Result<Value, CoreError> {
-        let mut overview = self.node(node_id)?.overview.clone();
+        let node = self.node(node_id)?;
+        let mut overview = node.overview.clone();
         overview["serverName"] = json!(self.node_info(node_id)?.name);
+        if let Some(members) = overview.get("memberLive").and_then(|ml| ml.get("members")) {
+            let assessed = assess_all_members_sharing(&[], &[], Some(members), None, now_ms() / 1000);
+            overview["sharingSummary"] = json!(summarize_node_sharing(&assessed));
+        }
         Ok(overview)
+    }
+
+    pub fn load_telemetry_cache(&self) -> TelemetryCacheSnapshot {
+        let now = now_ms();
+        let mut nodes_map = BTreeMap::new();
+        for info in normalize_node_pool(&self.config) {
+            let Some(demo_node) = self.nodes.get(&info.id) else {
+                continue;
+            };
+            if demo_node.cache_cleared {
+                continue;
+            }
+            let mut ov = demo_node.overview.clone();
+            ov["serverName"] = json!(info.name);
+            let sharing = ov
+                .get("memberLive")
+                .and_then(|ml| ml.get("members"))
+                .map(|m| summarize_node_sharing(&assess_all_members_sharing(&[], &[], Some(m), None, now / 1000)));
+            let samples: Vec<TelemetrySample> = if demo_node.metrics_cleared {
+                Vec::new()
+            } else {
+                serde_json::from_value(demo_metrics_history(&info.id, 1)).unwrap_or_default()
+            };
+            nodes_map.insert(
+                info.id.clone(),
+                CachedNodeTelemetry {
+                    node_id: info.id.clone(),
+                    updated_at_ms: now.saturating_sub(15_000),
+                    last_error: None,
+                    last_error_at_ms: None,
+                    storage_health: ov.get("storageHealth").cloned(),
+                    overview: Some(ov),
+                    sharing,
+                    samples,
+                },
+            );
+        }
+        let approx_bytes = (nodes_map.len() as u64) * 4_200;
+        TelemetryCacheSnapshot {
+            version: 1,
+            updated_at_ms: now,
+            cache_bytes: approx_bytes,
+            nodes: nodes_map,
+        }
+    }
+
+    pub fn clear_telemetry_cache(
+        &mut self,
+        node_id: Option<String>,
+    ) -> Result<TelemetryCacheSnapshot, CoreError> {
+        match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => {
+                if let Some(n) = self.nodes.get_mut(id) {
+                    n.cache_cleared = true;
+                }
+            }
+            None => {
+                for n in self.nodes.values_mut() {
+                    n.cache_cleared = true;
+                }
+            }
+        }
+        Ok(self.load_telemetry_cache())
+    }
+
+    pub fn scan_all_nodes_overview(&mut self) -> Result<Vec<NodeOverviewScanResult>, CoreError> {
+        let now = now_ms();
+        let pool = normalize_node_pool(&self.config);
+        let mut rows = Vec::with_capacity(pool.len());
+        for info in pool {
+            if let Some(n) = self.nodes.get_mut(&info.id) {
+                n.cache_cleared = false;
+            }
+            let ov = self.get_overview(&info.id)?;
+            let sharing = ov
+                .get("sharingSummary")
+                .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let storage_health = ov.get("storageHealth").cloned();
+            rows.push(NodeOverviewScanResult {
+                node_id: info.id,
+                node_name: info.name,
+                node_role: info.node_role,
+                host: info.host,
+                is_primary: info.is_primary,
+                ok: true,
+                error: None,
+                checked_at_ms: now,
+                overview: Some(ov),
+                sharing,
+                storage_health,
+            });
+        }
+        Ok(rows)
+    }
+
+    pub fn fetch_node_history(&self, node_id: &str, hours: u32) -> Result<NodeHistoryResult, CoreError> {
+        let node = self.node(node_id)?;
+        let hours = hours.clamp(1, 168);
+        let samples: Vec<TelemetrySample> = if node.metrics_cleared {
+            Vec::new()
+        } else {
+            serde_json::from_value(demo_metrics_history(node_id, hours)).unwrap_or_default()
+        };
+        Ok(NodeHistoryResult {
+            node_id: node_id.to_string(),
+            hours,
+            source: if node.metrics_cleared { "local".into() } else { "remote".into() },
+            samples,
+            storage_health: node.audit.get("storageHealth").cloned().or_else(|| node.overview.get("storageHealth").cloned()),
+            local_cache_bytes: 12_600,
+        })
     }
 
     pub fn check_vps_ip(&self, node_id: &str) -> Result<Value, CoreError> {
@@ -275,28 +403,97 @@ impl DemoState {
         action: &str,
         username: Option<&str>,
         scope: Option<&str>,
+        retention_days: Option<u32>,
     ) -> Result<Value, CoreError> {
-        let ledger = &mut self.node_mut(node_id)?.audit["ledger"];
+        let is_nat = node_id.starts_with("nat_");
+        let node = self.node_mut(node_id)?;
         match action {
-            "install" | "enable" | "start" => ledger["active"] = json!(true),
-            "disable" | "stop" => ledger["active"] = json!(false),
+            "install" | "enable" | "start" => {
+                node.audit["ledger"]["active"] = json!(true);
+                node.audit["ledger"]["installed"] = json!(true);
+                let sh = demo_storage_health(is_nat, node.retention_days);
+                node.audit["storageHealth"] = sh.clone();
+                node.overview["storageHealth"] = sh;
+            }
+            "disable" | "stop" => {
+                node.audit["ledger"]["active"] = json!(false);
+                if let Some(sh) = node.audit.get_mut("storageHealth").and_then(Value::as_object_mut) {
+                    sh.insert("ledgerActive".into(), json!(false));
+                    sh.insert("guardStatus".into(), json!("inactive"));
+                    sh.insert("guardMessage".into(), json!("远端持久化采集守护已停用（历史文件已保留）"));
+                }
+            }
+            "prune_metrics" => {
+                node.metrics_cleared = true;
+                if let Some(sh) = node.audit.get_mut("storageHealth").and_then(Value::as_object_mut) {
+                    sh.insert("sampleCount".into(), json!(0));
+                    sh.insert("metricsBytes".into(), json!(0));
+                    sh.insert("usedBytes".into(), sh.get("ledgerBytes").cloned().unwrap_or(json!(0)));
+                    sh.insert("lastPruneAt".into(), json!(now_ms() / 1000));
+                }
+            }
+            "clear_ip_history" => {
+                if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
+                    for u in users.values_mut() {
+                        if let Some(obj) = u.as_object_mut() {
+                            obj.insert("recentIps".into(), json!([]));
+                            obj.insert("peakConcurrentSubnets24h".into(), json!(0));
+                            obj.insert("lastConcurrentAt".into(), json!(0));
+                            obj.insert("lastConcurrentIps".into(), json!([]));
+                        }
+                    }
+                }
+            }
+            "purge_history" => {
+                node.metrics_cleared = true;
+                if let Some(sh) = node.audit.get_mut("storageHealth").and_then(Value::as_object_mut) {
+                    sh.insert("sampleCount".into(), json!(0));
+                    sh.insert("metricsBytes".into(), json!(0));
+                    sh.insert("usedBytes".into(), sh.get("ledgerBytes").cloned().unwrap_or(json!(0)));
+                    sh.insert("lastPruneAt".into(), json!(now_ms() / 1000));
+                }
+                if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
+                    for u in users.values_mut() {
+                        if let Some(obj) = u.as_object_mut() {
+                            obj.insert("recentIps".into(), json!([]));
+                            obj.insert("peakConcurrentSubnets24h".into(), json!(0));
+                            obj.insert("lastConcurrentAt".into(), json!(0));
+                            obj.insert("lastConcurrentIps".into(), json!([]));
+                        }
+                    }
+                }
+            }
+            "set_policy" => {
+                let days = retention_days.unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
+                if !REMOTE_HISTORY_ALLOWED_RETENTION_DAYS.contains(&days) {
+                    return Err(CoreError::validation("保留天数仅支持 1/3/7/14/30 天"));
+                }
+                node.retention_days = days;
+                let sh = demo_storage_health(is_nat, days);
+                node.audit["storageHealth"] = sh.clone();
+                node.overview["storageHealth"] = sh;
+            }
             "reset_user" | "reset" | "clear" => {
                 if let Some(name) = username.filter(|name| *name != "__ALL__") {
-                    ledger["users"][name] = json!({"upload":0,"download":0});
+                    node.audit["ledger"]["users"][name] = json!({"upload":0,"download":0});
                 } else {
-                    ledger["users"] = json!({});
+                    node.audit["ledger"]["users"] = json!({});
                 }
-                ledger["resetScope"] = json!(scope.unwrap_or("month"));
+                node.audit["ledger"]["resetScope"] = json!(scope.unwrap_or("month"));
             }
             "delete" | "delete_user" => {
                 let name = username.ok_or_else(|| CoreError::validation("需要成员名"))?;
-                if let Some(users) = ledger["users"].as_object_mut() {
+                if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
                     users.remove(name);
                 }
             }
             _ => return Err(CoreError::validation("不支持的账本操作")),
         }
-        Ok(json!({"ok":true,"ledger":ledger}))
+        Ok(json!({
+            "ok": true,
+            "ledger": node.audit["ledger"],
+            "storageHealth": node.audit.get("storageHealth").cloned().unwrap_or(Value::Null)
+        }))
     }
 
     pub fn get_logs(&self, node_id: &str, lines: u64) -> Result<Value, CoreError> {

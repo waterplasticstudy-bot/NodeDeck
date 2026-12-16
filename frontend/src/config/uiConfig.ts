@@ -8,7 +8,9 @@ export const uiConfig = {
     remotePanelPollMs: 2000, // 远端面板的独立轮询间隔（毫秒）
     exportPreviewDelayMs: 220, // 编辑导出表单后等待输入稳定再请求 Rust 生成成品（毫秒）
     clockMs: 1000, // 本机时钟刷新间隔（毫秒）
-    chartSamples: 60, // 每个节点最多保留的采样点数，避免长时间运行占用增长
+    chartSamples: 360, // 每个节点在内存中最多保留的采样点数（与本机持久化缓存对齐）
+    maxRateDeltaSec: 120, // 网卡计数差值推算瞬时网速的最大间隔（秒），超长断档不推算失真均值
+    chartHoverSnapPx: 26, // 鼠标悬停时吸附最近采样点的最大像素距离，落入空档时提示未采集
   },
   terminal: {
     defaultFontSize: 13.5, // 配置缺失时的终端字号（像素），对齐领域层默认值

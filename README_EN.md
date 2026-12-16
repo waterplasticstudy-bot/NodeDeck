@@ -6,11 +6,11 @@
 [简体中文](./README.md) · [English](./README_EN.md) · [Module index](./docs/MODULE_INDEX.md) · [SHA-256](./SHA256SUMS-source.txt)
 </div>
 
-## Phase A desktop workbench
+## Desktop Ops Workbench (v2.1 · Pure-Rust Core + Tauri v2)
 
-NodeDeck manages Linux VPS, Alpine NAT and local Mihomo through Rust. Phase A delivers a frameless Tauri v2 shell, native tray, 56 IPC commands and a React 19 placeholder showing the version, runtime mode and window controls. Phase B builds the application views on the [IPC contract](./frontend/src/types/ipc.ts) and [transport adapter](./frontend/src/services/api.ts).
+NodeDeck manages Linux VPS, Alpine NAT, and local Mihomo through a pure-Rust backend. v2.1 delivers a frameless Liquid Glass Tauri v2 shell, native tray, 60 typed IPC commands, and all 10 operational views built on the [IPC contract](./frontend/src/types/ipc.ts) and [transport adapter](./frontend/src/services/api.ts).
 
-The domain crate owns node normalization, costs, expiry, rule descriptions, audit history, offline QR and exports. The core crate handles configuration, SSH, PTY, tunnels, provisioning and network requests. The desktop crate owns IPC, runtime sessions and native UI.
+The domain crate owns node normalization, costs, expiry, rule descriptions, audit & member sharing risk detection (IPv4 `/24` & IPv6 `/64` concurrency with dual-stack false-positive filtering), offline QR, and exports. The core crate handles configuration, local `telemetry_cache.json` persistence, concurrent multi-node overview scanning, VPS/Alpine v2 disk history & IP tracking daemons (with configurable retention auto-pruning, 2 MB cap, low-disk guard, and manual cleanup), SSH, PTY, tunnels, provisioning, and network requests. The desktop crate owns IPC, runtime sessions, and native UI.
 
 ## Build and verify
 
@@ -32,7 +32,7 @@ Both builds embed `frontend/dist` by default. Run `.\target\release\NodeDeck.exe
 
 A `--demo` launch locks the process to simulated operations, including exports and terminal I/O. `NODEDECK_DATA_DIR` redirects local storage and allows live operations. Either launch option permits side-by-side instances. Normal launches use a single instance.
 
-The local files are `config.json`, `exports/` and per-account `profiles/`. The tray preference `minimizeToTray` accepts the legacy key `closeToTray`. Live commands contact configured machines, local Mihomo, account portals, subscription URLs, diagnostic endpoints, DNS services or official installation sources. Link, QR and export generation run locally.
+The local files are `config.json`, `telemetry_cache.json` (isolated snapshot/history cache), `exports/`, and per-account `profiles/`. Remote VPS/Alpine v2 history daemons store bounded ring-buffered metrics and member IP concurrency logs under `/var/lib/nodedeck/` with configurable retention days (1–30 days), a 2 MB hard cap, low-disk auto-trimming, and manual cleanup controls. The tray preference `minimizeToTray` accepts the legacy key `closeToTray`. Live commands contact configured machines, local Mihomo, account portals, subscription URLs, diagnostic endpoints, DNS services or official installation sources. Link, QR and export generation run locally.
 
 ## 🔐 Public SHA-256 Verification
 

@@ -1,11 +1,22 @@
 //! 纯内存 RFC-5737 演示数据生成器（替代 1,734 行 demo-mock.js，供离线预览与自动视觉/交互验证）
 
-use crate::constants::{DEFAULT_VPS_SINGBOX_CONFIG, DEMO_VERSION, EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID};
+use crate::constants::{
+    DEFAULT_VPS_SINGBOX_CONFIG, DEMO_VERSION, EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID,
+    REMOTE_HISTORY_DEFAULT_RETENTION_DAYS, REMOTE_HISTORY_MAX_BYTES, REMOTE_LEDGER_SCHEMA_VERSION,
+};
 use crate::model::{
     AppConfig, EngineProfileConfig, ExitAdapterConfig, NatNodeConfig, ProviderAccountConfig,
     TrafficSnapshot,
 };
 use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_epoch_sec() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1_765_900_000)
+}
 
 pub fn demo_config() -> AppConfig {
     AppConfig {
@@ -155,8 +166,116 @@ pub fn demo_overview(node_id: &str) -> Value {
             "fail2banActive": true,
             "bannedCount": 14
         },
+        "memberLive": if is_main {
+            json!({
+                "uploadTotal": 14_280_000_000u64,
+                "downloadTotal": 68_940_000_000u64,
+                "totalConnections": 3,
+                "members": {
+                    "Alice": {
+                        "activeConnections": 2,
+                        "upload": 11_540_000u64,
+                        "download": 60_820_000u64,
+                        "sourceIPs": ["192.0.2.15", "198.51.100.77"],
+                        "suspiciousHosts": []
+                    },
+                    "Bob": {
+                        "activeConnections": 1,
+                        "upload": 1_240_000u64,
+                        "download": 9_510_000u64,
+                        "sourceIPs": ["192.0.2.28"],
+                        "suspiciousHosts": []
+                    }
+                }
+            })
+        } else {
+            json!({
+                "uploadTotal": 3_120_000_000u64,
+                "downloadTotal": 18_400_000_000u64,
+                "totalConnections": 1,
+                "members": {
+                    "Bob": {
+                        "activeConnections": 1,
+                        "upload": 960_000u64,
+                        "download": 6_420_000u64,
+                        "sourceIPs": ["192.0.2.28"],
+                        "suspiciousHosts": []
+                    }
+                }
+            })
+        },
+        "storageHealth": demo_storage_health(is_nat, REMOTE_HISTORY_DEFAULT_RETENTION_DAYS),
         "rttMs": if is_main { 46 } else { 118 }
     })
+}
+
+pub fn demo_storage_health(is_nat: bool, retention_days: u32) -> Value {
+    let now = now_epoch_sec();
+    let sample_count = (retention_days as u64).min(7) * 240;
+    let metrics_bytes = sample_count * 78;
+    let ledger_bytes = 6_420u64;
+    json!({
+        "schemaVersion": REMOTE_LEDGER_SCHEMA_VERSION,
+        "ledgerInstalled": true,
+        "ledgerActive": true,
+        "updatedAt": now.saturating_sub(12),
+        "staleSec": 12,
+        "usedBytes": metrics_bytes + ledger_bytes,
+        "metricsBytes": metrics_bytes,
+        "ledgerBytes": ledger_bytes,
+        "maxBytes": REMOTE_HISTORY_MAX_BYTES,
+        "retentionDays": retention_days,
+        "sampleCount": sample_count,
+        "oldestTs": now.saturating_sub(u64::from(retention_days) * 86_400),
+        "newestTs": now.saturating_sub(12),
+        "diskFreeBytes": if is_nat { 2_400_000_000u64 } else { 18_600_000_000u64 },
+        "diskTotalBytes": if is_nat { 4_000_000_000u64 } else { 42_000_000_000u64 },
+        "diskUsedPct": if is_nat { 40.0 } else { 24.5 },
+        "guardStatus": "ok",
+        "guardMessage": "VPS 硬盘时序与防共用守护运行正常",
+        "lastPruneAt": now.saturating_sub(1800)
+    })
+}
+
+pub fn demo_metrics_history(node_id: &str, hours: u32) -> Value {
+    let now = now_epoch_sec();
+    let is_main = node_id == MAIN_VPS_NODE_ID;
+    let step_sec: u64 = if hours <= 1 {
+        60
+    } else if hours <= 6 {
+        300
+    } else if hours <= 24 {
+        600
+    } else {
+        1800
+    };
+    let total_points = ((u64::from(hours) * 3600) / step_sec).clamp(12, 180) as usize;
+    let mut samples = Vec::with_capacity(total_points);
+    for idx in 0..total_points {
+        // Leave a realistic brief sampling gap around 1/3 mark when hours >= 6 to demonstrate gap rendering cleanly
+        if hours >= 6 && idx >= total_points / 3 && idx < total_points / 3 + 3 {
+            continue;
+        }
+        let ts = now.saturating_sub((total_points - 1 - idx) as u64 * step_sec);
+        let phase = idx as f64 * 0.35;
+        let cpu_base = if is_main { 14.0 } else { 8.5 };
+        let mem_base = if is_main { 24.0 } else { 31.0 };
+        let rx_base = if is_main { 3_600_000.0 } else { 1_500_000.0 };
+        let tx_base = if is_main { 3_100_000.0 } else { 1_250_000.0 };
+        let cpu = ((cpu_base + phase.sin() * 5.2 + (phase * 0.4).cos() * 2.1).clamp(1.0, 95.0) * 10.0).round() / 10.0;
+        let mem = ((mem_base + (phase * 0.25).sin() * 2.4).clamp(5.0, 92.0) * 10.0).round() / 10.0;
+        let rx = (rx_base * (0.65 + 0.55 * (phase * 0.6).sin().abs())).round() as u64;
+        let tx = (tx_base * (0.58 + 0.48 * (phase * 0.5).cos().abs())).round() as u64;
+        samples.push(json!({
+            "time": ts * 1000,
+            "cpu": cpu,
+            "mem": mem,
+            "disk": if is_main { 24.5 } else { 31.0 },
+            "rx": rx,
+            "tx": tx
+        }));
+    }
+    json!(samples)
 }
 
 pub fn demo_singbox_config(node_id: &str) -> Value {
@@ -198,24 +317,91 @@ pub fn demo_singbox_config(node_id: &str) -> Value {
 }
 
 pub fn demo_audit() -> Value {
+    let now = now_epoch_sec();
     json!({
         "installed": true,
         "enabled": true,
+        "configuredUsers": ["Alice", "Bob", "Carol"],
         "uploadTotal": 14_280_000_000u64,
         "downloadTotal": 68_940_000_000u64,
         "connections": [
             { "id": "c1", "user": "Alice", "host": "ai.example.com", "sourceIP": "192.0.2.15", "destIP": "198.51.100.44", "port": 443, "network": "tcp", "upload": 8_420_000, "download": 42_180_000, "inboundTag": "vless-reality-in" },
-            { "id": "c2", "user": "Alice", "host": "api.example.com", "sourceIP": "192.0.2.15", "destIP": "203.0.113.88", "port": 443, "network": "tcp", "upload": 3_120_000, "download": 18_640_000, "inboundTag": "vless-reality-in" },
+            { "id": "c2", "user": "Alice", "host": "api.example.com", "sourceIP": "198.51.100.77", "destIP": "203.0.113.88", "port": 443, "network": "tcp", "upload": 3_120_000, "download": 18_640_000, "inboundTag": "vless-reality-in" },
             { "id": "c3", "user": "Bob", "host": "git.example.com", "sourceIP": "192.0.2.28", "destIP": "203.0.113.99", "port": 443, "network": "tcp", "upload": 1_240_000, "download": 9_510_000, "inboundTag": "vless-reality-in" }
         ],
+        "userSummary": {
+            "Alice": {
+                "activeConnections": 2,
+                "upload": 11_540_000u64,
+                "download": 60_820_000u64,
+                "sourceIPs": ["192.0.2.15", "198.51.100.77"],
+                "suspiciousHosts": []
+            },
+            "Bob": {
+                "activeConnections": 1,
+                "upload": 1_240_000u64,
+                "download": 9_510_000u64,
+                "sourceIPs": ["192.0.2.28"],
+                "suspiciousHosts": []
+            },
+            "Carol": {
+                "activeConnections": 0,
+                "upload": 0u64,
+                "download": 0u64,
+                "sourceIPs": [],
+                "suspiciousHosts": []
+            }
+        },
         "ledger": {
+            "version": REMOTE_LEDGER_SCHEMA_VERSION,
+            "installed": true,
             "active": true,
             "month": "2026-12",
+            "updatedAt": now.saturating_sub(10),
             "users": {
-                "Alice": { "upload": 12_500_000_000u64, "download": 54_800_000_000u64 },
-                "Bob": { "upload": 1_780_000_000u64, "download": 14_140_000_000u64 }
+                "Alice": {
+                    "upload": 12_500_000_000u64,
+                    "download": 54_800_000_000u64,
+                    "todayUp": 1_200_000_000u64,
+                    "todayDown": 5_900_000_000u64,
+                    "monthUp": 12_500_000_000u64,
+                    "monthDown": 54_800_000_000u64,
+                    "peakConcurrentSubnets24h": 2,
+                    "lastConcurrentAt": now.saturating_sub(10),
+                    "lastConcurrentIps": ["192.0.2.15", "198.51.100.77"],
+                    "recentIps": [
+                        { "ip": "192.0.2.15", "subnet": "192.0.2.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(14400), "lastSeen": now.saturating_sub(10), "hits": 86 },
+                        { "ip": "198.51.100.77", "subnet": "198.51.100.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(1800), "lastSeen": now.saturating_sub(10), "hits": 24 }
+                    ]
+                },
+                "Bob": {
+                    "upload": 1_780_000_000u64,
+                    "download": 14_140_000_000u64,
+                    "todayUp": 310_000_000u64,
+                    "todayDown": 2_450_000_000u64,
+                    "monthUp": 1_780_000_000u64,
+                    "monthDown": 14_140_000_000u64,
+                    "peakConcurrentSubnets24h": 1,
+                    "recentIps": [
+                        { "ip": "192.0.2.28", "subnet": "192.0.2.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(28800), "lastSeen": now.saturating_sub(10), "hits": 112 }
+                    ]
+                },
+                "Carol": {
+                    "upload": 420_000_000u64,
+                    "download": 3_180_000_000u64,
+                    "todayUp": 95_000_000u64,
+                    "todayDown": 740_000_000u64,
+                    "monthUp": 420_000_000u64,
+                    "monthDown": 3_180_000_000u64,
+                    "peakConcurrentSubnets24h": 1,
+                    "recentIps": [
+                        { "ip": "192.0.2.41", "subnet": "192.0.2.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(18000), "lastSeen": now.saturating_sub(10800), "hits": 19 },
+                        { "ip": "203.0.113.62", "subnet": "203.0.113.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(5400), "lastSeen": now.saturating_sub(2400), "hits": 14 }
+                    ]
+                }
             }
-        }
+        },
+        "storageHealth": demo_storage_health(false, REMOTE_HISTORY_DEFAULT_RETENTION_DAYS)
     })
 }
 

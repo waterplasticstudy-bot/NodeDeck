@@ -6,12 +6,12 @@
 [简体中文](./README.md) · [English](./README_EN.md) · [模块索引](./docs/MODULE_INDEX.md) · [SHA-256](./SHA256SUMS-source.txt)
 </div>
 
-## Phase A 桌面工作台
+## 桌面运维工作台（v2.1 · 全 Rust 核心 + Tauri v2）
 
-NodeDeck 通过本机 Rust 内核管理 Linux VPS、Alpine NAT 和 Mihomo。当前版本交付 Tauri v2 无边框窗口、系统托盘、56 个 IPC 命令和 React 19 占位页。页面显示版本、运行模式和窗口控制。业务页面由 Phase B 接入。
+NodeDeck 通过纯 Rust 内核管理 Linux VPS、Alpine NAT 与本机 Mihomo。当前版本提供 Tauri v2 无边框极简晶透 Liquid Glass 界面、系统托盘、60 个强类型 IPC 命令与全部 10 个业务视图。
 
-- `nodedeck-domain` 负责节点池、去重账单、到期评估、导入、路由规则描述、审计、离线分享链接、二维码与三种客户端配置导出。
-- `nodedeck-core` 负责 SSH、配置事务、网络请求、远端安装、隧道和 PTY。
+- `nodedeck-domain` 负责节点池、去重账单、到期评估、导入、路由规则语义标注、连接审计与成员防共用网段判定（IPv4 `/24` & IPv6 `/64`，自动排除单人双栈误报）、离线分享链接、二维码与三种客户端配置导出。
+- `nodedeck-core` 负责并发多路复用 SSH、配置事务、本机 `telemetry_cache.json` 持久化缓存、全节点并发概览巡检、VPS/Alpine v2 硬盘历史守护（1 分钟时序 + 24h 成员来源 IP 并发追踪 + 保留天数自动清理 + 2 MB 容量上限与 `<512 MB / >=92%` 低盘保护）、网络请求、远端安装、隧道和 PTY。
 - `nodedeck-desktop` 负责桌面生命周期、真实与演示会话、IPC、托盘与保存对话框。
 - 前端通过 `api` 调用 Rust。命令参数、结果、事件和传输适配器见 [IPC 契约](./frontend/src/types/ipc.ts) 和 [API](./frontend/src/services/api.ts)。
 
@@ -39,7 +39,8 @@ cargo build --release -p nodedeck-desktop
 
 | 功能 | 数据位置或通信目标 |
 | --- | --- |
-| 节点、账号、偏好及导出方案 | 本地 `config.json`，默认导出写入 `exports/`，另存为使用原生对话框 |
+| 节点、账号、偏好及导出方案 | 本地 `config.json`（历史快照独立存于 `telemetry_cache.json`），默认导出写入 `exports/`，另存为使用原生对话框 |
+| VPS 硬盘持久化历史与防共用账本 | 远端 `/var/lib/nodedeck/{traffic_ledger.json,metrics_history.jsonl,storage_policy.json}`（默认 7 天滚动清理、硬上限 2 MB、低盘自动裁剪，支持一键清理） |
 | 账号独立窗口和订阅更新 | 本地 `profiles/`，用户指定的网址和订阅地址 |
 | VPS、NAT、面板与终端 | OpenSSH 连接用户配置的节点，面板隧道绑定回环地址 |
 | Mihomo、IP 体检、DNS 与安装 | 本机控制器，按操作访问诊断端点、DNS 服务或官方软件源 |

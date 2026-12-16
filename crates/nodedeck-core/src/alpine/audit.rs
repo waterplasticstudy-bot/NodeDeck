@@ -3,11 +3,16 @@
 use super::config::{apply_alpine_json, extract_users_detail, read_for_update, sync_alpine_auth_rules};
 use super::ssh::exec_alpine_script;
 use nodedeck_domain::model::NatNodeConfig;
-use nodedeck_domain::constants::DEFAULT_NAT_CLASH_API_PORT;
+use nodedeck_domain::constants::{
+    DEFAULT_NAT_CLASH_API_PORT, REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
+    REMOTE_HISTORY_DEFAULT_RETENTION_DAYS, REMOTE_HISTORY_MAX_BYTES, REMOTE_LEDGER_SCHEMA_VERSION,
+    REMOTE_LEDGER_STALE_SEC,
+};
 use nodedeck_domain::audit_engine::is_suspicious_location_domain;
 use crate::ssh_client::SshError;
 use serde_json::{json, Value};
 use std::collections::{BTreeSet, HashMap};
+use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -85,10 +90,14 @@ pub async fn fetch_alpine_audit(
         .map(|(a, b)| (a.trim(), b.trim()))
         .unwrap_or((before_ledger.trim(), ""));
 
-    let (ledger_meta_str, ledger_json_str) = raw_ledger_part
+    let (ledger_meta_str, ledger_tail_str) = raw_ledger_part
         .split_once("\n===NODEDECK_LEDGER_JSON===")
         .map(|(a, b)| (a.trim(), b.trim()))
         .unwrap_or((raw_ledger_part.trim(), ""));
+    let (ledger_json_str, storage_meta_str) = ledger_tail_str
+        .split_once("\n===NODEDECK_STORAGE===")
+        .map(|(a, b)| (a.trim(), b.trim()))
+        .unwrap_or((ledger_tail_str, ""));
     let mut ledger_installed = false;
     let mut ledger_active = false;
     for line in ledger_meta_str.lines() {
@@ -100,14 +109,108 @@ pub async fn fetch_alpine_audit(
             }
         }
     }
+    let mut storage_kv: HashMap<&str, &str> = HashMap::new();
+    for line in storage_meta_str.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            storage_kv.insert(k.trim(), v.trim());
+        }
+    }
+    let parse_u64 = |k: &str| storage_kv.get(k).and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let ledger_parsed: Value = serde_json::from_str(ledger_json_str).unwrap_or_else(|_| json!({}));
+    let ledger_updated_at = ledger_parsed.get("updatedAt").and_then(Value::as_u64).unwrap_or(0);
+    let ledger_version = ledger_parsed
+        .get("version")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(parse_u64("SCHEMA_VER"));
     let ledger_obj = json!({
+        "version": ledger_version,
         "installed": ledger_installed,
         "active": ledger_active,
         "day": ledger_parsed.get("day").and_then(Value::as_str).unwrap_or(""),
         "month": ledger_parsed.get("month").and_then(Value::as_str).unwrap_or(""),
-        "updatedAt": ledger_parsed.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
+        "updatedAt": ledger_updated_at,
         "users": ledger_parsed.get("users").cloned().unwrap_or_else(|| json!({}))
+    });
+    let now_sec = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let stale_sec = if ledger_updated_at > 0 {
+        now_sec.saturating_sub(ledger_updated_at)
+    } else {
+        0
+    };
+    let ledger_bytes = parse_u64("LEDGER_BYTES");
+    let metrics_bytes = parse_u64("METRICS_BYTES");
+    let used_bytes = ledger_bytes.saturating_add(metrics_bytes);
+    let disk_total = parse_u64("DISK_TOTAL");
+    let disk_used = parse_u64("DISK_USED");
+    let disk_free = parse_u64("DISK_FREE");
+    let disk_pct = if disk_total > 0 {
+        ((disk_used as f64 * 100.0 / disk_total as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let low_disk_guard = parse_u64("LOW_DISK_GUARD") > 0
+        || (disk_total > 0 && (disk_free < 512 * 1024 * 1024 || disk_pct >= 92.0));
+    let near_limit = used_bytes.saturating_mul(100) >= REMOTE_HISTORY_MAX_BYTES.saturating_mul(85);
+    let retention_days = {
+        let rd = parse_u64("RETENTION_DAYS") as u32;
+        if REMOTE_HISTORY_ALLOWED_RETENTION_DAYS.contains(&rd) {
+            rd
+        } else {
+            REMOTE_HISTORY_DEFAULT_RETENTION_DAYS
+        }
+    };
+    let (guard_status, guard_message) = if !ledger_installed || !ledger_active {
+        (
+            "inactive",
+            "远端持久化采集守护未运行，关闭软件后无法记录历史曲线与离线共用".to_string(),
+        )
+    } else if (ledger_version as u32) < REMOTE_LEDGER_SCHEMA_VERSION {
+        (
+            "legacy_v1",
+            "当前为旧版 v1 账本，一键升级 v2 后可开启 24h 时序与离线防共用".to_string(),
+        )
+    } else if low_disk_guard {
+        (
+            "low_disk_guard",
+            format!("节点磁盘空间偏紧（已用 {disk_pct}%），已触发低盘自动裁剪保护"),
+        )
+    } else if ledger_updated_at > 0 && stale_sec > REMOTE_LEDGER_STALE_SEC {
+        (
+            "stale",
+            format!("守护进程已 {stale_sec} 秒未写入，建议重启或重新安装采集守护"),
+        )
+    } else if near_limit {
+        (
+            "near_limit",
+            "历史文件接近配额上限，守护进程将按保留策略自动滚动清理".to_string(),
+        )
+    } else {
+        ("ok", "节点硬盘时序与防共用守护运行正常".to_string())
+    };
+    let storage_health = json!({
+        "schemaVersion": ledger_version,
+        "ledgerInstalled": ledger_installed,
+        "ledgerActive": ledger_active,
+        "updatedAt": ledger_updated_at,
+        "staleSec": stale_sec,
+        "usedBytes": used_bytes,
+        "metricsBytes": metrics_bytes,
+        "ledgerBytes": ledger_bytes,
+        "maxBytes": REMOTE_HISTORY_MAX_BYTES,
+        "retentionDays": retention_days,
+        "sampleCount": parse_u64("SAMPLE_COUNT"),
+        "oldestTs": parse_u64("OLDEST_TS"),
+        "newestTs": parse_u64("NEWEST_TS"),
+        "diskFreeBytes": disk_free,
+        "diskTotalBytes": disk_total,
+        "diskUsedPct": disk_pct,
+        "guardStatus": guard_status,
+        "guardMessage": guard_message,
+        "lastPruneAt": parse_u64("LAST_PRUNE_AT")
     });
 
     let sc: Value = serde_json::from_str(raw_cfg)
@@ -144,7 +247,8 @@ pub async fn fetch_alpine_audit(
                 "downloadTotal": 0,
                 "connections": [],
                 "userSummary": {},
-                "ledger": ledger_obj
+                "ledger": ledger_obj,
+                "storageHealth": storage_health
             }
         }));
     }
@@ -278,9 +382,53 @@ pub async fn fetch_alpine_audit(
             "connections": norm_conns,
             "userSummary": Value::Object(summary_obj),
             "recentLogSummary": {},
-            "ledger": ledger_obj
+            "ledger": ledger_obj,
+            "storageHealth": storage_health
         }
     }))
+}
+
+/// 读取 Alpine / 无 Python 节点磁盘持久化的历史资源曲线
+pub async fn fetch_alpine_metrics_history(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    hours: u32,
+) -> Result<Vec<Value>, SshError> {
+    let clamped = hours.clamp(1, 168).to_string();
+    let (stdout, _) =
+        exec_alpine_script(node, fallback_key_path, "metrics_history", Some(&clamped)).await?;
+    let mut samples = Vec::new();
+    for line in stdout.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<Value>(s) else {
+            continue;
+        };
+        let Some(ts) = rec.get("t").and_then(Value::as_u64) else {
+            continue;
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("time".into(), json!(ts * 1000));
+        if let Some(c) = rec.get("c").and_then(Value::as_f64) {
+            obj.insert("cpu".into(), json!(c));
+        }
+        if let Some(m) = rec.get("m").and_then(Value::as_f64) {
+            obj.insert("mem".into(), json!(m));
+        }
+        if let Some(d) = rec.get("d").and_then(Value::as_f64) {
+            obj.insert("disk".into(), json!(d));
+        }
+        if let Some(rx) = rec.get("rx").and_then(Value::as_u64) {
+            obj.insert("rx".into(), json!(rx));
+        }
+        if let Some(tx) = rec.get("tx").and_then(Value::as_u64) {
+            obj.insert("tx".into(), json!(tx));
+        }
+        samples.push(Value::Object(obj));
+    }
+    Ok(samples)
 }
 
 /// 读取 Alpine NAT 的 clash_api 地址与密钥（仅供本机加密 SSH 隧道使用，不暴露前端）
@@ -303,27 +451,61 @@ pub async fn fetch_alpine_clash_info(
     Ok((addr, secret))
 }
 
-/// 安装、停用或清零 Alpine NAT 超轻 OpenRC 持久化流量账本
+/// 安装、停用、清理或调整策略的 Alpine NAT 超轻 OpenRC/systemd 持久化流量与时序守护
 pub async fn manage_alpine_ledger(
     node: &NatNodeConfig,
     fallback_key_path: &str,
     action: &str,
     username: Option<&str>,
     scope: Option<&str>,
+    retention_days: Option<u32>,
 ) -> Result<Value, SshError> {
     match action {
         "install" => {
             let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_install", None).await?;
             Ok(json!({
                 "ok": true,
-                "message": if out.is_empty() { format!("已为 {} 开启持久化流量账本（<1.5 MB 内存）", node.name) } else { out }
+                "message": if out.is_empty() { format!("已为 {} 开启 v2 持久化监控与防共用守护（<2 MB 内存）", node.name) } else { out }
             }))
         }
         "disable" => {
             let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_disable", None).await?;
             Ok(json!({
                 "ok": true,
-                "message": if out.is_empty() { format!("已停用 {} 持久化流量账本（历史数据保留）", node.name) } else { out }
+                "message": if out.is_empty() { format!("已停用 {} 持久化守护（历史数据保留）", node.name) } else { out }
+            }))
+        }
+        "prune_metrics" => {
+            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_prune_metrics", None).await?;
+            Ok(json!({
+                "ok": true,
+                "message": if out.is_empty() { format!("已清空 {} 的历史资源曲线", node.name) } else { out }
+            }))
+        }
+        "clear_ip_history" => {
+            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_clear_ip", None).await?;
+            Ok(json!({
+                "ok": true,
+                "message": if out.is_empty() { format!("已清空 {} 的成员来源 IP 轨迹", node.name) } else { out }
+            }))
+        }
+        "purge_history" => {
+            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_purge_history", None).await?;
+            Ok(json!({
+                "ok": true,
+                "message": if out.is_empty() { format!("已清空 {} 的历史曲线与 IP 轨迹", node.name) } else { out }
+            }))
+        }
+        "set_policy" => {
+            let days = retention_days.unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
+            if !REMOTE_HISTORY_ALLOWED_RETENTION_DAYS.contains(&days) {
+                return Err(SshError::new("VALIDATION_ERROR", "保留天数仅支持 1/3/7/14/30 天", None));
+            }
+            let arg = days.to_string();
+            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_set_policy", Some(&arg)).await?;
+            Ok(json!({
+                "ok": true,
+                "message": if out.is_empty() { format!("已更新 {} 历史保留策略为 {days} 天", node.name) } else { out }
             }))
         }
         "reset_user" => {

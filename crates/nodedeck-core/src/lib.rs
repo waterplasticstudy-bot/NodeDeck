@@ -10,6 +10,7 @@ pub mod mihomo;
 pub mod provision;
 pub mod service;
 pub mod ssh_client;
+pub mod telemetry_store;
 pub mod terminal;
 pub mod tunnel;
 

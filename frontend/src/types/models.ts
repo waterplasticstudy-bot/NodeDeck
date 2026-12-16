@@ -594,6 +594,8 @@ export interface Overview {
   security?: JsonValue;
   wgTunnel?: JsonValue;
   memberLive?: JsonValue;
+  sharingSummary?: NodeSharingSummary;
+  storageHealth?: StorageHealth;
   rttMs?: number;
   service?: { status: string; version: string; antichina: boolean };
   system?: {
@@ -674,11 +676,139 @@ export interface FlaggedConnection extends AuditConnRow {
 }
 
 export interface AuditLedger {
+  version?: number;
+  installed?: boolean;
   active?: boolean;
   enabled?: boolean;
+  day?: string;
   month?: string;
-  users?: Record<string, { upload: number; download: number }>;
+  updatedAt?: number;
+  users?: Record<string, {
+    upload?: number;
+    download?: number;
+    todayUp?: number;
+    todayDown?: number;
+    monthUp?: number;
+    monthDown?: number;
+    totalUp?: number;
+    totalDown?: number;
+    peakConcurrentSubnets24h?: number;
+    lastConcurrentAt?: number;
+    lastConcurrentIps?: string[];
+    recentIps?: MemberIpEntry[];
+  }>;
+  concurrentEvents?: { ts: number; user: string; ips: string[]; subnets?: string[] }[];
   [key: string]: unknown;
+}
+
+export interface MemberIpEntry {
+  ip: string;
+  subnet: string;
+  isIpv6: boolean;
+  firstSeen: number;
+  lastSeen: number;
+  hits: number;
+  active: boolean;
+}
+
+export type SharingRiskLevel = 'high' | 'recent_shared' | 'dual_stack' | 'roaming' | 'normal' | 'offline';
+
+export interface MemberSharingAssessment {
+  user: string;
+  riskLevel: SharingRiskLevel;
+  riskLabel: string;
+  activeIps: string[];
+  activeSubnets: string[];
+  activeV4Subnets: number;
+  activeV6Subnets: number;
+  distinctIps24h: number;
+  distinctSubnets24h: number;
+  peakConcurrentSubnets24h: number;
+  lastConcurrentAt: number;
+  lastConcurrentIps: string[];
+  recentIps: MemberIpEntry[];
+}
+
+export interface NodeSharingSummary {
+  onlineMembers: number;
+  highRiskMembers: number;
+  recentSharedMembers: number;
+  roamingMembers: number;
+  flaggedUsers: string[];
+}
+
+export type StorageGuardStatus = 'ok' | 'near_limit' | 'low_disk_guard' | 'stale' | 'inactive' | 'legacy_v1';
+
+export interface StorageHealth {
+  schemaVersion: number;
+  ledgerInstalled: boolean;
+  ledgerActive: boolean;
+  updatedAt: number;
+  staleSec: number;
+  usedBytes: number;
+  metricsBytes: number;
+  ledgerBytes: number;
+  maxBytes: number;
+  retentionDays: number;
+  sampleCount: number;
+  oldestTs: number;
+  newestTs: number;
+  diskFreeBytes: number;
+  diskTotalBytes: number;
+  diskUsedPct: number;
+  guardStatus: StorageGuardStatus;
+  guardMessage: string;
+  lastPruneAt: number;
+}
+
+export interface TelemetrySample {
+  time: number;
+  cpu?: number;
+  mem?: number;
+  disk?: number;
+  rx?: number;
+  tx?: number;
+}
+
+export interface CachedNodeTelemetry {
+  nodeId: string;
+  updatedAtMs: number;
+  lastError?: string | null;
+  lastErrorAtMs?: number | null;
+  overview?: Overview | null;
+  sharing?: NodeSharingSummary | null;
+  storageHealth?: StorageHealth | null;
+  samples: TelemetrySample[];
+}
+
+export interface TelemetryCacheSnapshot {
+  version: number;
+  updatedAtMs: number;
+  cacheBytes: number;
+  nodes: Record<string, CachedNodeTelemetry>;
+}
+
+export interface NodeOverviewScanResult {
+  nodeId: string;
+  nodeName: string;
+  nodeRole: string;
+  host: string;
+  isPrimary: boolean;
+  ok: boolean;
+  error: string | null;
+  checkedAtMs: number;
+  overview: Overview | null;
+  sharing: NodeSharingSummary | null;
+  storageHealth: StorageHealth | null;
+}
+
+export interface NodeHistoryResult {
+  nodeId: string;
+  hours: number;
+  source: 'remote' | 'local' | 'merged' | string;
+  samples: TelemetrySample[];
+  storageHealth: StorageHealth | null;
+  localCacheBytes: number;
 }
 
 export interface AuditSnapshot {
@@ -693,6 +823,9 @@ export interface AuditSnapshot {
   recent: FlaggedConnection[];
   rates: AuditRates;
   ledger?: AuditLedger;
+  memberSharing?: Record<string, MemberSharingAssessment>;
+  sharingSummary?: NodeSharingSummary;
+  storageHealth?: StorageHealth;
   userSummary?: Record<string, {
     activeConnections: number;
     upload: number;

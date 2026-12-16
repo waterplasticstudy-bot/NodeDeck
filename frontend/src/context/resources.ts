@@ -12,17 +12,18 @@ import { errorMessage } from "../utils/format"
 type Refresh = (manual: boolean) => Promise<void>
 export const RefreshContext = createContext<Set<Refresh> | null>(null)
 
-interface ResourceOptions {
+interface ResourceOptions<T> {
   enabled?: boolean
   paused?: boolean
   minIntervalMs?: number
   localOnly?: boolean
+  initialData?: T
 }
 
 // 组件持有自己的数据。全局时钟只通知当前挂载的读取器，慢请求不会被定时器重入。
-export function useResource<T>(fetcher: () => Promise<T>, deps: DependencyList, options: ResourceOptions = {}) {
+export function useResource<T>(fetcher: () => Promise<T>, deps: DependencyList, options: ResourceOptions<T> = {}) {
   const readers = useContext(RefreshContext)
-  const [data, setData] = useState<T>()
+  const [data, setData] = useState<T | undefined>(options.initialData)
   const [error, setError] = useState("")
   const [loading, setLoading] = useState(false)
   const current = useRef({ fetcher, options })
@@ -63,7 +64,7 @@ export function useResource<T>(fetcher: () => Promise<T>, deps: DependencyList, 
   const reload = useCallback(() => read(true), [read])
 
   useLayoutEffect(() => {
-    setData(undefined)
+    setData(current.current.options.initialData)
     setError("")
     setLoading(false)
     if (!enabled) return

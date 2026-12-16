@@ -93,6 +93,7 @@ fn is_idempotent_alpine_action(action: &str) -> bool {
             | "config_bundle"
             | "audit"
             | "audit_bundle"
+            | "metrics_history"
             | "clash_info"
             | "backups"
             | "logs"

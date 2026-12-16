@@ -10,7 +10,15 @@ import {
 } from "react"
 import { LoaderCircle, Monitor } from "lucide-react"
 import { api, isDesktop } from "../services/api"
-import type { AppConfig, AppMeta, DomainConstants, ManagedNode, NodePool } from "../types/ipc"
+import type {
+  AppConfig,
+  AppMeta,
+  DomainConstants,
+  ManagedNode,
+  NodeOverviewScanResult,
+  NodePool,
+  TelemetryCacheSnapshot,
+} from "../types/ipc"
 import {
   GlassButton,
   GlassCard,
@@ -49,13 +57,15 @@ interface Session {
   constants: DomainConstants
   config: AppConfig
   pool: NodePool
+  telemetryCache: TelemetryCacheSnapshot
 }
 
 async function loadSession(preferences?: Preferences): Promise<Session> {
-  const [meta, constants, saved] = await Promise.all([
+  const [meta, constants, saved, telemetryCache] = await Promise.all([
     api.getAppMeta(),
     api.domainGetConstants(),
     api.loadConfig(),
+    api.loadTelemetryCache().catch(() => ({ version: 1, updatedAtMs: 0, cacheBytes: 0, nodes: {} })),
   ])
   const pool = await api.domainNormalizePool({ config: saved })
   const config = { ...saved, ...preferences }
@@ -63,7 +73,7 @@ async function loadSession(preferences?: Preferences): Promise<Session> {
     config.pollIntervalSec =
       uiConfig.timing.pollIntervalOptionsSec.find((sec) => sec === constants.defaultConfig.pollIntervalSec) ?? 0
   }
-  return { meta, constants, config, pool }
+  return { meta, constants, config, pool, telemetryCache }
 }
 
 function appearance(config: AppConfig): Preferences {
@@ -199,12 +209,28 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
       setSwitching(false)
     }
   }
+  const [telemetryCache, setTelemetryCache] = useState<TelemetryCacheSnapshot>(session.telemetryCache)
   const nodeKey = JSON.stringify([nodeId, node?.host, node?.sshPort, node?.sshUser, node?.sshKeyPath])
-  const overview = useResource(() => api.fetchOverview({ nodeId: node!.id }), [nodeKey], { enabled: !!node?.host })
-  const [histories, setHistories] = useState<Map<string, Sample[]>>(() => new Map())
+  const cachedOverview = nodeId ? telemetryCache.nodes[nodeId]?.overview ?? undefined : undefined
+  const overview = useResource(() => api.fetchOverview({ nodeId: node!.id }), [nodeKey], {
+    enabled: !!node?.host,
+    initialData: cachedOverview,
+  })
+  const [histories, setHistories] = useState<Map<string, Sample[]>>(() => {
+    const initial = new Map<string, Sample[]>()
+    for (const item of session.pool.nodes) {
+      const cached = session.telemetryCache.nodes[item.id]
+      if (!cached?.samples?.length) continue
+      const key = JSON.stringify([item.id, item.host, item.sshPort, item.sshUser, item.sshKeyPath])
+      initial.set(key, cached.samples.slice(-uiConfig.timing.chartSamples))
+    }
+    return initial
+  })
   useEffect(() => {
     const data = overview.data
     if (!data || !nodeId || (data.nodeId && data.nodeId !== nodeId)) return
+    // 跳过初始直接回显的旧缓存快照，避免在未发新请求时重复追加当前时间点。
+    if (data === cachedOverview) return
     const time = Date.now()
     setHistories((previous) => {
       const past = previous.get(nodeKey) ?? []
@@ -240,7 +266,67 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
       const history = [...past, sample].slice(-uiConfig.timing.chartSamples)
       return new Map(previous).set(nodeKey, history)
     })
+    setTelemetryCache((prev) => {
+      const existing = prev.nodes[nodeId]
+      return {
+        ...prev,
+        updatedAtMs: time,
+        nodes: {
+          ...prev.nodes,
+          [nodeId]: {
+            nodeId,
+            updatedAtMs: time,
+            lastError: null,
+            lastErrorAtMs: null,
+            overview: data,
+            sharing: data.sharingSummary ?? existing?.sharing ?? null,
+            storageHealth: data.storageHealth ?? existing?.storageHealth ?? null,
+            samples: existing?.samples ?? [],
+          },
+        },
+      }
+    })
   }, [overview.data])
+  const reloadTelemetryCache = useCallback(async () => {
+    const fresh = await api.loadTelemetryCache()
+    setTelemetryCache(fresh)
+    return fresh
+  }, [])
+  const clearTelemetryCache = useCallback(async (targetNodeId?: string | null) => {
+    const fresh = await api.clearTelemetryCache({ nodeId: targetNodeId ?? null })
+    setTelemetryCache(fresh)
+    if (!targetNodeId) {
+      setHistories(new Map())
+    } else {
+      setHistories((prev) => {
+        const next = new Map(prev)
+        for (const key of next.keys()) {
+          if (key.startsWith(`[${JSON.stringify(targetNodeId)},`)) next.delete(key)
+        }
+        return next
+      })
+    }
+    return fresh
+  }, [])
+  const applyOverviewScan = useCallback((rows: NodeOverviewScanResult[]) => {
+    setTelemetryCache((prev) => {
+      const nextNodes = { ...prev.nodes }
+      for (const row of rows) {
+        const existing = nextNodes[row.nodeId]
+        nextNodes[row.nodeId] = {
+          nodeId: row.nodeId,
+          updatedAtMs: row.ok ? row.checkedAtMs : (existing?.updatedAtMs ?? row.checkedAtMs),
+          lastError: row.ok ? null : row.error,
+          lastErrorAtMs: row.ok ? null : row.checkedAtMs,
+          overview: row.overview ?? existing?.overview ?? null,
+          sharing: row.sharing ?? existing?.sharing ?? null,
+          storageHealth: row.storageHealth ?? existing?.storageHealth ?? null,
+          samples: existing?.samples ?? [],
+        }
+      }
+      return { ...prev, updatedAtMs: Date.now(), nodes: nextNodes }
+    })
+  }, [])
   const refresh = useCallback(async () => {
     if (switching || refreshing) return
     setRefreshing(true)
@@ -314,6 +400,10 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     auditFilterPrefill,
     overview,
     samples: histories.get(nodeKey) ?? [],
+    telemetryCache,
+    reloadTelemetryCache,
+    clearTelemetryCache,
+    applyOverviewScan,
     refreshing,
     refresh,
     toast,

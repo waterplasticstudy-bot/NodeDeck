@@ -234,6 +234,96 @@ if [ "$ACTION" = "audit_bundle" ]; then
   else
     echo "{}"
   fi
+  printf '\n===NODEDECK_STORAGE===\n'
+  SCHEMA_VER=0
+  for lbin in /usr/local/bin/nodedeck-ledger.sh /usr/local/bin/nodedeck-ledger.py; do
+    if [ -f "$lbin" ]; then
+      if grep -q "NODEDECK_LEDGER_SCHEMA=2" "$lbin" 2>/dev/null; then
+        SCHEMA_VER=2
+      elif [ "$SCHEMA_VER" -lt 1 ]; then
+        SCHEMA_VER=1
+      fi
+    fi
+  done
+  METRICS_F="${SB_DIR}/metrics_history.jsonl"
+  [ ! -f "$METRICS_F" ] && [ -f /var/lib/nodedeck/metrics_history.jsonl ] && METRICS_F="/var/lib/nodedeck/metrics_history.jsonl"
+  POLICY_F="${SB_DIR}/.nodedeck_policy"
+  RET_DAYS=7
+  LAST_PRUNE=0
+  LOW_DISK_GUARD=0
+  if [ -f "$POLICY_F" ]; then
+    RET_DAYS=$(awk -F'=' '$1=="RETENTION_DAYS"{print $2+0}' "$POLICY_F" 2>/dev/null)
+    LAST_PRUNE=$(awk -F'=' '$1=="LAST_PRUNE_AT"{print $2+0}' "$POLICY_F" 2>/dev/null)
+    LOW_DISK_GUARD=$(awk -F'=' '$1=="LOW_DISK_GUARD"{print $2+0}' "$POLICY_F" 2>/dev/null)
+  fi
+  [ -z "$RET_DAYS" ] || [ "$RET_DAYS" -le 0 ] && RET_DAYS=7
+  L_BYTES=0
+  [ -f "$LEDGER_JSON" ] && L_BYTES=$(wc -c < "$LEDGER_JSON" 2>/dev/null | tr -d ' ')
+  M_BYTES=0
+  S_CNT=0
+  OLD_TS=0
+  NEW_TS=0
+  if [ -f "$METRICS_F" ]; then
+    M_BYTES=$(wc -c < "$METRICS_F" 2>/dev/null | tr -d ' ')
+    S_CNT=$(wc -l < "$METRICS_F" 2>/dev/null | tr -d ' ')
+    FIRST_L=$(head -n 1 "$METRICS_F" 2>/dev/null)
+    LAST_L=$(tail -n 1 "$METRICS_F" 2>/dev/null)
+    OLD_TS=$(printf '%s' "$FIRST_L" | awk '{if(match($0,/"t":[0-9]+/)){s=substr($0,RSTART+4,RLENGTH-4);print s+0}}')
+    NEW_TS=$(printf '%s' "$LAST_L" | awk '{if(match($0,/"t":[0-9]+/)){s=substr($0,RSTART+4,RLENGTH-4);print s+0}}')
+  fi
+  DISK_LINE=$(df -k / 2>/dev/null | awk 'NR==2 {printf "%d %d %d", $2*1024, $3*1024, $4*1024}')
+  DISK_T=$(echo "$DISK_LINE" | awk '{print $1+0}')
+  DISK_U=$(echo "$DISK_LINE" | awk '{print $2+0}')
+  DISK_F=$(echo "$DISK_LINE" | awk '{print $3+0}')
+  echo "SCHEMA_VER=${SCHEMA_VER:-0}"
+  echo "LEDGER_BYTES=${L_BYTES:-0}"
+  echo "METRICS_BYTES=${M_BYTES:-0}"
+  echo "SAMPLE_COUNT=${S_CNT:-0}"
+  echo "OLDEST_TS=${OLD_TS:-0}"
+  echo "NEWEST_TS=${NEW_TS:-0}"
+  echo "RETENTION_DAYS=${RET_DAYS:-7}"
+  echo "LAST_PRUNE_AT=${LAST_PRUNE:-0}"
+  echo "LOW_DISK_GUARD=${LOW_DISK_GUARD:-0}"
+  echo "DISK_TOTAL=${DISK_T:-0}"
+  echo "DISK_USED=${DISK_U:-0}"
+  echo "DISK_FREE=${DISK_F:-0}"
+  exit 0
+fi
+
+if [ "$ACTION" = "metrics_history" ]; then
+  HOURS="${EXTRA:-24}"
+  case "$HOURS" in ''|*[!0-9]*) HOURS=24 ;; esac
+  [ "$HOURS" -lt 1 ] && HOURS=1
+  [ "$HOURS" -gt 168 ] && HOURS=168
+  METRICS_F="${SB_DIR}/metrics_history.jsonl"
+  [ ! -f "$METRICS_F" ] && [ -f /var/lib/nodedeck/metrics_history.jsonl ] && METRICS_F="/var/lib/nodedeck/metrics_history.jsonl"
+  NOW_TS=$(date +%s)
+  CUTOFF=$((NOW_TS - HOURS * 3600))
+  if [ -f "$METRICS_F" ]; then
+    awk -v cut="$CUTOFF" '
+      /"t":/ {
+        if (match($0, /"t":[0-9]+/)) {
+          ts = substr($0, RSTART + 4, RLENGTH - 4) + 0
+          if (ts >= cut) lines[++n] = $0
+        }
+      }
+      END {
+        if (n <= 360) {
+          for (i = 1; i <= n; i++) print lines[i]
+        } else {
+          step = n / 360.0
+          idx = 1.0
+          cnt = 0
+          while (int(idx) <= n && cnt < 359) {
+            print lines[int(idx)]
+            idx += step
+            cnt++
+          }
+          print lines[n]
+        }
+      }
+    ' "$METRICS_F"
+  fi
   exit 0
 fi
 
@@ -246,17 +336,40 @@ if [ "$ACTION" = "ledger_install" ]; then
 
   cat <<'NODEDECK_LEDGER_EOF' > /usr/local/bin/nodedeck-ledger.sh
 #!/bin/sh
+# NODEDECK_LEDGER_SCHEMA=2
 SB_CFG="${1:-/usr/local/etc/sing-box/config.json}"
 SB_DIR=$(dirname "$SB_CFG")
 TSV="${SB_DIR}/.nodedeck_ledger.tsv"
+IP_TSV="${SB_DIR}/.nodedeck_ip_history.tsv"
+CONC_TSV="${SB_DIR}/.nodedeck_concurrent.tsv"
 META="${SB_DIR}/.nodedeck_ledger.meta"
+POLICY_FILE="${SB_DIR}/.nodedeck_policy"
 JSON="${SB_DIR}/traffic_ledger.json"
+METRICS="${SB_DIR}/metrics_history.jsonl"
 PREV="/run/nodedeck-ledger.prev"
 CUR_FILE="/run/nodedeck-ledger.cur"
 POLL_SEC=10
 FLUSH_TICKS=3
+METRICS_TICKS=6
+PRUNE_TICKS=60
+DEFAULT_RETENTION_DAYS=7
+MAX_METRICS_LINES=10080
 
 mkdir -p /run 2>/dev/null || true
+
+read_retention_days() {
+  rd=$DEFAULT_RETENTION_DAYS
+  if [ -f "$POLICY_FILE" ]; then
+    v=$(awk -F'=' '$1=="RETENTION_DAYS"{print $2+0}' "$POLICY_FILE" 2>/dev/null)
+    case "$v" in 1|3|7|14|30) rd=$v ;; esac
+  fi
+  echo "$rd"
+}
+
+save_policy() {
+  printf 'RETENTION_DAYS=%s\nLAST_PRUNE_AT=%s\nLOW_DISK_GUARD=%s\n' "$1" "$2" "$3" > "${POLICY_FILE}.tmp" \
+    && chmod 600 "${POLICY_FILE}.tmp" 2>/dev/null && mv -f "${POLICY_FILE}.tmp" "$POLICY_FILE"
+}
 
 extract_clash_field() {
   awk -v key="$1" '
@@ -277,31 +390,150 @@ write_json() {
   CUR_DAY=$(date +%Y-%m-%d)
   CUR_MON=$(date +%Y-%m)
   TMP="${JSON}.tmp"
+  [ -f "$IP_TSV" ] || : > "$IP_TSV"
+  [ -f "$CONC_TSV" ] || : > "$CONC_TSV"
   awk -F'\t' -v now="$NOW_TS" -v day="$CUR_DAY" -v mon="$CUR_MON" '
     function jesc(s) {
       gsub(/\\/, "\\\\", s)
       gsub(/"/, "\\\"", s)
       return s
     }
-    BEGIN {
-      printf "{\"version\":1,\"updatedAt\":%s,\"day\":\"%s\",\"month\":\"%s\",\"users\":{", now, day, mon
+    FILENAME == ARGV[1] {
+      if (NF >= 7 && $1 != "") {
+        u = $1
+        uk[u] = 1
+        tu[u]=$2+0; td[u]=$3+0; mu[u]=$4+0; md[u]=$5+0; au[u]=$6+0; ad[u]=$7+0
+      }
+      next
+    }
+    FILENAME == ARGV[2] {
+      if (NF >= 6 && $1 != "" && $2 != "") {
+        u = $1; uk[u] = 1
+        ic[u]++
+        k = u SUBSEP ic[u]
+        i_ip[k] = $2; i_sub[k] = $3; i_v6[k] = ($4 == "1" ? "true" : "false")
+        i_fs[k] = $5 + 0; i_ls[k] = $6 + 0; i_hits[k] = (NF >= 7 ? $7 + 0 : 1)
+      }
+      next
+    }
+    FILENAME == ARGV[3] {
+      if (NF >= 4 && $1 != "") {
+        u = $1; uk[u] = 1
+        c_peak[u] = $2 + 0; c_at[u] = $3 + 0; c_ips[u] = $4
+      }
+      next
+    }
+    END {
+      printf "{\"version\":2,\"updatedAt\":%s,\"day\":\"%s\",\"month\":\"%s\",\"users\":{", now, day, mon
       first = 1
+      for (u in uk) {
+        if (!first) printf ","
+        first = 0
+        printf "\"%s\":{\"todayUp\":%.0f,\"todayDown\":%.0f,\"monthUp\":%.0f,\"monthDown\":%.0f,\"totalUp\":%.0f,\"totalDown\":%.0f,\"peakConcurrentSubnets24h\":%d,\"lastConcurrentAt\":%.0f,\"lastConcurrentIps\":[",
+          jesc(u), tu[u]+0, td[u]+0, mu[u]+0, md[u]+0, au[u]+0, ad[u]+0, c_peak[u]+0, c_at[u]+0
+        if (c_ips[u] != "") {
+          nc = split(c_ips[u], carr, ",")
+          cf = 1
+          for (ci = 1; ci <= nc; ci++) {
+            if (carr[ci] == "") continue
+            if (!cf) printf ","
+            cf = 0
+            printf "\"%s\"", jesc(carr[ci])
+          }
+        }
+        printf "],\"recentIps\":["
+        ipf = 1
+        for (ii = 1; ii <= ic[u] + 0; ii++) {
+          k = u SUBSEP ii
+          if (!ipf) printf ","
+          ipf = 0
+          printf "{\"ip\":\"%s\",\"subnet\":\"%s\",\"isIpv6\":%s,\"firstSeen\":%.0f,\"lastSeen\":%.0f,\"hits\":%.0f}",
+            jesc(i_ip[k]), jesc(i_sub[k]), i_v6[k], i_fs[k], i_ls[k], i_hits[k]
+        }
+        printf "]}"
+      }
+      printf "}}\n"
     }
-    NF >= 7 && $1 != "" {
-      if (!first) printf ","
-      first = 0
-      printf "\"%s\":{\"todayUp\":%.0f,\"todayDown\":%.0f,\"monthUp\":%.0f,\"monthDown\":%.0f,\"totalUp\":%.0f,\"totalDown\":%.0f}",
-        jesc($1), $2+0, $3+0, $4+0, $5+0, $6+0, $7+0
-    }
-    END { printf "}}\n" }
-  ' "$TSV" > "$TMP" 2>/dev/null && chmod 600 "$TMP" 2>/dev/null && mv -f "$TMP" "$JSON"
+  ' "$TSV" "$IP_TSV" "$CONC_TSV" > "$TMP" 2>/dev/null && chmod 600 "$TMP" 2>/dev/null && mv -f "$TMP" "$JSON"
   printf '%s\t%s\t%s\n' "$CUR_DAY" "$CUR_MON" "$NOW_TS" > "${META}.tmp" && mv -f "${META}.tmp" "$META"
+}
+
+prune_storage() {
+  RET_D=$(read_retention_days)
+  NOW_P=$(date +%s)
+  CUTOFF=$((NOW_P - RET_D * 86400))
+  DAY_CUTOFF=$((NOW_P - 86400))
+  if [ -f "$METRICS" ]; then
+    awk -v cut="$CUTOFF" '
+      /"t":/ {
+        if (match($0, /"t":[0-9]+/)) {
+          ts = substr($0, RSTART + 4, RLENGTH - 4) + 0
+          if (ts >= cut) print $0
+        }
+      }
+    ' "$METRICS" | tail -n "$MAX_METRICS_LINES" > "${METRICS}.tmp" 2>/dev/null && chmod 600 "${METRICS}.tmp" 2>/dev/null && mv -f "${METRICS}.tmp" "$METRICS"
+  fi
+  if [ -f "$IP_TSV" ]; then
+    awk -F'\t' -v cut="$CUTOFF" 'NF>=6 && ($6+0)>=cut { print $0 }' "$IP_TSV" > "${IP_TSV}.tmp" 2>/dev/null && mv -f "${IP_TSV}.tmp" "$IP_TSV"
+  fi
+  if [ -f "$CONC_TSV" ]; then
+    awk -F'\t' -v cut="$DAY_CUTOFF" 'NF>=4 && ($3+0)>=cut { print $0 }' "$CONC_TSV" > "${CONC_TSV}.tmp" 2>/dev/null && mv -f "${CONC_TSV}.tmp" "$CONC_TSV"
+  fi
+  save_policy "$RET_D" "$NOW_P" "${LOW_DISK_FLAG:-0}"
+}
+
+append_metric() {
+  DISK_K=$(df -k / 2>/dev/null | awk 'NR==2 {printf "%d %d %d", $2, $3, $4}')
+  DK_T=$(echo "$DISK_K" | awk '{print $1+0}')
+  DK_U=$(echo "$DISK_K" | awk '{print $2+0}')
+  DK_F=$(echo "$DISK_K" | awk '{print $3+0}')
+  DISK_PCT=$(awk -v u="$DK_U" -v t="$DK_T" 'BEGIN{if(t<=0) print "0.0"; else printf "%.1f", 100.0*u/t}')
+  LOW_DISK_FLAG=0
+  if [ "$DK_T" -gt 0 ] && { [ "$DK_F" -lt 524288 ] || awk -v p="$DISK_PCT" 'BEGIN{exit !(p >= 92.0)}'; }; then
+    LOW_DISK_FLAG=1
+    if [ -f "$METRICS" ]; then
+      tail -n 720 "$METRICS" > "${METRICS}.tmp" 2>/dev/null && mv -f "${METRICS}.tmp" "$METRICS"
+    fi
+    save_policy "$(read_retention_days)" "$(date +%s)" "1"
+    return
+  fi
+
+  C_NOW=$(awk '/^cpu / {print $5, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat 2>/dev/null)
+  CPU_PCT="0.0"
+  if [ -n "$PREV_CPU" ] && [ -n "$C_NOW" ]; then
+    CPU_PCT=$(awk -v c1="$PREV_CPU" -v c2="$C_NOW" 'BEGIN{split(c1,a," ");split(c2,b," ");dt=b[2]-a[2];if(dt<=0)dt=1;printf "%.1f",100.0*(1.0-(b[1]-a[1])/dt)}')
+  fi
+  PREV_CPU="$C_NOW"
+
+  MEM_PCT=$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}/^MemFree:/{f=$2}END{if(!a)a=f;if(t<=0)print "0.0";else{u=t-a;if(u<0)u=0;printf "%.1f",100.0*u/t}}' /proc/meminfo 2>/dev/null)
+  NET_NOW=$(awk 'NR>2 && $1 !~ /^(lo|wg|tun|tap|docker|veth|br-|virbr):/ {gsub(/:/,"",$1); printf "%s %s %s", $1, $2, $10; exit}' /proc/net/dev 2>/dev/null)
+  N_TS=$(date +%s)
+  RX_BPS_PART=""
+  TX_BPS_PART=""
+  if [ -n "$PREV_NET" ] && [ -n "$NET_NOW" ]; then
+    DT_N=$((N_TS - PREV_NET_TS))
+    if [ "$DT_N" -ge 1 ] && [ "$DT_N" -le 300 ]; then
+      RATES=$(awk -v p="$PREV_NET" -v c="$NET_NOW" -v dt="$DT_N" 'BEGIN{split(p,a," ");split(c,b," ");if(a[1]==b[1] && b[2]>=a[2] && b[3]>=a[3]) printf "%.0f %.0f", (b[2]-a[2])/dt, (b[3]-a[3])/dt}')
+      if [ -n "$RATES" ]; then
+        RX_V=$(echo "$RATES" | awk '{print $1}')
+        TX_V=$(echo "$RATES" | awk '{print $2}')
+        RX_BPS_PART=",\"rx\":${RX_V}"
+        TX_BPS_PART=",\"tx\":${TX_V}"
+      fi
+    fi
+  fi
+  PREV_NET="$NET_NOW"
+  PREV_NET_TS="$N_TS"
+  printf '{"t":%s,"c":%s,"m":%s,"d":%s%s%s}\n' "$N_TS" "${CPU_PCT:-0}" "${MEM_PCT:-0}" "${DISK_PCT:-0}" "$RX_BPS_PART" "$TX_BPS_PART" >> "$METRICS"
+  chmod 600 "$METRICS" 2>/dev/null || true
 }
 
 trap 'write_json; exit 0' TERM INT
 
 [ -f "$TSV" ] || : > "$TSV"
-chmod 600 "$TSV" 2>/dev/null || true
+[ -f "$IP_TSV" ] || : > "$IP_TSV"
+[ -f "$CONC_TSV" ] || : > "$CONC_TSV"
+chmod 600 "$TSV" "$IP_TSV" "$CONC_TSV" 2>/dev/null || true
 
 SEED_ONLY=0
 if [ -f "$META" ]; then
@@ -312,15 +544,22 @@ if [ -f "$META" ]; then
   fi
 fi
 : > "$PREV"
+PREV_CPU=$(awk '/^cpu / {print $5, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat 2>/dev/null)
+PREV_NET=$(awk 'NR>2 && $1 !~ /^(lo|wg|tun|tap|docker|veth|br-|virbr):/ {gsub(/:/,"",$1); printf "%s %s %s", $1, $2, $10; exit}' /proc/net/dev 2>/dev/null)
+PREV_NET_TS=$(date +%s)
+prune_storage
 write_json
 
 SINCE_FLUSH=3
+SINCE_METRIC=5
+SINCE_PRUNE=0
 DIRTY=0
 while true; do
   ADDR=$(extract_clash_field "external_controller")
   SEC=$(extract_clash_field "secret")
   CUR_DAY=$(date +%Y-%m-%d)
   CUR_MON=$(date +%Y-%m)
+  NOW_SEC=$(date +%s)
   PREV_DAY=$(awk -F'\t' 'NR==1{print $1}' "$META" 2>/dev/null)
   PREV_MON=$(awk -F'\t' 'NR==1{print $2}' "$META" 2>/dev/null)
 
@@ -390,6 +629,7 @@ while true; do
                 if (cid == "") continue
                 up = jnum(c, "upload")
                 dn = jnum(c, "download")
+                sip = jstr(c, "sourceIP")
                 u = jstr(c, "user")
                 if (u == "") u = jstr(c, "inboundUser")
                 if (u == "") u = jstr(c, "authUser")
@@ -409,12 +649,87 @@ while true; do
                   if (rp != "" && index(rp, "/") == 0 && rp !~ /^[0-9.:]+$/) u = rp
                 }
                 if (u == "") u = "默认用户"
-                printf "%s\t%s\t%.0f\t%.0f\n", cid, u, up, dn
+                printf "%s\t%s\t%.0f\t%.0f\t%s\n", cid, u, up, dn, sip
               }
             }
           }
         }
       ' > "$CUR_FILE"
+
+      # 更新成员最近来源 IP 与同刻并发网段轨迹
+      awk -F'\t' -v OFS='\t' -v now="$NOW_SEC" -v out_ip="${IP_TSV}.tmp" -v out_conc="${CONC_TSV}.tmp" '
+        function norm_subnet(ip,   n, a) {
+          gsub(/^\[|\].*$/, "", ip)
+          sub(/^::ffff:/, "", ip)
+          if (ip == "" || ip == "127.0.0.1" || ip == "::1" || ip == "0.0.0.0" || ip == "::") return ""
+          if (index(ip, ":") > 0) {
+            n = split(ip, a, ":")
+            return a[1] ":" a[2] ":" a[3] ":" a[4] "::/64|1|" ip
+          }
+          n = split(ip, a, ".")
+          if (n == 4) return a[1] "." a[2] "." a[3] ".0/24|0|" ip
+          return ""
+        }
+        FILENAME == ARGV[1] {
+          if (NF >= 6 && $1 != "" && $2 != "") {
+            k = $1 SUBSEP $2
+            e_u[k]=$1; e_ip[k]=$2; e_sub[k]=$3; e_v6[k]=$4; e_fs[k]=$5+0; e_ls[k]=$6+0; e_h[k]=(NF>=7?$7+0:1)
+            ek[k] = 1
+          }
+          next
+        }
+        FILENAME == ARGV[2] {
+          if (NF >= 4 && $1 != "") {
+            cp[$1] = $2 + 0; ca[$1] = $3 + 0; ci[$1] = $4; ck[$1] = 1
+          }
+          next
+        }
+        {
+          u = $2; raw_ip = $5
+          res = norm_subnet(raw_ip)
+          if (res == "") next
+          split(res, parts, "|")
+          sub_key = parts[1]; is_v6 = parts[2]; ip = parts[3]
+          k = u SUBSEP ip
+          if (ek[k]) {
+            e_ls[k] = now
+            e_h[k] = e_h[k] + 1
+          } else {
+            ek[k] = 1; e_u[k] = u; e_ip[k] = ip; e_sub[k] = sub_key; e_v6[k] = is_v6; e_fs[k] = now; e_ls[k] = now; e_h[k] = 1
+          }
+          if (!tick_ip_seen[u, ip]) {
+            tick_ip_seen[u, ip] = 1
+            tick_ips[u] = (tick_ips[u] == "" ? ip : tick_ips[u] "," ip)
+            tick_u[u] = 1
+          }
+          if (!tick_sub_seen[u, sub_key]) {
+            tick_sub_seen[u, sub_key] = 1
+            if (is_v6 == "1") tick_v6[u]++
+            else tick_v4[u]++
+          }
+        }
+        END {
+          for (u in tick_u) {
+            v4 = tick_v4[u] + 0; v6 = tick_v6[u] + 0; tot = v4 + v6
+            if (v4 >= 2 || v6 >= 2 || tot >= 3) {
+              if (tot > cp[u] + 0) cp[u] = tot
+              ca[u] = now
+              ci[u] = tick_ips[u]
+              ck[u] = 1
+            } else if (tot > 0 && cp[u] + 0 < 1) {
+              cp[u] = 1; ck[u] = 1
+            }
+          }
+          for (k in ek) {
+            print e_u[k], e_ip[k], e_sub[k], e_v6[k], e_fs[k], e_ls[k], e_h[k] > out_ip
+          }
+          for (u in ck) {
+            print u, cp[u]+0, ca[u]+0, ci[u] > out_conc
+          }
+        }
+      ' "$IP_TSV" "$CONC_TSV" "$CUR_FILE" 2>/dev/null
+      [ -f "${IP_TSV}.tmp" ] && mv -f "${IP_TSV}.tmp" "$IP_TSV"
+      [ -f "${CONC_TSV}.tmp" ] && mv -f "${CONC_TSV}.tmp" "$CONC_TSV"
 
       if [ "$SEED_ONLY" = "1" ]; then
         awk -F'\t' -v OFS='\t' '{print $1,$3,$4}' "$CUR_FILE" > "$PREV"
@@ -464,10 +779,25 @@ while true; do
     fi
   fi
 
+  SINCE_METRIC=$((SINCE_METRIC + 1))
+  if [ "$SINCE_METRIC" -ge "$METRICS_TICKS" ]; then
+    append_metric
+    SINCE_METRIC=0
+  fi
+
+  SINCE_PRUNE=$((SINCE_PRUNE + 1))
+  if [ "$SINCE_PRUNE" -ge "$PRUNE_TICKS" ]; then
+    prune_storage
+    SINCE_PRUNE=0
+  fi
+
   SINCE_FLUSH=$((SINCE_FLUSH + 1))
   if [ "$DIRTY" = "1" ] && [ "$SINCE_FLUSH" -ge "$FLUSH_TICKS" ]; then
     write_json
     DIRTY=0
+    SINCE_FLUSH=0
+  elif [ "$SINCE_FLUSH" -ge 6 ]; then
+    write_json
     SINCE_FLUSH=0
   fi
   sleep "$POLL_SEC"
@@ -604,6 +934,50 @@ if [ "$ACTION" = "ledger_reset" ]; then
   else
     echo "已清零成员「${UNAME}」的账本统计"
   fi
+  exit 0
+fi
+
+if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_clear_ip" ] || [ "$ACTION" = "ledger_purge_history" ] || [ "$ACTION" = "ledger_set_policy" ]; then
+  METRICS="${SB_DIR}/metrics_history.jsonl"
+  IP_TSV="${SB_DIR}/.nodedeck_ip_history.tsv"
+  CONC_TSV="${SB_DIR}/.nodedeck_concurrent.tsv"
+  POLICY_F="${SB_DIR}/.nodedeck_policy"
+  NOW_TS=$(date +%s)
+  RET_D=7
+  if [ -f "$POLICY_F" ]; then
+    V=$(awk -F'=' '$1=="RETENTION_DAYS"{print $2+0}' "$POLICY_F" 2>/dev/null)
+    case "$V" in 1|3|7|14|30) RET_D=$V ;; esac
+  fi
+  if [ "$ACTION" = "ledger_set_policy" ]; then
+    case "$EXTRA" in
+      1|3|7|14|30) RET_D="$EXTRA" ;;
+      *) echo "ERROR: 保留天数仅支持 1/3/7/14/30" >&2; exit 1 ;;
+    esac
+  fi
+  if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_purge_history" ]; then
+    : > "$METRICS" 2>/dev/null || true
+    chmod 600 "$METRICS" 2>/dev/null || true
+  fi
+  if [ "$ACTION" = "ledger_clear_ip" ] || [ "$ACTION" = "ledger_purge_history" ]; then
+    : > "$IP_TSV" 2>/dev/null || true
+    : > "$CONC_TSV" 2>/dev/null || true
+  fi
+  if [ "$ACTION" = "ledger_set_policy" ] && [ -f "$METRICS" ]; then
+    CUTOFF=$((NOW_TS - RET_D * 86400))
+    awk -v cut="$CUTOFF" '/"t":/{if(match($0,/"t":[0-9]+/)){if(substr($0,RSTART+4,RLENGTH-4)+0>=cut)print $0}}' "$METRICS" > "${METRICS}.tmp" 2>/dev/null && mv -f "${METRICS}.tmp" "$METRICS"
+  fi
+  printf 'RETENTION_DAYS=%s\nLAST_PRUNE_AT=%s\nLOW_DISK_GUARD=0\n' "$RET_D" "$NOW_TS" > "${POLICY_F}.tmp" && chmod 600 "${POLICY_F}.tmp" 2>/dev/null && mv -f "${POLICY_F}.tmp" "$POLICY_F"
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
+    systemctl restart nodedeck-ledger >/dev/null 2>&1 || true
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
+    rc-service nodedeck-ledger restart >/dev/null 2>&1 || true
+  fi
+  case "$ACTION" in
+    ledger_prune_metrics) echo "已清空节点历史资源曲线（成员流量账本已保留）" ;;
+    ledger_clear_ip) echo "已清空成员来源 IP 与并发共用历史（成员流量账本已保留）" ;;
+    ledger_purge_history) echo "已清空节点历史曲线与成员 IP 轨迹（累计流量账本已保留）" ;;
+    ledger_set_policy) echo "已更新历史保留策略为 ${RET_D} 天并完成即时滚动清理" ;;
+  esac
   exit 0
 fi
 

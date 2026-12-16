@@ -7,7 +7,7 @@ pub mod ssh;
 
 pub use audit::{
     close_alpine_conn, configure_alpine_audit, fetch_alpine_audit, fetch_alpine_clash_info,
-    manage_alpine_ledger,
+    fetch_alpine_metrics_history, manage_alpine_ledger,
 };
 pub use config::{
     fetch_alpine_config, mutate_alpine_inbound, InboundMutateInput,

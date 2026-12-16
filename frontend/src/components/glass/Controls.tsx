@@ -124,10 +124,12 @@ export function GlassEmptyState({ title, description, icon: Icon = Inbox, childr
 export function GlassNoticeBanner({
   message,
   onRetry,
+  actionLabel = "重试",
   tone = "danger",
 }: {
   message: string
   onRetry?: () => void
+  actionLabel?: string
   tone?: Tone
 }) {
   return (
@@ -137,7 +139,7 @@ export function GlassNoticeBanner({
       {onRetry && (
         <GlassButton variant="ghost" onClick={onRetry}>
           <RefreshCw size={14} />
-          重试
+          {actionLabel}
         </GlassButton>
       )}
     </div>

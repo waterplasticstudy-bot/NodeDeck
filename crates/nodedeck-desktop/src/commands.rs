@@ -8,8 +8,9 @@ use nodedeck_core::{
     alpine::InboundMutateInput,
     dns_check::DnsVerifyReport,
     provision::{InstallReport, InstallSingboxRequest, PreflightReport},
-    service::NodeUsersScanResult,
+    service::{NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult},
     ssh_client::SshTarget,
+    telemetry_store::{record_audit_snapshot, TelemetryCacheSnapshot},
     terminal::{PtyEvent, PtySessionInfo},
     tunnel::TunnelInfo,
 };
@@ -78,6 +79,11 @@ fn domain_get_constants() -> DomainConstants {
         pty_frame_bytes: PTY_COALESCE_MAX_BYTES,
         mihomo_delay_ms: DEFAULT_MIHOMO_DELAY_MS,
         mihomo_delay_url: MIHOMO_DELAY_TEST_URL,
+        telemetry_gap_break_ms: TELEMETRY_GAP_BREAK_MS,
+        remote_history_allowed_days: REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
+        remote_history_allowed_hours: REMOTE_HISTORY_ALLOWED_HOURS,
+        remote_ledger_schema_version: REMOTE_LEDGER_SCHEMA_VERSION,
+        member_sharing_subnet_threshold: MEMBER_SHARING_CONCURRENT_SUBNET_THRESHOLD,
     }
 }
 
@@ -221,6 +227,7 @@ macro_rules! dispatch {
 #[tauri::command]
 async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView> {
     let session = state.session.read().await;
+    let is_demo = session.is_demo();
     let raw = match &session.backend {
         Backend::Demo(demo) => demo.lock().await.get_audit(&node_id)?,
         Backend::Live(core) => core.get_audit(&node_id).await?,
@@ -230,7 +237,17 @@ async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    AuditView::sample(&mut tracker, &node_id, raw, now)
+    let view = AuditView::sample(&mut tracker, &node_id, raw, now)?;
+    if !is_demo {
+        let nid = node_id.clone();
+        let summary = view.sharing_summary.clone();
+        let sh = view.details.get("storageHealth").cloned();
+        let _ = tokio::task::spawn_blocking(move || {
+            record_audit_snapshot(&nid, summary, sh);
+        })
+        .await;
+    }
+    Ok(view)
 }
 
 #[tauri::command]
@@ -254,6 +271,33 @@ async fn fetch_subscription_snapshot(
 #[tauri::command]
 async fn fetch_overview(state: Desktop<'_>, node_id: String) -> IpcResult<Overview> {
     decode(dispatch!(state, get_overview(&node_id))?)
+}
+
+#[tauri::command]
+async fn load_telemetry_cache(state: Desktop<'_>) -> IpcResult<TelemetryCacheSnapshot> {
+    Ok(dispatch!(state, load_telemetry_cache()))
+}
+
+#[tauri::command]
+async fn clear_telemetry_cache(
+    state: Desktop<'_>,
+    node_id: Option<String>,
+) -> IpcResult<TelemetryCacheSnapshot> {
+    dispatch!(state, clear_telemetry_cache(node_id))
+}
+
+#[tauri::command]
+async fn scan_all_nodes_overview(state: Desktop<'_>) -> IpcResult<Vec<NodeOverviewScanResult>> {
+    dispatch!(state, scan_all_nodes_overview())
+}
+
+#[tauri::command]
+async fn fetch_node_history(
+    state: Desktop<'_>,
+    node_id: String,
+    hours: u32,
+) -> IpcResult<NodeHistoryResult> {
+    dispatch!(state, fetch_node_history(&node_id, hours))
 }
 
 #[tauri::command]
@@ -355,6 +399,7 @@ async fn manage_ledger(
     action: LedgerAction,
     username: Option<String>,
     scope: Option<String>,
+    retention_days: Option<u32>,
 ) -> IpcResult<Operation> {
     decode(dispatch!(
         state,
@@ -362,7 +407,8 @@ async fn manage_ledger(
             &node_id,
             action.as_str(),
             username.as_deref(),
-            scope.as_deref()
+            scope.as_deref(),
+            retention_days
         )
     )?)
 }
@@ -678,6 +724,10 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         mihomo_set_mode,
         fetch_subscription_snapshot,
         fetch_overview,
+        load_telemetry_cache,
+        clear_telemetry_cache,
+        scan_all_nodes_overview,
+        fetch_node_history,
         run_ipcheck,
         fetch_nat_exits,
         switch_nat_exit,
