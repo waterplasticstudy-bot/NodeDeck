@@ -98,6 +98,45 @@ export const uiConfig = {
     trafficWarnPct: 80, // 流量达到此配额百分比时提示预警
     resourceWarnPct: 80, // CPU、内存或磁盘达到此占用百分比时提示偏高
   },
+  // 三网探针一键预设模板（官方运营商省级公开 DNS ICMP 及华南三网 TCPing 参考点，点击仅填充草稿，由用户实测后保存）
+  probePresets: [
+    {
+      id: "gd-icmp",
+      label: "华南·广东 (ICMP)",
+      targets: {
+        ct: { host: "202.96.128.86", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+        cu: { host: "221.5.88.88", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+        cm: { host: "211.136.192.6", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+      },
+    },
+    {
+      id: "sh-icmp",
+      label: "华东·上海 (ICMP)",
+      targets: {
+        ct: { host: "202.96.209.133", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+        cu: { host: "210.22.70.3", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+        cm: { host: "211.136.112.50", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+      },
+    },
+    {
+      id: "bj-icmp",
+      label: "华北·北京 (ICMP)",
+      targets: {
+        ct: { host: "219.141.136.10", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+        cu: { host: "202.106.0.20", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+        cm: { host: "221.130.33.52", proto: "icmp" as const, port: "443", timeoutMs: 1000 },
+      },
+    },
+    {
+      id: "gd-tcp",
+      label: "广东三网 (TCP 80)",
+      targets: {
+        ct: { host: "183.36.23.111", proto: "tcping" as const, port: "80", timeoutMs: 1000 },
+        cu: { host: "112.90.211.100", proto: "tcping" as const, port: "80", timeoutMs: 1000 },
+        cm: { host: "183.240.65.191", proto: "tcping" as const, port: "80", timeoutMs: 1000 },
+      },
+    },
+  ],
 }
 
 export const accents = {

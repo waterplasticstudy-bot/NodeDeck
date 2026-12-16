@@ -20,6 +20,7 @@ import {
   GlassSegmented,
   type Tone,
 } from "./glass"
+import { uiConfig } from "../config/uiConfig"
 import { useApp } from "../context/AppContext"
 import { api, isDesktop } from "../services/api"
 import type {
@@ -183,6 +184,17 @@ export function GlassProbeTargetDrawer({
   const estBytes = useMemo(() => estimateMonthlyBytes(draft, cadence), [draft, cadence])
   const hasValidationErr = Object.keys(validationErrors).length > 0
   const needsUpgrade = snapshot != null && snapshot.caps.status !== "ready"
+
+  function applyPreset(presetId: string) {
+    const preset = uiConfig.probePresets.find((p) => p.id === presetId)
+    if (!preset) return
+    setDraft({
+      ct: { enabled: true, ...preset.targets.ct },
+      cu: { enabled: true, ...preset.targets.cu },
+      cm: { enabled: true, ...preset.targets.cm },
+    })
+    setTrialResult(undefined)
+  }
 
   function buildCandidates(): Record<Carrier, ProbeTarget | null> {
     const mk = (c: Carrier): ProbeTarget | null => {
@@ -401,6 +413,25 @@ export function GlassProbeTargetDrawer({
             <GlassPill tone={estBytes <= constants.probeMonthlyBudgetBytes ? "good" : "warn"}>
               预估 {formatBytes(estBytes)} / 31天
             </GlassPill>
+          </div>
+          <div className="stack probe-preset-box">
+            <div className="row between">
+              <span className="muted">快速填入三网预设</span>
+              <span className="muted probe-preset-tip">填完可点下方「立即测速 (3s)」验证</span>
+            </div>
+            <div className="row probe-preset-pills">
+              {uiConfig.probePresets.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className="probe-preset-btn"
+                  disabled={loading || saving}
+                  onClick={() => applyPreset(preset.id)}
+                >
+                  {preset.label}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 

@@ -261,13 +261,39 @@
 .probe-drawer-body { gap: 14px; }
 .probe-drawer-controls { gap: 10px; }
 .probe-budget-hint { font-size: var(--fs-caption); gap: 8px; flex-wrap: wrap; }
+.probe-preset-box { gap: 6px; padding-top: 2px; font-size: var(--fs-caption); }
+.probe-preset-tip { font-size: 10.5px; }
+.probe-preset-pills { flex-wrap: wrap; gap: 6px; }
+.probe-preset-btn {
+  appearance: none;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: var(--pill-radius);
+  padding: 4px 10px;
+  font-size: var(--fs-caption);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--fast), border-color var(--fast), color var(--fast);
+}
+.probe-preset-btn:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  color: var(--accent-ink);
+}
+.probe-preset-btn:disabled { opacity: .5; cursor: not-allowed; }
 .probe-target-cards { gap: 10px; }
 .probe-target-card { padding: 12px 14px; gap: 10px; }
 .probe-enable-toggle { gap: 7px; cursor: pointer; font-size: var(--fs-body); }
 .probe-target-inputs {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 78px 88px;
+  grid-template-columns: minmax(0, 1fr) 72px 104px;
   gap: 8px;
+}
+.probe-target-inputs input,
+.probe-target-inputs select {
+  min-width: 0;
+  padding-inline: 9px;
 }
 .probe-inline-err { margin: 0; color: var(--danger-ink); font-size: var(--fs-caption); }
 .probe-trial-panel { padding: 12px 14px; gap: 10px; }
