@@ -3,9 +3,9 @@
 use crate::state::IpcResult;
 use nodedeck_domain::{
     audit_engine::{
-        assess_all_members_sharing, is_domestic_leak_domain, is_suspicious_location_domain,
-        parse_conn_rows, summarize_node_sharing, AuditConnRow, AuditRates, AuditTracker,
-        MemberSharingAssessment, NodeSharingSummary,
+        assess_all_members_sharing_with_context, extract_relay_ips, is_domestic_leak_domain,
+        is_suspicious_location_domain, parse_conn_rows, summarize_node_sharing, AuditConnRow,
+        AuditRates, AuditTracker, MemberSharingAssessment, NodeSharingSummary,
     },
     client_export::{ExportOptions, ExportValidation, ScenarioTemplate},
     constants::ProtocolSpec,
@@ -52,7 +52,9 @@ action_type!(MemberAction { Add => "add", Edit => "edit", Pause => "pause", Resu
 action_type!(LedgerAction {
     Install => "install",
     Disable => "disable",
+    Restart => "restart",
     ResetUser => "reset_user",
+    ResetMemberMonth => "reset_member_month",
     PruneMetrics => "prune_metrics",
     ClearIpHistory => "clear_ip_history",
     PurgeHistory => "purge_history",
@@ -83,6 +85,25 @@ pub struct DomainConstants {
     pub remote_history_allowed_hours: &'static [u32],
     pub remote_ledger_schema_version: u32,
     pub member_sharing_subnet_threshold: usize,
+    pub member_sharing_carrier_prefix_v4: u8,
+    pub member_sharing_sustain_min_secs: u64,
+    pub window_visibility_event: &'static str,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberDisconnectResult {
+    pub ok: bool,
+    #[serde(default)]
+    pub matched: usize,
+    #[serde(default)]
+    pub closed: usize,
+    #[serde(default)]
+    pub already_gone: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub message: String,
 }
 
 #[derive(Serialize)]
@@ -385,6 +406,8 @@ pub struct Panel {
 pub struct AuditView {
     upload_total: u64,
     download_total: u64,
+    total_active_connections: usize,
+    truncated: bool,
     rates: AuditRates,
     connections: Vec<FlaggedConnection>,
     recent: Vec<FlaggedConnection>,
@@ -412,12 +435,28 @@ fn flag(row: AuditConnRow) -> FlaggedConnection {
 }
 
 impl AuditView {
-    pub fn sample(tracker: &mut AuditTracker, id: &str, raw: Value, now: u64) -> IpcResult<Self> {
+    pub fn sample(
+        tracker: &mut AuditTracker,
+        id: &str,
+        raw: Value,
+        now: u64,
+        config: &AppConfig,
+        is_demo: bool,
+    ) -> IpcResult<Self> {
         let mut rows = parse_conn_rows(&raw);
         let mut details: Fields = decode(raw)?;
         details.remove("connections");
         let upload_total = decode(details.remove("uploadTotal").unwrap_or_default())?;
         let download_total = decode(details.remove("downloadTotal").unwrap_or_default())?;
+        let total_active_connections = details
+            .remove("totalActiveConnections")
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .unwrap_or(rows.len());
+        let truncated = details
+            .remove("truncated")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(total_active_connections > rows.len());
         let rates = tracker.compute_rates(id, upload_total, download_total, &rows, now);
         let recent = tracker.merge_recent(id, &rows, now);
         for row in &mut rows {
@@ -433,17 +472,29 @@ impl AuditView {
                     .collect()
             })
             .unwrap_or_default();
-        let member_sharing = assess_all_members_sharing(
+        let relay_ips = extract_relay_ips(config, id);
+        let confirm = if is_demo {
+            None
+        } else {
+            Some(&mut tracker.concurrent_state)
+        };
+        let member_sharing = assess_all_members_sharing_with_context(
+            id,
             &configured_users,
             &rows,
             details.get("userSummary"),
             details.get("ledger"),
             now / 1000,
+            &relay_ips,
+            &config.member_policies,
+            confirm,
         );
         let sharing_summary = summarize_node_sharing(&member_sharing);
         Ok(Self {
             upload_total,
             download_total,
+            total_active_connections,
+            truncated,
             rates,
             details,
             connections: rows.into_iter().map(flag).collect(),

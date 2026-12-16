@@ -4,9 +4,10 @@ use super::config::{apply_alpine_json, extract_users_detail, read_for_update, sy
 use super::ssh::exec_alpine_script;
 use nodedeck_domain::model::NatNodeConfig;
 use nodedeck_domain::constants::{
-    DEFAULT_NAT_CLASH_API_PORT, REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
+    AUDIT_GLOBAL_SENTINEL, DEFAULT_NAT_CLASH_API_PORT, REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
     REMOTE_HISTORY_DEFAULT_RETENTION_DAYS, REMOTE_HISTORY_MAX_BYTES, REMOTE_LEDGER_SCHEMA_VERSION,
-    REMOTE_LEDGER_STALE_SEC,
+    REMOTE_LEDGER_STALE_SEC, STORAGE_LOW_DISK_FREE_BYTES, STORAGE_LOW_DISK_USED_PCT,
+    STORAGE_NEAR_LIMIT_PCT, UNATTRIBUTED_MEMBER_LABEL,
 };
 use nodedeck_domain::audit_engine::is_suspicious_location_domain;
 use crate::ssh_client::SshError;
@@ -153,8 +154,10 @@ pub async fn fetch_alpine_audit(
         0.0
     };
     let low_disk_guard = parse_u64("LOW_DISK_GUARD") > 0
-        || (disk_total > 0 && (disk_free < 512 * 1024 * 1024 || disk_pct >= 92.0));
-    let near_limit = used_bytes.saturating_mul(100) >= REMOTE_HISTORY_MAX_BYTES.saturating_mul(85);
+        || (disk_total > 0
+            && (disk_free < STORAGE_LOW_DISK_FREE_BYTES || disk_pct >= STORAGE_LOW_DISK_USED_PCT));
+    let near_limit = used_bytes.saturating_mul(100)
+        >= REMOTE_HISTORY_MAX_BYTES.saturating_mul(STORAGE_NEAR_LIMIT_PCT);
     let retention_days = {
         let rd = parse_u64("RETENTION_DAYS") as u32;
         if REMOTE_HISTORY_ALLOWED_RETENTION_DAYS.contains(&rd) {
@@ -163,6 +166,42 @@ pub async fn fetch_alpine_audit(
             REMOTE_HISTORY_DEFAULT_RETENTION_DAYS
         }
     };
+    let mut problems: Vec<Value> = Vec::new();
+    if !ledger_installed || !ledger_active {
+        problems.push(json!({
+            "code": "inactive",
+            "severity": "warn",
+            "message": "远端持久化采集守护未运行"
+        }));
+    }
+    if ledger_installed && (ledger_version as u32) < REMOTE_LEDGER_SCHEMA_VERSION {
+        problems.push(json!({
+            "code": "legacy_v1",
+            "severity": "warn",
+            "message": "当前为旧版 v1 守护，建议一键升级 v2"
+        }));
+    }
+    if low_disk_guard {
+        problems.push(json!({
+            "code": "low_disk_guard",
+            "severity": "danger",
+            "message": format!("磁盘空间偏紧（已用 {disk_pct}%），已触发低盘自动裁剪")
+        }));
+    }
+    if ledger_active && ledger_updated_at > 0 && stale_sec > REMOTE_LEDGER_STALE_SEC {
+        problems.push(json!({
+            "code": "stale",
+            "severity": "danger",
+            "message": format!("守护进程已 {stale_sec} 秒未写入，建议重启采集守护")
+        }));
+    }
+    if near_limit {
+        problems.push(json!({
+            "code": "near_limit",
+            "severity": "warn",
+            "message": "历史文件接近配额上限，将自动滚动清理"
+        }));
+    }
     let (guard_status, guard_message) = if !ledger_installed || !ledger_active {
         (
             "inactive",
@@ -210,6 +249,7 @@ pub async fn fetch_alpine_audit(
         "diskUsedPct": disk_pct,
         "guardStatus": guard_status,
         "guardMessage": guard_message,
+        "problems": problems,
         "lastPruneAt": parse_u64("LAST_PRUNE_AT")
     });
 
@@ -237,19 +277,21 @@ pub async fn fetch_alpine_audit(
         .to_string();
 
     if controller.is_empty() {
+        // 与 Python 探针保持同一顶层结构，避免 wire::AuditView 拆包失配
         return Ok(json!({
-            "ok": true,
-            "data": {
-                "enabled": false,
-                "controller": "",
-                "configuredUsers": configured_users,
-                "uploadTotal": 0,
-                "downloadTotal": 0,
-                "connections": [],
-                "userSummary": {},
-                "ledger": ledger_obj,
-                "storageHealth": storage_health
-            }
+            "installed": true,
+            "enabled": false,
+            "controller": "",
+            "configuredUsers": configured_users,
+            "uploadTotal": 0,
+            "downloadTotal": 0,
+            "totalActiveConnections": 0,
+            "truncated": false,
+            "connections": [],
+            "userSummary": {},
+            "recentLogSummary": {},
+            "ledger": ledger_obj,
+            "storageHealth": storage_health
         }));
     }
 
@@ -293,12 +335,16 @@ pub async fn fetch_alpine_audit(
                 }
             }
             if uname.is_empty() {
-                uname = configured_users
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "默认用户".to_string());
+                // 不再错误回落到首个配置成员，避免污染首个成员的统计与防共用评分
+                uname = UNATTRIBUTED_MEMBER_LABEL.to_string();
             }
 
+            let inbound_tag = meta
+                .get("inboundTag")
+                .or_else(|| meta.get("inbound"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
             let src_ip = meta
                 .get("sourceIP")
                 .and_then(Value::as_str)
@@ -337,6 +383,8 @@ pub async fn fetch_alpine_audit(
             norm_conns.push(json!({
                 "id": c.get("id").and_then(Value::as_str).unwrap_or(""),
                 "user": uname,
+                "inboundTag": inbound_tag,
+                "start": c.get("start").and_then(Value::as_str).unwrap_or(""),
                 "sourceIP": src_ip,
                 "destIP": meta.get("destinationIP").and_then(Value::as_str).unwrap_or(""),
                 "host": host,
@@ -349,6 +397,8 @@ pub async fn fetch_alpine_audit(
         }
     }
 
+    let total_active = norm_conns.len();
+    let truncated = total_active > 150;
     norm_conns.sort_by(|a, b| {
         let ta = a["upload"].as_u64().unwrap_or(0) + a["download"].as_u64().unwrap_or(0);
         let tb = b["upload"].as_u64().unwrap_or(0) + b["download"].as_u64().unwrap_or(0);
@@ -371,20 +421,20 @@ pub async fn fetch_alpine_audit(
     }
 
     Ok(json!({
-        "ok": true,
-        "data": {
-            "enabled": true,
-            "controller": controller,
-            "logLevel": "warn",
-            "configuredUsers": configured_users,
-            "uploadTotal": data.get("uploadTotal").and_then(Value::as_u64).unwrap_or(0),
-            "downloadTotal": data.get("downloadTotal").and_then(Value::as_u64).unwrap_or(0),
-            "connections": norm_conns,
-            "userSummary": Value::Object(summary_obj),
-            "recentLogSummary": {},
-            "ledger": ledger_obj,
-            "storageHealth": storage_health
-        }
+        "installed": true,
+        "enabled": true,
+        "controller": controller,
+        "logLevel": "warn",
+        "configuredUsers": configured_users,
+        "uploadTotal": data.get("uploadTotal").and_then(Value::as_u64).unwrap_or(0),
+        "downloadTotal": data.get("downloadTotal").and_then(Value::as_u64).unwrap_or(0),
+        "totalActiveConnections": total_active,
+        "truncated": truncated,
+        "connections": norm_conns,
+        "userSummary": Value::Object(summary_obj),
+        "recentLogSummary": {},
+        "ledger": ledger_obj,
+        "storageHealth": storage_health
     }))
 }
 
@@ -508,14 +558,33 @@ pub async fn manage_alpine_ledger(
                 "message": if out.is_empty() { format!("已更新 {} 历史保留策略为 {days} 天", node.name) } else { out }
             }))
         }
+        "restart" => {
+            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_restart", None).await?;
+            Ok(json!({
+                "ok": true,
+                "message": if out.is_empty() { format!("已重启 {} 的持久化采集守护", node.name) } else { out }
+            }))
+        }
+        "reset_member_month" => {
+            let uname = username.unwrap_or("").trim();
+            if uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL || uname.contains('|') {
+                return Err(SshError::new("VALIDATION_ERROR", "精确月度清零必须指定单个有效成员名", None));
+            }
+            let (out, _) =
+                exec_alpine_script(node, fallback_key_path, "ledger_reset_month", Some(uname)).await?;
+            Ok(json!({
+                "ok": true,
+                "message": if out.is_empty() { format!("已清零成员「{uname}」本月流量（今日与历史已保留）") } else { out }
+            }))
+        }
         "reset_user" => {
             let sc = match scope.unwrap_or("month") {
                 "all" => "all",
                 _ => "month",
             };
-            let uname = username.unwrap_or("__ALL__").trim();
-            if uname.is_empty() || uname.contains('|') {
-                return Err(SshError::new("VALIDATION_ERROR", "清零用户名格式无效", None));
+            let uname = username.unwrap_or("").trim();
+            if uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL || uname.contains('|') {
+                return Err(SshError::new("VALIDATION_ERROR", "清零必须指定单个有效成员名（禁止整机通配）", None));
             }
             let arg = format!("{sc}|{uname}");
             let (out, _) =
@@ -529,15 +598,114 @@ pub async fn manage_alpine_ledger(
     }
 }
 
-/// 单次 SSH 直接掐断 NAT 指定或全部连接
+/// 单次 SSH 直接掐断 NAT 指定单条连接（严禁走整机通配哨兵）
 pub async fn close_alpine_conn(
     node: &NatNodeConfig,
     fallback_key_path: &str,
     conn_id: &str,
 ) -> Result<Value, SshError> {
-    if conn_id.trim().is_empty() {
-        return Err(SshError::new("VALIDATION_ERROR", "缺少连接 ID", None));
+    let cid = conn_id.trim();
+    if cid.is_empty()
+        || cid == AUDIT_GLOBAL_SENTINEL
+        || cid.contains(['/', '\\', '?', '#', ' '])
+    {
+        return Err(SshError::new("VALIDATION_ERROR", "连接 ID 无效或不允许通配断开", None));
     }
-    exec_alpine_script(node, fallback_key_path, "close_conn_auto", Some(conn_id.trim())).await?;
+    exec_alpine_script(node, fallback_key_path, "close_conn_auto", Some(cid)).await?;
     Ok(json!({ "ok": true }))
+}
+
+/// 单次 SSH 按完整实时连接精准断开指定成员全部活动连接（避免 150 条截断漏踢，绝不调用全机删除）
+pub async fn close_alpine_member_conns(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    member: &str,
+) -> Result<Value, SshError> {
+    let target_member = member.trim();
+    if target_member.is_empty()
+        || target_member == AUDIT_GLOBAL_SENTINEL
+        || target_member.contains(['|', '\n', '\r'])
+    {
+        return Err(SshError::new("VALIDATION_ERROR", "成员名无效，无法执行批量断开", None));
+    }
+    let (bundle, _) = exec_alpine_script(node, fallback_key_path, "audit_bundle", None).await?;
+    let (before_ledger, _) = bundle
+        .split_once("\n===NODEDECK_LEDGER===")
+        .unwrap_or((bundle.as_str(), ""));
+    let (_, raw_conn) = before_ledger
+        .split_once("\n===NODEDECK_AUDIT===")
+        .map(|(a, b)| (a.trim(), b.trim()))
+        .unwrap_or((before_ledger.trim(), ""));
+    let data: Value = serde_json::from_str(raw_conn).unwrap_or_else(|_| json!({}));
+    let mut ids: Vec<String> = Vec::new();
+    if let Some(arr) = data.get("connections").and_then(Value::as_array) {
+        for c in arr {
+            let meta = c.get("metadata").cloned().unwrap_or(Value::Null);
+            let rule_str = c.get("rule").and_then(Value::as_str).unwrap_or("");
+            let rule_payload = c.get("rulePayload").and_then(Value::as_str).unwrap_or("");
+            let mut uname = meta
+                .get("user")
+                .or_else(|| meta.get("inboundUser"))
+                .or_else(|| meta.get("authUser"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if uname.is_empty() && rule_payload == target_member {
+                uname = rule_payload.to_string();
+            }
+            if uname.is_empty() {
+                if let Some(pos) = rule_str.find("auth_user=") {
+                    let cleaned = rule_str[pos + 10..]
+                        .trim_start_matches('[')
+                        .split([']', ',', ' '])
+                        .next()
+                        .unwrap_or("");
+                    if !cleaned.is_empty() {
+                        uname = cleaned.to_string();
+                    }
+                }
+            }
+            if uname != target_member {
+                continue;
+            }
+            let cid = c.get("id").and_then(Value::as_str).unwrap_or("").trim();
+            if !cid.is_empty()
+                && cid != AUDIT_GLOBAL_SENTINEL
+                && !cid.contains(['/', '\\', '?', '#', ' ', ',', '\n'])
+            {
+                ids.push(cid.to_string());
+            }
+        }
+    }
+    let matched = ids.len();
+    if matched == 0 {
+        return Ok(json!({
+            "ok": true,
+            "matched": 0,
+            "closed": 0,
+            "failed": 0,
+            "message": format!("成员「{target_member}」当前无活动连接")
+        }));
+    }
+    let joined = ids.join(",");
+    let (out, _) =
+        exec_alpine_script(node, fallback_key_path, "close_conn_batch", Some(&joined)).await?;
+    let mut closed = 0u64;
+    let mut failed = 0u64;
+    for line in out.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "CLOSED" => closed = v.trim().parse().unwrap_or(0),
+                "FAILED" => failed = v.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+    }
+    Ok(json!({
+        "ok": failed == 0,
+        "matched": matched,
+        "closed": closed,
+        "failed": failed,
+        "message": format!("已断开成员「{target_member}」{closed}/{matched} 条连接")
+    }))
 }

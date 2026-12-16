@@ -142,6 +142,19 @@ export interface ProviderAccountConfig {
   [key: string]: unknown;
 }
 
+export interface TrustedCidrEntry {
+  network: string;
+  note: string;
+}
+
+export interface MemberPolicy {
+  nodeId: string;
+  name: string;
+  trustMultiExit: boolean;
+  trustedCidrs: TrustedCidrEntry[];
+  updatedAt: number;
+}
+
 export interface AppConfig {
   name: string;
   providerName: string;
@@ -177,10 +190,14 @@ export interface AppConfig {
   providerAccounts: ProviderAccountConfig[];
   exportPresets: ExportPresetConfig[];
   memberQuotasGb: Record<string, number>;
+  memberQuotaUnlimited?: Record<string, boolean>;
+  memberPolicyVersion?: number;
+  memberPolicies?: MemberPolicy[];
   terminalSnippets: TerminalSnippet[];
   uiTheme: string;
   uiAccent: string;
   uiCompact: boolean;
+  uiMemberView?: 'list' | 'cards' | string;
   pollIntervalSec: number;
   termFontSize: number;
   termRightClickPaste: boolean;
@@ -346,6 +363,7 @@ export interface AuditConnRow {
   upload: number;
   download: number;
   inboundTag: string;
+  start?: string;
   lastSeenMs: number;
   ended: boolean;
 }
@@ -355,8 +373,11 @@ export interface UserRate {
   downBps: number;
 }
 
+export type AuditRateState = 'warming' | 'ok' | 'idle' | 'reset' | 'gap';
+
 export interface AuditRates {
   hasSample: boolean;
+  rateState?: AuditRateState;
   totalUpBps: number;
   totalDownBps: number;
   users: Record<string, UserRate>;
@@ -704,14 +725,26 @@ export interface AuditLedger {
 export interface MemberIpEntry {
   ip: string;
   subnet: string;
+  poolPrefix?: string;
   isIpv6: boolean;
   firstSeen: number;
   lastSeen: number;
   hits: number;
   active: boolean;
+  excludedReason?: string | null;
 }
 
-export type SharingRiskLevel = 'high' | 'recent_shared' | 'dual_stack' | 'roaming' | 'normal' | 'offline';
+export type SharingRiskLevel =
+  | 'high'
+  | 'observing'
+  | 'recent_shared'
+  | 'same_pool'
+  | 'dual_stack'
+  | 'roaming'
+  | 'trusted'
+  | 'relay_only'
+  | 'normal'
+  | 'offline';
 
 export interface MemberSharingAssessment {
   user: string;
@@ -719,25 +752,40 @@ export interface MemberSharingAssessment {
   riskLabel: string;
   activeIps: string[];
   activeSubnets: string[];
+  activePoolPrefixes?: string[];
   activeV4Subnets: number;
   activeV6Subnets: number;
+  activeV4Pools?: number;
+  activeV6Pools?: number;
   distinctIps24h: number;
   distinctSubnets24h: number;
   peakConcurrentSubnets24h: number;
   lastConcurrentAt: number;
   lastConcurrentIps: string[];
   recentIps: MemberIpEntry[];
+  trustMultiExit?: boolean;
+  trustedCidrs?: string[];
+  excludedRelayIps?: string[];
+  reasonCodes?: string[];
 }
 
 export interface NodeSharingSummary {
   onlineMembers: number;
   highRiskMembers: number;
+  observingMembers?: number;
+  samePoolMembers?: number;
   recentSharedMembers: number;
   roamingMembers: number;
   flaggedUsers: string[];
 }
 
 export type StorageGuardStatus = 'ok' | 'near_limit' | 'low_disk_guard' | 'stale' | 'inactive' | 'legacy_v1';
+
+export interface StorageHealthProblem {
+  code: string;
+  severity: 'warn' | 'danger' | string;
+  message: string;
+}
 
 export interface StorageHealth {
   schemaVersion: number;
@@ -758,7 +806,17 @@ export interface StorageHealth {
   diskUsedPct: number;
   guardStatus: StorageGuardStatus;
   guardMessage: string;
+  problems?: StorageHealthProblem[];
   lastPruneAt: number;
+}
+
+export interface MemberDisconnectResult {
+  ok: boolean;
+  matched: number;
+  closed: number;
+  alreadyGone: number;
+  failed: number;
+  message: string;
 }
 
 export interface TelemetrySample {
@@ -773,6 +831,7 @@ export interface TelemetrySample {
 export interface CachedNodeTelemetry {
   nodeId: string;
   updatedAtMs: number;
+  auditUpdatedAtMs?: number | null;
   lastError?: string | null;
   lastErrorAtMs?: number | null;
   overview?: Overview | null;
@@ -819,6 +878,8 @@ export interface AuditSnapshot {
   configuredUsers?: string[];
   uploadTotal: number;
   downloadTotal: number;
+  totalActiveConnections?: number;
+  truncated?: boolean;
   connections: FlaggedConnection[];
   recent: FlaggedConnection[];
   rates: AuditRates;

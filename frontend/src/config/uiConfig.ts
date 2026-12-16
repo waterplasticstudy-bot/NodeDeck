@@ -11,6 +11,9 @@ export const uiConfig = {
     chartSamples: 360, // 每个节点在内存中最多保留的采样点数（与本机持久化缓存对齐）
     maxRateDeltaSec: 120, // 网卡计数差值推算瞬时网速的最大间隔（秒），超长断档不推算失真均值
     chartHoverSnapPx: 26, // 鼠标悬停时吸附最近采样点的最大像素距离，落入空档时提示未采集
+    sparklinePoints: 60, // 实时速率 Sparkline 环形缓冲区点数（约 10 分钟 @ 10s 轮询）
+    unfocusedThrottleGraceMs: 30_000, // 窗口失焦超过此时长后将轮询周期降频至 30 秒，降低后台 SSH 开销
+    unfocusedPollSec: 30, // 窗口失焦超时后的后台节流轮询间隔（秒）
   },
   terminal: {
     defaultFontSize: 13.5, // 配置缺失时的终端字号（像素），对齐领域层默认值
@@ -53,6 +56,7 @@ export const uiConfig = {
     wideMinPx: 1540, // 从该宽度开始使用增高图表
     kpiRowMinPx: 860, // 内容区达到此宽度时，四个指标并排
     chartRowMinPx: 790, // 内容区达到此宽度时，两幅曲线并排
+    inspectorDockMinPx: 1180, // 主内容区达到此宽度时，成员检查抽屉采用右侧停靠模式，否则模态覆盖
   },
   glass: {
     blurPx: 22, // 玻璃卡片的背景模糊半径
@@ -80,6 +84,12 @@ export const uiConfig = {
     modalMaxHeightRatio: 0.86, // 弹窗高度占视口的上限（0 到 1）
     insetPx: 12, // 主壳距窗口边缘留白
     dockBottomPx: 14, // 移动 Dock 距底边安全区间距
+    memberRowHeightPx: 64, // 审计页成员主列表单行标准高度（像素）
+    memberRowCompactPx: 48, // 总览页成员紧凑预览单行高度（像素）
+    memberCardMinPx: 248, // 成员画廊卡片单列最小宽度（像素）
+    memberCardHeightPx: 156, // 成员画廊卡片统一固定高度（像素）
+    drawerWidthMinPx: 380, // 成员检查抽屉最小宽度（像素）
+    drawerWidthMaxPx: 480, // 成员检查抽屉最大宽度（像素）
   },
   thresholds: {
     rttGoodMs: 180, // 低于此往返延迟时显示绿色
@@ -135,6 +145,10 @@ export function applyUiConfigCssVars() {
     "modal-max-height": layout.modalMaxHeightRatio * 100 + "dvh",
     inset: layout.insetPx + "px",
     "dock-bottom": layout.dockBottomPx + "px",
+    "member-row-height": layout.memberRowHeightPx + "px",
+    "member-row-compact": layout.memberRowCompactPx + "px",
+    "member-card-height": layout.memberCardHeightPx + "px",
+    "drawer-width": `clamp(${layout.drawerWidthMinPx}px, 34vw, ${layout.drawerWidthMaxPx}px)`,
     "toast-duration": timing.toastDurationMs + "ms",
     "toast-error-duration": timing.toastErrorDurationMs + "ms",
   }

@@ -377,8 +377,21 @@ pub const DEMO_ARG: &str = "--demo";
 pub const DEMO_DATA_DIR: &str = "memory://";
 pub const MAIN_WINDOW: &str = "main";
 pub const PTY_EVENT: &str = "pty-event";
+/// 窗口显隐/托盘最小化状态变更事件（前端用于自动暂停/恢复后台轮询）
+pub const WINDOW_VISIBILITY_EVENT: &str = "window-visibility-changed";
 /// 避免短于 400 毫秒的重复轮询覆盖速率基准。
 pub const AUDIT_MIN_SAMPLE_MS: u64 = 400;
+/// 审计速率计算允许的最大有效采样间隔（毫秒），超过后判为断档并重建基线。
+pub const AUDIT_MAX_RATE_GAP_MS: u64 = 120_000;
+/// 审计批量断开预检计划有效期（毫秒），防止过期快照误断新连接。
+pub const AUDIT_DISCONNECT_PLAN_TTL_MS: u64 = 15_000;
+/// 成员作用域严禁接受的全局通配哨兵与未归属展示名。
+pub const AUDIT_GLOBAL_SENTINEL: &str = "__ALL__";
+pub const UNATTRIBUTED_MEMBER_LABEL: &str = "未标注";
+/// SSH 指数退避基数、上限与空闲连接回收时长（毫秒/秒）。
+pub const SSH_BACKOFF_BASE_MS: u64 = 1_000;
+pub const SSH_BACKOFF_MAX_MS: u64 = 60_000;
+pub const SSH_IDLE_SESSION_TTL_SECS: u64 = 120;
 
 /// 本机监控快照与历史曲线持久化缓存（与 config.json 物理隔离，重启与断网仍可查看上次记录）
 pub const TELEMETRY_CACHE_FILE_NAME: &str = "telemetry_cache.json";
@@ -390,6 +403,8 @@ pub const TELEMETRY_LOCAL_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const TELEMETRY_MAX_RATE_DELTA_SEC: f64 = 120.0;
 /// 趋势曲线断档切段阈值（毫秒）；超过该间隔自动断线不画假直线，前后端共用。
 pub const TELEMETRY_GAP_BREAK_MS: u64 = 120_000;
+/// 本机与远端样本合并时的同桶去重窗口（毫秒）；采用固定起始锚点防止连续 5 秒点折叠。
+pub const TELEMETRY_MERGE_BUCKET_MS: u64 = 4_000;
 
 /// VPS 硬盘持久化历史存储、自动清理与健康监测统一阈值（前后端与远端探针同源）。
 pub const REMOTE_HISTORY_ALLOWED_RETENTION_DAYS: &[u32] = &[1, 3, 7, 14, 30];
@@ -400,9 +415,21 @@ pub const REMOTE_LEDGER_SCHEMA_VERSION: u32 = 2;
 pub const REMOTE_LEDGER_STALE_SEC: u64 = 180;
 /// 远端单次历史曲线查询允许的时间跨度（小时）白名单。
 pub const REMOTE_HISTORY_ALLOWED_HOURS: &[u32] = &[1, 6, 24, 168];
+/// 远端存储接近配额比例（%）与低盘保护触发/迟滞恢复阈值。
+pub const STORAGE_NEAR_LIMIT_PCT: u64 = 85;
+pub const STORAGE_LOW_DISK_FREE_BYTES: u64 = 512 * 1024 * 1024;
+pub const STORAGE_LOW_DISK_USED_PCT: f64 = 92.0;
+pub const STORAGE_RECOVER_DISK_FREE_BYTES: u64 = 768 * 1024 * 1024;
+pub const STORAGE_RECOVER_DISK_USED_PCT: f64 = 90.0;
 
-/// 成员多人共用风险判定阈值（基于公网 IPv4 /24 与 IPv6 /64 网段，防单人切网/双栈误报）。
+/// 成员多人共用风险判定阈值（IPv4 细段 /24 + 运营商同池 /16，IPv6 细段 /64 + 委派池 /48）。
 pub const MEMBER_SHARING_CONCURRENT_SUBNET_THRESHOLD: usize = 2;
 pub const MEMBER_SHARING_ROAMING_SUBNET_THRESHOLD: usize = 2;
+pub const MEMBER_SHARING_CARRIER_PREFIX_V4: u8 = 16;
+pub const MEMBER_SHARING_CARRIER_PREFIX_V6: u8 = 48;
+/// 跨段并发确认为高风险的最短持续时长（秒）及相邻采样最大间隔（秒），降低切网残留误报。
+pub const MEMBER_SHARING_SUSTAIN_MIN_SECS: u64 = 10;
+pub const MEMBER_SHARING_SUSTAIN_MAX_GAP_SECS: u64 = 45;
 pub const MEMBER_SHARING_WINDOW_SEC: u64 = 86_400;
 pub const MEMBER_IP_HISTORY_MAX_ENTRIES: usize = 24;
+pub const MEMBER_SHARING_MAX_TRUSTED_CIDRS: usize = 32;

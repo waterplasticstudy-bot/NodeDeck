@@ -86,6 +86,125 @@ export function GlassConfirmModal({
   )
 }
 
+export interface DrawerProps {
+  open: boolean
+  mode: "dock" | "modal" | "sheet"
+  title: string
+  subtitle?: ReactNode
+  badge?: ReactNode
+  headerActions?: ReactNode
+  footer?: ReactNode
+  onClose: () => void
+  children: ReactNode
+  className?: string
+}
+
+export function GlassDrawer({
+  open,
+  mode,
+  title,
+  subtitle,
+  badge,
+  headerActions,
+  footer,
+  onClose,
+  children,
+  className = "",
+}: DrawerProps) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  const openerRef = useRef<HTMLElement | null>(null)
+
+  useEffect(() => {
+    if (!open) return
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    return () => {
+      const prev = openerRef.current
+      if (prev && prev.isConnected) prev.focus({ preventScroll: true })
+    }
+  }, [open])
+
+  useLayoutEffect(() => {
+    if (!open || mode === "dock") return
+    const el = dialogRef.current
+    if (!el) return
+    if (!el.open) el.showModal()
+    return () => {
+      if (el.open) el.close()
+    }
+  }, [open, mode])
+
+  useEffect(() => {
+    if (!open || mode !== "dock") return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        // 若当前已存在更高层原生 modal（如确认弹窗），不抢占 Escape。
+        if (document.querySelector("dialog[open]:modal")) return
+        onClose()
+      }
+    }
+    window.addEventListener("keydown", onKey)
+    return () => window.removeEventListener("keydown", onKey)
+  }, [open, mode, onClose])
+
+  if (!open) return null
+
+  const inner = (
+    <>
+      <div className="drawer-header">
+        <div className="drawer-title-group">
+          <div className="drawer-title-row">
+            <h2 className="truncate" id={titleId} title={title}>
+              {title}
+            </h2>
+            {badge}
+          </div>
+          {subtitle && <div className="drawer-subtitle">{subtitle}</div>}
+        </div>
+        <div className="drawer-header-actions">
+          {headerActions}
+          <GlassButton variant="ghost" className="icon-button" onClick={onClose} aria-label="关闭详情面板">
+            <X size={18} />
+          </GlassButton>
+        </div>
+      </div>
+      <div className="drawer-body">{children}</div>
+      {footer && <div className="drawer-footer">{footer}</div>}
+    </>
+  )
+
+  if (mode === "dock") {
+    return (
+      <aside
+        className={`glass drawer-dock ${className}`}
+        role="complementary"
+        aria-labelledby={titleId}
+      >
+        {inner}
+      </aside>
+    )
+  }
+
+  return createPortal(
+    <dialog
+      ref={dialogRef}
+      className={`drawer-dialog ${className}`}
+      data-mode={mode}
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault()
+        onClose()
+      }}
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <div className="glass drawer-sheet">{inner}</div>
+    </dialog>,
+    document.body,
+  )
+}
+
 export interface Toast {
   id: number
   startedAt: number
@@ -114,12 +233,17 @@ function ToastItem({ item, dismiss }: { item: Toast; dismiss: (id: number) => vo
 }
 
 export function GlassToastStack({ items, dismiss }: { items: Toast[]; dismiss: (id: number) => void }) {
-  // 原生 dialog 位于浏览器顶层。通知随当前弹窗迁移，避免被遮罩挡住或无法关闭。
+  // 原生 showModal() dialog 位于浏览器顶层。仅向模态顶层迁移，避免非模态停靠面板劫持通知定位。
   const [host, setHost] = useState<Element>(document.body)
   useLayoutEffect(() => {
-    const sync = () => setHost(Array.from(document.querySelectorAll("dialog[open]")).at(-1) ?? document.body)
+    const sync = () => {
+      const modals = Array.from(document.querySelectorAll("dialog[open]:modal")).filter(
+        (el) => !el.hasAttribute("data-nonmodal"),
+      )
+      setHost(modals.at(-1) ?? document.body)
+    }
     const observer = new MutationObserver(sync)
-    observer.observe(document.body, { childList: true })
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["open"] })
     sync()
     return () => observer.disconnect()
   }, [])

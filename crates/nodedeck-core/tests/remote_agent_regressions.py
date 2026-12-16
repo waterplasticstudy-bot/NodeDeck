@@ -155,6 +155,7 @@ class RemoteAgentRegressions(unittest.TestCase):
             "LEDGER_STALE_SEC": 180,
             "CONFIG_PATH": str(self.config_path),
             "VPS_LEDGER_SCRIPT": "#!/usr/bin/env python3\n# NODEDECK_LEDGER_SCHEMA=2\n",
+            "_METRICS_STAT_CACHE": {"key": None, "sample_count": 0, "oldest_ts": 0, "newest_ts": 0},
             "run_cmd": lambda cmd, timeout=8: ("active", "", 0),
         }
         selected = [
@@ -177,6 +178,7 @@ class RemoteAgentRegressions(unittest.TestCase):
         self.assertEqual(len(hist["samples"]), 5)
         self.assertEqual(hist["storageHealth"]["guardStatus"], "ok")
         self.assertEqual(hist["storageHealth"]["schemaVersion"], 2)
+        self.assertEqual(hist["storageHealth"]["problems"], [])
 
         # 2. Policy change prunes expired records immediately
         res_pol = namespace["handle_ledger_manage"]({"action": "set_policy", "retentionDays": 3})
@@ -184,7 +186,28 @@ class RemoteAgentRegressions(unittest.TestCase):
         self.assertEqual(res_pol["storageHealth"]["retentionDays"], 3)
         self.assertEqual(res_pol["storageHealth"]["sampleCount"], 5)
 
-        # 3. Clear IP history preserves traffic bytes
+        # 3. Single-member month reset preserves today/total/IPs and rejects __ALL__
+        ledger_before = json.loads(ledger_file.read_text(encoding="utf-8"))
+        ledger_before["users"]["Alice"]["monthUp"] = 500
+        ledger_before["users"]["Alice"]["monthDown"] = 900
+        ledger_before["users"]["Alice"]["totalUp"] = 1200
+        ledger_file.write_text(json.dumps(ledger_before), encoding="utf-8")
+        with self.assertRaises(ValueError):
+            namespace["handle_ledger_manage"]({"action": "reset_member_month", "username": "__ALL__"})
+        res_rm = namespace["handle_ledger_manage"]({"action": "reset_member_month", "username": "Alice"})
+        self.assertTrue(res_rm["ok"])
+        after_rm = json.loads(ledger_file.read_text(encoding="utf-8"))
+        self.assertEqual(after_rm["users"]["Alice"]["monthUp"], 0)
+        self.assertEqual(after_rm["users"]["Alice"]["monthDown"], 0)
+        self.assertEqual(after_rm["users"]["Alice"]["todayUp"], 100)
+        self.assertEqual(after_rm["users"]["Alice"]["totalUp"], 1200)
+        self.assertEqual(len(after_rm["users"]["Alice"]["recentIps"]), 1)
+
+        # 4. Restart action succeeds and reports ok
+        res_restart = namespace["handle_ledger_manage"]({"action": "restart"})
+        self.assertTrue(res_restart["ok"])
+
+        # 5. Clear IP history preserves traffic bytes
         res_ip = namespace["handle_ledger_manage"]({"action": "clear_ip_history"})
         self.assertTrue(res_ip["ok"])
         saved_ledger = json.loads(ledger_file.read_text(encoding="utf-8"))
@@ -192,11 +215,79 @@ class RemoteAgentRegressions(unittest.TestCase):
         self.assertEqual(saved_ledger["users"]["Alice"]["recentIps"], [])
         self.assertEqual(saved_ledger["concurrentEvents"], [])
 
-        # 4. Prune metrics clears history file while keeping ledger intact
+        # 6. Prune metrics clears history file while keeping ledger intact
         res_prune = namespace["handle_ledger_manage"]({"action": "prune_metrics"})
         self.assertTrue(res_prune["ok"])
         self.assertEqual(res_prune["storageHealth"]["sampleCount"], 0)
         self.assertEqual(json.loads(ledger_file.read_text(encoding="utf-8"))["users"]["Alice"]["todayDown"], 200)
+
+    def test_close_conn_blocks_wildcard_and_member_kill_targets_single_user(self):
+        import io
+        import re
+        import urllib.error
+        import urllib.request
+
+        self.config_path.write_text(
+            json.dumps({
+                "inbounds": [{"users": [{"name": "Alice"}, {"name": "Me"}]}],
+                "experimental": {"clash_api": {"external_controller": "127.0.0.1:19090", "secret": "s"}},
+            }),
+            encoding="utf-8",
+        )
+        deleted_urls = []
+
+        class _Resp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=4):
+            if req.get_method() == "DELETE":
+                deleted_urls.append(req.full_url)
+                if req.full_url.endswith("/c_gone"):
+                    raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {}, None)
+                return _Resp(b"{}")
+            payload = {
+                "connections": [
+                    {"id": "c_alice_1", "metadata": {"user": "Alice"}},
+                    {"id": "c_gone", "metadata": {"user": "Alice"}},
+                    {"id": "c_me_1", "metadata": {"user": "Me"}},
+                ]
+            }
+            return _Resp(json.dumps(payload).encode("utf-8"))
+
+        fake_urllib = type("U", (), {
+            "request": type("R", (), {"Request": urllib.request.Request, "urlopen": staticmethod(fake_urlopen)}),
+            "error": urllib.error,
+        })
+        ns = {"json": json, "re": re, "urllib": fake_urllib, "CONFIG_PATH": str(self.config_path)}
+        exec(
+            compile(
+                ast.Module(
+                    body=[FUNCTIONS["handle_close_conn"], FUNCTIONS["handle_kill_member_connections"]],
+                    type_ignores=[],
+                ),
+                str(SOURCE),
+                "exec",
+            ),
+            ns,
+        )
+        with self.assertRaises(ValueError):
+            ns["handle_close_conn"]({"id": "__ALL__"})
+        with self.assertRaises(ValueError):
+            ns["handle_kill_member_connections"]({"username": "__ALL__"})
+        res = ns["handle_kill_member_connections"]({"username": "Alice"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["matched"], 2)
+        self.assertEqual(res["closed"], 1)
+        self.assertEqual(res["alreadyGone"], 1)
+        self.assertEqual(res["failed"], 0)
+        self.assertEqual(
+            deleted_urls,
+            ["http://127.0.0.1:19090/connections/c_alice_1", "http://127.0.0.1:19090/connections/c_gone"],
+        )
 
 
 if __name__ == "__main__":

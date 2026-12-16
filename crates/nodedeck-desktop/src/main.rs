@@ -10,9 +10,9 @@ mod wire;
 #[cfg(test)]
 mod tests;
 
-use nodedeck_domain::constants::{DEMO_ARG, ENV_DATA_DIR, MAIN_WINDOW};
+use nodedeck_domain::constants::{DEMO_ARG, ENV_DATA_DIR, MAIN_WINDOW, WINDOW_VISIBILITY_EVENT};
 use state::DesktopState;
-use tauri::{Manager, RunEvent, WindowEvent};
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 fn window_title(demo: bool) -> String {
     if demo {
@@ -59,13 +59,34 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == MAIN_WINDOW
-                    && window.state::<DesktopState>().should_hide()
-                    && window.hide().is_ok()
-                {
-                    api.prevent_close();
+            if window.label() != MAIN_WINDOW {
+                return;
+            }
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    if window.state::<DesktopState>().should_hide() && window.hide().is_ok() {
+                        api.prevent_close();
+                        let _ = window.emit(
+                            WINDOW_VISIBILITY_EVENT,
+                            serde_json::json!({"visible": false}),
+                        );
+                    }
                 }
+                WindowEvent::Resized(_) => {
+                    if window.is_minimized().unwrap_or(false) {
+                        let _ = window.emit(
+                            WINDOW_VISIBILITY_EVENT,
+                            serde_json::json!({"visible": false}),
+                        );
+                    }
+                }
+                WindowEvent::Focused(true) => {
+                    let _ = window.emit(
+                        WINDOW_VISIBILITY_EVENT,
+                        serde_json::json!({"visible": true}),
+                    );
+                }
+                _ => {}
             }
         })
         .build(context)

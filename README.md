@@ -8,11 +8,11 @@
 
 ## 桌面运维工作台（v2.1 · 全 Rust 核心 + Tauri v2）
 
-NodeDeck 通过纯 Rust 内核管理 Linux VPS、Alpine NAT 与本机 Mihomo。当前版本提供 Tauri v2 无边框极简晶透 Liquid Glass 界面、系统托盘、60 个强类型 IPC 命令与全部 10 个业务视图。
+NodeDeck 通过纯 Rust 内核管理 Linux VPS、Alpine NAT 与本机 Mihomo。当前版本提供 Tauri v2 无边框极简晶透 Liquid Glass 界面、系统托盘、63 个强类型 IPC 命令与全部 10 个业务视图。
 
-- `nodedeck-domain` 负责节点池、去重账单、到期评估、导入、路由规则语义标注、连接审计与成员防共用网段判定（IPv4 `/24` & IPv6 `/64`，自动排除单人双栈误报）、离线分享链接、二维码与三种客户端配置导出。
-- `nodedeck-core` 负责并发多路复用 SSH、配置事务、本机 `telemetry_cache.json` 持久化缓存、全节点并发概览巡检、VPS/Alpine v2 硬盘历史守护（1 分钟时序 + 24h 成员来源 IP 并发追踪 + 保留天数自动清理 + 2 MB 容量上限与 `<512 MB / >=92%` 低盘保护）、网络请求、远端安装、隧道和 PTY。
-- `nodedeck-desktop` 负责桌面生命周期、真实与演示会话、IPC、托盘与保存对话框。
+- `nodedeck-domain` 负责节点池、去重账单、到期评估、导入、路由规则语义标注、零抖动连接审计与五级成员防共用判定（IPv4 `/24`+`/16` & IPv6 `/64`+`/48` 地址池分层、中转 IP 排除、CIDR 白名单与多帧持续确认，消除 CGNAT 与双栈误报）、离线分享链接、二维码与三种客户端配置导出。
+- `nodedeck-core` 负责并发多路复用 SSH（只读重试/节点退避/空闲回收）、配置事务、本机脱敏 `telemetry_cache.json` 持久化缓存、全节点并发概览巡检、单成员全量精准断连、VPS/Alpine v2 硬盘历史守护（1 分钟时序 + 24h 成员来源 IP 并发追踪 + 保留天数自动清理 + 2 MB 容量上限 + `<512 MB / >=92%` 低盘保护 + `restart` / `reset_member_month`）、网络请求、远端安装、隧道和 PTY。
+- `nodedeck-desktop` 负责桌面生命周期、托盘隐藏停询事件、真实与演示会话、IPC、托盘与保存对话框。
 - 前端通过 `api` 调用 Rust。命令参数、结果、事件和传输适配器见 [IPC 契约](./frontend/src/types/ipc.ts) 和 [API](./frontend/src/services/api.ts)。
 
 ## 构建与检查

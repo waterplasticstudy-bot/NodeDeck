@@ -104,6 +104,25 @@ pub struct TerminalSnippet {
     pub scope: String,
 }
 
+/// 成员受信任来源网段（经 Rust 归一化后的 CIDR，单 IP 自动补 /32 或 /128）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TrustedCidrEntry {
+    pub network: String,
+    pub note: String,
+}
+
+/// 成员级防共用信任策略（本机配置持久化，不影响远端账本与导出配置）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MemberPolicy {
+    pub node_id: String,
+    pub name: String,
+    pub trust_multi_exit: bool,
+    pub trusted_cidrs: Vec<TrustedCidrEntry>,
+    pub updated_at: u64,
+}
+
 /// 流量快照（订阅头同步 / 剪贴板识别 / 宿主机计费）
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -330,11 +349,16 @@ pub struct AppConfig {
     pub provider_accounts: Vec<ProviderAccountConfig>,
     pub export_presets: Vec<ExportPresetConfig>,
     pub member_quotas_gb: HashMap<String, f64>,
+    /// 显式记录“本节点该成员不限额度”（键为 `nodeId:name`），防止删除局部额度后意外继承旧裸名配额
+    pub member_quota_unlimited: HashMap<String, bool>,
+    pub member_policy_version: u32,
+    pub member_policies: Vec<MemberPolicy>,
     pub terminal_snippets: Vec<TerminalSnippet>,
     // 桌面偏好（旧 config.json 缺省自动填默认值，绝不破坏兼容）
     pub ui_theme: String,
     pub ui_accent: String,
     pub ui_compact: bool,
+    pub ui_member_view: String,
     pub poll_interval_sec: u64,
     pub term_font_size: f32,
     pub term_right_click_paste: bool,
@@ -396,10 +420,14 @@ impl Default for AppConfig {
             provider_accounts: Vec::new(),
             export_presets: Vec::new(),
             member_quotas_gb: HashMap::new(),
+            member_quota_unlimited: HashMap::new(),
+            member_policy_version: 1,
+            member_policies: Vec::new(),
             terminal_snippets: Vec::new(),
             ui_theme: "light".to_string(),
             ui_accent: "blue".to_string(),
             ui_compact: false,
+            ui_member_view: "list".to_string(),
             poll_interval_sec: DEFAULT_POLL_INTERVAL_SEC,
             term_font_size: crate::constants::DEFAULT_TERM_FONT,
             term_right_click_paste: true,

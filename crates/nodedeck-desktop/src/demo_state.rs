@@ -11,19 +11,25 @@ use nodedeck_core::telemetry_store::{
 };
 use nodedeck_core::terminal::{PtyEvent, PtySessionInfo};
 use nodedeck_core::tunnel::TunnelInfo;
-use nodedeck_domain::audit_engine::{assess_all_members_sharing, summarize_node_sharing};
+use nodedeck_domain::audit_engine::{
+    assess_all_members_sharing_with_context, extract_relay_ips, normalize_cidr,
+    summarize_node_sharing,
+};
 use nodedeck_domain::constants::{
-    DEFAULT_CLASH_API_PORT, DEFAULT_VPS_SINGBOX_CONFIG, DEMO_EXPORT_ROOT, DEMO_LATENCY_MS,
-    DEMO_TERMINAL_GREETING, DEMO_TERMINAL_UNSUPPORTED, DEMO_TRAFFIC_INCREMENT_BYTES, DEMO_VERSION,
-    EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID, MEMBER_NAME_PATTERN, PROTOCOL_SPECS,
-    PTY_COALESCE_MAX_BYTES, REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
-    REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
+    AUDIT_GLOBAL_SENTINEL, DEFAULT_CLASH_API_PORT, DEFAULT_VPS_SINGBOX_CONFIG, DEMO_EXPORT_ROOT,
+    DEMO_LATENCY_MS, DEMO_TERMINAL_GREETING, DEMO_TERMINAL_UNSUPPORTED,
+    DEMO_TRAFFIC_INCREMENT_BYTES, DEMO_VERSION, EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID,
+    MEMBER_NAME_PATTERN, MEMBER_SHARING_MAX_TRUSTED_CIDRS, PROTOCOL_SPECS, PTY_COALESCE_MAX_BYTES,
+    REMOTE_HISTORY_ALLOWED_RETENTION_DAYS, REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
+    UNATTRIBUTED_MEMBER_LABEL,
 };
 use nodedeck_domain::demo_data::{
     demo_audit, demo_config, demo_metrics_history, demo_mihomo_status, demo_nat_exits,
     demo_overview, demo_singbox_config, demo_storage_health,
 };
-use nodedeck_domain::model::{AppConfig, CoreError, ManagedNode, TrafficSnapshot};
+use nodedeck_domain::model::{
+    AppConfig, CoreError, ManagedNode, MemberPolicy, TrafficSnapshot, TrustedCidrEntry,
+};
 use nodedeck_domain::node_pool::normalize_node_pool;
 use regex::Regex;
 use serde_json::{json, Value};
@@ -179,12 +185,104 @@ impl DemoState {
         Ok(self.config.clone())
     }
 
+    pub fn save_member_quota_setting(
+        &mut self,
+        node_id: &str,
+        member: &str,
+        quota_gb: Option<f64>,
+        unlimited: bool,
+    ) -> Result<AppConfig, CoreError> {
+        let nid = node_id.trim();
+        let uname = member.trim();
+        if nid.is_empty() || uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL {
+            return Err(CoreError::validation("必须提供有效的节点 ID 与成员名"));
+        }
+        let val = if unlimited {
+            None
+        } else {
+            let gb = quota_gb.unwrap_or(0.0);
+            if !gb.is_finite() || gb <= 0.0 || gb > 1_000_000.0 {
+                return Err(CoreError::validation(
+                    "月度配额必须为 0.1–1,000,000 GB 之间的有效数字",
+                ));
+            }
+            Some((gb * 100.0).round() / 100.0)
+        };
+        let scoped_key = format!("{nid}:{uname}");
+        if let Some(gb) = val {
+            self.config.member_quotas_gb.insert(scoped_key.clone(), gb);
+            self.config.member_quota_unlimited.remove(&scoped_key);
+        } else {
+            self.config.member_quotas_gb.remove(&scoped_key);
+            self.config.member_quota_unlimited.insert(scoped_key, true);
+        }
+        Ok(self.config.clone())
+    }
+
+    pub fn save_member_policy(
+        &mut self,
+        node_id: &str,
+        member: &str,
+        trust_multi_exit: bool,
+        trusted_cidrs: Vec<TrustedCidrEntry>,
+    ) -> Result<AppConfig, CoreError> {
+        let nid = node_id.trim().to_string();
+        let uname = member.trim().to_string();
+        if nid.is_empty() || uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL {
+            return Err(CoreError::validation("必须提供有效的节点 ID 与成员名"));
+        }
+        if trusted_cidrs.len() > MEMBER_SHARING_MAX_TRUSTED_CIDRS {
+            return Err(CoreError::validation(format!(
+                "单成员最多配置 {MEMBER_SHARING_MAX_TRUSTED_CIDRS} 条信任网段"
+            )));
+        }
+        let mut normalized = Vec::with_capacity(trusted_cidrs.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in trusted_cidrs {
+            if entry.network.trim().is_empty() {
+                continue;
+            }
+            let net = normalize_cidr(&entry.network).map_err(CoreError::validation)?;
+            if seen.insert(net.clone()) {
+                normalized.push(TrustedCidrEntry {
+                    network: net,
+                    note: entry.note.trim().chars().take(64).collect(),
+                });
+            }
+        }
+        self.config.member_policy_version = self.config.member_policy_version.max(1);
+        self.config
+            .member_policies
+            .retain(|p| !(p.node_id == nid && p.name == uname));
+        if trust_multi_exit || !normalized.is_empty() {
+            self.config.member_policies.push(MemberPolicy {
+                node_id: nid,
+                name: uname,
+                trust_multi_exit,
+                trusted_cidrs: normalized,
+                updated_at: now_ms() / 1000,
+            });
+        }
+        Ok(self.config.clone())
+    }
+
     pub fn get_overview(&self, node_id: &str) -> Result<Value, CoreError> {
         let node = self.node(node_id)?;
         let mut overview = node.overview.clone();
         overview["serverName"] = json!(self.node_info(node_id)?.name);
         if let Some(members) = overview.get("memberLive").and_then(|ml| ml.get("members")) {
-            let assessed = assess_all_members_sharing(&[], &[], Some(members), None, now_ms() / 1000);
+            let relays = extract_relay_ips(&self.config, node_id);
+            let assessed = assess_all_members_sharing_with_context(
+                node_id,
+                &[],
+                &[],
+                Some(members),
+                None,
+                now_ms() / 1000,
+                &relays,
+                &self.config.member_policies,
+                None,
+            );
             overview["sharingSummary"] = json!(summarize_node_sharing(&assessed));
         }
         Ok(overview)
@@ -202,10 +300,23 @@ impl DemoState {
             }
             let mut ov = demo_node.overview.clone();
             ov["serverName"] = json!(info.name);
+            let relays = extract_relay_ips(&self.config, &info.id);
             let sharing = ov
                 .get("memberLive")
                 .and_then(|ml| ml.get("members"))
-                .map(|m| summarize_node_sharing(&assess_all_members_sharing(&[], &[], Some(m), None, now / 1000)));
+                .map(|m| {
+                    summarize_node_sharing(&assess_all_members_sharing_with_context(
+                        &info.id,
+                        &[],
+                        &[],
+                        Some(m),
+                        None,
+                        now / 1000,
+                        &relays,
+                        &self.config.member_policies,
+                        None,
+                    ))
+                });
             let samples: Vec<TelemetrySample> = if demo_node.metrics_cleared {
                 Vec::new()
             } else {
@@ -216,6 +327,7 @@ impl DemoState {
                 CachedNodeTelemetry {
                     node_id: info.id.clone(),
                     updated_at_ms: now.saturating_sub(15_000),
+                    audit_updated_at_ms: Some(now.saturating_sub(15_000)),
                     last_error: None,
                     last_error_at_ms: None,
                     storage_health: ov.get("storageHealth").cloned(),
@@ -394,7 +506,66 @@ impl DemoState {
     }
 
     pub fn close_vps_conn(&mut self, node_id: &str, conn_id: &str) -> Result<Value, CoreError> {
-        remove_connection(&mut self.node_mut(node_id)?.audit, conn_id)
+        let cid = conn_id.trim();
+        if cid.is_empty()
+            || cid == AUDIT_GLOBAL_SENTINEL
+            || cid.contains(['/', '\\', '?', '#', ' '])
+        {
+            return Err(CoreError::validation("连接 ID 无效或不允许通配断开"));
+        }
+        remove_connection(&mut self.node_mut(node_id)?.audit, cid)
+    }
+
+    pub fn kill_member_connections(
+        &mut self,
+        node_id: &str,
+        member: &str,
+        conn_ids: Option<Vec<String>>,
+    ) -> Result<Value, CoreError> {
+        let uname = member.trim();
+        if uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL {
+            return Err(CoreError::validation("必须指定单个有效成员名"));
+        }
+        let allowed: Option<HashSet<String>> = conn_ids.and_then(|ids| {
+            let set: HashSet<String> = ids
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if set.is_empty() {
+                None
+            } else {
+                Some(set)
+            }
+        });
+        let snapshot = &mut self.node_mut(node_id)?.audit;
+        let rows = snapshot["connections"]
+            .as_array_mut()
+            .ok_or_else(|| CoreError::validation("演示连接列表缺失"))?;
+        let mut matched = 0usize;
+        rows.retain(|row| {
+            let row_user = row["user"].as_str().unwrap_or(UNATTRIBUTED_MEMBER_LABEL);
+            let row_id = row["id"].as_str().unwrap_or("");
+            let is_target = row_user == uname
+                && allowed
+                    .as_ref()
+                    .is_none_or(|set| set.contains(row_id));
+            if is_target {
+                matched += 1;
+                false
+            } else {
+                true
+            }
+        });
+        rebuild_demo_user_summary(snapshot);
+        Ok(json!({
+            "ok": true,
+            "matched": matched,
+            "closed": matched,
+            "alreadyGone": 0,
+            "failed": 0,
+            "message": format!("已断开成员「{uname}」{matched}/{matched} 条活动连接"),
+        }))
     }
 
     pub fn manage_node_ledger(
@@ -408,7 +579,7 @@ impl DemoState {
         let is_nat = node_id.starts_with("nat_");
         let node = self.node_mut(node_id)?;
         match action {
-            "install" | "enable" | "start" => {
+            "install" | "enable" | "start" | "restart" => {
                 node.audit["ledger"]["active"] = json!(true);
                 node.audit["ledger"]["installed"] = json!(true);
                 let sh = demo_storage_health(is_nat, node.retention_days);
@@ -421,6 +592,7 @@ impl DemoState {
                     sh.insert("ledgerActive".into(), json!(false));
                     sh.insert("guardStatus".into(), json!("inactive"));
                     sh.insert("guardMessage".into(), json!("远端持久化采集守护已停用（历史文件已保留）"));
+                    sh.insert("problems".into(), json!([{"code": "inactive", "severity": "warn", "message": "远端持久化采集守护未运行"}]));
                 }
             }
             "prune_metrics" => {
@@ -473,16 +645,52 @@ impl DemoState {
                 node.audit["storageHealth"] = sh.clone();
                 node.overview["storageHealth"] = sh;
             }
-            "reset_user" | "reset" | "clear" => {
-                if let Some(name) = username.filter(|name| *name != "__ALL__") {
-                    node.audit["ledger"]["users"][name] = json!({"upload":0,"download":0});
-                } else {
-                    node.audit["ledger"]["users"] = json!({});
+            "reset_member_month" => {
+                let name = username
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != AUDIT_GLOBAL_SENTINEL)
+                    .ok_or_else(|| CoreError::validation("必须指定单个有效成员名"))?;
+                if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
+                    let entry = users
+                        .entry(name.to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("monthUp".into(), json!(0));
+                        obj.insert("monthDown".into(), json!(0));
+                    }
                 }
-                node.audit["ledger"]["resetScope"] = json!(scope.unwrap_or("month"));
+                node.audit["ledger"]["resetScope"] = json!("month");
+            }
+            "reset_user" | "reset" | "clear" => {
+                let name = username
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != AUDIT_GLOBAL_SENTINEL)
+                    .ok_or_else(|| CoreError::validation("必须指定单个有效成员名"))?;
+                let reset_scope = scope.unwrap_or("month");
+                if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
+                    let entry = users
+                        .entry(name.to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(obj) = entry.as_object_mut() {
+                        obj.insert("upload".into(), json!(0));
+                        obj.insert("download".into(), json!(0));
+                        obj.insert("monthUp".into(), json!(0));
+                        obj.insert("monthDown".into(), json!(0));
+                        if reset_scope == "all" {
+                            obj.insert("todayUp".into(), json!(0));
+                            obj.insert("todayDown".into(), json!(0));
+                            obj.insert("totalUp".into(), json!(0));
+                            obj.insert("totalDown".into(), json!(0));
+                        }
+                    }
+                }
+                node.audit["ledger"]["resetScope"] = json!(reset_scope);
             }
             "delete" | "delete_user" => {
-                let name = username.ok_or_else(|| CoreError::validation("需要成员名"))?;
+                let name = username
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != AUDIT_GLOBAL_SENTINEL)
+                    .ok_or_else(|| CoreError::validation("需要成员名"))?;
                 if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
                     users.remove(name);
                 }
@@ -539,6 +747,47 @@ impl DemoState {
     }
 }
 
+fn rebuild_demo_user_summary(snapshot: &mut Value) {
+    let mut summary: serde_json::Map<String, Value> = serde_json::Map::new();
+    let mut total = 0usize;
+    if let Some(rows) = snapshot["connections"].as_array() {
+        total = rows.len();
+        let mut ip_sets: HashMap<String, std::collections::BTreeSet<String>> = HashMap::new();
+        for row in rows {
+            let user = row["user"]
+                .as_str()
+                .unwrap_or(UNATTRIBUTED_MEMBER_LABEL)
+                .to_string();
+            let up = row["upload"].as_u64().unwrap_or(0);
+            let down = row["download"].as_u64().unwrap_or(0);
+            let src = row["sourceIP"].as_str().unwrap_or("").trim();
+            if !src.is_empty() {
+                ip_sets.entry(user.clone()).or_default().insert(src.to_string());
+            }
+            let entry = summary.entry(user).or_insert_with(|| {
+                json!({
+                    "activeConnections": 0,
+                    "upload": 0,
+                    "download": 0,
+                    "sourceIPs": [],
+                    "suspiciousHosts": [],
+                })
+            });
+            entry["activeConnections"] = json!(entry["activeConnections"].as_u64().unwrap_or(0) + 1);
+            entry["upload"] = json!(entry["upload"].as_u64().unwrap_or(0).saturating_add(up));
+            entry["download"] = json!(entry["download"].as_u64().unwrap_or(0).saturating_add(down));
+        }
+        for (user, ips) in ip_sets {
+            if let Some(entry) = summary.get_mut(&user) {
+                entry["sourceIPs"] = json!(ips.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+    snapshot["userSummary"] = Value::Object(summary);
+    snapshot["totalActiveConnections"] = json!(total);
+    snapshot["truncated"] = json!(false);
+}
+
 fn remove_connection(snapshot: &mut Value, id: &str) -> Result<Value, CoreError> {
     let rows = snapshot["connections"]
         .as_array_mut()
@@ -548,6 +797,7 @@ fn remove_connection(snapshot: &mut Value, id: &str) -> Result<Value, CoreError>
     if rows.len() == previous {
         return Err(CoreError::validation("未找到演示连接"));
     }
+    rebuild_demo_user_summary(snapshot);
     Ok(json!({"ok":true,"id":id}))
 }
 

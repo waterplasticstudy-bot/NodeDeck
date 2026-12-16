@@ -12,6 +12,9 @@ body::before {
 @keyframes spin { to { transform: rotate(1turn); } }
 @keyframes breathe { 0% { box-shadow: 0 0 0 0 currentColor; opacity: .55; } 75%, 100% { box-shadow: 0 0 0 5px transparent; opacity: .9; } }
 @keyframes appear { from { opacity: 0; transform: translateY(10px) scale(.98); } }
+@keyframes drawer-in-right { from { opacity: 0; transform: translateX(24px); } }
+@keyframes drawer-in-up { from { opacity: 0; transform: translateY(24px); } }
+@keyframes shimmer { 0% { background-position: 200% 0; } 100% { background-position: -200% 0; } }
 @keyframes drain { to { transform: scaleX(0); } }
 
 .glass {
@@ -70,24 +73,32 @@ body::before {
 }
 .segment-thumb {
   position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px) / var(--count)); border-radius: inherit;
-  background: light-dark(#ffffff, rgba(255, 255, 255, 0.14)); box-shadow: var(--soft-shadow);
+  background: var(--thumb); box-shadow: var(--soft-shadow);
   transform: translateX(calc(var(--index) * 100%)); transition: transform var(--normal) var(--spring);
 }
-.segmented button { position: relative; min-height: 29px; border-radius: inherit; padding-inline: 12px; color: var(--muted); font-size: 12px; }
-.segmented button[aria-pressed="true"] { color: var(--ink); font-weight: 600; }
+.segmented button { position: relative; min-height: 29px; border-radius: inherit; padding-inline: 12px; color: var(--muted); font-size: var(--fs-sm); }
+.segmented button[aria-pressed="true"],
+.segmented button[aria-selected="true"] { color: var(--ink); font-weight: 600; }
 .segmented button:hover:enabled { color: var(--ink); }
 .glass-pill {
   display: inline-flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%;
   white-space: nowrap; line-height: 1.4; border-radius: var(--pill-radius); padding: 3px 9px;
-  font-size: 11px; font-weight: 600; color: var(--tone);
-  background: color-mix(in srgb, var(--tone) 9%, transparent);
+  font-size: var(--fs-caption); font-weight: 600; color: var(--tone-ink, var(--tone));
+  background: color-mix(in srgb, var(--tone) 10%, transparent);
 }
-.pulse, .nav-status { display: inline-block; width: 6px; height: 6px; border-radius: var(--pill-radius); background: var(--tone); }
+.pulse, .pill-dot, .nav-status { display: inline-block; width: 6px; height: 6px; border-radius: var(--pill-radius); background: var(--tone); flex-shrink: 0; }
 .pulse { animation: breathe var(--pulse) ease-out infinite; }
 .glass-progress { display: block; height: 5px; background: var(--track); border-radius: var(--pill-radius); overflow: hidden; }
+.glass-progress.progress-hair { height: 3px; }
 .glass-progress > span {
   display: block; height: 100%; border-radius: inherit; transition: width var(--normal) var(--spring);
   background: var(--tone);
+}
+.glass-skeleton {
+  display: block; border-radius: var(--control-radius);
+  background: linear-gradient(90deg, var(--surface) 25%, color-mix(in srgb, var(--line) 120%, var(--surface)) 50%, var(--surface) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.6s ease-in-out infinite;
 }
 .empty-state { display: grid; justify-items: center; text-align: center; gap: 8px; padding: 32px var(--gap); }
 .empty-state p { max-width: 36em; }
@@ -98,12 +109,60 @@ body::before {
   padding: 0; border: none; width: min(570px, var(--modal-max-width)); max-width: var(--modal-max-width);
   max-height: var(--modal-max-height); overflow: visible; background: transparent; color: var(--ink);
 }
-.modal::backdrop { background: rgba(15, 23, 42, 0.28); backdrop-filter: blur(8px); }
+.modal::backdrop, .drawer-dialog::backdrop { background: var(--backdrop); backdrop-filter: blur(8px); }
 .modal-sheet {
   display: flex; flex-direction: column; max-height: var(--modal-max-height); border-radius: var(--radius);
   background: var(--capsule-tint), color-mix(in srgb, var(--panel) 92%, transparent);
   animation: appear var(--normal) var(--spring);
 }
+.drawer-dialog {
+  padding: 0; border: none; margin: 0; max-width: none; max-height: none;
+  background: transparent; color: var(--ink); overflow: visible;
+}
+.drawer-dialog[data-mode="modal"] {
+  margin-left: auto; height: 100dvh; width: min(var(--drawer-width), 92vw);
+  padding: var(--inset);
+}
+.drawer-dialog[data-mode="sheet"] {
+  margin-top: auto; width: 100vw; max-height: 86dvh;
+  padding: var(--inset) var(--inset) 0;
+}
+.drawer-sheet {
+  display: flex; flex-direction: column; height: 100%; max-height: 100%;
+  border-radius: var(--radius);
+  background: var(--capsule-tint), color-mix(in srgb, var(--panel) 94%, transparent);
+  animation: drawer-in-right var(--normal) var(--spring);
+}
+.drawer-dialog[data-mode="sheet"] .drawer-sheet {
+  max-height: 84dvh;
+  border-bottom-left-radius: 0; border-bottom-right-radius: 0;
+  animation: drawer-in-up var(--normal) var(--spring);
+}
+.drawer-dock {
+  display: flex; flex-direction: column; width: var(--drawer-width); flex-shrink: 0;
+  border-radius: var(--radius);
+  background: var(--card-tint), color-mix(in srgb, var(--panel) 88%, transparent);
+  position: sticky; top: 0; max-height: calc(100dvh - 108px);
+  animation: drawer-in-right var(--normal) var(--spring);
+}
+.drawer-header {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding: var(--gap) var(--pad) 12px; border-bottom: 1px solid var(--line); flex-shrink: 0;
+}
+.drawer-title-group { min-width: 0; flex: 1; display: grid; gap: 4px; }
+.drawer-title-row { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
+.drawer-subtitle { color: var(--muted); font-size: var(--fs-sm); }
+.drawer-header-actions { display: flex; align-items: center; gap: 4px; flex-shrink: 0; }
+.drawer-body {
+  padding: 14px var(--pad) var(--pad); overflow-y: auto; overscroll-behavior: contain;
+  flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 14px;
+}
+.drawer-footer {
+  padding: 12px var(--pad); border-top: 1px solid var(--line);
+  display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-shrink: 0;
+}
+.glass-sparkline { display: inline-flex; align-items: center; flex-shrink: 0; }
+.glass-sparkline svg { display: block; overflow: visible; }
 .modal-header, .modal-footer { padding: var(--gap) var(--pad); flex-shrink: 0; }
 .modal-body { padding: 4px var(--pad) var(--pad); overflow: auto; overflow-wrap: anywhere; }
 .modal-footer { border-top: 1px solid var(--line); justify-content: flex-end; }

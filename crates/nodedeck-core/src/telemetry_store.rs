@@ -4,6 +4,7 @@ use crate::config_store::resolve_panel_dir;
 use nodedeck_domain::audit_engine::NodeSharingSummary;
 use nodedeck_domain::constants::{
     TELEMETRY_CACHE_FILE_NAME, TELEMETRY_LOCAL_MAX_BYTES, TELEMETRY_LOCAL_MAX_SAMPLES,
+    TELEMETRY_MERGE_BUCKET_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -54,6 +55,8 @@ pub struct CachedNodeTelemetry {
     pub node_id: String,
     pub updated_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_updated_at_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error_at_ms: Option<u64>,
@@ -64,6 +67,24 @@ pub struct CachedNodeTelemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_health: Option<Value>,
     pub samples: Vec<TelemetrySample>,
+}
+
+/// 脱敏裁剪落盘总览快照：剥离原始来源 IP 与敏感域名，仅保留主机指标与聚合计数。
+pub fn sanitize_overview_for_cache(overview: &Value) -> Value {
+    let mut cleaned = overview.clone();
+    if let Some(members) = cleaned
+        .get_mut("memberLive")
+        .and_then(|ml| ml.get_mut("members"))
+        .and_then(Value::as_object_mut)
+    {
+        for m in members.values_mut() {
+            if let Some(obj) = m.as_object_mut() {
+                obj.remove("sourceIPs");
+                obj.remove("suspiciousHosts");
+            }
+        }
+    }
+    cleaned
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -124,7 +145,59 @@ pub fn extract_sample_from_overview(overview: &Value, time_ms: u64) -> Telemetry
     }
 }
 
-/// 合并远端历史与本机实时采样，按时间排序并对 5 秒内重复点去重（优先保留有网速的新样本）。
+/// 跨长周期保峰降采样至上限点数（保留首尾与每桶最大吞吐/CPU 峰值，不裁掉 7 天曲线前段）。
+pub fn downsample_samples(samples: Vec<TelemetrySample>, limit: usize) -> Vec<TelemetrySample> {
+    if samples.len() <= limit || limit < 3 {
+        return samples;
+    }
+    let inner_buckets = limit - 2;
+    let first = samples[0].clone();
+    let last = samples[samples.len() - 1].clone();
+    let span = last.time.saturating_sub(first.time);
+    if span == 0 {
+        return samples.into_iter().take(limit).collect();
+    }
+    let middle = &samples[1..samples.len() - 1];
+    let mut out = Vec::with_capacity(limit);
+    out.push(first);
+    let chunk_size = (middle.len() as f64 / inner_buckets as f64).max(1.0);
+    for b in 0..inner_buckets {
+        let start = (b as f64 * chunk_size).floor() as usize;
+        let end = (((b + 1) as f64 * chunk_size).floor() as usize).min(middle.len());
+        if start >= end || start >= middle.len() {
+            continue;
+        }
+        let slice = &middle[start..end];
+        let mut rep = slice[slice.len() - 1].clone();
+        for s in slice {
+            rep.cpu = match (rep.cpu, s.cpu) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            rep.mem = match (rep.mem, s.mem) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            rep.disk = match (rep.disk, s.disk) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            rep.rx = match (rep.rx, s.rx) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            rep.tx = match (rep.tx, s.tx) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+        }
+        out.push(rep);
+    }
+    out.push(last);
+    out
+}
+
+/// 合并远端历史与本机实时采样，按时间排序并以固定桶锚点去重（防止 5 秒等距采样连续滑动折叠）。
 pub fn merge_samples(
     base: &[TelemetrySample],
     incoming: &[TelemetrySample],
@@ -138,9 +211,10 @@ pub fn merge_samples(
         .collect();
     combined.sort_by_key(|s| s.time);
     let mut merged: Vec<TelemetrySample> = Vec::with_capacity(combined.len());
+    let mut bucket_anchor: u64 = 0;
     for item in combined {
         if let Some(last) = merged.last_mut() {
-            if item.time.saturating_sub(last.time) <= 5_000 {
+            if item.time.saturating_sub(bucket_anchor) < TELEMETRY_MERGE_BUCKET_MS {
                 if item.cpu.is_some() {
                     last.cpu = item.cpu;
                 }
@@ -160,13 +234,10 @@ pub fn merge_samples(
                 continue;
             }
         }
+        bucket_anchor = item.time;
         merged.push(item);
     }
-    if merged.len() > limit {
-        let drop_n = merged.len() - limit;
-        merged.drain(0..drop_n);
-    }
-    merged
+    downsample_samples(merged, limit)
 }
 
 fn read_cache_disk(path: &PathBuf) -> TelemetryCacheSnapshot {
@@ -273,7 +344,7 @@ pub fn record_overview_snapshot(
     entry.updated_at_ms = ts;
     entry.last_error = None;
     entry.last_error_at_ms = None;
-    entry.overview = Some(overview.clone());
+    entry.overview = Some(sanitize_overview_for_cache(overview));
     if sharing.is_some() {
         entry.sharing = sharing;
     }
@@ -318,6 +389,7 @@ pub fn record_audit_snapshot(
             ..Default::default()
         });
     entry.node_id = node_id.to_string();
+    entry.audit_updated_at_ms = Some(now_ms());
     entry.sharing = Some(sharing);
     if storage_health.is_some() {
         entry.storage_health = storage_health;
@@ -380,6 +452,53 @@ mod tests {
         assert_eq!(merged[0].cpu, Some(6.0));
         assert_eq!(merged[0].rx, Some(512));
         assert_eq!(merged[1].time, 70_000);
+
+        // 12 consecutive 5-second samples must NOT collapse into 1 point!
+        let five_sec: Vec<TelemetrySample> = (0..12u64)
+            .map(|i| TelemetrySample {
+                time: 100_000 + i * 5_000,
+                cpu: Some(10.0 + i as f64),
+                ..Default::default()
+            })
+            .collect();
+        let preserved = merge_samples(&five_sec, &[], 360);
+        assert_eq!(preserved.len(), 12);
+
+        // Downsampling preserves start & end timestamps across long range
+        let long_range: Vec<TelemetrySample> = (0..500u64)
+            .map(|i| TelemetrySample {
+                time: 1_000_000 + i * 60_000,
+                rx: Some(if i == 250 { 999_999 } else { 100 }),
+                ..Default::default()
+            })
+            .collect();
+        let ds = downsample_samples(long_range, 60);
+        assert_eq!(ds.len(), 60);
+        assert_eq!(ds.first().unwrap().time, 1_000_000);
+        assert_eq!(ds.last().unwrap().time, 1_000_000 + 499 * 60_000);
+        assert!(ds.iter().any(|s| s.rx == Some(999_999)));
+    }
+
+    #[test]
+    fn cache_sanitization_strips_raw_source_ips_and_hosts() {
+        let raw = json!({
+            "cpu": { "percent": 10.0 },
+            "memberLive": {
+                "totalConnections": 2,
+                "members": {
+                    "Alice": {
+                        "activeConnections": 2,
+                        "sourceIPs": ["192.0.2.15"],
+                        "suspiciousHosts": ["example.com"]
+                    }
+                }
+            }
+        });
+        let cleaned = sanitize_overview_for_cache(&raw);
+        let alice = &cleaned["memberLive"]["members"]["Alice"];
+        assert_eq!(alice["activeConnections"], 2);
+        assert!(alice.get("sourceIPs").is_none());
+        assert!(alice.get("suspiciousHosts").is_none());
     }
 
     #[test]

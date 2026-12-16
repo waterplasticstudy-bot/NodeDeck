@@ -49,9 +49,15 @@ export type Page =
   | "terminal"
   | "logs"
   | "settings"
+export interface AuditIntent {
+  inspect?: string
+  section?: "members" | "connections" | "maintenance"
+  tab?: "overview" | "connections" | "ips" | "access"
+  filter?: string
+}
 type Editor = "inbound" | "panel" | "wizard"
 const editors = { inbound: InboundEditorModal, panel: RemotePanelModal, wizard: SetupWizardModal }
-type Preferences = Pick<AppConfig, "uiTheme" | "uiAccent" | "uiCompact" | "pollIntervalSec">
+type Preferences = Pick<AppConfig, "uiTheme" | "uiAccent" | "uiCompact" | "pollIntervalSec" | "uiMemberView">
 interface Session {
   meta: AppMeta
   constants: DomainConstants
@@ -77,8 +83,8 @@ async function loadSession(preferences?: Preferences): Promise<Session> {
 }
 
 function appearance(config: AppConfig): Preferences {
-  const { uiTheme, uiAccent, uiCompact, pollIntervalSec } = config
-  return { uiTheme, uiAccent, uiCompact, pollIntervalSec }
+  const { uiTheme, uiAccent, uiCompact, pollIntervalSec, uiMemberView } = config
+  return { uiTheme, uiAccent, uiCompact, pollIntervalSec, uiMemberView }
 }
 
 function useSessionState(session: Session, switchMode: (preferences: Preferences) => Promise<void>) {
@@ -91,7 +97,10 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   const [page, setPage] = useState<Page>("overview")
   const [nodeId, setNodeId] = useState(nodes.find((item) => item.host)?.id ?? nodes[0]?.id)
   const node = nodes.find((item) => item.id === nodeId)
-  const [auditFilterPrefill, setAuditFilter] = useState("")
+  const [auditIntent, setAuditIntent] = useState<AuditIntent>()
+  const [usersSearchPrefill, setUsersSearchPrefill] = useState("")
+  const [windowVisible, setWindowVisible] = useState(() => document.visibilityState !== "hidden")
+  const [unfocusedThrottled, setUnfocusedThrottled] = useState(false)
   const [editor, openEditor] = useState<Editor>()
   const EditorModal = editor && editors[editor]
   const [share, setShare] = useState<ShareRequest>()
@@ -172,7 +181,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
         const saved = id === null ? await api.unbindPrimaryNode() : await api.promotePrimaryNode({ nodeId: id })
         await commitSnapshot(saved)
         if (id !== null) setNodeId(constants.mainVpsNodeId)
-        setAuditFilter("")
+        setAuditIntent(undefined)
         return saved
       }),
     [constants.mainVpsNodeId, commitSnapshot, enqueue],
@@ -336,13 +345,74 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
       setRefreshing(false)
     }
   }, [switching, refreshing, readers])
+  // 窗口隐藏至托盘或最小化时彻底暂停自动轮询；失焦超过 30 秒降频至 30 秒，减少后台 SSH 开销。
   useEffect(() => {
-    if (switching || !config.pollIntervalSec) return
+    let unlisten: (() => void) | undefined
+    let active = true
+    if (isDesktop && constants.windowVisibilityEvent) {
+      void api
+        .onWindowVisibility(constants.windowVisibilityEvent, (visible) => {
+          if (active) setWindowVisible(visible)
+        })
+        .then((stop) => {
+          if (active) unlisten = stop
+          else stop()
+        })
+        .catch(() => undefined)
+    }
+    const onVisChange = () => setWindowVisible(document.visibilityState !== "hidden")
+    document.addEventListener("visibilitychange", onVisChange)
+    return () => {
+      active = false
+      document.removeEventListener("visibilitychange", onVisChange)
+      unlisten?.()
+    }
+  }, [constants.windowVisibilityEvent])
+
+  useEffect(() => {
+    let graceTimer: number | undefined
+    const onBlur = () => {
+      window.clearTimeout(graceTimer)
+      graceTimer = window.setTimeout(
+        () => setUnfocusedThrottled(true),
+        uiConfig.timing.unfocusedThrottleGraceMs,
+      )
+    }
+    const onFocus = () => {
+      window.clearTimeout(graceTimer)
+      setUnfocusedThrottled(false)
+    }
+    window.addEventListener("blur", onBlur)
+    window.addEventListener("focus", onFocus)
+    return () => {
+      window.clearTimeout(graceTimer)
+      window.removeEventListener("blur", onBlur)
+      window.removeEventListener("focus", onFocus)
+    }
+  }, [])
+
+  const prevVisibleRef = useRef(windowVisible)
+  useEffect(() => {
+    const wasVisible = prevVisibleRef.current
+    prevVisibleRef.current = windowVisible
+    if (!wasVisible && windowVisible && !switching && config.pollIntervalSec > 0) {
+      const frame = window.requestAnimationFrame(() => {
+        readers.forEach((read) => void read(false))
+      })
+      return () => window.cancelAnimationFrame(frame)
+    }
+  }, [windowVisible, switching, config.pollIntervalSec, readers])
+
+  useEffect(() => {
+    if (switching || !config.pollIntervalSec || !windowVisible) return
+    const effectiveSec = unfocusedThrottled
+      ? Math.max(config.pollIntervalSec, uiConfig.timing.unfocusedPollSec)
+      : config.pollIntervalSec
     const timer = window.setInterval(() => {
       readers.forEach((read) => void read(false))
-    }, config.pollIntervalSec * 1000)
+    }, effectiveSec * 1000)
     return () => window.clearInterval(timer)
-  }, [config.pollIntervalSec, readers, switching])
+  }, [config.pollIntervalSec, readers, switching, windowVisible, unfocusedThrottled])
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "r") {
@@ -358,15 +428,33 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   function selectNode(id: string) {
     if (!nodes.some((candidate) => candidate.id === id)) return
     setNodeId(id)
-    setAuditFilter("")
+    setAuditIntent(undefined)
     setShare(undefined)
     openEditor(undefined)
   }
-  function navigate(next: Page, member = "") {
-    setAuditFilter(next === "audit" ? member : "")
+  function navigate(next: Page, intent?: AuditIntent) {
+    if (next === "audit") setAuditIntent(intent)
+    else setAuditIntent(undefined)
+    if (next !== "users") setUsersSearchPrefill("")
     if (next !== "exporter") setExportTarget(undefined)
     setPage(next)
   }
+  function openAudit(intent?: AuditIntent, targetNodeId?: string) {
+    if (targetNodeId && nodes.some((candidate) => candidate.id === targetNodeId)) {
+      setNodeId(targetNodeId)
+    }
+    setAuditIntent(intent)
+    setExportTarget(undefined)
+    setPage("audit")
+  }
+  function openUsersWithSearch(search: string) {
+    setUsersSearchPrefill(search)
+    setAuditIntent(undefined)
+    setExportTarget(undefined)
+    setPage("users")
+  }
+  const clearAuditIntent = useCallback(() => setAuditIntent(undefined), [])
+  const clearUsersSearchPrefill = useCallback(() => setUsersSearchPrefill(""), [])
   function openExporter(nodeId: string, tag: string, publicKey?: string) {
     setExportTarget({ nodeId, tag, publicKey })
     navigate("exporter")
@@ -382,6 +470,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   return {
     meta,
     config,
+    setConfig,
     constants,
     pool,
     saveConfig,
@@ -393,11 +482,16 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     node,
     page,
     navigate,
+    openAudit,
+    auditIntent,
+    clearAuditIntent,
+    usersSearchPrefill,
+    openUsersWithSearch,
+    clearUsersSearchPrefill,
     selectNode,
     updatePreferences,
     toggleDemo,
     switching,
-    auditFilterPrefill,
     overview,
     samples: histories.get(nodeKey) ?? [],
     telemetryCache,
@@ -407,6 +501,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     refreshing,
     refresh,
     toast,
+    notify: toast,
     confirm,
     openShare,
     openEditor,

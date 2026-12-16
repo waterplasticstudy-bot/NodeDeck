@@ -25,7 +25,7 @@ use nodedeck_domain::{
         build_standard_node_link, describe_singbox_rule, get_expiry_meta, parse_traffic_text,
         NodeLinkInput,
     },
-    model::{AppConfig, CoreError, TrafficSnapshot},
+    model::{AppConfig, CoreError, TrafficSnapshot, TrustedCidrEntry},
     node_pool::{cost_for_pool, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
     qr::encode_qr,
 };
@@ -84,6 +84,9 @@ fn domain_get_constants() -> DomainConstants {
         remote_history_allowed_hours: REMOTE_HISTORY_ALLOWED_HOURS,
         remote_ledger_schema_version: REMOTE_LEDGER_SCHEMA_VERSION,
         member_sharing_subnet_threshold: MEMBER_SHARING_CONCURRENT_SUBNET_THRESHOLD,
+        member_sharing_carrier_prefix_v4: MEMBER_SHARING_CARRIER_PREFIX_V4,
+        member_sharing_sustain_min_secs: MEMBER_SHARING_SUSTAIN_MIN_SECS,
+        window_visibility_event: WINDOW_VISIBILITY_EVENT,
     }
 }
 
@@ -172,16 +175,83 @@ async fn load_config(state: Desktop<'_>) -> IpcResult<AppConfig> {
     Ok(config)
 }
 
+fn ssh_bindings_changed(prev: &AppConfig, next: &AppConfig) -> bool {
+    if prev.host != next.host
+        || prev.ssh_port != next.ssh_port
+        || prev.user != next.user
+        || prev.key_path != next.key_path
+        || prev.nat_nodes.len() != next.nat_nodes.len()
+    {
+        return true;
+    }
+    prev.nat_nodes.iter().zip(next.nat_nodes.iter()).any(|(a, b)| {
+        a.id != b.id
+            || a.public_ip != b.public_ip
+            || a.ssh_port != b.ssh_port
+            || a.ssh_user != b.ssh_user
+            || a.ssh_key_path != b.ssh_key_path
+            || a.node_role != b.node_role
+    })
+}
+
 #[tauri::command]
 async fn save_config(state: Desktop<'_>, config: AppConfig) -> IpcResult<AppConfig> {
     let session = state.session.write().await;
+    let prev = session.config().await;
     let saved = match &session.backend {
         Backend::Demo(demo) => demo.lock().await.save_config(config)?,
         Backend::Live(core) => core.save_full_config(config).await?,
     };
     state.preferences(&saved);
-    *session.audit.lock().await = Default::default();
+    if ssh_bindings_changed(&prev, &saved) {
+        *session.audit.lock().await = Default::default();
+    }
     Ok(saved)
+}
+
+#[tauri::command]
+async fn save_member_quota(
+    state: Desktop<'_>,
+    node_id: String,
+    member: String,
+    quota_gb: Option<f64>,
+    unlimited: bool,
+) -> IpcResult<AppConfig> {
+    let session = state.session.read().await;
+    match &session.backend {
+        Backend::Demo(demo) => {
+            demo.lock()
+                .await
+                .save_member_quota_setting(&node_id, &member, quota_gb, unlimited)
+        }
+        Backend::Live(core) => {
+            core.save_member_quota_setting(&node_id, &member, quota_gb, unlimited)
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+async fn save_member_policy(
+    state: Desktop<'_>,
+    node_id: String,
+    member: String,
+    trust_multi_exit: bool,
+    trusted_cidrs: Vec<TrustedCidrEntry>,
+) -> IpcResult<AppConfig> {
+    let session = state.session.read().await;
+    match &session.backend {
+        Backend::Demo(demo) => demo.lock().await.save_member_policy(
+            &node_id,
+            &member,
+            trust_multi_exit,
+            trusted_cidrs,
+        ),
+        Backend::Live(core) => {
+            core.save_member_policy(&node_id, &member, trust_multi_exit, trusted_cidrs)
+                .await
+        }
+    }
 }
 
 #[tauri::command]
@@ -228,16 +298,19 @@ macro_rules! dispatch {
 async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView> {
     let session = state.session.read().await;
     let is_demo = session.is_demo();
+    let cfg = session.config().await;
     let raw = match &session.backend {
         Backend::Demo(demo) => demo.lock().await.get_audit(&node_id)?,
         Backend::Live(core) => core.get_audit(&node_id).await?,
     };
-    let mut tracker = session.audit.lock().await;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let view = AuditView::sample(&mut tracker, &node_id, raw, now)?;
+    let view = {
+        let mut tracker = session.audit.lock().await;
+        AuditView::sample(&mut tracker, &node_id, raw, now, &cfg, is_demo)?
+    };
     if !is_demo {
         let nid = node_id.clone();
         let summary = view.sharing_summary.clone();
@@ -420,6 +493,19 @@ async fn kill_audit_connection(
     conn_id: String,
 ) -> IpcResult<Operation> {
     decode(dispatch!(state, close_vps_conn(&node_id, &conn_id))?)
+}
+
+#[tauri::command]
+async fn kill_member_connections(
+    state: Desktop<'_>,
+    node_id: String,
+    member: String,
+    conn_ids: Option<Vec<String>>,
+) -> IpcResult<MemberDisconnectResult> {
+    decode(dispatch!(
+        state,
+        kill_member_connections(&node_id, &member, conn_ids)
+    )?)
 }
 
 #[tauri::command]
@@ -718,6 +804,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         domain_build_export_preview,
         load_config,
         save_config,
+        save_member_quota,
+        save_member_policy,
         promote_primary_node,
         unbind_primary_node,
         fetch_audit,
@@ -741,6 +829,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         configure_audit,
         manage_ledger,
         kill_audit_connection,
+        kill_member_connections,
         probe_tcp_hop,
         fetch_mihomo_status,
         mihomo_switch_proxy,

@@ -6,12 +6,15 @@ import type { Args, CommandName, PtyEvent, ResultOf } from "../types/ipc"
 export interface Transport {
   call<K extends CommandName>(command: K, ...args: Args<K>): Promise<ResultOf<K>>
   onPtyEvent(listener: (event: PtyEvent) => void): Promise<() => void>
+  onWindowVisibility(eventName: string, listener: (visible: boolean) => void): Promise<() => void>
 }
 
 const tauriTransport: Transport = {
   call: <K extends CommandName>(command: K, ...args: Args<K>) =>
     invoke<ResultOf<K>>(command, args[0] ?? {}),
   onPtyEvent: listener => listen<PtyEvent>("pty-event", event => listener(event.payload)),
+  onWindowVisibility: (eventName, listener) =>
+    listen<{ visible?: boolean }>(eventName, event => listener(Boolean(event.payload?.visible))),
 }
 
 export function createApi(transport: Transport) {
@@ -29,6 +32,8 @@ export function createApi(transport: Transport) {
     domainBuildExportPreview: bind("domain_build_export_preview"),
     loadConfig: bind("load_config"),
     saveConfig: bind("save_config"),
+    saveMemberQuota: bind("save_member_quota"),
+    saveMemberPolicy: bind("save_member_policy"),
     promotePrimaryNode: bind("promote_primary_node"),
     unbindPrimaryNode: bind("unbind_primary_node"),
     fetchAudit: bind("fetch_audit"),
@@ -52,6 +57,7 @@ export function createApi(transport: Transport) {
     configureAudit: bind("configure_audit"),
     manageLedger: bind("manage_ledger"),
     killAuditConnection: bind("kill_audit_connection"),
+    killMemberConnections: bind("kill_member_connections"),
     probeTcpHop: bind("probe_tcp_hop"),
     fetchMihomoStatus: bind("fetch_mihomo_status"),
     mihomoSwitchProxy: bind("mihomo_switch_proxy"),
@@ -79,6 +85,8 @@ export function createApi(transport: Transport) {
     ptyResize: bind("pty_resize"),
     ptyKill: bind("pty_kill"),
     onPtyEvent: (listener: (event: PtyEvent) => void) => transport.onPtyEvent(listener),
+    onWindowVisibility: (eventName: string, listener: (visible: boolean) => void) =>
+      transport.onWindowVisibility(eventName, listener),
   }
 }
 

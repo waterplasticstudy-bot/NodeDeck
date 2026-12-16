@@ -1197,6 +1197,9 @@ def _read_vps_ledger_status():
     }
 
 
+_METRICS_STAT_CACHE = {"key": None, "sample_count": 0, "oldest_ts": 0, "newest_ts": 0}
+
+
 def _read_vps_storage_health(ledger_status=None):
     st = ledger_status if isinstance(ledger_status, dict) else _read_vps_ledger_status()
     policy = _load_storage_policy()
@@ -1219,23 +1222,36 @@ def _read_vps_storage_health(ledger_status=None):
     newest_ts = 0
     if os.path.isfile(METRICS_HISTORY_PATH):
         try:
-            with open(METRICS_HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as mf:
-                first_line = ""
-                last_line = ""
-                for line in mf:
-                    s = line.strip()
-                    if not s:
-                        continue
-                    sample_count += 1
-                    if not first_line:
-                        first_line = s
-                    last_line = s
-            if first_line:
-                oldest_ts = int(json.loads(first_line).get("t", 0) or 0)
-            if last_line:
-                newest_ts = int(json.loads(last_line).get("t", 0) or 0)
+            mst = os.stat(METRICS_HISTORY_PATH)
+            cache_key = (mst.st_mtime_ns, mst.st_size)
+            if _METRICS_STAT_CACHE["key"] == cache_key:
+                sample_count = _METRICS_STAT_CACHE["sample_count"]
+                oldest_ts = _METRICS_STAT_CACHE["oldest_ts"]
+                newest_ts = _METRICS_STAT_CACHE["newest_ts"]
+            else:
+                with open(METRICS_HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as mf:
+                    first_line = ""
+                    last_line = ""
+                    for line in mf:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        sample_count += 1
+                        if not first_line:
+                            first_line = s
+                        last_line = s
+                if first_line:
+                    oldest_ts = int(json.loads(first_line).get("t", 0) or 0)
+                if last_line:
+                    newest_ts = int(json.loads(last_line).get("t", 0) or 0)
+                _METRICS_STAT_CACHE["key"] = cache_key
+                _METRICS_STAT_CACHE["sample_count"] = sample_count
+                _METRICS_STAT_CACHE["oldest_ts"] = oldest_ts
+                _METRICS_STAT_CACHE["newest_ts"] = newest_ts
         except Exception:
             pass
+    else:
+        _METRICS_STAT_CACHE["key"] = None
 
     disk_free = 0
     disk_total = 0
@@ -1251,6 +1267,18 @@ def _read_vps_storage_health(ledger_status=None):
     max_bytes = int(policy["maxBytes"])
     low_disk = (disk_total > 0 and (disk_free < LOW_DISK_FREE_BYTES or disk_pct >= HIGH_DISK_USED_PCT)) or bool(policy.get("lowDiskGuard"))
     near_limit = max_bytes > 0 and (used_bytes * 100 >= max_bytes * 85)
+
+    problems = []
+    if not installed or not active:
+        problems.append({"code": "inactive", "severity": "warn", "message": "远端持久化采集守护未运行"})
+    if installed and schema_ver < LEDGER_SCHEMA_VERSION:
+        problems.append({"code": "legacy_v1", "severity": "warn", "message": "当前为旧版 v1 守护，建议一键升级 v2"})
+    if low_disk:
+        problems.append({"code": "low_disk_guard", "severity": "danger", "message": f"磁盘空间偏紧（已用 {disk_pct}%），已触发低盘自动裁剪"})
+    if active and updated_at > 0 and stale_sec > LEDGER_STALE_SEC:
+        problems.append({"code": "stale", "severity": "danger", "message": f"守护进程已 {stale_sec} 秒未写入，建议重启采集守护"})
+    if near_limit:
+        problems.append({"code": "near_limit", "severity": "warn", "message": "历史文件接近配额上限，将自动滚动清理"})
 
     if not installed or not active:
         guard_status = "inactive"
@@ -1290,6 +1318,7 @@ def _read_vps_storage_health(ledger_status=None):
         "diskUsedPct": disk_pct,
         "guardStatus": guard_status,
         "guardMessage": guard_msg,
+        "problems": problems,
         "lastPruneAt": int(policy.get("lastPruneAt", 0) or 0),
     }
 
@@ -1495,6 +1524,7 @@ def handle_audit(_params):
                     {
                         "id": conn.get("id", ""),
                         "user": uname,
+                        "inboundTag": meta.get("inboundTag") or meta.get("inbound") or "",
                         "sourceIP": src_ip,
                         "destIP": meta.get("destinationIP") or "",
                         "host": host,
@@ -1528,6 +1558,8 @@ def handle_audit(_params):
                 out["userSummary"][u]["sourceIPs"] = sorted(ips)
             for u, hosts in susp_sets.items():
                 out["userSummary"][u]["suspiciousHosts"] = sorted(hosts)
+            out["totalActiveConnections"] = len(norm_conns)
+            out["truncated"] = len(norm_conns) > MAX_AUDIT_CONNECTIONS
             norm_conns.sort(key=lambda x: x["upload"] + x["download"], reverse=True)
             out["connections"] = norm_conns[:MAX_AUDIT_CONNECTIONS]
         except Exception as exc:
@@ -1571,24 +1603,101 @@ def handle_audit(_params):
 
 
 def handle_close_conn(params):
-    conn_id = params["id"]
+    conn_id = str(params.get("id") or "").strip()
+    if not conn_id or conn_id == "__ALL__" or any(ch in conn_id for ch in ("/", "\\", "?", "#", " ")):
+        raise ValueError("连接 ID 无效或不允许通配全断")
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         sc = json.load(f)
     ca = sc.get("experimental", {}).get("clash_api", {})
     controller, secret = ca.get("external_controller", ""), ca.get("secret", "")
     if not controller:
         raise RuntimeError("clash_api 未开启")
-    url = (
-        f"http://{controller}/connections"
-        if conn_id == "__ALL__"
-        else f"http://{controller}/connections/{conn_id}"
-    )
+    url = f"http://{controller}/connections/{conn_id}"
     req = urllib.request.Request(url, method="DELETE")
     if secret:
         req.add_header("Authorization", f"Bearer {secret}")
     with urllib.request.urlopen(req, timeout=4):
         pass
     return {"ok": True}
+
+
+def handle_kill_member_connections(params):
+    """服务端在 top-200 截断前全量筛选并逐 ID 断开单个成员连接，严禁触发整机 DELETE /connections。"""
+    target_user = str(params.get("username") or "").strip()
+    if not target_user or target_user == "__ALL__":
+        raise ValueError("必须指定单个有效成员名")
+    allowed_ids = params.get("connIds")
+    allowed_set = set(str(x).strip() for x in allowed_ids if str(x).strip()) if isinstance(allowed_ids, list) and allowed_ids else None
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        sc = json.load(f)
+    users_list = []
+    for inb in sc.get("inbounds", []):
+        for u in inb.get("users", []):
+            uname = u.get("name") or u.get("username") or u.get("uuid") or ""
+            if uname and uname not in users_list:
+                users_list.append(uname)
+    ca = sc.get("experimental", {}).get("clash_api", {})
+    controller, secret = ca.get("external_controller", ""), ca.get("secret", "")
+    if not controller:
+        raise RuntimeError("clash_api 未开启")
+    req = urllib.request.Request(f"http://{controller}/connections")
+    if secret:
+        req.add_header("Authorization", f"Bearer {secret}")
+    with urllib.request.urlopen(req, timeout=4) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    matched_ids = []
+    for conn in data.get("connections") or []:
+        meta = conn.get("metadata") or {}
+        rule_str = str(conn.get("rule") or "")
+        rule_payload = str(conn.get("rulePayload") or "")
+        uname = (
+            meta.get("user")
+            or meta.get("inboundUser")
+            or meta.get("authUser")
+            or meta.get("auth_user")
+            or ""
+        )
+        if not uname:
+            rm = re.search(r"auth_user=\[?([^\]\s,]+)\]?", rule_str)
+            if rm:
+                uname = rm.group(1)
+            elif rule_payload in users_list:
+                uname = rule_payload
+        if not uname:
+            uname = "未标注"
+        if uname != target_user:
+            continue
+        cid = str(conn.get("id") or "").strip()
+        if not cid or cid == "__ALL__" or any(ch in cid for ch in ("/", "\\", "?", "#", " ")):
+            continue
+        if allowed_set is not None and cid not in allowed_set:
+            continue
+        matched_ids.append(cid)
+    closed = 0
+    already_gone = 0
+    failed = 0
+    for cid in matched_ids:
+        del_req = urllib.request.Request(f"http://{controller}/connections/{cid}", method="DELETE")
+        if secret:
+            del_req.add_header("Authorization", f"Bearer {secret}")
+        try:
+            with urllib.request.urlopen(del_req, timeout=4):
+                closed += 1
+        except urllib.error.HTTPError as he:
+            if he.code == 404:
+                already_gone += 1
+            else:
+                failed += 1
+        except Exception:
+            failed += 1
+    return {
+        "ok": failed == 0,
+        "matched": len(matched_ids),
+        "closed": closed,
+        "alreadyGone": already_gone,
+        "failed": failed,
+        "message": f"已断开成员「{target_user}」{closed}/{len(matched_ids)} 条活动连接",
+    }
 
 
 def handle_logs(params):
@@ -2991,50 +3100,68 @@ def handle_ledger_manage(params):
                 run_cmd(["systemctl", "start", "nodedeck-ledger"], timeout=8)
         return {"ok": True, "message": msg, "storageHealth": _read_vps_storage_health()}
 
-    if action == "reset_user":
-        uname = (params.get("username") or "__ALL__").strip()
-        scope = "all" if params.get("scope") == "all" else "month"
+    if action == "restart":
+        _, stderr, rc = run_cmd(["systemctl", "restart", "nodedeck-ledger"], timeout=10)
+        if rc != 0:
+            raise RuntimeError(f"重启持久化采集守护失败: {stderr.strip() or rc}")
+        return {
+            "ok": True,
+            "message": "已重启 VPS 持久化采集守护并恢复心跳监测",
+            "storageHealth": _read_vps_storage_health(),
+        }
+
+    if action in ("reset_member_month", "reset_user"):
+        uname = str(params.get("username") or "").strip()
+        if not uname or uname == "__ALL__":
+            raise ValueError("成员流量清零必须指定单个有效成员名（禁止通配整机）")
+        month_only = action == "reset_member_month"
+        scope = "all" if (not month_only and params.get("scope") == "all") else "month"
         act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-ledger"], timeout=3)
         was_active = act_rc == 0 and act_out.strip() == "active"
         if was_active:
             run_cmd(["systemctl", "stop", "nodedeck-ledger"], timeout=8)
-        now = datetime.datetime.now()
-        data = {
-            "version": 1,
-            "updatedAt": int(time.time()),
-            "day": now.strftime("%Y-%m-%d"),
-            "month": now.strftime("%Y-%m"),
-            "users": {},
-        }
-        if os.path.exists(LEDGER_JSON_PATH):
-            try:
+        try:
+            now = datetime.datetime.now()
+            if os.path.exists(LEDGER_JSON_PATH):
                 with open(LEDGER_JSON_PATH, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                if isinstance(loaded, dict) and isinstance(loaded.get("users"), dict):
-                    data["users"] = loaded["users"]
-            except Exception:
-                pass
-        targets = list(data["users"].keys()) if uname == "__ALL__" else ([uname] if uname in data["users"] else [])
-        for u in targets:
-            st = data["users"][u]
-            st["todayUp"] = 0
-            st["todayDown"] = 0
-            st["monthUp"] = 0
-            st["monthDown"] = 0
-            if scope == "all":
-                st["totalUp"] = 0
-                st["totalDown"] = 0
-        os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
-        tmp = LEDGER_JSON_PATH + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-            f.write("\n")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, LEDGER_JSON_PATH)
-        if was_active:
-            run_cmd(["systemctl", "start", "nodedeck-ledger"], timeout=8)
-        label = "全部成员" if uname == "__ALL__" else f"成员「{uname}」"
-        return {"ok": True, "message": f"已清零{label}的{'全部历史' if scope == 'all' else '今日与本月'}流量计数"}
+                    data = json.load(f)
+                if not isinstance(data, dict) or not isinstance(data.get("users"), dict):
+                    raise RuntimeError("账本 JSON 结构异常，已拒绝覆盖写入")
+            else:
+                data = {
+                    "version": LEDGER_SCHEMA_VERSION,
+                    "day": now.strftime("%Y-%m-%d"),
+                    "month": now.strftime("%Y-%m"),
+                    "users": {},
+                    "concurrentEvents": [],
+                }
+            data["updatedAt"] = int(time.time())
+            if uname in data["users"] and isinstance(data["users"][uname], dict):
+                st = data["users"][uname]
+                st["monthUp"] = 0
+                st["monthDown"] = 0
+                if not month_only:
+                    st["todayUp"] = 0
+                    st["todayDown"] = 0
+                    if scope == "all":
+                        st["totalUp"] = 0
+                        st["totalDown"] = 0
+            os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+            tmp = LEDGER_JSON_PATH + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+                f.write("\n")
+            os.chmod(tmp, 0o600)
+            os.replace(tmp, LEDGER_JSON_PATH)
+        finally:
+            if was_active:
+                run_cmd(["systemctl", "start", "nodedeck-ledger"], timeout=8)
+        desc = "本月（今日与历史轨迹已保留）" if month_only else ("全部历史" if scope == "all" else "今日与本月")
+        return {
+            "ok": True,
+            "message": f"已清零成员「{uname}」的{desc}流量计数",
+            "storageHealth": _read_vps_storage_health(),
+        }
 
     raise ValueError(f"不支持的账本操作: {action}")
 
@@ -3086,6 +3213,7 @@ HANDLERS = {
     "mutate": handle_mutate,
     "audit": handle_audit,
     "close_conn": handle_close_conn,
+    "kill_member_connections": handle_kill_member_connections,
     "logs": handle_logs,
     "ipcheck": handle_ipcheck,
     "sb_config": handle_sb_config,

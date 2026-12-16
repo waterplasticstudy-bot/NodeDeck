@@ -258,8 +258,16 @@ fn member_upsert_without_credentials_preserves_previous_secrets() {
         )
         .unwrap();
     let after = state.get_singbox_config(MAIN_VPS_NODE_ID).unwrap();
-    assert_eq!(after["inbounds"][1]["usersDetail"][0]["name"], "Dana");
-    assert_eq!(after["inbounds"][1]["usersDetail"][0]["password"], password);
+    assert!(after["inbounds"][1]["usersDetail"].as_array().unwrap().iter().any(|u| u["name"] == "Dana"));
+    assert_eq!(
+        after["inbounds"][1]["usersDetail"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|u| u["name"] == "Dana")
+            .unwrap()["password"],
+        password
+    );
 }
 
 #[test]
@@ -267,6 +275,7 @@ fn audit_connections_and_ledger_are_mutable() {
     let mut state = DemoState::default();
     let before = state.get_audit(MAIN_VPS_NODE_ID).unwrap();
     state.close_vps_conn(MAIN_VPS_NODE_ID, "c1").unwrap();
+    assert!(state.close_vps_conn(MAIN_VPS_NODE_ID, "__ALL__").is_err());
     assert!(state.close_vps_conn(MAIN_VPS_NODE_ID, "missing").is_err());
     let after = state.get_audit(MAIN_VPS_NODE_ID).unwrap();
     assert_eq!(
@@ -274,18 +283,45 @@ fn audit_connections_and_ledger_are_mutable() {
         before["connections"].as_array().unwrap().len()
     );
     assert!(after["uploadTotal"].as_u64().unwrap() > before["uploadTotal"].as_u64().unwrap());
+    let killed = state
+        .kill_member_connections(MAIN_VPS_NODE_ID, "Bob", None)
+        .unwrap();
+    assert_eq!(killed["ok"], true);
+    assert!(state
+        .kill_member_connections(MAIN_VPS_NODE_ID, "__ALL__", None)
+        .is_err());
     state.configure_audit(MAIN_VPS_NODE_ID, false).unwrap();
     assert!(state.get_audit(MAIN_VPS_NODE_ID).unwrap()["connections"]
         .as_array()
         .unwrap()
         .is_empty());
     state.configure_audit(MAIN_VPS_NODE_ID, true).unwrap();
+    assert!(state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_member_month", Some("__ALL__"), None, None)
+        .is_err());
+    let alice_today_before = state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"]["todayUp"]
+        .as_u64()
+        .unwrap_or(0);
+    state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_member_month", Some("Alice"), None, None)
+        .unwrap();
+    let alice_after_rm = state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"].clone();
+    assert_eq!(alice_after_rm["monthUp"], 0);
+    assert_eq!(alice_after_rm["monthDown"], 0);
+    assert_eq!(alice_after_rm["todayUp"].as_u64().unwrap_or(0), alice_today_before);
     state
         .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_user", Some("Alice"), Some("month"), None)
         .unwrap();
     assert_eq!(
         state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"]["upload"],
         0
+    );
+    state
+        .manage_node_ledger(MAIN_VPS_NODE_ID, "restart", None, None, None)
+        .unwrap();
+    assert_eq!(
+        state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["active"],
+        true
     );
     state
         .manage_node_ledger(MAIN_VPS_NODE_ID, "set_policy", None, None, Some(14))

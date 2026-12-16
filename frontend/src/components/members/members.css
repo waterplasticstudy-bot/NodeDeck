@@ -1,0 +1,427 @@
+/* 成员列表、均衡画廊卡片与成员检查抽屉（100% 消费 Design Tokens，零裸色/零硬编码字号） */
+.member-list {
+  container-type: inline-size;
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: var(--control-radius);
+  overflow: hidden;
+  background: var(--surface);
+}
+
+.member-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(150px, 1.4fr) minmax(130px, 1fr) minmax(120px, 0.95fr) minmax(110px, 0.9fr) auto;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: var(--member-row-height);
+  padding: 10px 14px 10px 16px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  background: transparent;
+  white-space: normal !important;
+  transition: background-color var(--fast), box-shadow var(--fast);
+}
+.member-row:last-child { border-bottom: none; }
+.member-row:hover { background: var(--hover); }
+.member-row:focus-visible { outline-offset: -2px; }
+.member-row[data-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface));
+}
+.member-row::before {
+  content: "";
+  position: absolute;
+  inset: 8px auto 8px 3px;
+  width: var(--rail-width);
+  border-radius: var(--pill-radius);
+  background: transparent;
+  transition: background-color var(--fast);
+}
+.member-row[data-risk="high"]::before { background: var(--danger); }
+.member-row[data-risk="observing"]::before,
+.member-row[data-risk="same_pool"]::before,
+.member-row[data-risk="recent_shared"]::before { background: var(--warn); }
+.member-row[data-selected="true"]::before { background: var(--accent); }
+
+.member-row[data-density="compact"] {
+  min-height: var(--member-row-compact);
+  padding: 7px 12px 7px 14px;
+  grid-template-columns: minmax(120px, 1.3fr) auto minmax(90px, 1fr) auto;
+  gap: 10px;
+}
+
+.member-id {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.member-avatar {
+  display: inline-grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: var(--pill-radius);
+  background: color-mix(in srgb, var(--tone, var(--accent)) 11%, var(--surface));
+  color: var(--tone-ink, var(--accent-ink));
+  font-size: var(--fs-sm);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.member-row[data-density="compact"] .member-avatar {
+  width: 26px;
+  height: 26px;
+  font-size: var(--fs-caption);
+}
+.member-id-text {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.member-name {
+  font-size: var(--fs-body);
+  font-weight: 600;
+  color: var(--ink);
+}
+.member-sub {
+  font-size: var(--fs-caption);
+  color: var(--muted);
+}
+
+.member-status-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+}
+
+.member-traffic-cell {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.member-traffic-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: var(--fs-body);
+}
+.member-traffic-top strong { font-weight: 600; color: var(--ink); white-space: nowrap; flex-shrink: 0; }
+.member-traffic-meta { font-size: var(--fs-caption); color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.member-rate-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.member-rate-text { color: var(--ink); font-weight: 500; }
+.member-rate-text[data-idle="true"] { color: var(--muted); font-weight: 400; }
+
+.member-chevron {
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  transition: transform var(--fast) var(--spring), color var(--fast);
+}
+.member-row:hover .member-chevron,
+.member-row[data-selected="true"] .member-chevron {
+  color: var(--accent-ink);
+  transform: translateX(2px);
+}
+
+/* 均衡画廊卡片视图（ResizeObserver 驱动 --member-cols，杜绝孤卡与参差高） */
+.member-card-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--member-cols, 2), minmax(0, 1fr));
+  gap: 12px;
+}
+
+.member-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  height: var(--member-card-height);
+  padding: 14px 16px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--line);
+  background: var(--card-tint);
+  box-shadow: var(--soft-shadow);
+  text-align: left;
+  white-space: normal !important;
+  transition: transform var(--fast) var(--spring), background-color var(--fast), border-color var(--fast), box-shadow var(--fast);
+}
+.member-card:hover {
+  transform: translateY(-1px);
+  background: var(--hover);
+  box-shadow: var(--shadow);
+}
+.member-card[data-selected="true"] {
+  border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--card-tint));
+}
+.member-card::before {
+  content: "";
+  position: absolute;
+  inset: 12px auto 12px 3px;
+  width: var(--rail-width);
+  border-radius: var(--pill-radius);
+  background: transparent;
+}
+.member-card[data-risk="high"]::before { background: var(--danger); }
+.member-card[data-risk="observing"]::before,
+.member-card[data-risk="same_pool"]::before,
+.member-card[data-risk="recent_shared"]::before { background: var(--warn); }
+.member-card[data-selected="true"]::before { background: var(--accent); }
+
+.member-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.member-card-metric {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.member-card-metric strong {
+  font-size: var(--fs-kpi);
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--ink);
+}
+.member-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-caption);
+  color: var(--muted);
+  min-width: 0;
+}
+
+.member-offline-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 9px 14px;
+  border-radius: var(--control-radius);
+  border: 1px dashed var(--line);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
+.member-offline-toggle:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+
+/* 成员检查抽屉内部区块 */
+.inspector-quickbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.inspector-tabs { width: 100%; }
+.inspector-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+.inspector-tile {
+  display: grid;
+  gap: 4px;
+  padding: 11px 12px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+.inspector-tile-label {
+  font-size: var(--fs-caption);
+  color: var(--muted);
+}
+.inspector-tile-val {
+  font-size: var(--fs-title);
+  font-weight: 700;
+  color: var(--ink);
+}
+.inspector-tile-sub {
+  font-size: var(--fs-caption);
+  color: var(--muted);
+}
+.inspector-section {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.inspector-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.inspector-section-head h3 {
+  font-size: var(--fs-body);
+  font-weight: 600;
+}
+.inspector-quota-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.inspector-quota-form input {
+  width: 104px;
+  min-height: 32px;
+  padding: 5px 9px;
+}
+
+.inspector-conn-list,
+.inspector-pool-list,
+.inspector-inbound-list {
+  display: grid;
+  gap: 8px;
+}
+.inspector-conn-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+.inspector-conn-main {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+.inspector-conn-host {
+  font-size: var(--fs-body);
+  font-weight: 500;
+  color: var(--ink);
+}
+.inspector-conn-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: var(--fs-caption);
+  color: var(--muted);
+}
+
+.inspector-swimlane {
+  display: grid;
+  gap: 6px;
+}
+.swimlane-row {
+  display: grid;
+  grid-template-columns: minmax(90px, 118px) 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--fs-caption);
+}
+.swimlane-track {
+  position: relative;
+  height: 14px;
+  border-radius: var(--pill-radius);
+  background: var(--track);
+  overflow: hidden;
+}
+.swimlane-seg {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  min-width: 5px;
+  border-radius: var(--pill-radius);
+  background: var(--tone, var(--accent));
+  opacity: 0.85;
+}
+.swimlane-axis {
+  display: flex;
+  justify-content: space-between;
+  font-size: var(--fs-caption);
+  color: var(--muted);
+  padding-left: 126px;
+}
+
+.inspector-pool-card {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+.inspector-ip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: var(--fs-sm);
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.inspector-cidr-form {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+}
+.inspector-cidr-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--line);
+  background: var(--hover);
+  font-size: var(--fs-sm);
+}
+
+@container (max-width: 680px) {
+  .member-row {
+    grid-template-columns: minmax(120px, 1.25fr) auto minmax(112px, 1fr) auto;
+    gap: 10px;
+  }
+  .member-row .member-rate-cell { display: none; }
+}
+@container (max-width: 480px) {
+  .member-row {
+    grid-template-columns: minmax(110px, 1fr) auto auto;
+  }
+  .member-row .member-traffic-cell { display: none; }
+}
+@media (max-width: 900px) {
+  .member-row {
+    grid-template-columns: minmax(120px, 1.3fr) auto minmax(90px, 1fr) auto;
+  }
+  .member-row .member-rate-cell { display: none; }
+}
+@media (max-width: 640px) {
+  .member-row {
+    grid-template-columns: minmax(110px, 1fr) auto auto;
+  }
+  .member-row .member-traffic-cell { display: none; }
+  .inspector-cidr-form { grid-template-columns: 1fr; }
+}

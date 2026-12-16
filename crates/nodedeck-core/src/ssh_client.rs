@@ -5,7 +5,8 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 #[cfg(target_os = "windows")]
 use nodedeck_domain::constants::CREATE_NO_WINDOW;
 use nodedeck_domain::constants::{
-    MAIN_VPS_NODE_ID, SSH_CONNECT_TIMEOUT_SECS, SSH_HANDSHAKE_TIMEOUT_MS, SSH_KEY_COMMENT,
+    MAIN_VPS_NODE_ID, SSH_BACKOFF_BASE_MS, SSH_BACKOFF_MAX_MS, SSH_CONNECT_TIMEOUT_SECS,
+    SSH_HANDSHAKE_TIMEOUT_MS, SSH_IDLE_SESSION_TTL_SECS, SSH_KEY_COMMENT,
     SSH_QUICK_FILL_TIMEOUT_MS, SSH_SERVER_ALIVE_COUNT_MAX, SSH_SERVER_ALIVE_INTERVAL,
     SSH_STDERR_MAX_LEN, SSH_USER_PATTERN,
 };
@@ -63,7 +64,20 @@ struct MultiplexedSession {
     stderr_buf: Arc<StdMutex<String>>,
     alive: Arc<AtomicBool>,
     seq: AtomicU64,
+    last_used_ms: AtomicU64,
     target: SshTarget,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BackoffState {
+    consecutive_failures: u32,
+    next_allowed_ms: u64,
+    terminal_code: Option<String>,
+}
+
+fn monotonic_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
 impl MultiplexedSession {
@@ -225,6 +239,7 @@ if [ -r /etc/sing-box/reality_public_key ]; then printf 'realityPublicKey\t%s\n'
 
 pub struct PersistentSshClient {
     sessions: Mutex<HashMap<String, SessionSlot>>,
+    backoff: Mutex<HashMap<String, BackoffState>>,
 }
 
 impl Default for PersistentSshClient {
@@ -237,6 +252,7 @@ impl PersistentSshClient {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            backoff: Mutex::new(HashMap::new()),
         }
     }
 
@@ -248,6 +264,7 @@ impl PersistentSshClient {
     }
 
     pub async fn reset(&self) {
+        self.backoff.lock().await.clear();
         let slots: Vec<_> = {
             let mut map = self.sessions.lock().await;
             map.drain().map(|(_, v)| v).collect()
@@ -261,6 +278,7 @@ impl PersistentSshClient {
     }
 
     pub async fn reset_node(&self, node_id: &str) {
+        self.backoff.lock().await.remove(node_id);
         let slot = {
             let mut map = self.sessions.lock().await;
             map.remove(node_id)
@@ -274,6 +292,10 @@ impl PersistentSshClient {
     }
 
     pub async fn reset_non_main(&self) {
+        self.backoff
+            .lock()
+            .await
+            .retain(|k, _| k.as_str() == MAIN_VPS_NODE_ID);
         let slots: Vec<_> = {
             let mut map = self.sessions.lock().await;
             let keys: Vec<String> = map.keys().filter(|k| k.as_str() != MAIN_VPS_NODE_ID).cloned().collect();
@@ -283,6 +305,36 @@ impl PersistentSshClient {
             let mut guard = slot.lock().await;
             if let Some(sess) = guard.take() {
                 sess.kill().await;
+            }
+        }
+    }
+
+    /// 回收长时间空闲且无在途请求的 SSH 子进程，避免全节点巡检后长期驻留多余子进程。
+    pub async fn reap_idle_sessions(&self, keep_node_id: &str) {
+        let now = monotonic_now_ms();
+        let ttl_ms = SSH_IDLE_SESSION_TTL_SECS.saturating_mul(1000);
+        let candidates: Vec<(String, SessionSlot)> = {
+            let map = self.sessions.lock().await;
+            map.iter()
+                .filter(|(k, _)| k.as_str() != keep_node_id)
+                .map(|(k, v)| (k.clone(), Arc::clone(v)))
+                .collect()
+        };
+        for (nid, slot) in candidates {
+            if let Ok(mut guard) = slot.try_lock() {
+                let should_drop = if let Some(sess) = guard.as_ref() {
+                    let idle = now.saturating_sub(sess.last_used_ms.load(Ordering::Relaxed));
+                    let no_pending = sess.pending.try_lock().is_ok_and(|p| p.is_empty());
+                    !sess.is_alive() || (idle >= ttl_ms && no_pending)
+                } else {
+                    false
+                };
+                if should_drop {
+                    if let Some(old) = guard.take() {
+                        old.kill().await;
+                    }
+                    self.sessions.lock().await.remove(&nid);
+                }
             }
         }
     }
@@ -456,12 +508,48 @@ impl PersistentSshClient {
             stderr_buf,
             alive,
             seq: AtomicU64::new(1),
+            last_used_ms: AtomicU64::new(monotonic_now_ms()),
             target: target.clone(),
         }))
     }
 
     fn is_idempotent_read_op(op: &str) -> bool {
-        matches!(op, "ping" | "overview" | "users" | "audit" | "logs" | "ipcheck" | "sb_config" | "clash_info")
+        matches!(
+            op,
+            "ping"
+                | "overview"
+                | "users"
+                | "audit"
+                | "logs"
+                | "ipcheck"
+                | "sb_config"
+                | "clash_info"
+                | "history"
+                | "member_connections"
+        )
+    }
+
+    fn is_terminal_auth_or_env_error(code: &str) -> bool {
+        matches!(code, "AUTH_FAILED" | "NO_SSH_KEY" | "NO_PYTHON3" | "VALIDATION_ERROR")
+    }
+
+    async fn record_failure(&self, node_id: &str, code: &str) {
+        let now = monotonic_now_ms();
+        let mut map = self.backoff.lock().await;
+        let st = map.entry(node_id.to_string()).or_default();
+        st.consecutive_failures = st.consecutive_failures.saturating_add(1).min(8);
+        if Self::is_terminal_auth_or_env_error(code) {
+            st.terminal_code = Some(code.to_string());
+            st.next_allowed_ms = now.saturating_add(SSH_BACKOFF_MAX_MS);
+        } else {
+            let shift = st.consecutive_failures.saturating_sub(1).min(6);
+            let delay = (SSH_BACKOFF_BASE_MS.saturating_mul(1u64 << shift)).min(SSH_BACKOFF_MAX_MS);
+            st.next_allowed_ms = now.saturating_add(delay);
+        }
+    }
+
+    async fn clear_backoff(&self, node_id: &str) {
+        self.backoff.lock().await.remove(node_id);
     }
 
     pub async fn call(&self, op: &str, params: Value, timeout_ms: u64) -> Result<(Value, u64), SshError> {
@@ -469,7 +557,7 @@ impl PersistentSshClient {
         self.call_target(&target, op, params, timeout_ms).await
     }
 
-    /// 真正并发多路复用的远端 JSON-RPC 调用（慢调用不再阻塞同节点其他快请求）
+    /// 真正并发多路复用的远端 JSON-RPC 调用（写请求绝不盲目重放，单次慢读超时不误杀整条会话）
     pub async fn call_target(
         &self,
         target: &SshTarget,
@@ -480,9 +568,9 @@ impl PersistentSshClient {
         validate_ssh_target(target)?;
         let slot = self.slot_for(&target.node_id).await;
         let is_read = Self::is_idempotent_read_op(op);
+        let max_attempts = if is_read { 2u8 } else { 1u8 };
 
-        for attempt in 0..2u8 {
-            // 仅在获取或重建会话指针时短暂持有 slot 锁，绝不跨网络等待持锁
+        for attempt in 0..max_attempts {
             let (sess, reused) = {
                 let mut guard = slot.lock().await;
                 let stale = guard
@@ -496,12 +584,20 @@ impl PersistentSshClient {
                 if let Some(existing) = guard.as_ref() {
                     (Arc::clone(existing), true)
                 } else {
-                    let fresh = Self::connect_fresh(target).await?;
-                    *guard = Some(Arc::clone(&fresh));
-                    (fresh, false)
+                    match Self::connect_fresh(target).await {
+                        Ok(fresh) => {
+                            *guard = Some(Arc::clone(&fresh));
+                            (fresh, false)
+                        }
+                        Err(err) => {
+                            self.record_failure(&target.node_id, &err.code).await;
+                            return Err(err);
+                        }
+                    }
                 }
             };
 
+            sess.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
             let req_id = sess.seq.fetch_add(1, Ordering::Relaxed);
             let (tx, rx) = oneshot::channel();
             sess.pending.lock().await.insert(req_id, tx);
@@ -520,38 +616,63 @@ impl PersistentSshClient {
             if let Err(e) = write_res {
                 sess.pending.lock().await.remove(&req_id);
                 sess.kill().await;
-                if attempt == 0 && reused {
+                // 严格禁止对写操作重放，防止半包或已送达的变更重复执行
+                if attempt == 0 && reused && is_read {
                     tokio::time::sleep(Duration::from_millis(180)).await;
                     continue;
                 }
-                return Err(SshError::new("SSH_ERROR", format!("SSH 发送异常: {e}"), None));
+                self.record_failure(&target.node_id, "SSH_ERROR").await;
+                let msg = if is_read {
+                    format!("SSH 发送异常: {e}")
+                } else {
+                    format!("写操作传输中断（已阻止自动重放，请刷新确认远端状态）: {e}")
+                };
+                return Err(SshError::new("SSH_ERROR", msg, None));
             }
 
             match timeout(Duration::from_millis(timeout_ms), rx).await {
-                Ok(Ok(Ok(val))) => return Ok((val, started.elapsed().as_millis() as u64)),
+                Ok(Ok(Ok(val))) => {
+                    sess.last_used_ms.store(monotonic_now_ms(), Ordering::Relaxed);
+                    self.clear_backoff(&target.node_id).await;
+                    return Ok((val, started.elapsed().as_millis() as u64));
+                }
                 Ok(Ok(Err(err))) => {
-                    if attempt == 0 && is_read && !matches!(err.code.as_str(), "REMOTE_ERROR" | "AUTH_FAILED" | "NO_PYTHON3") {
+                    if attempt == 0
+                        && is_read
+                        && !matches!(err.code.as_str(), "REMOTE_ERROR")
+                        && !Self::is_terminal_auth_or_env_error(&err.code)
+                    {
                         tokio::time::sleep(Duration::from_millis(180)).await;
                         continue;
+                    }
+                    if !matches!(err.code.as_str(), "REMOTE_ERROR") {
+                        self.record_failure(&target.node_id, &err.code).await;
                     }
                     return Err(err);
                 }
                 Ok(Err(_)) => {
                     let err = Self::classify_error(&sess.stderr_snapshot());
-                    if attempt == 0 && is_read && !matches!(err.code.as_str(), "AUTH_FAILED" | "NO_PYTHON3") {
+                    if attempt == 0 && is_read && !Self::is_terminal_auth_or_env_error(&err.code) {
                         tokio::time::sleep(Duration::from_millis(180)).await;
                         continue;
                     }
+                    self.record_failure(&target.node_id, &err.code).await;
                     return Err(err);
                 }
                 Err(_) => {
+                    // 仅摘除当前超时请求，不误杀同通道上其他健康在途请求；仅当连接已失活时才重建
                     sess.pending.lock().await.remove(&req_id);
-                    if attempt == 0 && reused && is_read {
-                        sess.kill().await;
+                    if attempt == 0 && reused && is_read && !sess.is_alive() {
                         tokio::time::sleep(Duration::from_millis(180)).await;
                         continue;
                     }
-                    return Err(SshError::new("SSH_TIMEOUT", format!("远端操作 {op} 超时（{timeout_ms}ms）"), None));
+                    self.record_failure(&target.node_id, "SSH_TIMEOUT").await;
+                    let msg = if is_read {
+                        format!("远端读取 {op} 超时（{timeout_ms}ms）")
+                    } else {
+                        format!("远端写操作 {op} 超时（{timeout_ms}ms，结果未知，请先刷新核对）")
+                    };
+                    return Err(SshError::new("SSH_TIMEOUT", msg, None));
                 }
             }
         }

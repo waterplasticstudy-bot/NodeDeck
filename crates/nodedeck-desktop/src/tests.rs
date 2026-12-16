@@ -54,8 +54,10 @@ fn audit_retains_ended_rows_reports_rates_and_clears_by_node() {
         {"id":"a","host":"timeline.google.com","user":"Alice","upload":10,"port":"443"},
         {"id":"b","host":"example.cn","user":"Bob","download":20}
     ]});
-    let sample =
-        |t: &mut AuditTracker, id, raw, now| json!(AuditView::sample(t, id, raw, now).unwrap());
+    let cfg = AppConfig::default();
+    let sample = |t: &mut AuditTracker, id, raw, now| {
+        json!(AuditView::sample(t, id, raw, now, &cfg, true).unwrap())
+    };
     let first = sample(&mut tracker, "one", raw.clone(), 1000);
     assert_eq!(first["connections"][0]["suspiciousLocation"], true);
     assert_eq!(first["connections"][0]["port"], 443);
@@ -221,9 +223,18 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         "mutate_user",
         json!({"nodeId":MAIN_VPS_NODE_ID,"op":"add","name":"Charlie"}),
     );
-    assert_eq!(
-        call("scan_all_nodes_users", empty.clone())[0]["inbounds"][0]["usersDetail"][2]["name"],
-        "Charlie"
+    assert!(call("scan_all_nodes_users", empty.clone())[0]["inbounds"][0]["usersDetail"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|u| u["name"] == "Charlie"));
+    call(
+        "save_member_quota",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"member":"Alice","quotaGb":150.0,"unlimited":false}),
+    );
+    call(
+        "save_member_policy",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"member":"Me","trustMultiExit":false,"trustedCidrs":[{"network":"198.18.64.0/16","note":"home"}]}),
     );
     call(
         "configure_audit",
@@ -235,11 +246,20 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     );
     call(
         "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"restart"}),
+    );
+    call(
+        "manage_ledger",
         json!({"nodeId":MAIN_VPS_NODE_ID,"action":"set_policy","retentionDays":3}),
     );
     let audit_before = call("fetch_audit", node.clone());
     assert_eq!(audit_before["memberSharing"]["Alice"]["riskLevel"], "high");
+    assert_eq!(audit_before["memberSharing"]["Bob"]["riskLevel"], "dual_stack");
     assert_eq!(audit_before["sharingSummary"]["highRiskMembers"], 1);
+    call(
+        "manage_ledger",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"action":"reset_member_month","username":"Alice"}),
+    );
     call(
         "manage_ledger",
         json!({"nodeId":MAIN_VPS_NODE_ID,"action":"clear_ip_history"}),
@@ -256,6 +276,11 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         "kill_audit_connection",
         json!({"nodeId":MAIN_VPS_NODE_ID,"connId":"c1"}),
     );
+    let killed = call(
+        "kill_member_connections",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"member":"Bob"}),
+    );
+    assert_eq!(killed["ok"], true);
     let audit = call("fetch_audit", node.clone());
     assert!(audit["recent"]
         .as_array()

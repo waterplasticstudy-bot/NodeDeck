@@ -32,6 +32,9 @@ export interface DomainConstants {
   remoteHistoryAllowedHours: number[]
   remoteLedgerSchemaVersion: number
   memberSharingSubnetThreshold: number
+  memberSharingCarrierPrefixV4: number
+  memberSharingSustainMinSecs: number
+  windowVisibilityEvent: string
 }
 
 export interface NodePool {
@@ -57,7 +60,9 @@ export type ServiceAction = "restart" | "reload" | "check" | "ports"
 export type LedgerAction =
   | "install"
   | "disable"
+  | "restart"
   | "reset_user"
+  | "reset_member_month"
   | "prune_metrics"
   | "clear_ip_history"
   | "purge_history"
@@ -88,6 +93,8 @@ export interface IpcCommands {
   domain_build_export_preview: Command<{ nodes: ExportNodeInput[]; options: ExportInput }, ExportPreview>
   load_config: Command<void, M.AppConfig>
   save_config: Command<{ config: M.AppConfig }, M.AppConfig>
+  save_member_quota: Command<{ nodeId: string; member: string; quotaGb?: number | null; unlimited: boolean }, M.AppConfig>
+  save_member_policy: Command<{ nodeId: string; member: string; trustMultiExit: boolean; trustedCidrs: M.TrustedCidrEntry[] }, M.AppConfig>
   promote_primary_node: Command<{ nodeId: string }, M.AppConfig>
   unbind_primary_node: Command<void, M.AppConfig>
   fetch_audit: Command<{ nodeId: string }, M.AuditSnapshot>
@@ -111,6 +118,7 @@ export interface IpcCommands {
   configure_audit: Command<{ nodeId: string; enable: boolean }, M.OperationResult>
   manage_ledger: Command<{ nodeId: string; action: LedgerAction; username?: string | null; scope?: string | null; retentionDays?: number | null }, M.OperationResult>
   kill_audit_connection: Command<{ nodeId: string; connId: string }, M.OperationResult>
+  kill_member_connections: Command<{ nodeId: string; member: string; connIds?: string[] | null }, M.MemberDisconnectResult>
   probe_tcp_hop: Command<{ fromNodeId: string; toNodeId: string }, HopLatency>
   fetch_mihomo_status: Command<void, M.MihomoStatus>
   mihomo_switch_proxy: Command<{ group: string; node: string }, M.OperationResult>

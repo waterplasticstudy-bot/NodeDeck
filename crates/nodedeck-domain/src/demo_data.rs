@@ -117,6 +117,10 @@ pub fn demo_config() -> AppConfig {
                 ..Default::default()
             },
         ],
+        member_quotas_gb: std::collections::HashMap::from([
+            (format!("{MAIN_VPS_NODE_ID}:Me"), 200.0),
+            (format!("{MAIN_VPS_NODE_ID}:Alice"), 100.0),
+        ]),
         ..Default::default()
     }
 }
@@ -170,7 +174,7 @@ pub fn demo_overview(node_id: &str) -> Value {
             json!({
                 "uploadTotal": 14_280_000_000u64,
                 "downloadTotal": 68_940_000_000u64,
-                "totalConnections": 3,
+                "totalConnections": 5,
                 "members": {
                     "Alice": {
                         "activeConnections": 2,
@@ -179,11 +183,18 @@ pub fn demo_overview(node_id: &str) -> Value {
                         "sourceIPs": ["192.0.2.15", "198.51.100.77"],
                         "suspiciousHosts": []
                     },
+                    "Me": {
+                        "activeConnections": 2,
+                        "upload": 6_420_000u64,
+                        "download": 48_900_000u64,
+                        "sourceIPs": ["198.18.66.245", "198.18.70.233"],
+                        "suspiciousHosts": []
+                    },
                     "Bob": {
                         "activeConnections": 1,
                         "upload": 1_240_000u64,
                         "download": 9_510_000u64,
-                        "sourceIPs": ["192.0.2.28"],
+                        "sourceIPs": ["192.0.2.28", "2001:db8:1:2::9"],
                         "suspiciousHosts": []
                     }
                 }
@@ -233,6 +244,7 @@ pub fn demo_storage_health(is_nat: bool, retention_days: u32) -> Value {
         "diskUsedPct": if is_nat { 40.0 } else { 24.5 },
         "guardStatus": "ok",
         "guardMessage": "VPS 硬盘时序与防共用守护运行正常",
+        "problems": [],
         "lastPruneAt": now.saturating_sub(1800)
     })
 }
@@ -294,8 +306,11 @@ pub fn demo_singbox_config(node_id: &str) -> Value {
                 "shortId": "a1b2c3d4",
                 "reality": true,
                 "usersDetail": [
+                    { "name": "Me", "uuid": "11111111-4444-4aaa-8bbb-000000000000", "flow": "xtls-rprx-vision", "enabled": true },
                     { "name": "Alice", "uuid": "11111111-4444-4aaa-8bbb-000000000001", "flow": "xtls-rprx-vision", "enabled": true },
-                    { "name": "Bob", "uuid": "11111111-4444-4aaa-8bbb-000000000002", "flow": "xtls-rprx-vision", "enabled": true }
+                    { "name": "Bob", "uuid": "11111111-4444-4aaa-8bbb-000000000002", "flow": "xtls-rprx-vision", "enabled": true },
+                    { "name": "Carol", "uuid": "11111111-4444-4aaa-8bbb-000000000003", "flow": "xtls-rprx-vision", "enabled": true },
+                    { "name": "Dave", "uuid": "11111111-4444-4aaa-8bbb-000000000004", "flow": "xtls-rprx-vision", "enabled": true }
                 ]
             },
             {
@@ -321,15 +336,26 @@ pub fn demo_audit() -> Value {
     json!({
         "installed": true,
         "enabled": true,
-        "configuredUsers": ["Alice", "Bob", "Carol"],
+        "configuredUsers": ["Me", "Alice", "Bob", "Carol", "Dave"],
         "uploadTotal": 14_280_000_000u64,
         "downloadTotal": 68_940_000_000u64,
+        "totalActiveConnections": 5,
+        "truncated": false,
         "connections": [
             { "id": "c1", "user": "Alice", "host": "ai.example.com", "sourceIP": "192.0.2.15", "destIP": "198.51.100.44", "port": 443, "network": "tcp", "upload": 8_420_000, "download": 42_180_000, "inboundTag": "vless-reality-in" },
             { "id": "c2", "user": "Alice", "host": "api.example.com", "sourceIP": "198.51.100.77", "destIP": "203.0.113.88", "port": 443, "network": "tcp", "upload": 3_120_000, "download": 18_640_000, "inboundTag": "vless-reality-in" },
+            { "id": "c4", "user": "Me", "host": "cdn.example.com", "sourceIP": "198.18.66.245", "destIP": "203.0.113.12", "port": 443, "network": "tcp", "upload": 4_120_000, "download": 31_400_000, "inboundTag": "vless-reality-in" },
+            { "id": "c5", "user": "Me", "host": "docs.example.com", "sourceIP": "198.18.70.233", "destIP": "203.0.113.14", "port": 443, "network": "tcp", "upload": 2_300_000, "download": 17_500_000, "inboundTag": "vless-reality-in" },
             { "id": "c3", "user": "Bob", "host": "git.example.com", "sourceIP": "192.0.2.28", "destIP": "203.0.113.99", "port": 443, "network": "tcp", "upload": 1_240_000, "download": 9_510_000, "inboundTag": "vless-reality-in" }
         ],
         "userSummary": {
+            "Me": {
+                "activeConnections": 2,
+                "upload": 6_420_000u64,
+                "download": 48_900_000u64,
+                "sourceIPs": ["198.18.66.245", "198.18.70.233"],
+                "suspiciousHosts": []
+            },
             "Alice": {
                 "activeConnections": 2,
                 "upload": 11_540_000u64,
@@ -341,10 +367,17 @@ pub fn demo_audit() -> Value {
                 "activeConnections": 1,
                 "upload": 1_240_000u64,
                 "download": 9_510_000u64,
-                "sourceIPs": ["192.0.2.28"],
+                "sourceIPs": ["192.0.2.28", "2001:db8:1:2::9"],
                 "suspiciousHosts": []
             },
             "Carol": {
+                "activeConnections": 0,
+                "upload": 0u64,
+                "download": 0u64,
+                "sourceIPs": [],
+                "suspiciousHosts": []
+            },
+            "Dave": {
                 "activeConnections": 0,
                 "upload": 0u64,
                 "download": 0u64,
@@ -359,6 +392,21 @@ pub fn demo_audit() -> Value {
             "month": "2026-12",
             "updatedAt": now.saturating_sub(10),
             "users": {
+                "Me": {
+                    "upload": 14_200_000_000u64,
+                    "download": 139_800_000_000u64,
+                    "todayUp": 620_000_000u64,
+                    "todayDown": 6_320_000_000u64,
+                    "monthUp": 14_200_000_000u64,
+                    "monthDown": 139_800_000_000u64,
+                    "peakConcurrentSubnets24h": 2,
+                    "lastConcurrentAt": now.saturating_sub(10),
+                    "lastConcurrentIps": ["198.18.66.245", "198.18.70.233"],
+                    "recentIps": [
+                        { "ip": "198.18.66.245", "subnet": "198.18.66.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(21600), "lastSeen": now.saturating_sub(10), "hits": 142 },
+                        { "ip": "198.18.70.233", "subnet": "198.18.70.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(7200), "lastSeen": now.saturating_sub(10), "hits": 58 }
+                    ]
+                },
                 "Alice": {
                     "upload": 12_500_000_000u64,
                     "download": 54_800_000_000u64,
@@ -383,7 +431,8 @@ pub fn demo_audit() -> Value {
                     "monthDown": 14_140_000_000u64,
                     "peakConcurrentSubnets24h": 1,
                     "recentIps": [
-                        { "ip": "192.0.2.28", "subnet": "192.0.2.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(28800), "lastSeen": now.saturating_sub(10), "hits": 112 }
+                        { "ip": "192.0.2.28", "subnet": "192.0.2.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(28800), "lastSeen": now.saturating_sub(10), "hits": 112 },
+                        { "ip": "2001:db8:1:2::9", "subnet": "2001:db8:1:2::/64", "isIpv6": true, "firstSeen": now.saturating_sub(14400), "lastSeen": now.saturating_sub(10), "hits": 64 }
                     ]
                 },
                 "Carol": {
@@ -398,6 +447,16 @@ pub fn demo_audit() -> Value {
                         { "ip": "192.0.2.41", "subnet": "192.0.2.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(18000), "lastSeen": now.saturating_sub(10800), "hits": 19 },
                         { "ip": "203.0.113.62", "subnet": "203.0.113.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(5400), "lastSeen": now.saturating_sub(2400), "hits": 14 }
                     ]
+                },
+                "Dave": {
+                    "upload": 18_000_000u64,
+                    "download": 174_000_000u64,
+                    "todayUp": 0u64,
+                    "todayDown": 0u64,
+                    "monthUp": 18_000_000u64,
+                    "monthDown": 174_000_000u64,
+                    "peakConcurrentSubnets24h": 0,
+                    "recentIps": []
                 }
             }
         },

@@ -347,3 +347,74 @@ export function GlassDualAreaChart({
     </GlassCard>
   )
 }
+
+interface SparklineProps {
+  points: number[]
+  width?: number
+  height?: number
+  tone?: Tone
+  label: string
+  idle?: boolean
+}
+
+export function GlassSparkline({
+  points,
+  width = 84,
+  height = 24,
+  tone = "accent",
+  label,
+  idle = false,
+}: SparklineProps) {
+  const gradId = useId()
+  const clean = points.filter((v) => Number.isFinite(v) && v >= 0)
+  const padY = 3
+  const baseline = height - padY
+  const maxVal = clean.length ? Math.max(...clean) : 0
+  const plotted: Point[] =
+    clean.length >= 2
+      ? clean.map((v, i) => ({
+          x: (i / (clean.length - 1)) * width,
+          y: maxVal > 0 ? baseline - ((baseline - padY) * v) / maxVal : baseline,
+          time: i,
+        }))
+      : []
+  const d = plotted.length >= 2 ? curve(plotted) : ""
+  const last = plotted.at(-1)
+  return (
+    <span className="glass-sparkline" data-tone={idle ? "neutral" : tone}>
+      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={label}>
+        {d ? (
+          <>
+            <defs>
+              <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
+                <stop stopColor="var(--tone)" stopOpacity=".22" />
+                <stop offset="1" stopColor="var(--tone)" stopOpacity=".01" />
+              </linearGradient>
+            </defs>
+            <path d={`${d} V${height} H0 Z`} fill={`url(#${gradId})`} />
+            <path
+              d={d}
+              fill="none"
+              stroke="var(--tone)"
+              strokeWidth="1.6"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              opacity={idle ? 0.45 : 0.95}
+            />
+            {last && !idle && <circle cx={last.x} cy={last.y} r="2.2" fill="var(--tone)" />}
+          </>
+        ) : (
+          <line
+            x1="0"
+            x2={width}
+            y1={baseline}
+            y2={baseline}
+            stroke="var(--line)"
+            strokeWidth="1.2"
+            strokeDasharray="3 3"
+          />
+        )}
+      </svg>
+    </span>
+  )
+}

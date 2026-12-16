@@ -878,10 +878,82 @@ if [ "$ACTION" = "ledger_disable" ]; then
   exit 0
 fi
 
+if [ "$ACTION" = "ledger_restart" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && [ -f /etc/systemd/system/nodedeck-ledger.service ]; then
+    systemctl restart nodedeck-ledger
+  elif command -v rc-service >/dev/null 2>&1 && [ -x /etc/init.d/nodedeck-ledger ]; then
+    rc-service nodedeck-ledger restart
+  else
+    echo "ERROR: 未安装持久化采集守护服务" >&2
+    exit 1
+  fi
+  echo "已重启持久化采集守护"
+  exit 0
+fi
+
+if [ "$ACTION" = "ledger_reset_month" ]; then
+  UNAME="$EXTRA"
+  if [ -z "$UNAME" ] || [ "$UNAME" = "__ALL__" ]; then
+    echo "ERROR: 精确月度清零必须指定单个有效成员名" >&2
+    exit 1
+  fi
+  TSV="${SB_DIR}/.nodedeck_ledger.tsv"
+  JSON="${SB_DIR}/traffic_ledger.json"
+  META="${SB_DIR}/.nodedeck_ledger.meta"
+  WAS_ACTIVE=0
+  USE_SYSTEMD=0
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
+    WAS_ACTIVE=1
+    USE_SYSTEMD=1
+    systemctl stop nodedeck-ledger >/dev/null 2>&1 || true
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
+    WAS_ACTIVE=1
+    rc-service nodedeck-ledger stop >/dev/null 2>&1 || true
+  fi
+  if [ -f "$TSV" ]; then
+    awk -F'\t' -v OFS='\t' -v target="$UNAME" '
+      NF >= 7 {
+        if ($1 == target) {
+          $4=0; $5=0
+        }
+        print $1,$2,$3,$4,$5,$6,$7
+      }
+    ' "$TSV" > "${TSV}.tmp" && mv -f "${TSV}.tmp" "$TSV"
+  fi
+  NOW_TS=$(date +%s)
+  CUR_DAY=$(date +%Y-%m-%d)
+  CUR_MON=$(date +%Y-%m)
+  if [ -f "$TSV" ]; then
+    awk -F'\t' -v now="$NOW_TS" -v day="$CUR_DAY" -v mon="$CUR_MON" '
+      function jesc(s) { gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); return s }
+      BEGIN { printf "{\"version\":2,\"updatedAt\":%s,\"day\":\"%s\",\"month\":\"%s\",\"users\":{", now, day, mon; first=1 }
+      NF >= 7 && $1 != "" {
+        if (!first) printf ","; first=0
+        printf "\"%s\":{\"todayUp\":%.0f,\"todayDown\":%.0f,\"monthUp\":%.0f,\"monthDown\":%.0f,\"totalUp\":%.0f,\"totalDown\":%.0f}",
+          jesc($1), $2+0, $3+0, $4+0, $5+0, $6+0, $7+0
+      }
+      END { printf "}}\n" }
+    ' "$TSV" > "${JSON}.tmp" && mv -f "${JSON}.tmp" "$JSON"
+  fi
+  printf '%s\t%s\t%s\n' "$CUR_DAY" "$CUR_MON" "$NOW_TS" > "${META}.tmp" && mv -f "${META}.tmp" "$META"
+  if [ "$WAS_ACTIVE" = "1" ]; then
+    if [ "$USE_SYSTEMD" = "1" ]; then
+      systemctl start nodedeck-ledger >/dev/null 2>&1 || true
+    else
+      rc-service nodedeck-ledger start >/dev/null 2>&1 || true
+    fi
+  fi
+  echo "已清零成员「${UNAME}」本月流量（今日与历史已保留）"
+  exit 0
+fi
+
 if [ "$ACTION" = "ledger_reset" ]; then
   SCOPE=$(printf '%s' "$EXTRA" | cut -d'|' -f1)
   UNAME=$(printf '%s' "$EXTRA" | cut -d'|' -f2-)
-  [ -z "$UNAME" ] && echo "ERROR: 缺少要清零的用户名" >&2 && exit 1
+  if [ -z "$UNAME" ] || [ "$UNAME" = "__ALL__" ]; then
+    echo "ERROR: 必须指定单个有效成员名" >&2
+    exit 1
+  fi
   TSV="${SB_DIR}/.nodedeck_ledger.tsv"
   JSON="${SB_DIR}/traffic_ledger.json"
   META="${SB_DIR}/.nodedeck_ledger.meta"
@@ -990,11 +1062,11 @@ if [ "$ACTION" = "close_conn_auto" ]; then
   SEC=$(extract_clash_field "secret")
   CID="$EXTRA"
   [ -z "$ADDR" ] && echo "ERROR: 本机统计接口未开启" >&2 && exit 1
-  if [ "$CID" = "__ALL__" ]; then
-    TARGET_URL="http://${ADDR}/connections"
-  else
-    TARGET_URL="http://${ADDR}/connections/${CID}"
+  if [ -z "$CID" ] || [ "$CID" = "__ALL__" ]; then
+    echo "ERROR: 连接 ID 无效或不允许通配断开" >&2
+    exit 1
   fi
+  TARGET_URL="http://${ADDR}/connections/${CID}"
   if command -v curl >/dev/null 2>&1; then
     if [ -n "$SEC" ]; then
       curl -fsS --max-time 4 -X DELETE -H "Authorization: Bearer $SEC" "$TARGET_URL"
@@ -1006,6 +1078,47 @@ if [ "$ACTION" = "close_conn_auto" ]; then
     exit 1
   fi
   exit $?
+fi
+
+if [ "$ACTION" = "close_conn_batch" ]; then
+  if [ ! -f "$SB_CFG" ]; then
+    echo "ERROR: 配置文件不存在 ($SB_CFG)" >&2
+    exit 1
+  fi
+  ADDR=$(extract_clash_field "external_controller")
+  SEC=$(extract_clash_field "secret")
+  [ -z "$ADDR" ] && echo "ERROR: 本机统计接口未开启" >&2 && exit 1
+  if ! command -v curl >/dev/null 2>&1; then
+    echo "ERROR: 容器缺少 curl" >&2
+    exit 1
+  fi
+  CLOSED=0
+  FAILED=0
+  OLD_IFS="$IFS"
+  IFS=','
+  for CID in $EXTRA; do
+    IFS="$OLD_IFS"
+    [ -z "$CID" ] && continue
+    [ "$CID" = "__ALL__" ] && continue
+    TARGET_URL="http://${ADDR}/connections/${CID}"
+    if [ -n "$SEC" ]; then
+      if curl -fsS --max-time 4 -X DELETE -H "Authorization: Bearer $SEC" "$TARGET_URL" >/dev/null 2>&1; then
+        CLOSED=$((CLOSED + 1))
+      else
+        FAILED=$((FAILED + 1))
+      fi
+    else
+      if curl -fsS --max-time 4 -X DELETE "$TARGET_URL" >/dev/null 2>&1; then
+        CLOSED=$((CLOSED + 1))
+      else
+        FAILED=$((FAILED + 1))
+      fi
+    fi
+    IFS=','
+  done
+  IFS="$OLD_IFS"
+  printf 'CLOSED=%s\nFAILED=%s\n' "$CLOSED" "$FAILED"
+  exit 0
 fi
 
 if [ "$ACTION" = "backups" ]; then

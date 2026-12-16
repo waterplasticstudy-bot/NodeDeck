@@ -1,12 +1,12 @@
 use crate::{state::DesktopState, wire::MihomoMode};
 use nodedeck_domain::constants::{
     MAIN_WINDOW, TRAY_MENU_MODE_DIRECT, TRAY_MENU_MODE_GLOBAL, TRAY_MENU_MODE_RULE, TRAY_MENU_QUIT,
-    TRAY_MENU_SHOW, TRAY_TOOLTIP,
+    TRAY_MENU_SHOW, TRAY_TOOLTIP, WINDOW_VISIBILITY_EVENT,
 };
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    App, AppHandle, Manager, Runtime,
+    App, AppHandle, Emitter, Manager, Runtime,
 };
 
 pub fn show<R: Runtime>(app: &AppHandle<R>) {
@@ -14,6 +14,10 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
+        let _ = window.emit(
+            WINDOW_VISIBILITY_EVENT,
+            serde_json::json!({"visible": true}),
+        );
     }
 }
 

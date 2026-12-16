@@ -1,5 +1,5 @@
 import type { ButtonHTMLAttributes, ComponentProps, CSSProperties, ReactNode } from "react"
-import { CircleAlert, Inbox, LoaderCircle, RefreshCw, type LucideIcon } from "lucide-react"
+import { CheckCircle2, CircleAlert, Inbox, LoaderCircle, RefreshCw, type LucideIcon } from "lucide-react"
 import { clampPct } from "../../utils/format"
 
 export type Tone = "neutral" | "accent" | "good" | "warn" | "danger"
@@ -41,6 +41,7 @@ interface SegmentedProps<T> {
   className?: string
   "aria-label"?: string
   disabled?: boolean
+  semantics?: "group" | "tabs"
 }
 export function GlassSegmented<T extends string | number>({
   options,
@@ -48,49 +49,68 @@ export function GlassSegmented<T extends string | number>({
   onChange,
   className = "",
   disabled,
+  semantics = "group",
   ...attrs
 }: SegmentedProps<T>) {
   const index = options.findIndex((item) => item.value === value)
+  const isTabs = semantics === "tabs"
   return (
     <div
       className={"segmented " + className}
-      role="group"
+      role={isTabs ? "tablist" : "group"}
       {...attrs}
       style={{ "--count": options.length, "--index": index } as CSSProperties}
     >
       {index >= 0 && <span className="segment-thumb" />}
-      {options.map((item) => (
-        <button
-          type="button"
-          key={item.value}
-          disabled={disabled}
-          aria-pressed={item.value === value}
-          onClick={() => {
-            if (item.value !== value) onChange(item.value)
-          }}
-        >
-          {item.label}
-        </button>
-      ))}
+      {options.map((item) => {
+        const active = item.value === value
+        return (
+          <button
+            type="button"
+            key={item.value}
+            role={isTabs ? "tab" : undefined}
+            disabled={disabled}
+            aria-pressed={isTabs ? undefined : active}
+            aria-selected={isTabs ? active : undefined}
+            onClick={() => {
+              if (!active) onChange(item.value)
+            }}
+          >
+            {item.label}
+          </button>
+        )
+      })}
     </div>
   )
 }
 
-type PillProps = ComponentProps<"span"> & { tone?: Tone; pulse?: boolean }
-export function GlassPill({ children, tone = "neutral", pulse, className = "", ...rest }: PillProps) {
+type PillProps = ComponentProps<"span"> & { tone?: Tone; pulse?: boolean; dot?: boolean }
+export function GlassPill({ children, tone = "neutral", pulse, dot, className = "", ...rest }: PillProps) {
+  // 仅在线健康态允许低频呼吸动画，警告与告警统一使用静止语义圆点，降低视觉焦虑。
+  const showPulse = Boolean(pulse && tone === "good")
+  const showDot = Boolean(dot || (pulse && tone !== "good"))
   return (
     <span {...rest} className={"glass-pill " + className} data-tone={tone}>
-      {pulse && <i className="pulse" />}
+      {showPulse && <i className="pulse" />}
+      {!showPulse && showDot && <i className="pill-dot" />}
       {children}
     </span>
   )
 }
 
-export function GlassProgressBar({ value, tone = "accent" }: { value: number; tone?: Tone }) {
+export function GlassProgressBar({
+  value,
+  tone = "accent",
+  size = "default",
+}: {
+  value: number
+  tone?: Tone
+  size?: "default" | "hair"
+}) {
   const pct = clampPct(value)
   return (
     <div
-      className="glass-progress"
+      className={size === "hair" ? "glass-progress progress-hair" : "glass-progress"}
       data-tone={tone}
       role="progressbar"
       aria-valuenow={Math.round(pct)}
@@ -99,6 +119,26 @@ export function GlassProgressBar({ value, tone = "accent" }: { value: number; to
     >
       <span style={{ width: pct + "%" }} />
     </div>
+  )
+}
+
+export function GlassSkeleton({
+  width = "100%",
+  height = "16px",
+  radius,
+  className = "",
+}: {
+  width?: string
+  height?: string
+  radius?: string
+  className?: string
+}) {
+  return (
+    <span
+      className={"glass-skeleton " + className}
+      aria-hidden="true"
+      style={{ width, height, ...(radius ? { borderRadius: radius } : {}) }}
+    />
   )
 }
 
@@ -132,9 +172,10 @@ export function GlassNoticeBanner({
   actionLabel?: string
   tone?: Tone
 }) {
+  const Icon = tone === "good" ? CheckCircle2 : CircleAlert
   return (
     <div className="notice row" role={tone === "danger" ? "alert" : "status"} data-tone={tone}>
-      <CircleAlert size={17} />
+      <Icon size={17} />
       <span>{message}</span>
       {onRetry && (
         <GlassButton variant="ghost" onClick={onRetry}>

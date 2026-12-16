@@ -5,11 +5,12 @@ use crate::accounts::{
     validate_http_url,
 };
 use crate::alpine::{
-    close_alpine_conn, configure_alpine_audit, fetch_alpine_audit, fetch_alpine_clash_info,
-    fetch_alpine_config, fetch_alpine_logs, fetch_alpine_metrics_history, fetch_alpine_overview,
-    fetch_nat_exit_latency, fetch_nat_exit_status, manage_alpine_ledger, mutate_alpine_inbound,
-    probe_node_capabilities_ssh, probe_vps_capabilities_ssh, restore_alpine_backup,
-    run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit, InboundMutateInput,
+    close_alpine_conn, close_alpine_member_conns, configure_alpine_audit, fetch_alpine_audit,
+    fetch_alpine_clash_info, fetch_alpine_config, fetch_alpine_logs, fetch_alpine_metrics_history,
+    fetch_alpine_overview, fetch_nat_exit_latency, fetch_nat_exit_status, manage_alpine_ledger,
+    mutate_alpine_inbound, probe_node_capabilities_ssh, probe_vps_capabilities_ssh,
+    restore_alpine_backup, run_alpine_service_action, run_nat_exit_diagnostics, switch_nat_exit,
+    InboundMutateInput,
 };
 use crate::config_store::{
     clear_primary_binding, exports_root_dir, load_config_async, preserve_inherited_ssh_keys,
@@ -22,24 +23,27 @@ use crate::ssh_client::{
     launch_ssh_key_wizard, probe_ssh_target_quick_fill, PersistentSshClient, SshTarget,
 };
 use crate::telemetry_store::{
-    clear_telemetry_cache_async, load_telemetry_cache_async, merge_samples, now_ms,
-    record_overview_error, record_overview_snapshot, TelemetryCacheSnapshot, TelemetrySample,
+    clear_telemetry_cache_async, downsample_samples, load_telemetry_cache_async, merge_samples,
+    now_ms, record_overview_error, record_overview_snapshot, TelemetryCacheSnapshot,
+    TelemetrySample,
 };
 use crate::terminal::{PtyEvent, PtySessionInfo, PtyTarget, TerminalManager};
 use crate::tunnel::{TunnelInfo, TunnelManager, TunnelTarget};
 use nodedeck_domain::audit_engine::{
-    assess_all_members_sharing, summarize_node_sharing, NodeSharingSummary,
+    assess_all_members_sharing_with_context, extract_relay_ips, normalize_cidr,
+    summarize_node_sharing, NodeSharingSummary,
 };
 use nodedeck_domain::constants::{
-    DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SERVICE_PORT, DEFAULT_VPS_SINGBOX_CONFIG,
-    HOP_PROBE_SAMPLE_COUNT, HOP_PROBE_TIMEOUT_MS, INBOUND_APPLY_TIMEOUT_MS, MAIN_VPS_NODE_ID,
-    MEMBER_NAME_PATTERN, NODE_SCAN_CONCURRENCY, REMOTE_HISTORY_ALLOWED_HOURS,
+    AUDIT_GLOBAL_SENTINEL, DEFAULT_MIHOMO_MIXED_PORT, DEFAULT_SERVICE_PORT,
+    DEFAULT_VPS_SINGBOX_CONFIG, HOP_PROBE_SAMPLE_COUNT, HOP_PROBE_TIMEOUT_MS,
+    INBOUND_APPLY_TIMEOUT_MS, MAIN_VPS_NODE_ID, MEMBER_NAME_PATTERN,
+    MEMBER_SHARING_MAX_TRUSTED_CIDRS, NODE_SCAN_CONCURRENCY, REMOTE_HISTORY_ALLOWED_HOURS,
     REMOTE_HISTORY_ALLOWED_RETENTION_DAYS, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS,
     TELEMETRY_LOCAL_MAX_SAMPLES, TELEMETRY_MAX_RATE_DELTA_SEC,
 };
 use nodedeck_domain::model::{
-    AppConfig, CoreError, ExportPresetConfig, NatNodeConfig, ProviderAccountConfig,
-    TerminalSnippet, TrafficSnapshot,
+    AppConfig, CoreError, ExportPresetConfig, MemberPolicy, NatNodeConfig, ProviderAccountConfig,
+    TerminalSnippet, TrafficSnapshot, TrustedCidrEntry,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -393,6 +397,9 @@ impl NodeDeckCore {
                 next.provider_accounts = std::mem::take(&mut cfg.provider_accounts);
                 next.export_presets = std::mem::take(&mut cfg.export_presets);
                 next.member_quotas_gb = std::mem::take(&mut cfg.member_quotas_gb);
+                next.member_quota_unlimited = std::mem::take(&mut cfg.member_quota_unlimited);
+                next.member_policy_version = cfg.member_policy_version;
+                next.member_policies = std::mem::take(&mut cfg.member_policies);
                 next.terminal_snippets = std::mem::take(&mut cfg.terminal_snippets);
             } else {
                 cfg.extra.append(&mut next.extra);
@@ -404,7 +411,32 @@ impl NodeDeckCore {
         .await
         .map_err(|e| CoreError::new("CONFIG_ERR", e, None))?;
         if full {
-            self.ssh.reset_non_main().await;
+            // 仅对 SSH 凭据或地址实际变化的节点重置会话，避免修改 UI 偏好或配额时误断全部长连接
+            let old_map: HashMap<&str, (&str, u16, &str, &str)> = old
+                .nat_nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.id.as_str(),
+                        (n.public_ip.as_str(), n.ssh_port, n.ssh_user.as_str(), n.ssh_key_path.as_str()),
+                    )
+                })
+                .collect();
+            let new_map: HashMap<&str, (&str, u16, &str, &str)> = saved
+                .nat_nodes
+                .iter()
+                .map(|n| {
+                    (
+                        n.id.as_str(),
+                        (n.public_ip.as_str(), n.ssh_port, n.ssh_user.as_str(), n.ssh_key_path.as_str()),
+                    )
+                })
+                .collect();
+            for (id, old_tuple) in &old_map {
+                if new_map.get(id) != Some(old_tuple) {
+                    self.ssh.reset_node(id).await;
+                }
+            }
         }
         if old.host != saved.host || old.ssh_port != saved.ssh_port || old.user != saved.user || old.key_path != saved.key_path {
             self.ssh.reset_node(MAIN_VPS_NODE_ID).await;
@@ -456,6 +488,93 @@ impl NodeDeckCore {
         .map_err(|e| CoreError::new("CONFIG_ERR", e, None))
     }
 
+    /// 受检更新单节点单成员月度配额提醒（显式支持「不限额度」覆盖，不重置 SSH 连接）
+    pub async fn save_member_quota_setting(
+        &self,
+        node_id: &str,
+        member: &str,
+        quota_gb: Option<f64>,
+        unlimited: bool,
+    ) -> Result<AppConfig, CoreError> {
+        let nid = node_id.trim();
+        let uname = member.trim();
+        if nid.is_empty() || uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL {
+            return Err(CoreError::validation("必须提供有效的节点 ID 与成员名"));
+        }
+        let val = if unlimited {
+            None
+        } else {
+            let gb = quota_gb.unwrap_or(0.0);
+            if !gb.is_finite() || gb <= 0.0 || gb > 1_000_000.0 {
+                return Err(CoreError::validation("月度配额必须为 0.1–1,000,000 GB 之间的有效数字"));
+            }
+            Some((gb * 100.0).round() / 100.0)
+        };
+        let scoped_key = format!("{nid}:{uname}");
+        update_config_async(move |cfg| {
+            if let Some(gb) = val {
+                cfg.member_quotas_gb.insert(scoped_key.clone(), gb);
+                cfg.member_quota_unlimited.remove(&scoped_key);
+            } else {
+                cfg.member_quotas_gb.remove(&scoped_key);
+                cfg.member_quota_unlimited.insert(scoped_key, true);
+            }
+        })
+        .await
+        .map_err(|e| CoreError::new("CONFIG_ERR", e, None))
+    }
+
+    /// 受检保存成员级防共用信任策略（归一化并校验 CIDR 白名单与多出口信任开关，不重置 SSH 连接）
+    pub async fn save_member_policy(
+        &self,
+        node_id: &str,
+        member: &str,
+        trust_multi_exit: bool,
+        trusted_cidrs: Vec<TrustedCidrEntry>,
+    ) -> Result<AppConfig, CoreError> {
+        let nid = node_id.trim().to_string();
+        let uname = member.trim().to_string();
+        if nid.is_empty() || uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL {
+            return Err(CoreError::validation("必须提供有效的节点 ID 与成员名"));
+        }
+        if trusted_cidrs.len() > MEMBER_SHARING_MAX_TRUSTED_CIDRS {
+            return Err(CoreError::validation(format!(
+                "单成员最多配置 {MEMBER_SHARING_MAX_TRUSTED_CIDRS} 条信任网段"
+            )));
+        }
+        let mut normalized: Vec<TrustedCidrEntry> = Vec::with_capacity(trusted_cidrs.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for entry in trusted_cidrs {
+            if entry.network.trim().is_empty() {
+                continue;
+            }
+            let net = normalize_cidr(&entry.network).map_err(CoreError::validation)?;
+            if seen.insert(net.clone()) {
+                normalized.push(TrustedCidrEntry {
+                    network: net,
+                    note: entry.note.trim().chars().take(64).collect(),
+                });
+            }
+        }
+        let now_sec = now_ms() / 1000;
+        update_config_async(move |cfg| {
+            cfg.member_policy_version = cfg.member_policy_version.max(1);
+            cfg.member_policies
+                .retain(|p| !(p.node_id == nid && p.name == uname));
+            if trust_multi_exit || !normalized.is_empty() {
+                cfg.member_policies.push(MemberPolicy {
+                    node_id: nid,
+                    name: uname,
+                    trust_multi_exit,
+                    trusted_cidrs: normalized,
+                    updated_at: now_sec,
+                });
+            }
+        })
+        .await
+        .map_err(|e| CoreError::new("CONFIG_ERR", e, None))
+    }
+
     pub async fn unbind_primary_vps(&self) -> Result<AppConfig, CoreError> {
         let saved = update_config_async(clear_primary_binding)
             .await
@@ -474,30 +593,52 @@ impl NodeDeckCore {
         Ok(saved)
     }
 
-    fn assess_overview_sharing(overview: &Value) -> Option<NodeSharingSummary> {
+    fn assess_overview_sharing(
+        cfg: &AppConfig,
+        node_id: &str,
+        overview: &Value,
+    ) -> Option<NodeSharingSummary> {
         let members = overview.get("memberLive").and_then(|ml| ml.get("members"))?;
         let now_sec = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let assessed = assess_all_members_sharing(&[], &[], Some(members), None, now_sec);
+        let relays = extract_relay_ips(cfg, node_id);
+        let assessed = assess_all_members_sharing_with_context(
+            node_id,
+            &[],
+            &[],
+            Some(members),
+            None,
+            now_sec,
+            &relays,
+            &cfg.member_policies,
+            None,
+        );
         Some(summarize_node_sharing(&assessed))
     }
 
-    async fn apply_net_deltas_and_record(&self, node_id: &str, mut data: Value) -> Value {
+    async fn apply_net_deltas_and_record(&self, cfg: &AppConfig, node_id: &str, mut data: Value) -> Value {
         if let Some(net) = data.get_mut("network").and_then(Value::as_object_mut) {
             let wg_rx = net.get("wireguard").and_then(|w| w.get("rxBytes")).and_then(Value::as_u64);
             let wg_tx = net.get("wireguard").and_then(|w| w.get("txBytes")).and_then(Value::as_u64);
+            let nic_drops = net.get("nicDrops").and_then(Value::as_object);
+            let read_nic = |key: &str| {
+                net.get(key)
+                    .and_then(Value::as_u64)
+                    .or_else(|| nic_drops.and_then(|d| d.get(key)).and_then(Value::as_u64))
+                    .unwrap_or(0)
+            };
             let curr = NetSample {
                 iface: net.get("iface").and_then(Value::as_str).unwrap_or("").into(),
                 rx_bytes: net.get("rxBytes").and_then(Value::as_u64).unwrap_or(0),
                 tx_bytes: net.get("txBytes").and_then(Value::as_u64).unwrap_or(0),
-                rx_packets: net.get("rxPackets").and_then(Value::as_u64).unwrap_or(0),
-                tx_packets: net.get("txPackets").and_then(Value::as_u64).unwrap_or(0),
-                rx_drops: net.get("rxDrops").and_then(Value::as_u64).unwrap_or(0),
-                tx_drops: net.get("txDrops").and_then(Value::as_u64).unwrap_or(0),
-                rx_errs: net.get("rxErrs").and_then(Value::as_u64).unwrap_or(0),
-                tx_errs: net.get("txErrs").and_then(Value::as_u64).unwrap_or(0),
+                rx_packets: read_nic("rxPackets"),
+                tx_packets: read_nic("txPackets"),
+                rx_drops: read_nic("rxDrops"),
+                tx_drops: read_nic("txDrops"),
+                rx_errs: read_nic("rxErrs"),
+                tx_errs: read_nic("txErrs"),
                 wg_rx_bytes: wg_rx,
                 wg_tx_bytes: wg_tx,
                 timestamp: std::time::SystemTime::now()
@@ -535,7 +676,7 @@ impl NodeDeckCore {
         if let Some(obj) = data.as_object_mut() {
             obj.insert("nodeId".into(), json!(node_id));
         }
-        let sharing = Self::assess_overview_sharing(&data);
+        let sharing = Self::assess_overview_sharing(cfg, node_id, &data);
         if let (Some(obj), Some(summary)) = (data.as_object_mut(), sharing.as_ref()) {
             obj.insert("sharingSummary".into(), json!(summary));
         }
@@ -563,7 +704,7 @@ impl NodeDeckCore {
                         obj.insert("trafficBillingMode".into(), json!(n.traffic_billing_mode));
                         obj.insert("portBandwidthMbps".into(), json!(n.port_bandwidth_mbps));
                     }
-                    return Ok(self.apply_net_deltas_and_record(node_id, data).await);
+                    return Ok(self.apply_net_deltas_and_record(&cfg, node_id, data).await);
                 }
                 Err(e) => {
                     let nid = node_id.to_string();
@@ -584,7 +725,7 @@ impl NodeDeckCore {
                     obj.insert("trafficBillingMode".into(), json!(billing_mode));
                     obj.insert("portBandwidthMbps".into(), json!(bw_mbps));
                 }
-                Ok(self.apply_net_deltas_and_record(node_id, data).await)
+                Ok(self.apply_net_deltas_and_record(&cfg, node_id, data).await)
             }
             Err(e) if e.code == "NO_PYTHON3" => {
                 let n = Self::vps_as_nat_view(&cfg, node_id)?;
@@ -596,7 +737,7 @@ impl NodeDeckCore {
                             obj.insert("trafficBillingMode".into(), json!(billing_mode));
                             obj.insert("portBandwidthMbps".into(), json!(bw_mbps));
                         }
-                        Ok(self.apply_net_deltas_and_record(node_id, data).await)
+                        Ok(self.apply_net_deltas_and_record(&cfg, node_id, data).await)
                     }
                     Err(err) => {
                         let nid = node_id.to_string();
@@ -626,7 +767,7 @@ impl NodeDeckCore {
     }
 
     pub async fn scan_all_nodes_overview(&self) -> Result<Vec<NodeOverviewScanResult>, CoreError> {
-        let cfg = load_config_async().await;
+        let cfg = Arc::new(load_config_async().await);
         let nodes = scan_nodes(&cfg);
         let mut results: Vec<Option<NodeOverviewScanResult>> = vec![None; nodes.len()];
         let mut pending = nodes.into_iter().enumerate();
@@ -652,7 +793,7 @@ impl NodeDeckCore {
                     continue;
                 }
                 let ssh = self.ssh.clone();
-                let cfg_clone = cfg.clone();
+                let cfg_clone = Arc::clone(&cfg);
                 let is_nat = base.node_id != MAIN_VPS_NODE_ID
                     && cfg_clone
                         .nat_nodes
@@ -712,7 +853,7 @@ impl NodeDeckCore {
                     let ts = now_ms();
                     let row = match fetched {
                         Ok(mut overview) => {
-                            let sharing = Self::assess_overview_sharing(&overview);
+                            let sharing = Self::assess_overview_sharing(&cfg_clone, &base.node_id, &overview);
                             if let (Some(obj), Some(summary)) = (overview.as_object_mut(), sharing.as_ref()) {
                                 obj.insert("sharingSummary".into(), json!(summary));
                             }
@@ -765,6 +906,7 @@ impl NodeDeckCore {
                 results[index] = Some(row);
             }
         }
+        self.ssh.reap_idle_sessions(MAIN_VPS_NODE_ID).await;
         Ok(results.into_iter().flatten().collect())
     }
 
@@ -848,9 +990,9 @@ impl NodeDeckCore {
                     storage_health = remote_sh;
                 }
                 if remote_samples.is_empty() {
-                    ("local".to_string(), local_samples)
+                    ("local".to_string(), downsample_samples(local_samples, TELEMETRY_LOCAL_MAX_SAMPLES))
                 } else if local_samples.is_empty() {
-                    ("remote".to_string(), remote_samples)
+                    ("remote".to_string(), downsample_samples(remote_samples, TELEMETRY_LOCAL_MAX_SAMPLES))
                 } else {
                     (
                         "merged".to_string(),
@@ -1082,14 +1224,62 @@ impl NodeDeckCore {
     }
 
     pub async fn close_vps_conn(&self, node_id: &str, conn_id: &str) -> Result<Value, CoreError> {
+        let cid = conn_id.trim();
+        if cid.is_empty()
+            || cid == AUDIT_GLOBAL_SENTINEL
+            || cid.contains(['/', '\\', '?', '#', ' '])
+        {
+            return Err(CoreError::validation("连接 ID 无效或不允许通配断开"));
+        }
         let cfg = load_config_async().await;
         if node_id != MAIN_VPS_NODE_ID && cfg.nat_nodes.iter().any(|n| n.id == node_id && n.node_role != "vps") {
             let n = Self::find_nat_node(&cfg, node_id)?;
-            return close_alpine_conn(n, &cfg.key_path, conn_id).await;
+            return close_alpine_conn(n, &cfg.key_path, cid).await;
         }
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        let (v, _) = self.ssh.call_target(&target, "close_conn", json!({ "id": conn_id }), SSH_DEFAULT_CALL_TIMEOUT_MS).await?;
-        Ok(v)
+        match self.ssh.call_target(&target, "close_conn", json!({ "id": cid }), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
+            Ok((v, _)) => Ok(v),
+            Err(e) if e.code == "NO_PYTHON3" => {
+                let n = Self::vps_as_nat_view(&cfg, node_id)?;
+                close_alpine_conn(&n, &cfg.key_path, cid).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 服务端全量筛选并逐 ID 精准断开单个成员的全部活动连接（消除 200/150 截断漏踢，绝不触碰整机通配）
+    pub async fn kill_member_connections(
+        &self,
+        node_id: &str,
+        member: &str,
+        conn_ids: Option<Vec<String>>,
+    ) -> Result<Value, CoreError> {
+        let uname = member.trim();
+        if uname.is_empty() || uname == AUDIT_GLOBAL_SENTINEL {
+            return Err(CoreError::validation("必须指定单个有效成员名"));
+        }
+        let cfg = load_config_async().await;
+        if node_id != MAIN_VPS_NODE_ID && cfg.nat_nodes.iter().any(|n| n.id == node_id && n.node_role != "vps") {
+            let n = Self::find_nat_node(&cfg, node_id)?;
+            return close_alpine_member_conns(n, &cfg.key_path, uname).await;
+        }
+        let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
+        let params = json!({
+            "username": uname,
+            "connIds": conn_ids
+        });
+        match self
+            .ssh
+            .call_target(&target, "kill_member_connections", params, SSH_MUTATE_CALL_TIMEOUT_MS)
+            .await
+        {
+            Ok((v, _)) => Ok(v),
+            Err(e) if e.code == "NO_PYTHON3" => {
+                let n = Self::vps_as_nat_view(&cfg, node_id)?;
+                close_alpine_member_conns(&n, &cfg.key_path, uname).await
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub async fn manage_node_ledger(

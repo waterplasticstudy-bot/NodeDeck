@@ -1,5 +1,6 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
+  Activity,
   Check,
   CircleUserRound,
   FileCode2,
@@ -15,7 +16,6 @@ import {
   Trash2,
   Users,
 } from "lucide-react"
-import { useApp, useResource, useAction } from "../context/AppContext"
 import {
   GlassButton,
   GlassCard,
@@ -24,10 +24,17 @@ import {
   GlassPill,
   GlassSegmented,
 } from "../components/glass"
+import { useAction, useApp, useResource } from "../context/AppContext"
 import { api } from "../services/api"
-import type { InboundUser, NodeUsersResult, OperationResult, SingboxInbound } from "../types/ipc"
-import { errorMessage } from "../utils/format"
-import "./engine.css"
+import {
+  assertOperationOk,
+  mutateMemberLifecycle,
+  supportsMembers,
+  usesPrimaryMemberApi,
+} from "../services/memberActions"
+import type { InboundUser, JsonValue, NodeUsersResult, SingboxInbound } from "../types/ipc"
+import { errorMessage, formatBytes } from "../utils/format"
+import "./users.css"
 
 type Role = "all" | "vps" | "nat"
 const roleOptions: { value: Role; label: string }[] = [
@@ -36,36 +43,47 @@ const roleOptions: { value: Role; label: string }[] = [
   { value: "nat", label: "NAT / 转发" },
 ]
 
-// 与远端探针的独立用户编辑能力一致；传统 Shadowsocks 单密码配置不提供成员新增。
-function supportsMembers(inbound: SingboxInbound) {
-  return (
-    ["vless", "vmess", "trojan", "hysteria2", "tuic", "anytls", "socks", "http", "mixed"].includes(inbound.type) ||
-    (inbound.type === "shadowsocks" && !!inbound.method?.startsWith("2022-"))
-  )
-}
-
-function usesPrimaryMemberApi(row: NodeUsersResult, inbound: SingboxInbound, index: number) {
-  return (
-    (row.isPrimary || row.nodeRole === "vps") && (inbound.isPrimary ?? index === 0) && inbound.type === "vless"
-  )
-}
-
-function checked(result: OperationResult) {
-  if (!result.ok) throw new Error(result.message || "节点未能完成此操作")
-  return result
+function cachedMemberLive(
+  memberLive: JsonValue | undefined,
+  name: string,
+): { online: boolean; bytes: number } | null {
+  if (!memberLive || typeof memberLive !== "object" || Array.isArray(memberLive)) return null
+  const members = memberLive.members
+  if (!members || typeof members !== "object" || Array.isArray(members)) return null
+  const item = (members as Record<string, JsonValue>)[name]
+  if (!item || typeof item !== "object" || Array.isArray(item)) return null
+  const activeConns = typeof item.activeConnections === "number" ? item.activeConnections : 0
+  const up = typeof item.upload === "number" ? item.upload : 0
+  const down = typeof item.download === "number" ? item.download : 0
+  return { online: activeConns > 0, bytes: up + down }
 }
 
 export default function UsersView() {
-  const { nodes, confirm, openShare } = useApp()
+  const {
+    nodes,
+    telemetryCache,
+    usersSearchPrefill,
+    clearUsersSearchPrefill,
+    confirm,
+    openShare,
+    openAudit,
+  } = useApp()
   const { busy, run } = useAction()
   const { data, error, loading, reload, setData } = useResource(() => api.scanAllNodesUsers(), [], {
     paused: !!busy,
   })
   const [role, setRole] = useState<Role>("all")
-  const [search, setSearch] = useState("")
+  const [search, setSearch] = useState(usersSearchPrefill)
   const [targetKey, setTargetKey] = useState("")
   const [memberName, setMemberName] = useState("")
   const [credential, setCredential] = useState("")
+
+  useEffect(() => {
+    if (!usersSearchPrefill) return
+    setSearch(usersSearchPrefill)
+    clearUsersSearchPrefill()
+  }, [usersSearchPrefill, clearUsersSearchPrefill])
+
   const rows = data ?? []
   const targets = rows.flatMap((row) =>
     row.ok
@@ -138,7 +156,8 @@ export default function UsersView() {
         if (target.inbound.usersDetail.some((user) => user.name === name || user.username === name)) {
           throw new Error("当前入站已存在同名成员")
         }
-        const result = usesPrimaryMemberApi(target.row, target.inbound, target.index)
+        const primary = usesPrimaryMemberApi(target.row.nodeRole, target.row.isPrimary, target.inbound, target.index)
+        const result = primary
           ? await api.mutateUser({
               nodeId: target.row.nodeId,
               op: "add",
@@ -154,7 +173,7 @@ export default function UsersView() {
                 password: credential.trim() || null,
               },
             })
-        checked(result)
+        assertOperationOk(result)
         setMemberName("")
         setCredential("")
         await reload()
@@ -189,13 +208,17 @@ export default function UsersView() {
     await run(
       `${row.nodeId}-${inbound.tag}-${name}-${op}`,
       async () => {
-        const result = usesPrimaryMemberApi(row, inbound, index)
-          ? await api.mutateUser({ nodeId: row.nodeId, op, name, uuid: user.uuid })
-          : await api.mutateInbound({
-              nodeId: row.nodeId,
-              request: { op: "delete_user", tag: inbound.tag, username: name },
-            })
-        checked(result)
+        const result = await mutateMemberLifecycle(
+          {
+            nodeId: row.nodeId,
+            nodeRole: row.nodeRole,
+            isPrimary: row.isPrimary,
+            inbound,
+            inboundIndex: index,
+            user,
+          },
+          op,
+        )
         await reload()
         return result
       },
@@ -326,6 +349,7 @@ export default function UsersView() {
 
       {filtered.map((row) => {
         const node = nodes.find((item) => item.id === row.nodeId)
+        const cachedOv = telemetryCache.nodes[row.nodeId]?.overview
         const matchesNode = !query || `${row.nodeName} ${row.host}`.toLocaleLowerCase().includes(query)
         return (
           <GlassCard key={row.nodeId} className="users-node">
@@ -343,7 +367,7 @@ export default function UsersView() {
                   </p>
                 </div>
               </div>
-              <GlassPill tone={row.ok ? "good" : "danger"}>{row.ok ? "读取成功" : "节点不可用"}</GlassPill>
+              {!row.ok && <GlassPill tone="danger" dot>节点不可用</GlassPill>}
             </div>
             <div className="users-node-content">
               {!row.ok && (
@@ -355,7 +379,7 @@ export default function UsersView() {
               )}
               {row.ok &&
                 row.inbounds.map((inbound, index) => {
-                  const primary = usesPrimaryMemberApi(row, inbound, index)
+                  const primary = usesPrimaryMemberApi(row.nodeRole, row.isPrimary, inbound, index)
                   const canDelete = supportsMembers(inbound)
                   const visibleUsers = inbound.usersDetail.filter(
                     (user) =>
@@ -382,6 +406,7 @@ export default function UsersView() {
                         const enabled = user.enabled !== false
                         const key = `${row.nodeId}-${inbound.tag}-${name}`
                         const lastEnabled = enabled && enabledCount <= 1
+                        const liveInfo = cachedMemberLive(cachedOv?.memberLive, name)
                         return (
                           <div className="users-member" key={`${name}-${userIndex}`}>
                             <div className="users-member-info">
@@ -390,13 +415,27 @@ export default function UsersView() {
                               </span>
                               <div className="users-member-name">
                                 <strong title={name}>{name}</strong>
-                                <span>{user.flow || (user.uuid ? "UUID 身份认证" : "独立访问凭据")}</span>
+                                <span>
+                                  {user.flow || (user.uuid ? "UUID 身份认证" : "独立访问凭据")}
+                                  {liveInfo && liveInfo.bytes > 0 ? ` · 缓存 ${formatBytes(liveInfo.bytes)}` : ""}
+                                </span>
                               </div>
-                              <GlassPill tone={enabled ? "good" : "neutral"}>
-                                {enabled ? "已启用" : "已停用"}
+                              <GlassPill
+                                tone={!enabled ? "neutral" : liveInfo?.online ? "good" : "neutral"}
+                                pulse={Boolean(enabled && liveInfo?.online)}
+                                dot={!enabled || !liveInfo?.online}
+                              >
+                                {!enabled ? "已停用" : liveInfo?.online ? "在线" : "已启用"}
                               </GlassPill>
                             </div>
                             <div className="users-member-actions">
+                              <GlassButton
+                                variant="ghost"
+                                onClick={() => openAudit({ inspect: name, tab: "ips" }, row.nodeId)}
+                              >
+                                <Activity size={14} />
+                                流量与轨迹
+                              </GlassButton>
                               <GlassButton
                                 variant="ghost"
                                 disabled={!node}

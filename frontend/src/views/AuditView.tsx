@@ -1,28 +1,24 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
-  ArrowDownLeft,
-  ArrowRight,
-  ArrowUpRight,
   BookOpen,
   Cable,
-  Check,
+  ChevronDown,
+  ChevronUp,
   CircleUserRound,
-  Clock3,
   Database,
-  Filter,
-  Globe,
   HardDrive,
+  LayoutGrid,
+  List,
   Pause,
   Play,
-  Radar,
   RefreshCw,
+  RotateCw,
   Search,
   ShieldAlert,
   ShieldCheck,
   Trash2,
   Unplug,
-  Users,
 } from "lucide-react"
 import {
   GlassButton,
@@ -32,59 +28,30 @@ import {
   GlassPill,
   GlassProgressBar,
   GlassSegmented,
+  GlassSkeleton,
+  GlassSparkline,
   type Tone,
 } from "../components/glass"
-import { useAction, useApp, useResource } from "../context/AppContext"
-import { uiConfig } from "../config/uiConfig"
-import { api } from "../services/api"
-import type {
-  AuditSnapshot,
-  FlaggedConnection,
-  HopLatency,
-  MemberSharingAssessment,
-  OperationResult,
-  StorageHealth,
-} from "../types/ipc"
 import {
-  formatBytes,
-  formatDateTime,
-  formatRate,
-  formatRelativeAge,
-  formatRtt,
-  formatTime,
-  rttTone,
-} from "../utils/format"
+  MemberCard,
+  MemberCardGrid,
+  MemberInspector,
+  MemberRow,
+  type InspectorTab,
+} from "../components/members"
+import { uiConfig } from "../config/uiConfig"
+import { useAction, useApp, useResource } from "../context/AppContext"
+import { useRateHistory } from "../hooks/useRateHistory"
+import { api } from "../services/api"
+import type { FlaggedConnection, OperationResult, StorageHealth } from "../types/ipc"
+import { formatBytes, formatDateTime, formatRate, formatRelativeAge, formatTime } from "../utils/format"
+import { buildMemberModels, formatCalmRate, type MemberViewModel } from "../utils/members"
 import "./audit.css"
 
+type AuditSection = "members" | "connections" | "maintenance"
+type MemberViewMode = "list" | "cards"
 type ConnectionFilter = "all" | "active" | "risk"
 type ConnectionSort = "recent" | "traffic" | "member"
-interface MemberTraffic {
-  name: string
-  upload: number
-  download: number
-  todayUp: number
-  todayDown: number
-  recorded: boolean
-  connections: number
-  upBps: number
-  downBps: number
-  sharing?: MemberSharingAssessment
-}
-
-// Python/POSIX 账本保存 monthUp/monthDown，内存演示及旧版本保存 upload/download。
-function ledgerBytes(value: unknown, current: string, legacy: string): number {
-  if (!value || typeof value !== "object") return 0
-  const fields = value as Record<string, unknown>
-  const number = fields[current] ?? fields[legacy]
-  return typeof number === "number" && Number.isFinite(number) ? Math.max(0, number) : 0
-}
-
-function sharingTone(level?: MemberSharingAssessment["riskLevel"]): Tone {
-  if (level === "high" || level === "recent_shared") return "danger"
-  if (level === "dual_stack" || level === "roaming") return "warn"
-  if (level === "normal") return "good"
-  return "neutral"
-}
 
 function storageTone(status?: StorageHealth["guardStatus"]): Tone {
   if (status === "ok") return "good"
@@ -96,61 +63,18 @@ function storageTone(status?: StorageHealth["guardStatus"]): Tone {
 function storageLabel(status?: StorageHealth["guardStatus"]): string {
   switch (status) {
     case "ok":
-      return "守护与存储正常"
+      return "守护正常"
     case "near_limit":
-      return "接近容量上限"
+      return "接近配额"
     case "low_disk_guard":
-      return "低盘保护已触发"
+      return "低盘保护"
     case "stale":
-      return "守护写入停滞"
+      return "写入停滞"
     case "legacy_v1":
-      return "旧版 v1 · 建议升级"
+      return "v1 可升级"
     default:
       return "未运行"
   }
-}
-
-function memberTraffic(data: AuditSnapshot | undefined): MemberTraffic[] {
-  if (!data) return []
-  const names = new Set([
-    ...(data.configuredUsers ?? []),
-    ...Object.keys(data.ledger?.users ?? {}),
-    ...Object.keys(data.userSummary ?? {}),
-    ...Object.keys(data.memberSharing ?? {}),
-    ...data.connections.map((connection) => connection.user),
-  ])
-  return Array.from(names, (name) => {
-    const ledger = data.ledger?.users?.[name]
-    const summary = data.userSummary?.[name]
-    const rate = data.rates.users?.[name]
-    const connections = data.connections.filter((connection) => connection.user === name)
-    return {
-      name,
-      upload: ledger
-        ? ledgerBytes(ledger, "monthUp", "upload")
-        : (summary?.upload ?? connections.reduce((total, connection) => total + connection.upload, 0)),
-      download: ledger
-        ? ledgerBytes(ledger, "monthDown", "download")
-        : (summary?.download ?? connections.reduce((total, connection) => total + connection.download, 0)),
-      todayUp: ledger ? ledgerBytes(ledger, "todayUp", "todayUp") : 0,
-      todayDown: ledger ? ledgerBytes(ledger, "todayDown", "todayDown") : 0,
-      recorded: Boolean(ledger),
-      connections: summary?.activeConnections ?? connections.length,
-      upBps: rate?.upBps ?? 0,
-      downBps: rate?.downBps ?? 0,
-      sharing: data.memberSharing?.[name],
-    }
-  }).sort((a, b) => {
-    const rank = (m: MemberTraffic) => {
-      const lv = m.sharing?.riskLevel
-      if (lv === "high") return 4
-      if (lv === "recent_shared") return 3
-      if (lv === "dual_stack" || lv === "roaming") return 2
-      if (m.connections > 0 || (m.sharing?.activeIps.length ?? 0) > 0) return 1
-      return 0
-    }
-    return rank(b) - rank(a) || b.upload + b.download - (a.upload + a.download)
-  })
 }
 
 function requireSuccess(result: OperationResult) {
@@ -160,87 +84,216 @@ function requireSuccess(result: OperationResult) {
 export default function AuditView() {
   const {
     node,
-    nodes,
     config,
     constants,
-    auditFilterPrefill,
+    auditIntent,
+    clearAuditIntent,
+    updatePreferences,
     confirm,
-    navigate,
     telemetryCache,
     clearTelemetryCache,
   } = useApp()
   const nodeId = node?.id ?? ""
-  const [paused, setPaused] = useState(false)
-  const [search, setSearch] = useState(auditFilterPrefill)
-  const [filter, setFilter] = useState<ConnectionFilter>("all")
-  const [sort, setSort] = useState<ConnectionSort>("recent")
-  const [inspectMember, setInspectMember] = useState<string>("")
-  const [fromId, setFromId] = useState(
-    node && (node.isPrimary || node.nodeRole === "vps")
-      ? nodeId
-      : (nodes.find((candidate) => candidate.isPrimary || candidate.nodeRole === "vps")?.id ?? ""),
+
+  const [section, setSection] = useState<AuditSection>("members")
+  const [memberView, setMemberView] = useState<MemberViewMode>(
+    config.uiMemberView === "cards" ? "cards" : "list",
   )
-  const [toId, setToId] = useState(nodes.find((candidate) => candidate.id !== fromId)?.id ?? "")
-  const [hop, setHop] = useState<HopLatency>()
+  const [memberSearch, setMemberSearch] = useState("")
+  const [showOffline, setShowOffline] = useState(false)
+  const [inspectedName, setInspectedName] = useState<string>("")
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview")
+  const [hoverFrozen, setHoverFrozen] = useState(false)
+  const frozenOrderRef = useRef<string[]>([])
+
+  const [paused, setPaused] = useState(false)
+  const [connSearch, setConnSearch] = useState("")
+  const [connFilter, setConnFilter] = useState<ConnectionFilter>("all")
+  const [connSort, setConnSort] = useState<ConnectionSort>("recent")
+
+  const [drawerMode, setDrawerMode] = useState<"dock" | "modal" | "sheet">("dock")
   const { busy, run } = useAction()
   const { data, loading, error, reload } = useResource(() => api.fetchAudit({ nodeId }), [nodeId], {
     paused,
     enabled: Boolean(nodeId),
   })
+  const rateHistory = useRateHistory(nodeId, data, config.pollIntervalSec)
 
+  // 响应外部深链意图（来自 Overview 成员行 / 舰队风险胶囊 / 存储告警横幅）
   useEffect(() => {
-    setSearch(auditFilterPrefill)
-  }, [auditFilterPrefill])
+    if (!auditIntent) return
+    if (auditIntent.section) setSection(auditIntent.section)
+    if (auditIntent.inspect) {
+      setSection("members")
+      setInspectedName(auditIntent.inspect)
+      setInspectorTab(auditIntent.tab ?? "overview")
+    }
+    if (auditIntent.filter) {
+      if (auditIntent.section === "connections") setConnSearch(auditIntent.filter)
+      else setMemberSearch(auditIntent.filter)
+    }
+    clearAuditIntent()
+  }, [auditIntent, clearAuditIntent])
 
-  const members = useMemo(() => memberTraffic(data), [data])
-  const accountedBytes = members.reduce((sum, member) => sum + member.download + member.upload, 0)
-  const keyword = search.trim().toLocaleLowerCase()
+  // 仅在节点实际切换时重置抽屉与排序冻结，避免首次挂载覆盖来自外部的 auditIntent 深链
+  const prevNodeIdRef = useRef(nodeId)
+  useEffect(() => {
+    if (prevNodeIdRef.current === nodeId) return
+    prevNodeIdRef.current = nodeId
+    setInspectedName("")
+    frozenOrderRef.current = []
+  }, [nodeId])
+
+  // 同步外部配置中的视图偏好
+  useEffect(() => {
+    setMemberView(config.uiMemberView === "cards" ? "cards" : "list")
+  }, [config.uiMemberView])
+
+  // 根据视口宽度自动决定抽屉停靠模式（>=1180px 右侧停靠，<640px 底部 sheet，中间右侧模态）
+  useLayoutEffect(() => {
+    const sync = () => {
+      const w = window.innerWidth
+      if (w < uiConfig.breakpoints.mobileMaxPx) setDrawerMode("sheet")
+      else if (w >= uiConfig.breakpoints.inspectorDockMinPx) setDrawerMode("dock")
+      else setDrawerMode("modal")
+    }
+    sync()
+    window.addEventListener("resize", sync)
+    return () => window.removeEventListener("resize", sync)
+  }, [])
+
+  const rawMembers = useMemo(() => buildMemberModels(data, config, nodeId), [data, config, nodeId])
+
+  // 当鼠标悬停在成员列表或抽屉打开时冻结排序，杜绝实时轮询导致目标行在指针下跳动
+  const sortFrozen = hoverFrozen || Boolean(inspectedName)
+  const members = useMemo(() => {
+    if (!sortFrozen || frozenOrderRef.current.length === 0) {
+      frozenOrderRef.current = rawMembers.map((m) => m.name)
+      return rawMembers
+    }
+    const order = new Map(frozenOrderRef.current.map((name, idx) => [name, idx]))
+    return [...rawMembers].sort((a, b) => {
+      const ia = order.get(a.name)
+      const ib = order.get(b.name)
+      if (ia != null && ib != null) return ia - ib
+      if (ia != null) return -1
+      if (ib != null) return 1
+      return 0
+    })
+  }, [rawMembers, sortFrozen])
+
+  const memberQuery = memberSearch.trim().toLocaleLowerCase()
+  const filteredMembers = useMemo(
+    () =>
+      memberQuery
+        ? members.filter(
+            (m) =>
+              m.name.toLocaleLowerCase().includes(memberQuery) ||
+              m.activeIps.some((ip) => ip.toLocaleLowerCase().includes(memberQuery)) ||
+              m.risk.label.toLocaleLowerCase().includes(memberQuery),
+          )
+        : members,
+    [members, memberQuery],
+  )
+
+  const activeOrNoteworthy = useMemo(
+    () =>
+      filteredMembers.filter(
+        (m) => m.online || m.risk.level === "high" || m.risk.level === "recent_shared" || m.risk.level === "observing",
+      ),
+    [filteredMembers],
+  )
+  const quietOffline = useMemo(
+    () =>
+      filteredMembers.filter(
+        (m) => !m.online && m.risk.level !== "high" && m.risk.level !== "recent_shared" && m.risk.level !== "observing",
+      ),
+    [filteredMembers],
+  )
+  const shouldFoldOffline = !memberQuery && activeOrNoteworthy.length > 0 && quietOffline.length > 0
+  const primaryDisplayMembers = shouldFoldOffline ? activeOrNoteworthy : filteredMembers
+
+  const inspectedMember: MemberViewModel | null = useMemo(
+    () => (inspectedName ? members.find((m) => m.name === inspectedName) ?? null : null),
+    [inspectedName, members],
+  )
+
+  const connQuery = connSearch.trim().toLocaleLowerCase()
   const connections = useMemo(() => {
     const rows = (data?.recent ?? []).filter((connection) => {
       const matchesFilter =
-        filter === "all" ||
-        (filter === "active" ? !connection.ended : connection.suspiciousLocation || connection.domesticLeak)
-      const matchesSearch = [
-        connection.user,
-        connection.host,
-        connection.sourceIp,
-        connection.destIp,
-        connection.inboundTag,
-      ].some((value) => value.toLocaleLowerCase().includes(keyword))
+        connFilter === "all" ||
+        (connFilter === "active" ? !connection.ended : connection.suspiciousLocation || connection.domesticLeak)
+      const matchesSearch =
+        !connQuery ||
+        [
+          connection.user,
+          connection.host,
+          connection.sourceIp,
+          connection.destIp,
+          connection.inboundTag,
+        ].some((value) => value.toLocaleLowerCase().includes(connQuery))
       return matchesFilter && matchesSearch
     })
     return rows.sort((a, b) => {
-      if (sort === "traffic") return b.upload + b.download - (a.upload + a.download)
-      if (sort === "member") return a.user.localeCompare(b.user, "zh-CN")
+      if (connSort === "traffic") return b.upload + b.download - (a.upload + a.download)
+      if (connSort === "member") return a.user.localeCompare(b.user, "zh-CN")
       return b.lastSeenMs - a.lastSeenMs
     })
-  }, [data, filter, keyword, sort])
-  const shownMembers = members.filter((member) => member.name.toLocaleLowerCase().includes(keyword))
-  const inspected = useMemo(
-    () => (inspectMember ? members.find((m) => m.name === inspectMember) : undefined),
-    [inspectMember, members],
-  )
+  }, [data, connFilter, connQuery, connSort])
+
+  const ledgerMonthTotal = members.reduce((sum, m) => sum + m.monthBytes, 0)
+  const ledgerTodayTotal = members.reduce((sum, m) => sum + m.todayBytes, 0)
+  const onlineCount = members.filter((m) => m.online).length
+  const highRiskUsers = data?.sharingSummary?.flaggedUsers ?? members.filter((m) => m.risk.isRedAnchor).map((m) => m.name)
+  const highRiskCount = highRiskUsers.length
   const ledgerActive = data?.ledger?.active ?? data?.ledger?.enabled ?? false
   const storageHealth = data?.storageHealth
+  const storageProblems = storageHealth?.problems ?? []
   const needsUpgrade =
     ledgerActive &&
     storageHealth != null &&
     storageHealth.schemaVersion < constants.remoteLedgerSchemaVersion
+  const hasMaintenanceAlert =
+    storageProblems.length > 0 || (storageHealth != null && storageHealth.guardStatus !== "ok")
   const retentionSeconds = Math.round(constants.auditRecentTtlMs / 1000)
-  const flaggedCount =
-    (data?.sharingSummary?.highRiskMembers ?? 0) + (data?.sharingSummary?.recentSharedMembers ?? 0)
+
+  const totalDownBps = data?.rates?.totalDownBps ?? 0
+  const totalUpBps = data?.rates?.totalUpBps ?? 0
+  const totalBps = totalDownBps + totalUpBps
+  const totalRate = formatCalmRate(
+    totalUpBps,
+    totalDownBps,
+    data?.rates?.rateState ?? (data?.rates?.hasSample ? "ok" : "warming"),
+    data?.totalActiveConnections ?? data?.connections.length ?? 0,
+  )
+  const totalRateHeadline = totalRate.idle ? totalRate.text : formatRate(totalBps)
 
   const retentionOptions = useMemo(
     () => constants.remoteHistoryAllowedDays.map((d) => ({ value: d, label: `${d} 天` })),
     [constants.remoteHistoryAllowedDays],
   )
 
+  function switchMemberView(next: MemberViewMode) {
+    setMemberView(next)
+    updatePreferences({ uiMemberView: next })
+  }
+
+  function handleSelectMember(member: MemberViewModel, tab: InspectorTab = "overview") {
+    if (inspectedName === member.name && drawerMode === "dock") {
+      setInspectedName("")
+      return
+    }
+    setInspectedName(member.name)
+    setInspectorTab(tab)
+  }
+
   async function toggleAudit() {
     const enable = !data?.enabled
     const accepted = await confirm({
       title: enable ? "开启连接审计" : "关闭连接审计",
       message: enable
-        ? `为 ${node?.name ?? "当前节点"} 开启连接采集，应用会更新引擎审计配置。`
+        ? `为 ${node?.name ?? "当前节点"} 开启连接采集，应用会更新引擎本地审计配置（仅监听 127.0.0.1，公网零暴露）。`
         : "关闭后将停止采集新的实时连接明细。",
       confirmLabel: enable ? "开启审计" : "关闭审计",
       danger: !enable,
@@ -267,7 +320,7 @@ export default function AuditView() {
           ? "开启 v2 持久化监控守护"
           : "停用持久化监控守护",
       message: installing
-        ? `将在 ${node?.name ?? "当前节点"} 部署 v2 守护进程（每分钟记录资源历史 + 每 10 秒记录成员来源 IP 并发，默认保留 7 天、硬上限 2 MB，保留已有流量统计）。`
+        ? `将在 ${node?.name ?? "当前节点"} 部署 v2 守护进程（每分钟记录资源历史 + 每 10 秒记录成员公网 IP 轨迹，默认保留 7 天、硬上限 2 MB，保留已有流量统计）。`
         : "停用后暂停累计新流量与离线历史，已有统计与曲线文件会保留。",
       confirmLabel: forceInstall ? "立即升级 v2" : installing ? "开启守护" : "停用守护",
       danger: !installing,
@@ -281,7 +334,20 @@ export default function AuditView() {
         await reload()
         return result
       },
-      installing ? "v2 持久化监控与防共用守护已启动" : "守护已停用，历史文件已保留",
+      installing ? "v2 持久化监控守护已启动" : "守护已停用，历史文件已保留",
+    )
+  }
+
+  async function restartLedger() {
+    await run(
+      "restart-ledger",
+      async () => {
+        const result = await api.manageLedger({ nodeId, action: "restart" })
+        requireSuccess(result)
+        await reload()
+        return result
+      },
+      "已重启远端采集守护",
     )
   }
 
@@ -294,7 +360,7 @@ export default function AuditView() {
         await reload()
         return result
       },
-      `已更新 VPS 历史保留策略为 ${days} 天并完成滚动清理`,
+      `已更新保留上限为 ${days} 天并完成滚动清理`,
     )
   }
 
@@ -350,7 +416,7 @@ export default function AuditView() {
     if (
       !(await confirm({
         title: "断开当前连接",
-        message: `断开 ${connection.user || "未识别成员"} 到 ${connection.host || connection.destIp} 的连接，客户端可能自动重新连接。`,
+        message: `断开 ${connection.user || "未标注"} 到 ${connection.host || connection.destIp} 的连接，客户端可能自动重连。`,
         confirmLabel: "断开连接",
         danger: true,
       }))
@@ -368,20 +434,11 @@ export default function AuditView() {
     )
   }
 
-  async function probeHop() {
-    setHop(undefined)
-    await run("hop", async () => {
-      const result = await api.probeTcpHop({ fromNodeId: fromId, toNodeId: toId })
-      setHop(result)
-      if (!result.ok) throw new Error(result.error || "TCP 链路探测失败")
-      return result
-    })
-  }
-
-  if (!node)
+  if (!node) {
     return (
       <GlassEmptyState icon={Cable} title="选择节点以查看流量" description="连接审计与持久账本按节点独立统计。" />
     )
+  }
 
   const usedPct =
     storageHealth && storageHealth.maxBytes > 0
@@ -391,692 +448,657 @@ export default function AuditView() {
   return (
     <div className="stack audit-view">
       {error && <GlassNoticeBanner message={error} onRetry={() => void reload()} />}
-      <div className="audit-kpis">
-        <GlassCard className="audit-kpi">
-          <div className="row between">
-            <span className="audit-kpi-icon">
-              <ArrowDownLeft size={21} strokeWidth={1.75} />
-            </span>
-            <GlassPill tone="accent">下载</GlassPill>
-          </div>
-          <span className="muted">引擎累计下行</span>
-          <strong>{data ? formatBytes(data.downloadTotal) : "—"}</strong>
-          <span className="audit-kpi-foot">
-            <Activity size={14} strokeWidth={1.75} />
-            {data?.rates.hasSample ? formatRate(data.rates.totalDownBps) : "等待速率采样"}
-          </span>
-        </GlassCard>
-        <GlassCard className="audit-kpi">
-          <div className="row between">
-            <span className="audit-kpi-icon audit-upload">
-              <ArrowUpRight size={21} strokeWidth={1.75} />
-            </span>
-            <GlassPill tone="neutral">上传</GlassPill>
-          </div>
-          <span className="muted">引擎累计上行</span>
-          <strong>{data ? formatBytes(data.uploadTotal) : "—"}</strong>
-          <span className="audit-kpi-foot">
-            <Activity size={14} strokeWidth={1.75} />
-            {data?.rates.hasSample ? formatRate(data.rates.totalUpBps) : "等待速率采样"}
-          </span>
-        </GlassCard>
-        <GlassCard className="audit-kpi">
-          <div className="row between">
-            <span className="audit-kpi-icon audit-live">
-              <Cable size={21} strokeWidth={1.75} />
-            </span>
-            {flaggedCount > 0 ? (
-              <GlassPill tone="danger" pulse>
-                <ShieldAlert size={12} />
-                {flaggedCount} 人疑似共用
-              </GlassPill>
-            ) : (
-              <GlassPill tone={data?.enabled ? "good" : "neutral"} pulse={Boolean(data?.enabled)}>
-                {data?.enabled ? "采集中" : "未开启"}
-              </GlassPill>
-            )}
-          </div>
-          <span className="muted">当前活动连接</span>
-          <strong>
-            {data ? data.connections.length.toLocaleString() : "—"}
-            <small>条</small>
-          </strong>
-          <span className="audit-kpi-foot">
-            <CircleUserRound size={14} strokeWidth={1.75} />
-            {members.filter((member) => member.connections > 0 || (member.sharing?.activeIps.length ?? 0) > 0).length}{" "}
-            位在线成员
-          </span>
-        </GlassCard>
-      </div>
 
-      <GlassCard className="stack audit-ledger">
-        <div className="row between audit-section-heading">
-          <div className="row">
-            <span className="audit-section-icon">
-              <BookOpen size={20} strokeWidth={1.75} />
-            </span>
-            <div>
-              <h2 className="row">
-                成员防共用监控与流量账本
-                {flaggedCount > 0 && (
-                  <GlassPill tone="danger" pulse>
-                    <ShieldAlert size={12} />
-                    发现 {flaggedCount} 个异常共用账号
-                  </GlassPill>
-                )}
-              </h2>
-              <p className="muted">
-                {data?.ledger?.month ? `${data.ledger.month} · ` : ""}
-                按公网 IPv4 /24 与 IPv6 /64 网段实时检测并发共用（已自动排除单人 1v4+1v6 双栈误报）
-              </p>
-            </div>
+      {/* 顶部 96px 4 格紧凑状态带：单页至多 1 处珊瑚红风险锚点 */}
+      <GlassCard className="audit-strip">
+        <div className="audit-strip-cell">
+          <div className="audit-strip-label">
+            <Activity size={13} />
+            实时吞吐
           </div>
-          <div className="row audit-controls">
-            <GlassPill tone={ledgerActive ? "good" : "neutral"} pulse={ledgerActive}>
-              {ledgerActive ? `v${storageHealth?.schemaVersion || 1} 守护运行中` : "守护未运行"}
-            </GlassPill>
-            {needsUpgrade && (
-              <GlassButton
-                variant="primary"
-                loading={busy === "ledger"}
-                disabled={Boolean(busy) || !data}
-                onClick={() => void toggleLedger(true)}
+          <div className="audit-strip-val-row">
+            <strong className={totalRate.idle ? "audit-strip-val is-idle" : "audit-strip-val"}>
+              {totalRateHeadline}
+            </strong>
+            <GlassSparkline
+              points={rateHistory.nodeTotal}
+              width={64}
+              height={18}
+              tone="accent"
+              idle={totalRate.idle}
+              label="节点近期实时吞吐"
+            />
+          </div>
+          <span className="audit-strip-foot truncate" title={data ? `进程累计 ↓${formatBytes(data.downloadTotal)} · ↑${formatBytes(data.uploadTotal)}` : undefined}>
+            {!totalRate.idle
+              ? `↓${formatRate(totalDownBps)} · ↑${formatRate(totalUpBps)} · 累计 ${formatBytes((data?.downloadTotal ?? 0) + (data?.uploadTotal ?? 0))}`
+              : data
+                ? `进程累计 ↓${formatBytes(data.downloadTotal)} · ↑${formatBytes(data.uploadTotal)}`
+                : "等待连接数据"}
+          </span>
+        </div>
+
+        <div className="audit-strip-cell">
+          <div className="audit-strip-label">
+            <BookOpen size={13} />
+            本月账本{data?.ledger?.month ? ` · ${data.ledger.month}` : ""}
+          </div>
+          <div className="audit-strip-val-row">
+            <strong className="audit-strip-val">{data ? formatBytes(ledgerMonthTotal) : "—"}</strong>
+          </div>
+          <span className="audit-strip-foot truncate">
+            今日 {data ? formatBytes(ledgerTodayTotal) : "—"} · {members.length} 位记录成员
+          </span>
+        </div>
+
+        <div className="audit-strip-cell">
+          <div className="audit-strip-label">
+            <CircleUserRound size={13} />
+            成员与防共用
+          </div>
+          <div className="audit-strip-val-row">
+            {highRiskCount > 0 ? (
+              <button
+                type="button"
+                className="audit-risk-anchor"
+                onClick={() => {
+                  const first = members.find((m) => m.name === highRiskUsers[0])
+                  if (first) {
+                    setSection("members")
+                    handleSelectMember(first, "ips")
+                  }
+                }}
               >
-                <ShieldCheck size={15} strokeWidth={1.75} />
-                升级 v2 守护
-              </GlassButton>
-            )}
-            <GlassButton
-              variant="secondary"
-              loading={busy === "ledger"}
-              disabled={Boolean(busy) || !data}
-              onClick={() => void toggleLedger(false)}
-            >
-              <BookOpen size={15} strokeWidth={1.75} />
-              {ledgerActive ? "停用守护" : "安装 / 开启"}
-            </GlassButton>
-          </div>
-        </div>
-
-        {node.topologyRole === "landing" && (
-          <GlassNoticeBanner
-            tone="warn"
-            message="当前节点标记为落地机：若成员经前置中转机连接至此，来源 IP 将显示为中转机 IP；核查真实客户端多地共用请优先查看入口/直连节点。"
-          />
-        )}
-
-        {shownMembers.length ? (
-          <div className="audit-member-grid">
-            {shownMembers.map((member) => {
-              const quotaGb =
-                config.memberQuotasGb[`${nodeId}:${member.name}`] ?? config.memberQuotasGb[member.name]
-              const used = member.upload + member.download
-              const quotaBytes = quotaGb && quotaGb > 0 ? quotaGb * 1024 ** 3 : 0
-              const percent = (used / (quotaBytes || accountedBytes || 1)) * 100
-              const overWarning = quotaBytes > 0 && percent >= uiConfig.thresholds.trafficWarnPct
-              const sh = member.sharing
-              const tone = sharingTone(sh?.riskLevel)
-              const isHigh = sh?.riskLevel === "high" || sh?.riskLevel === "recent_shared"
-              const ipPreview = sh?.activeIps.length
-                ? sh.activeIps
-                : (sh?.recentIps.slice(0, 2).map((item) => item.ip) ?? [])
-              return (
-                <div
-                  className={`subcard audit-member${search === member.name ? " is-selected" : ""}${isHigh ? " is-risk" : ""}`}
-                  key={member.name}
-                >
-                  <div className="row between">
-                    <button
-                      type="button"
-                      className="row audit-member-title-btn"
-                      onClick={() => setSearch((current) => (current === member.name ? "" : member.name))}
-                      title={`点击按 ${member.name} 筛选下方连接明细`}
-                    >
-                      <span className="audit-avatar">
-                        <CircleUserRound size={21} strokeWidth={1.75} />
-                      </span>
-                      <strong className="truncate">{member.name || "未识别成员"}</strong>
-                    </button>
-                    <GlassPill tone={tone} pulse={sh?.riskLevel === "high"}>
-                      {isHigh && <ShieldAlert size={11} />}
-                      {sh?.riskLabel ?? (member.connections ? `${member.connections} 在线` : "离线")}
-                    </GlassPill>
-                  </div>
-
-                  <div className="row between audit-member-valrow">
-                    <span className="audit-member-total">{formatBytes(used)}</span>
-                    {(member.downBps > 0 || member.upBps > 0) && (
-                      <span className="audit-member-speed">
-                        ↓{formatRate(member.downBps)} · ↑{formatRate(member.upBps)}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="row between audit-member-meta">
-                    <span>
-                      {member.recorded
-                        ? `本月累计${member.todayDown + member.todayUp > 0 ? ` · 今日 ${formatBytes(member.todayDown + member.todayUp)}` : ""}`
-                        : "当前连接采样"}
-                    </span>
-                    <span>
-                      {quotaBytes
-                        ? `${Math.round(percent)}% · ${formatBytes(quotaBytes)}`
-                        : `占比 ${Math.round(percent)}%`}
-                    </span>
-                  </div>
-                  <GlassProgressBar value={percent} tone={isHigh ? "danger" : overWarning ? "warn" : "accent"} />
-
-                  <div className="audit-ip-strip">
-                    <span className="row muted">
-                      <Globe size={12} />
-                      {sh?.activeIps.length
-                        ? `在线 ${sh.activeIps.length} IP / ${sh.activeSubnets.length} 网段`
-                        : sh?.distinctIps24h
-                          ? `24h 出现 ${sh.distinctIps24h} IP / ${sh.distinctSubnets24h} 网段`
-                          : "24h 无公网 IP 记录"}
-                    </span>
-                    {ipPreview.length > 0 && (
-                      <div className="row audit-ip-chips">
-                        {ipPreview.slice(0, 2).map((ip) => (
-                          <code key={ip}>{ip}</code>
-                        ))}
-                        {ipPreview.length > 2 && <span className="muted">+{ipPreview.length - 2}</span>}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="row between audit-member-actions">
-                    <GlassButton
-                      variant="ghost"
-                      onClick={() => setInspectMember((cur) => (cur === member.name ? "" : member.name))}
-                    >
-                      <Clock3 size={13} />
-                      {inspectMember === member.name
-                        ? "收起轨迹"
-                        : `IP 轨迹 (${sh?.recentIps.length ?? 0})`}
-                    </GlassButton>
-                    <div className="row">
-                      <GlassButton
-                        variant="ghost"
-                        onClick={() => setSearch((current) => (current === member.name ? "" : member.name))}
-                      >
-                        <Filter size={13} />
-                        {search === member.name ? "取消筛选" : `连接 (${member.connections})`}
-                      </GlassButton>
-                      {isHigh && (
-                        <GlassButton variant="danger" onClick={() => navigate("users")}>
-                          <Users size={13} />
-                          门禁处置
-                        </GlassButton>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        ) : (
-          <GlassEmptyState
-            icon={CircleUserRound}
-            title={keyword ? "没有匹配的成员" : loading ? "正在读取成员账本" : "尚无成员流量记录"}
-            description={
-              keyword ? "调整搜索词以查看其他成员。" : "成员连接节点后，实时流量、来源 IP 与共用判定将在这里显示。"
-            }
-          />
-        )}
-
-        {inspected?.sharing && (
-          <div className="subcard stack audit-timeline">
-            <div className="row between">
-              <div className="row">
-                <Globe size={16} />
-                <strong>{inspected.name} · 近 24 小时来源 IP 与网段轨迹</strong>
-                <GlassPill tone={sharingTone(inspected.sharing.riskLevel)}>
-                  {inspected.sharing.riskLabel}
+                <GlassPill tone="danger" dot>
+                  <ShieldAlert size={12} />
+                  {highRiskCount} 人疑似共用 · 立即核查
                 </GlassPill>
-              </div>
-              <GlassButton variant="ghost" onClick={() => setInspectMember("")}>
-                收起
-              </GlassButton>
-            </div>
-            {inspected.sharing.lastConcurrentAt > 0 && inspected.sharing.lastConcurrentIps.length >= 2 && (
-              <GlassNoticeBanner
-                tone="danger"
-                message={`最近一次多网段并发发生在 ${formatDateTime(inspected.sharing.lastConcurrentAt * 1000)}（${formatRelativeAge(inspected.sharing.lastConcurrentAt * 1000)}），同时活跃 IP：${inspected.sharing.lastConcurrentIps.join("、")}`}
-              />
-            )}
-            {inspected.sharing.recentIps.length ? (
-              <div className="table-scroll audit-ip-table">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>状态</th>
-                      <th>来源公网 IP</th>
-                      <th>归属网段</th>
-                      <th>协议族</th>
-                      <th>首次发现</th>
-                      <th>最近活跃</th>
-                      <th>采样命中</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {inspected.sharing.recentIps.map((entry) => (
-                      <tr key={entry.ip}>
-                        <td>
-                          <GlassPill tone={entry.active ? "good" : "neutral"} pulse={entry.active}>
-                            {entry.active ? "在线" : "历史"}
-                          </GlassPill>
-                        </td>
-                        <td className="audit-mono">{entry.ip}</td>
-                        <td className="audit-mono">{entry.subnet}</td>
-                        <td>
-                          <GlassPill>{entry.isIpv6 ? "IPv6" : "IPv4"}</GlassPill>
-                        </td>
-                        <td className="audit-mono">
-                          {entry.firstSeen ? formatDateTime(entry.firstSeen * 1000) : "—"}
-                        </td>
-                        <td className="audit-mono">
-                          {entry.lastSeen ? `${formatDateTime(entry.lastSeen * 1000)} (${formatRelativeAge(entry.lastSeen * 1000)})` : "—"}
-                        </td>
-                        <td className="audit-mono">{entry.hits} 次</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              </button>
             ) : (
-              <p className="muted">暂无近 24 小时来源 IP 记录（请确认连接审计与 v2 持久化守护均已开启）。</p>
+              <GlassPill tone={onlineCount > 0 ? "good" : "neutral"} pulse={onlineCount > 0} dot={onlineCount === 0}>
+                {onlineCount > 0 ? `${onlineCount} 人在线 · 全部正常` : "当前无人在线"}
+              </GlassPill>
             )}
           </div>
-        )}
-      </GlassCard>
-
-      <GlassCard className="stack audit-storage">
-        <div className="row between audit-section-heading">
-          <div className="row">
-            <span className="audit-section-icon">
-              <HardDrive size={20} strokeWidth={1.75} />
-            </span>
-            <div>
-              <h2>VPS 硬盘历史存储 · 自动清理与健康监测</h2>
-              <p className="muted">
-                {storageHealth?.guardMessage ?? "读取远端存储状态后将展示容量配额、自动清理策略与守护心跳监测"}
-              </p>
-            </div>
-          </div>
-          <GlassPill
-            tone={storageTone(storageHealth?.guardStatus)}
-            pulse={storageHealth?.guardStatus === "low_disk_guard" || storageHealth?.guardStatus === "stale"}
-          >
-            {storageLabel(storageHealth?.guardStatus)}
-          </GlassPill>
-        </div>
-
-        <div className="audit-storage-grid">
-          <div className="subcard stack audit-storage-box">
-            <div className="row between">
-              <span className="muted">VPS 历史目录占用</span>
-              <strong>
-                {storageHealth
-                  ? `${formatBytes(storageHealth.usedBytes)} / ${formatBytes(storageHealth.maxBytes)}`
-                  : "—"}
-              </strong>
-            </div>
-            <GlassProgressBar
-              value={usedPct}
-              tone={usedPct >= 85 ? "danger" : usedPct >= 65 ? "warn" : "accent"}
-            />
-            <span className="muted audit-storage-sub">
-              曲线 {storageHealth ? formatBytes(storageHealth.metricsBytes) : "—"} · 账本{" "}
-              {storageHealth ? formatBytes(storageHealth.ledgerBytes) : "—"} · 已存{" "}
-              {storageHealth ? `${storageHealth.sampleCount.toLocaleString()} 点` : "—"}
-            </span>
-          </div>
-
-          <div className="subcard stack audit-storage-box">
-            <div className="row between">
-              <span className="muted">VPS 根分区磁盘监测</span>
-              <strong>
-                {storageHealth?.diskTotalBytes
-                  ? `剩余 ${formatBytes(storageHealth.diskFreeBytes)} (${storageHealth.diskUsedPct}%)`
-                  : "—"}
-              </strong>
-            </div>
-            <GlassProgressBar
-              value={storageHealth?.diskUsedPct ?? 0}
-              tone={(storageHealth?.diskUsedPct ?? 0) >= 90 ? "danger" : (storageHealth?.diskUsedPct ?? 0) >= 80 ? "warn" : "accent"}
-            />
-            <span className="muted audit-storage-sub">
-              低于 512 MB 或占用 ≥ 92% 自动触发低盘裁剪，绝不撑爆硬盘
-            </span>
-          </div>
-
-          <div className="subcard stack audit-storage-box">
-            <div className="row between">
-              <span className="muted">守护心跳与本机缓存</span>
-              <strong>
-                {storageHealth?.updatedAt
-                  ? formatRelativeAge(storageHealth.updatedAt * 1000)
-                  : "未记录"}
-              </strong>
-            </div>
-            <span className="muted audit-storage-sub">
-              历史跨度：
-              {storageHealth?.oldestTs && storageHealth?.newestTs
-                ? `${formatDateTime(storageHealth.oldestTs * 1000)} → ${formatDateTime(storageHealth.newestTs * 1000)}`
-                : "尚无持久化曲线"}
-            </span>
-            <span className="muted audit-storage-sub">
-              上次清理：{storageHealth?.lastPruneAt ? formatDateTime(storageHealth.lastPruneAt * 1000) : "—"} · 本机缓存{" "}
-              {formatBytes(telemetryCache.cacheBytes)}
-            </span>
-          </div>
-        </div>
-
-        <div className="toolbar between audit-storage-controls">
-          <div className="row audit-policy-row">
-            <span className="muted">自动滚动保留天数</span>
-            <GlassSegmented<number>
-              aria-label="VPS 历史保留天数"
-              value={storageHealth?.retentionDays ?? 7}
-              options={retentionOptions}
-              onChange={(days) => void updateRetention(days)}
-            />
-          </div>
-          <div className="row audit-controls">
-            <GlassButton
-              variant="ghost"
-              loading={busy === "prune_metrics"}
-              disabled={Boolean(busy) || !data}
-              onClick={() => void runStorageCleanup("prune_metrics")}
-            >
-              <Trash2 size={14} />
-              清理历史曲线
-            </GlassButton>
-            <GlassButton
-              variant="ghost"
-              loading={busy === "clear_ip_history"}
-              disabled={Boolean(busy) || !data}
-              onClick={() => void runStorageCleanup("clear_ip_history")}
-            >
-              <Trash2 size={14} />
-              清理 IP 轨迹
-            </GlassButton>
-            <GlassButton
-              variant="danger"
-              loading={busy === "purge_history"}
-              disabled={Boolean(busy) || !data}
-              onClick={() => void runStorageCleanup("purge_history")}
-            >
-              <Trash2 size={14} />
-              清空全部远端历史
-            </GlassButton>
-            <GlassButton
-              variant="ghost"
-              loading={busy === "clear-local"}
-              disabled={Boolean(busy)}
-              onClick={() => void clearLocalNodeCache()}
-            >
-              <Database size={14} />
-              清本机缓存
-            </GlassButton>
-          </div>
-        </div>
-      </GlassCard>
-
-      <GlassCard className="audit-hop">
-        <div className="row">
-          <span className="audit-section-icon">
-            <Radar size={21} strokeWidth={1.75} />
+          <span className="audit-strip-foot truncate">
+            活动连接 {(data?.totalActiveConnections ?? data?.connections.length ?? 0).toLocaleString()} 条
+            {data?.truncated ? `（仅展示前 ${data.connections.length} 条）` : ""}
           </span>
-          <div>
-            <h2>双机链路探测</h2>
-            <p className="muted">从源节点建立 TCP 三次握手，测量实际链路延迟</p>
+        </div>
+
+        <button
+          type="button"
+          className="audit-strip-cell audit-strip-btn"
+          onClick={() => setSection("maintenance")}
+          aria-label="查看远端持久化守护与存储维护"
+        >
+          <div className="audit-strip-label">
+            <HardDrive size={13} />
+            守护与存储
           </div>
-        </div>
-        <div className="row audit-hop-controls">
-          <label>
-            <span className="audit-sr-only">源节点</span>
-            <select
-              value={fromId}
-              onChange={(event) => {
-                const sourceId = event.target.value
-                setFromId(sourceId)
-                if (toId === sourceId) setToId(nodes.find((candidate) => candidate.id !== sourceId)?.id ?? "")
-                setHop(undefined)
-              }}
-              disabled={busy === "hop"}
+          <div className="audit-strip-val-row">
+            <GlassPill
+              tone={storageTone(storageHealth?.guardStatus)}
+              pulse={storageHealth?.guardStatus === "ok"}
+              dot={storageHealth?.guardStatus !== "ok"}
             >
-              {!fromId && <option value="">需要一个 VPS 源节点</option>}
-              {nodes
-                .filter((candidate) => candidate.isPrimary || candidate.nodeRole === "vps")
-                .map((candidate) => (
-                  <option key={candidate.id} value={candidate.id}>
-                    {candidate.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <ArrowRight size={18} strokeWidth={1.75} className="muted" />
-          <label>
-            <span className="audit-sr-only">目标节点</span>
-            <select
-              value={toId}
-              onChange={(event) => {
-                setToId(event.target.value)
-                setHop(undefined)
-              }}
-              disabled={busy === "hop"}
-            >
-              <option value="">选择目标节点</option>
-              {nodes
-                .filter((candidate) => candidate.id !== fromId)
-                .map((candidate) => (
-                  <option key={candidate.id} value={candidate.id}>
-                    {candidate.name}
-                  </option>
-                ))}
-            </select>
-          </label>
-          <GlassButton
-            variant="primary"
-            loading={busy === "hop"}
-            disabled={
-              Boolean(busy) ||
-              !fromId ||
-              !toId ||
-              fromId === toId ||
-              !nodes.some(
-                (candidate) => candidate.id === fromId && (candidate.isPrimary || candidate.nodeRole === "vps"),
-              )
-            }
-            onClick={() => void probeHop()}
-          >
-            <Radar size={15} strokeWidth={1.75} />
-            探测链路
-          </GlassButton>
-        </div>
-        {hop && (
-          <div className="audit-hop-result row">
-            <GlassPill tone={hop.ok ? rttTone(hop.avgMs) : "danger"}>
-              {hop.ok ? formatRtt(hop.avgMs) : "探测失败"}
+              {storageLabel(storageHealth?.guardStatus)}
             </GlassPill>
-            <span className="muted">丢包 {hop.lossPct}%</span>
-            <span className="audit-samples">
-              {hop.samplesMs.map((sample, index) => (
-                <span key={index} title={`第 ${index + 1} 次 TCP 握手`}>
-                  {formatRtt(sample)}
-                </span>
-              ))}
-            </span>
-            {hop.error && <span className="audit-hop-error">{hop.error}</span>}
           </div>
-        )}
-        {nodes.length < 2 && <p className="muted">添加第二个受管节点后可执行双机探测。</p>}
+          <span className="audit-strip-foot truncate">
+            {storageHealth
+              ? `${formatBytes(storageHealth.usedBytes)} / ${formatBytes(storageHealth.maxBytes)} · 保留 ${storageHealth.retentionDays} 天`
+              : "点击管理持久化守护"}
+          </span>
+        </button>
       </GlassCard>
 
-      <GlassCard className="stack audit-connections">
-        <div className="row between audit-section-heading">
-          <div className="row">
-            <span className="audit-section-icon">
-              <Activity size={20} strokeWidth={1.75} />
-            </span>
-            <div>
-              <h2>连接明细</h2>
-              <p className="muted">
-                最近 {retentionSeconds} 秒 · {connections.length} 条记录{paused ? " · 已暂停采集" : ""}
-              </p>
-            </div>
-          </div>
-          <div className="row audit-controls">
-            <GlassButton
-              variant="ghost"
-              loading={busy === "audit"}
-              disabled={Boolean(busy) || !data}
-              onClick={() => void toggleAudit()}
-            >
-              {data?.enabled ? <Check size={15} strokeWidth={1.75} /> : <Activity size={15} strokeWidth={1.75} />}
-              {data?.enabled ? "审计已开启" : "开启审计"}
-            </GlassButton>
-            <GlassButton variant="secondary" onClick={() => setPaused((current) => !current)}>
-              {paused ? <Play size={15} strokeWidth={1.75} /> : <Pause size={15} strokeWidth={1.75} />}
-              {paused ? "继续" : "暂停"}
-            </GlassButton>
-            <GlassButton variant="ghost" loading={loading} onClick={() => void reload()} aria-label="刷新审计">
-              <RefreshCw size={16} strokeWidth={1.75} />
-            </GlassButton>
-          </div>
-        </div>
-        <div className="toolbar audit-table-toolbar">
-          <GlassSegmented<ConnectionFilter>
-            value={filter}
-            onChange={setFilter}
-            aria-label="连接状态筛选"
-            options={[
-              { value: "all", label: "全部" },
-              { value: "active", label: "活动连接" },
-              { value: "risk", label: "风险命中" },
-            ]}
-          />
-          <label className="audit-search">
-            <Search size={16} strokeWidth={1.75} />
-            <span className="audit-sr-only">搜索成员、域名或 IP</span>
-            <input
-              placeholder="搜索成员、域名或 IP"
-              value={search}
-              onChange={(event) => setSearch(event.target.value)}
+      {/* 工作区双栏主体：左侧 3 分页内容 + 右侧可停靠 MemberInspector */}
+      <div className="audit-workspace">
+        <GlassCard className="stack audit-main">
+          <div className="toolbar between audit-workspace-bar">
+            <GlassSegmented<AuditSection>
+              semantics="tabs"
+              aria-label="流量审计分页"
+              value={section}
+              onChange={setSection}
+              options={[
+                { value: "members", label: `成员 (${members.length})` },
+                { value: "connections", label: `连接 (${connections.length})` },
+                {
+                  value: "maintenance",
+                  label: (
+                    <>
+                      维护
+                      {hasMaintenanceAlert && <i className="audit-tab-dot" data-tone="warn" aria-hidden="true" />}
+                    </>
+                  ),
+                },
+              ]}
             />
-          </label>
-          <label className="row audit-sort">
-            <Filter size={15} strokeWidth={1.75} />
-            <span className="audit-sr-only">排序方式</span>
-            <select value={sort} onChange={(event) => setSort(event.target.value as ConnectionSort)}>
-              <option value="recent">最近活动</option>
-              <option value="traffic">流量优先</option>
-              <option value="member">成员名称</option>
-            </select>
-          </label>
-        </div>
-        {!data?.enabled && data && (
-          <GlassNoticeBanner tone="warn" message="连接审计尚未开启，开启后可采集实时连接与风险域名命中。" />
-        )}
-        {connections.length ? (
-          <div className="table-scroll audit-table">
-            <table>
-              <thead>
-                <tr>
-                  <th>状态</th>
-                  <th>成员 / 入站</th>
-                  <th>目标地址</th>
-                  <th>来源</th>
-                  <th>流量</th>
-                  <th>最近活动</th>
-                  <th>操作</th>
-                </tr>
-              </thead>
-              <tbody>
-                {connections.map((connection) => (
-                  <tr
-                    key={connection.id}
-                    className={
-                      connection.suspiciousLocation
-                        ? "audit-risk-row"
-                        : connection.domesticLeak
-                          ? "audit-warning-row"
-                          : undefined
-                    }
+
+            {section === "members" && (
+              <div className="row audit-controls">
+                <label className="audit-search">
+                  <Search size={15} />
+                  <span className="sr-only">搜索成员或来源 IP</span>
+                  <input
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                    placeholder="搜索成员名或 IP"
+                  />
+                </label>
+                <GlassSegmented<MemberViewMode>
+                  aria-label="成员展示模式"
+                  value={memberView}
+                  onChange={switchMemberView}
+                  options={[
+                    {
+                      value: "list",
+                      label: (
+                        <>
+                          <List size={13} />
+                          列表
+                        </>
+                      ),
+                    },
+                    {
+                      value: "cards",
+                      label: (
+                        <>
+                          <LayoutGrid size={13} />
+                          卡片
+                        </>
+                      ),
+                    },
+                  ]}
+                />
+              </div>
+            )}
+
+            {section === "connections" && (
+              <div className="row audit-controls">
+                <GlassButton
+                  variant={data?.enabled ? "secondary" : "primary"}
+                  loading={busy === "audit"}
+                  disabled={Boolean(busy) || !data}
+                  onClick={() => void toggleAudit()}
+                >
+                  <Cable size={14} />
+                  {data?.enabled ? "关闭审计" : "开启审计"}
+                </GlassButton>
+                <GlassButton variant="ghost" onClick={() => setPaused((p) => !p)}>
+                  {paused ? <Play size={14} /> : <Pause size={14} />}
+                  {paused ? "恢复刷新" : "暂停刷新"}
+                </GlassButton>
+              </div>
+            )}
+
+            {section === "maintenance" && (
+              <div className="row audit-controls">
+                {ledgerActive && (
+                  <GlassButton
+                    variant="ghost"
+                    loading={busy === "restart-ledger"}
+                    disabled={Boolean(busy) || !data}
+                    onClick={() => void restartLedger()}
                   >
-                    <td>
-                      <div className="stack audit-cell-badges">
-                        <GlassPill tone={connection.ended ? "neutral" : "good"} pulse={!connection.ended}>
-                          {connection.ended ? "已结束" : "活动"}
-                        </GlassPill>
-                        {connection.suspiciousLocation && (
-                          <GlassPill tone="danger">
-                            <ShieldAlert size={12} strokeWidth={1.75} />
-                            定位上报
-                          </GlassPill>
-                        )}
-                        {connection.domesticLeak && <GlassPill tone="warn">国内绕流</GlassPill>}
-                      </div>
-                    </td>
-                    <td>
-                      <strong>{connection.user || "未识别"}</strong>
-                      <small>{connection.inboundTag || connection.network.toUpperCase()}</small>
-                    </td>
-                    <td>
-                      <span className="audit-host" title={connection.host || connection.destIp}>
-                        {connection.host || connection.destIp || "—"}
-                      </span>
-                      <small>
-                        {connection.destIp || "未知目标 IP"}
-                        {connection.port ? ` : ${connection.port}` : ""} · {connection.network.toUpperCase()}
-                      </small>
-                    </td>
-                    <td className="audit-mono">{connection.sourceIp || "—"}</td>
-                    <td className="audit-mono">
-                      <span>
-                        <ArrowDownLeft size={12} /> {formatBytes(connection.download)}
-                      </span>
-                      <small>
-                        <ArrowUpRight size={12} /> {formatBytes(connection.upload)}
-                      </small>
-                    </td>
-                    <td className="audit-mono">
-                      <span className="row">
-                        <Clock3 size={12} strokeWidth={1.75} />
-                        {formatTime(connection.lastSeenMs)}
-                      </span>
-                    </td>
-                    <td>
-                      <GlassButton
-                        variant="ghost"
-                        loading={busy === `connection:${connection.id}`}
-                        disabled={connection.ended || Boolean(busy)}
-                        onClick={() => void disconnect(connection)}
-                        aria-label={`断开 ${connection.user || "未识别成员"} 到 ${connection.host || connection.destIp} 的连接`}
-                      >
-                        <Unplug size={14} strokeWidth={1.75} />
-                        断开
-                      </GlassButton>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    <RotateCw size={14} />
+                    重启守护
+                  </GlassButton>
+                )}
+                {needsUpgrade && (
+                  <GlassButton
+                    variant="primary"
+                    loading={busy === "ledger"}
+                    disabled={Boolean(busy) || !data}
+                    onClick={() => void toggleLedger(true)}
+                  >
+                    <ShieldCheck size={14} />
+                    升级 v2
+                  </GlassButton>
+                )}
+                <GlassButton
+                  variant={ledgerActive ? "secondary" : "primary"}
+                  loading={busy === "ledger"}
+                  disabled={Boolean(busy) || !data}
+                  onClick={() => void toggleLedger(false)}
+                >
+                  <BookOpen size={14} />
+                  {ledgerActive ? "停用守护" : "安装 / 开启守护"}
+                </GlassButton>
+              </div>
+            )}
           </div>
-        ) : (
-          <GlassEmptyState
-            icon={Activity}
-            title={loading ? "正在读取连接" : keyword || filter !== "all" ? "没有匹配的连接" : "当前没有连接记录"}
-            description={
-              keyword || filter !== "all"
-                ? "调整搜索词或筛选条件。"
-                : "客户端产生流量后，连接会保留在最近活动列表中。"
-            }
-          />
-        )}
-      </GlassCard>
+
+          {section === "members" && (
+            <div
+              className="stack"
+              onMouseEnter={() => setHoverFrozen(true)}
+              onMouseLeave={() => setHoverFrozen(false)}
+            >
+              {node.topologyRole === "landing" && (
+                <GlassNoticeBanner
+                  tone="warn"
+                  message="当前为落地节点：经已纳管前置中转进入的出口已自动排除；核查直连终端多地共用建议查看入口节点。"
+                />
+              )}
+
+              {!data && loading ? (
+                <div className="stack" style={{ gap: 10 }}>
+                  <GlassSkeleton height="64px" />
+                  <GlassSkeleton height="64px" />
+                  <GlassSkeleton height="64px" />
+                </div>
+              ) : primaryDisplayMembers.length > 0 ? (
+                <>
+                  {memberView === "list" ? (
+                    <div className="member-list">
+                      {primaryDisplayMembers.map((member) => (
+                        <MemberRow
+                          key={member.name}
+                          member={member}
+                          selected={inspectedName === member.name}
+                          sparkline={rateHistory.members[member.name]}
+                          onSelect={(m) => handleSelectMember(m)}
+                        />
+                      ))}
+                    </div>
+                  ) : (
+                    <MemberCardGrid count={primaryDisplayMembers.length}>
+                      {primaryDisplayMembers.map((member) => (
+                        <MemberCard
+                          key={member.name}
+                          member={member}
+                          selected={inspectedName === member.name}
+                          onSelect={(m) => handleSelectMember(m)}
+                        />
+                      ))}
+                    </MemberCardGrid>
+                  )}
+
+                  {shouldFoldOffline && (
+                    <>
+                      <button
+                        type="button"
+                        className="member-offline-toggle"
+                        aria-expanded={showOffline}
+                        onClick={() => setShowOffline((v) => !v)}
+                      >
+                        <span>
+                          其余 {quietOffline.length} 位静默离线成员（本月合计{" "}
+                          {formatBytes(quietOffline.reduce((s, m) => s + m.monthBytes, 0))}）
+                        </span>
+                        <span className="row" style={{ gap: 4 }}>
+                          {showOffline ? "收起" : "展开查看"}
+                          {showOffline ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
+                        </span>
+                      </button>
+                      {showOffline &&
+                        (memberView === "list" ? (
+                          <div className="member-list">
+                            {quietOffline.map((member) => (
+                              <MemberRow
+                                key={member.name}
+                                member={member}
+                                selected={inspectedName === member.name}
+                                onSelect={(m) => handleSelectMember(m)}
+                              />
+                            ))}
+                          </div>
+                        ) : (
+                          <MemberCardGrid count={quietOffline.length}>
+                            {quietOffline.map((member) => (
+                              <MemberCard
+                                key={member.name}
+                                member={member}
+                                selected={inspectedName === member.name}
+                                onSelect={(m) => handleSelectMember(m)}
+                              />
+                            ))}
+                          </MemberCardGrid>
+                        ))}
+                    </>
+                  )}
+                </>
+              ) : (
+                <GlassEmptyState
+                  icon={CircleUserRound}
+                  title={memberQuery ? "没有匹配的成员" : "尚无成员流量记录"}
+                  description={
+                    memberQuery
+                      ? "调整搜索关键词或清空搜索框。"
+                      : "成员连接节点后，实时流量、地址池判定与 24h IP 轨迹将自动展示在此。"
+                  }
+                />
+              )}
+            </div>
+          )}
+
+          {section === "connections" && (
+            <div className="stack">
+              <div className="toolbar between audit-table-toolbar">
+                <label className="audit-search">
+                  <Search size={15} />
+                  <span className="sr-only">搜索连接明细</span>
+                  <input
+                    value={connSearch}
+                    onChange={(e) => setConnSearch(e.target.value)}
+                    placeholder="按成员、域名、来源 IP 或入站标签搜索"
+                  />
+                </label>
+                <div className="row audit-controls">
+                  <GlassSegmented<ConnectionFilter>
+                    aria-label="连接状态筛选"
+                    value={connFilter}
+                    onChange={setConnFilter}
+                    options={[
+                      { value: "all", label: "全部" },
+                      { value: "active", label: "活动" },
+                      { value: "risk", label: "风险" },
+                    ]}
+                  />
+                  <select
+                    aria-label="连接排序方式"
+                    value={connSort}
+                    onChange={(e) => setConnSort(e.target.value as ConnectionSort)}
+                  >
+                    <option value="recent">按最近活跃</option>
+                    <option value="traffic">按流量降序</option>
+                    <option value="member">按成员排序</option>
+                  </select>
+                </div>
+              </div>
+
+              {data?.truncated && (
+                <GlassNoticeBanner
+                  tone="warn"
+                  message={`当前节点共有 ${data.totalActiveConnections} 条活动连接，列表仅展示流量最高的 ${data.connections.length} 条；如需断开某成员的全部连接，请点击该成员打开抽屉使用「断开全部」。`}
+                />
+              )}
+
+              <p className="muted audit-caption">
+                已结束连接保留 {retentionSeconds} 秒（上限 {constants.auditRecentLimit} 条），点击成员名可直接打开检查抽屉。
+              </p>
+
+              {connections.length > 0 ? (
+                <div className="table-scroll audit-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>成员</th>
+                        <th>目标域名 / IP</th>
+                        <th>来源 IP</th>
+                        <th>入站 / 协议</th>
+                        <th>下行 / 上行</th>
+                        <th>状态</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {connections.map((conn) => {
+                        const rowClass = conn.domesticLeak
+                          ? "audit-risk-row"
+                          : conn.suspiciousLocation
+                            ? "audit-warning-row"
+                            : ""
+                        return (
+                          <tr key={conn.id} className={rowClass}>
+                            <td>
+                              <button
+                                type="button"
+                                className="audit-link-btn"
+                                onClick={() => {
+                                  const target = members.find((m) => m.name === conn.user)
+                                  if (target) handleSelectMember(target, "connections")
+                                }}
+                              >
+                                {conn.user || "未标注"}
+                              </button>
+                            </td>
+                            <td>
+                              <span className="audit-host truncate" title={`${conn.host || conn.destIp}:${conn.port}`}>
+                                {conn.host || conn.destIp}:{conn.port}
+                              </span>
+                              {(conn.suspiciousLocation || conn.domesticLeak) && (
+                                <div className="row" style={{ gap: 5, marginTop: 4 }}>
+                                  {conn.suspiciousLocation && <GlassPill tone="warn">定位上报</GlassPill>}
+                                  {conn.domesticLeak && <GlassPill tone="danger">国内泄露</GlassPill>}
+                                </div>
+                              )}
+                            </td>
+                            <td className="mono">{conn.sourceIp || "—"}</td>
+                            <td>
+                              <span>{conn.inboundTag || "—"}</span>
+                              <small>{conn.network.toUpperCase()}</small>
+                            </td>
+                            <td className="mono">
+                              ↓{formatBytes(conn.download)}
+                              <small>↑{formatBytes(conn.upload)}</small>
+                            </td>
+                            <td>
+                              <GlassPill tone={conn.ended ? "neutral" : "good"} dot>
+                                {conn.ended ? `已结束 · ${formatTime(conn.lastSeenMs)}` : "活跃"}
+                              </GlassPill>
+                            </td>
+                            <td>
+                              <GlassButton
+                                variant="ghost"
+                                disabled={conn.ended || Boolean(busy)}
+                                loading={busy === `connection:${conn.id}`}
+                                onClick={() => void disconnect(conn)}
+                              >
+                                <Unplug size={13} />
+                                断开
+                              </GlassButton>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <GlassEmptyState
+                  icon={Cable}
+                  title={
+                    data?.enabled === false
+                      ? "当前节点尚未开启连接审计"
+                      : connQuery || connFilter !== "all"
+                        ? "没有符合条件的连接"
+                        : "当前无活动或近期连接"
+                  }
+                  description={
+                    data?.enabled === false
+                      ? "开启后仅在 VPS 本地 127.0.0.1 监听统计接口，公网零暴露。"
+                      : "等待新流量进入或调整上方筛选条件。"
+                  }
+                >
+                  {data?.enabled === false && (
+                    <GlassButton variant="primary" loading={busy === "audit"} onClick={() => void toggleAudit()}>
+                      开启本地连接审计
+                    </GlassButton>
+                  )}
+                </GlassEmptyState>
+              )}
+            </div>
+          )}
+
+          {section === "maintenance" && (
+            <div className="stack">
+              {storageProblems.length > 0 ? (
+                <div className="stack" style={{ gap: 8 }}>
+                  {storageProblems.map((prob) => (
+                    <GlassNoticeBanner
+                      key={prob.code}
+                      tone={prob.severity === "danger" ? "danger" : "warn"}
+                      message={prob.message}
+                      actionLabel={
+                        prob.code === "stale"
+                          ? "重启守护"
+                          : prob.code === "legacy_v1"
+                            ? "升级 v2"
+                            : prob.code === "inactive"
+                              ? "安装 / 开启"
+                              : undefined
+                      }
+                      onRetry={
+                        prob.code === "stale"
+                          ? () => void restartLedger()
+                          : prob.code === "legacy_v1" || prob.code === "inactive"
+                            ? () => void toggleLedger(true)
+                            : undefined
+                      }
+                    />
+                  ))}
+                </div>
+              ) : (
+                storageHealth && (
+                  <GlassNoticeBanner tone="good" message={storageHealth.guardMessage} />
+                )
+              )}
+
+              <div className="audit-storage-grid">
+                <div className="subcard stack audit-storage-box">
+                  <div className="row between">
+                    <span className="muted">VPS 历史目录占用</span>
+                    <strong>
+                      {storageHealth
+                        ? `${formatBytes(storageHealth.usedBytes)} / ${formatBytes(storageHealth.maxBytes)}`
+                        : "—"}
+                    </strong>
+                  </div>
+                  <GlassProgressBar
+                    value={usedPct}
+                    tone={usedPct >= 85 ? "danger" : usedPct >= 65 ? "warn" : "accent"}
+                  />
+                  <span className="muted audit-storage-sub">
+                    曲线 {storageHealth ? formatBytes(storageHealth.metricsBytes) : "—"} · 账本{" "}
+                    {storageHealth ? formatBytes(storageHealth.ledgerBytes) : "—"} ·{" "}
+                    {storageHealth ? `${storageHealth.sampleCount.toLocaleString()} 点` : "—"}
+                  </span>
+                </div>
+
+                <div className="subcard stack audit-storage-box">
+                  <div className="row between">
+                    <span className="muted">VPS 根分区磁盘监测</span>
+                    <strong>
+                      {storageHealth?.diskTotalBytes
+                        ? `剩余 ${formatBytes(storageHealth.diskFreeBytes)} (${storageHealth.diskUsedPct}%)`
+                        : "—"}
+                    </strong>
+                  </div>
+                  <GlassProgressBar
+                    value={storageHealth?.diskUsedPct ?? 0}
+                    tone={
+                      (storageHealth?.diskUsedPct ?? 0) >= 90
+                        ? "danger"
+                        : (storageHealth?.diskUsedPct ?? 0) >= 80
+                          ? "warn"
+                          : "accent"
+                    }
+                  />
+                  <span className="muted audit-storage-sub">
+                    低于 512 MB 或占用 ≥ 92% 自动触发低盘裁剪，恢复至 768 MB / ≤ 88% 后自动解除
+                  </span>
+                </div>
+
+                <div className="subcard stack audit-storage-box">
+                  <div className="row between">
+                    <span className="muted">守护心跳与本机缓存</span>
+                    <strong>
+                      {storageHealth?.updatedAt ? formatRelativeAge(storageHealth.updatedAt * 1000) : "未记录"}
+                    </strong>
+                  </div>
+                  <span className="muted audit-storage-sub">
+                    跨度：
+                    {storageHealth?.oldestTs && storageHealth?.newestTs
+                      ? `${formatDateTime(storageHealth.oldestTs * 1000)} → ${formatDateTime(storageHealth.newestTs * 1000)}`
+                      : "尚无持久化曲线"}
+                  </span>
+                  <span className="muted audit-storage-sub">
+                    上次清理：{storageHealth?.lastPruneAt ? formatDateTime(storageHealth.lastPruneAt * 1000) : "—"} ·
+                    本机缓存 {formatBytes(telemetryCache.cacheBytes)}
+                  </span>
+                </div>
+              </div>
+
+              <div className="subcard stack" style={{ gap: 12 }}>
+                <div className="toolbar between">
+                  <div className="stack" style={{ gap: 3 }}>
+                    <strong style={{ fontSize: "var(--fs-body)" }}>自动滚动保留上限</strong>
+                    <span className="muted audit-storage-sub">
+                      用于 VPS 守护滚动裁剪上限（受 2 MB 硬上限共同约束）；总览曲线图当前最远支持 7 天查询。
+                    </span>
+                  </div>
+                  <GlassSegmented<number>
+                    aria-label="VPS 历史保留天数"
+                    value={storageHealth?.retentionDays ?? 7}
+                    options={retentionOptions}
+                    onChange={(days) => void updateRetention(days)}
+                  />
+                </div>
+
+                <div className="toolbar audit-controls" style={{ paddingTop: 6, borderTop: "1px solid var(--line)" }}>
+                  <GlassButton
+                    variant="ghost"
+                    loading={busy === "prune_metrics"}
+                    disabled={Boolean(busy) || !data}
+                    onClick={() => void runStorageCleanup("prune_metrics")}
+                  >
+                    <Trash2 size={14} />
+                    清理历史曲线
+                  </GlassButton>
+                  <GlassButton
+                    variant="ghost"
+                    loading={busy === "clear_ip_history"}
+                    disabled={Boolean(busy) || !data}
+                    onClick={() => void runStorageCleanup("clear_ip_history")}
+                  >
+                    <Trash2 size={14} />
+                    清理 IP 轨迹
+                  </GlassButton>
+                  <GlassButton
+                    variant="ghost"
+                    loading={busy === "clear-local"}
+                    disabled={Boolean(busy)}
+                    onClick={() => void clearLocalNodeCache()}
+                  >
+                    <Database size={14} />
+                    清空本机缓存
+                  </GlassButton>
+                  <GlassButton
+                    variant="danger"
+                    loading={busy === "purge_history"}
+                    disabled={Boolean(busy) || !data}
+                    onClick={() => void runStorageCleanup("purge_history")}
+                  >
+                    <Trash2 size={14} />
+                    一键清空远端历史
+                  </GlassButton>
+                  <GlassButton variant="ghost" loading={loading} onClick={() => void reload()}>
+                    <RefreshCw size={14} />
+                    刷新状态
+                  </GlassButton>
+                </div>
+              </div>
+            </div>
+          )}
+        </GlassCard>
+
+        <MemberInspector
+          open={Boolean(inspectedMember)}
+          mode={drawerMode}
+          nodeId={nodeId}
+          node={node}
+          member={inspectedMember}
+          initialTab={inspectorTab}
+          sparkline={inspectedMember ? rateHistory.members[inspectedMember.name] : undefined}
+          truncatedConnections={Boolean(data?.truncated)}
+          onClose={() => setInspectedName("")}
+          onMutated={() => reload()}
+        />
+      </div>
     </div>
   )
 }
