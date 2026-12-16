@@ -5,15 +5,17 @@ use eframe::egui::{self, RichText};
 use nodedeck_core::alpine::InboundMutateInput;
 use nodedeck_core::provision::InstallSingboxRequest;
 use nodedeck_domain::constants::{
-    EXTERNAL_CLIENT_LINKS, EXTERNAL_DNS_LINKS, EXTERNAL_FIREWALL_LINKS, PROTOCOL_SPECS,
-    TLS_INBOUND_PROTOS,
+    ACME_HTTP_PORT, DEFAULT_SSH_PORT, DEFAULT_VPS_SINGBOX_CONFIG, EXTERNAL_CLIENT_LINKS, EXTERNAL_DNS_LINKS,
+    EXTERNAL_FIREWALL_LINKS, PROTOCOL_SPECS, STANDARD_TLS_PORT, TLS_INBOUND_PROTOS,
 };
 use nodedeck_domain::format::{build_standard_node_link, NodeLinkInput};
 use nodedeck_domain::node_pool::{get_managed_node, normalize_node_pool};
 use nodedeck_domain::qr::encode_qr;
+use nodedeck_ui_kit::layout::{centered_modal, split_row};
 use nodedeck_ui_kit::tokens::ThemeTokens;
+use nodedeck_ui_kit::ui_config::{components, layout};
 use nodedeck_ui_kit::widgets::{
-    notice_box, pill, primary_btn, qr_matrix_widget, secondary_btn, sub_panel,
+    action_btn, notice_box, pill, primary_btn, qr_matrix_widget, secondary_btn, sub_panel, ButtonStyle,
 };
 use std::sync::Arc;
 
@@ -30,13 +32,15 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
         return;
     }
     let mut open = app.wizard.open;
-    egui::Window::new("🚀 从零搭建连接 · 5 步新手向导")
-        .open(&mut open)
-        .resizable(true)
-        .default_width(720.0)
-        .min_width(600.0)
-        .collapsible(false)
-        .show(ctx, |ui| {
+    centered_modal(
+        ctx,
+        t,
+        "setup_wizard",
+        "🚀 从零搭建连接 · 5 步新手向导",
+        components::MODAL_WIDTH_LG,
+        &mut open,
+        |ui| {
+            let busy = !app.wizard.busy_msg.is_empty();
             // 步骤进度条
             ui.horizontal_wrapped(|ui| {
                 for (idx, title) in STEPS.iter().enumerate() {
@@ -54,24 +58,24 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
 
             if !app.wizard.busy_msg.is_empty() {
                 notice_box(ui, t, "blue", &format!("⏳ {}", app.wizard.busy_msg));
-                ui.add_space(6.0);
+                ui.add_space(layout::SPACE_SM);
             }
             if !app.wizard.last_error.is_empty() {
                 notice_box(ui, t, "red", &app.wizard.last_error);
-                ui.add_space(6.0);
+                ui.add_space(layout::SPACE_SM);
             }
 
             let pool = normalize_node_pool(&app.config);
             let vps_nodes: Vec<_> = pool.iter().filter(|n| n.node_role == "vps").collect();
 
-            egui::ScrollArea::vertical().max_height(460.0).show(ui, |ui| match app.wizard.step {
+            ui.add_enabled_ui(!busy, |ui| match app.wizard.step {
                 0 => {
                     ui.label(RichText::new("选择搭建拓扑与目标 VPS：").strong());
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut app.wizard.mode, "single".into(), "单机直连");
                         ui.radio_value(&mut app.wizard.mode, "chain".into(), "双机客户端链式");
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(layout::SPACE_SM);
 
                     if vps_nodes.is_empty() {
                         notice_box(ui, t, "orange", "尚未添加独立 VPS。请先点击下方按钮新增 VPS。");
@@ -80,8 +84,9 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                             app.machine_editor.editing_id = None;
                             app.machine_editor.is_primary = false;
                             app.machine_editor.form = nodedeck_domain::model::NatNodeConfig {
+                                id: format!("node_{}", uuid::Uuid::new_v4().simple()),
                                 node_role: "vps".into(),
-                                ssh_port: 22,
+                                ssh_port: DEFAULT_SSH_PORT,
                                 ..Default::default()
                             };
                         }
@@ -89,7 +94,8 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                         if !vps_nodes.iter().any(|n| n.id == app.wizard.node_id) {
                             app.wizard.node_id = vps_nodes[0].id.clone();
                         }
-                        egui::ComboBox::from_label("目标 VPS 机器")
+                        let previous = app.wizard.node_id.clone();
+                        egui::ComboBox::from_label("目标 VPS 机器").truncate()
                             .selected_text(
                                 vps_nodes
                                     .iter()
@@ -103,43 +109,50 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                                 }
                             });
 
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if primary_btn(ui, t, "1. 远端空白机体检").clicked() && app.wizard.busy_msg.is_empty() {
+                        if previous != app.wizard.node_id {
+                            app.wizard.preflight = None;
+                            app.wizard.install = None;
+                            app.wizard.dns_report = None;
+                            app.wizard.last_error.clear();
+                        }
+                        ui.add_space(layout::SPACE_SM);
+                        ui.horizontal_wrapped(|ui| {
+                            if action_btn(ui, t, "1. 远端空白机体检", app.is_busy("wizard:preflight"), ButtonStyle::Primary).clicked() {
                                 if app.demo_mode {
+                                    app.toast("Demo：机器体检完成", "green");
                                     app.wizard.preflight = Some(nodedeck_core::provision::PreflightReport {
                                         os: "Linux".into(),
                                         distro: "debian".into(),
                                         arch: "amd64".into(),
                                         init: "systemd".into(),
                                         singbox_path: "/usr/bin/sing-box".into(),
-                                        singbox_version: "1.12.14".into(),
+                                        singbox_version: app.singbox_by_node.get(&app.wizard.node_id).and_then(|v|v["version"].as_str()).unwrap_or("Demo").into(),
                                         supports_anytls: true,
                                         wg_installed: true,
                                         wireguard_kernel: true,
-                                        ssh_ports: vec![22],
+                                        ssh_ports: vec![DEFAULT_SSH_PORT],
                                         listeners: Vec::new(),
                                         ufw_status: "Status: active".into(),
-                                        config_path: "/etc/sing-box/config.json".into(),
+                                        config_path: DEFAULT_VPS_SINGBOX_CONFIG.into(),
                                         config_exists: true,
                                     });
                                 } else {
                                     app.wizard.busy_msg = "正在执行 POSIX 空白机只读体检...".into();
                                     let core = Arc::clone(&app.core);
                                     let nid = app.wizard.node_id.clone();
-                                    app.spawn_bg(async move {
+                                    app.spawn_dedup("wizard:preflight", async move {
                                         AsyncEvent::WizardPreflight(core.preflight_setup_node(&nid).await.map_err(|e| e.error))
                                     });
                                 }
                             }
-                            if secondary_btn(ui, t, "2. 官方源安装 / 升级 sing-box").clicked() && app.wizard.busy_msg.is_empty() {
+                            if action_btn(ui, t, "2. 官方源安装 / 升级 sing-box", app.is_busy("wizard:install"), ButtonStyle::Secondary).clicked() {
                                 if app.demo_mode {
-                                    app.toast("Demo：sing-box 1.12.14 已就绪", "green");
+                                    app.toast("Demo：sing-box 已就绪", "green");
                                 } else {
                                     app.wizard.busy_msg = "正在从官方 APT / GitHub SHA-256 源安装 sing-box...".into();
                                     let core = Arc::clone(&app.core);
                                     let nid = app.wizard.node_id.clone();
-                                    app.spawn_bg(async move {
+                                    app.spawn_dedup("wizard:install", async move {
                                         let req = InstallSingboxRequest { upgrade: true };
                                         AsyncEvent::WizardInstalled(core.install_singbox_node(&nid, req).await.map_err(|e| e.error))
                                     });
@@ -148,7 +161,7 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                         });
 
                         if let Some(pf) = &app.wizard.preflight {
-                            ui.add_space(8.0);
+                            ui.add_space(layout::SPACE_SM);
                             sub_panel(ui, t, |ui| {
                                 ui.label(RichText::new(format!("系统：{} / {} ({}) · 初始化：{} · UFW：{}", pf.os, pf.distro, pf.arch, pf.init, pf.ufw_status)).strong());
                                 ui.horizontal_wrapped(|ui| {
@@ -169,7 +182,7 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                 }
                 1 => {
                     ui.label(RichText::new("选择接入协议与参数（7 种向导协议）：").strong());
-                    ui.add_space(4.0);
+                    ui.add_space(layout::SPACE_XS);
                     ui.horizontal_wrapped(|ui| {
                         for spec in PROTOCOL_SPECS.iter().filter(|p| p.wizard_category != "extra") {
                             let selected = app.wizard.protocol == spec.id;
@@ -181,13 +194,13 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                             }
                         }
                     });
-                    ui.add_space(8.0);
-                    egui::Grid::new("wiz_p1_grid").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+                    ui.add_space(layout::SPACE_SM);
+                    egui::Grid::new("wiz_p1_grid").num_columns(2).spacing([t.gap, layout::SPACE_SM]).show(ui, |ui| {
                         ui.label("入站标签 (Tag)");
                         ui.text_edit_singleline(&mut app.wizard.tag);
                         ui.end_row();
                         ui.label("监听端口");
-                        ui.add(egui::DragValue::new(&mut app.wizard.port).range(1..=65535));
+                        ui.add(egui::DragValue::new(&mut app.wizard.port).range(components::PORT_RANGE));
                         ui.end_row();
                         ui.label("初始用户名");
                         ui.text_edit_singleline(&mut app.wizard.username);
@@ -195,15 +208,15 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                     });
 
                     if TLS_INBOUND_PROTOS.contains(&app.wizard.protocol.as_str()) {
-                        ui.add_space(8.0);
+                        ui.add_space(layout::SPACE_SM);
                         sub_panel(ui, t, |ui| {
                             ui.label(RichText::new("TLS 证书配置（仅本次会话内存传递，不落盘日志）：").strong());
-                            ui.horizontal(|ui| {
-                                ui.radio_value(&mut app.wizard.cert_mode, "acme_native".into(), "ACME 自动签发 (需 80/443)");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.radio_value(&mut app.wizard.cert_mode, "acme_native".into(), format!("ACME 自动签发 (需 {ACME_HTTP_PORT}/{STANDARD_TLS_PORT})"));
                                 ui.radio_value(&mut app.wizard.cert_mode, "existing_files".into(), "远端已有证书路径");
                                 ui.radio_value(&mut app.wizard.cert_mode, "origin_pem".into(), "粘贴 Origin PEM");
                             });
-                            egui::Grid::new("wiz_tls_grid").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                            egui::Grid::new("wiz_tls_grid").num_columns(2).spacing([t.gap, layout::SPACE_SM]).show(ui, |ui| {
                                 ui.label("域名 (Domain)");
                                 ui.text_edit_singleline(&mut app.wizard.domain);
                                 ui.end_row();
@@ -220,10 +233,10 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                                     ui.end_row();
                                 } else {
                                     ui.label("Certificate PEM");
-                                    ui.add(egui::TextEdit::multiline(&mut app.wizard.cert_pem).desired_rows(3));
+                                    ui.add(egui::TextEdit::multiline(&mut app.wizard.cert_pem).desired_rows(components::WIZARD_PEM_ROWS));
                                     ui.end_row();
                                     ui.label("Private Key PEM");
-                                    ui.add(egui::TextEdit::multiline(&mut app.wizard.key_pem).desired_rows(3));
+                                    ui.add(egui::TextEdit::multiline(&mut app.wizard.key_pem).desired_rows(components::WIZARD_PEM_ROWS));
                                     ui.end_row();
                                 }
                                 if app.wizard.protocol == "vmess" {
@@ -241,27 +254,27 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                         .map(|n| n.host)
                         .unwrap_or_default();
                     ui.label(RichText::new("DNS 生效核验与云安全组外链（统一系统浏览器打开）：").strong());
-                    ui.add_space(6.0);
+                    ui.add_space(layout::SPACE_SM);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("DNS 控制台：");
                         for (lbl, url) in EXTERNAL_DNS_LINKS {
-                            if ui.small_button(*lbl).clicked() {
-                                let _ = app.core.open_external_url(url);
+                            if secondary_btn(ui, t, lbl).clicked() {
+                                if let Err(e) = app.core.open_external_url(url) { app.toast(e.error, "red"); }
                             }
                         }
                     });
                     ui.horizontal_wrapped(|ui| {
                         ui.label("云厂商安全组：");
                         for (lbl, url) in EXTERNAL_FIREWALL_LINKS {
-                            if ui.small_button(*lbl).clicked() {
-                                let _ = app.core.open_external_url(url);
+                            if secondary_btn(ui, t, lbl).clicked() {
+                                if let Err(e) = app.core.open_external_url(url) { app.toast(e.error, "red"); }
                             }
                         }
                     });
-                    ui.add_space(8.0);
+                    ui.add_space(layout::SPACE_SM);
                     if needs_tls {
                         let require_gray = app.wizard.protocol != "vmess";
-                        if primary_btn(ui, t, "🔍 DoH 免疫 DNS + 端口校验").clicked() && app.wizard.busy_msg.is_empty() {
+                        if action_btn(ui, t, "🔍 DoH 免疫 DNS + 端口校验", app.is_busy("wizard:dns"), ButtonStyle::Primary).clicked() {
                             if app.demo_mode {
                                 app.toast("Demo：DNS A 记录与端口检测通过", "green");
                             } else {
@@ -270,11 +283,11 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                                 let dom = app.wizard.domain.clone();
                                 let ip = node_ip.clone();
                                 let ports = if app.wizard.cert_mode == "acme_native" {
-                                    vec![80, 443, app.wizard.port]
+                                    vec![ACME_HTTP_PORT, STANDARD_TLS_PORT, app.wizard.port]
                                 } else {
                                     vec![app.wizard.port]
                                 };
-                                app.spawn_bg(async move {
+                                app.spawn_dedup("wizard:dns", async move {
                                     AsyncEvent::WizardDnsVerified(
                                         core.verify_domain_dns(&dom, &ip, require_gray, &ports)
                                             .await
@@ -284,7 +297,7 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                             }
                         }
                         if let Some(dns) = &app.wizard.dns_report {
-                            ui.add_space(6.0);
+                            ui.add_space(layout::SPACE_SM);
                             sub_panel(ui, t, |ui| {
                                 ui.label(format!("解析地址：{:?}", dns.ips));
                                 pill(ui, t, if dns.matches { "IP 匹配成功" } else { "IP 未匹配" }, if dns.matches { "green" } else { "orange" });
@@ -313,21 +326,30 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                             ui.label(format!("证书模式：{}  |  域名：{}", app.wizard.cert_mode, app.wizard.domain));
                         }
                     });
-                    ui.add_space(10.0);
-                    if primary_btn(ui, t, "⚡ 确认并原子创建入站").clicked() && app.wizard.busy_msg.is_empty() {
+                    ui.add_space(layout::SPACE_SM);
+                    if action_btn(ui, t, "⚡ 确认并原子创建入站", app.is_busy("wizard:apply"), ButtonStyle::Primary).clicked() {
                         if app.demo_mode {
-                            app.wizard.apply_result = Some(serde_json::json!({
-                                "ok": true,
-                                "publicKey": "DemoPublicKeyX25519Placeholder1234567890ABCD",
-                                "shortId": "a1b2c3d4",
-                                "uuid": "11111111-4444-4aaa-8bbb-000000000001"
-                            }));
+                            let incoming = serde_json::json!({
+                                "type":app.wizard.protocol, "tag":app.wizard.tag, "listenPort":app.wizard.port,
+                                "sni":app.wizard.domain, "shortId":"a1b2c3d4",
+                                "transport": if app.wizard.protocol=="vmess" { "ws" } else { "tcp" },
+                                "wsPath":app.wizard.ws_path,
+                                "usersDetail":[{"name":app.wizard.username, "uuid":uuid::Uuid::new_v4().to_string(),
+                                    "password":"demo-password","flow":nodedeck_domain::constants::DEFAULT_VLESS_FLOW}]
+                            });
+                            let config = app.singbox_by_node.entry(app.wizard.node_id.clone())
+                                .or_insert_with(|| serde_json::json!({"inbounds":[]}));
+                            if let Some(inbounds) = config["inbounds"].as_array_mut() {
+                                inbounds.retain(|inb| inb["tag"] != app.wizard.tag);
+                                inbounds.push(incoming);
+                            }
+                            app.sync_demo_inbounds(&app.wizard.node_id.clone());
                             app.wizard.step = 4;
                             app.toast("Demo：入站创建并校验通过", "green");
                         } else {
                             app.wizard.busy_msg = "正在原子写入 sing-box 配置并校验重载...".into();
                             let req = InboundMutateInput {
-                                op: "add_inbound".into(),
+                                op: "add".into(),
                                 orig_tag: None,
                                 tag: Some(app.wizard.tag.clone()),
                                 proto: Some(app.wizard.protocol.clone()),
@@ -353,48 +375,49 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                             };
                             let core = Arc::clone(&app.core);
                             let nid = app.wizard.node_id.clone();
-                            app.spawn_bg(async move {
+                            app.spawn_dedup("wizard:apply", async move {
                                 AsyncEvent::WizardApplied(core.mutate_node_inbound(&nid, req).await.map_err(|e| e.error))
                             });
                         }
                     }
                 }
                 _ => {
-                    notice_box(ui, t, "green", "🎉 入站已创建并生效！请使用下方二维码或分享链接在客户端扫码导入。");
-                    let node = get_managed_node(&app.config, &app.wizard.node_id);
-                    let host = node.as_ref().map(|n| n.host.clone()).unwrap_or_default();
-                    let pbk = app
-                        .wizard
-                        .apply_result
-                        .as_ref()
-                        .and_then(|v| v.get("publicKey").and_then(|x| x.as_str()))
-                        .map(String::from)
-                        .or_else(|| node.as_ref().map(|n| n.reality_public_key.clone()))
-                        .unwrap_or_default();
-                    let link = build_standard_node_link(&NodeLinkInput {
-                        proto: app.wizard.protocol.clone(),
-                        host,
-                        port: app.wizard.port,
-                        node_name: node.map(|n| n.name).unwrap_or_else(|| "NodeDeck".into()),
-                        tag: app.wizard.tag.clone(),
-                        username: app.wizard.username.clone(),
-                        uuid: app.wizard.apply_result.as_ref().and_then(|v| v.get("uuid").and_then(|x| x.as_str())).unwrap_or("11111111-4444-4aaa-8bbb-000000000001").into(),
-                        sni: app.wizard.domain.clone(),
-                        public_key: pbk,
-                        short_id: app.wizard.apply_result.as_ref().and_then(|v| v.get("shortId").and_then(|x| x.as_str())).unwrap_or("").into(),
-                        transport: if app.wizard.protocol == "vmess" { "ws".into() } else { "tcp".into() },
-                        ws_path: app.wizard.ws_path.clone(),
-                        ..Default::default()
+                    let id = &app.wizard.node_id;
+                    if app.is_busy(&format!("singbox:{id}")) {
+                        ui.spinner();
+                        ui.label("入站已创建，正在读取实际连接参数…");
+                        return;
+                    }
+                    let selected = get_managed_node(&app.config, id).and_then(|node| {
+                        let inbounds = app.singbox_by_node.get(id)?["inbounds"].as_array()?;
+                        let inbound = inbounds.iter().find(|v| v["tag"] == app.wizard.tag)?;
+                        super::exporter::export_inbound(&node,inbound)
                     });
-                    ui.add_space(8.0);
+                    let Some((_, protocol)) = selected else {
+                        if nodedeck_ui_kit::widgets::notice_box_with_action(ui,t,"orange","入站已创建，但尚未读到可用的连接参数。").clicked() {
+                            if app.demo_mode { app.toast("请返回上一步生成演示入站", "blue"); }
+                            else { app.fetch_protocols(id.clone()); }
+                        }
+                        return;
+                    };
+                    notice_box(ui, t, "green", "入站已生效，可扫码或复制下方分享链接。");
+                    let link = build_standard_node_link(&NodeLinkInput {
+                        proto: protocol.proto, host: protocol.host, port: protocol.port,
+                        node_name: protocol.node_name, tag: app.wizard.tag.clone(),
+                        username: protocol.username, uuid: protocol.credential, password: protocol.password,
+                        flow:Some(protocol.flow), sni:protocol.sni, public_key:protocol.public_key,
+                        short_id:protocol.short_id, method:protocol.method, transport:protocol.transport,
+                        ws_path:protocol.ws_path, ws_host:protocol.ws_host, ..Default::default()
+                    });
+                    ui.add_space(layout::SPACE_SM);
                     ui.horizontal(|ui| {
                         if let Ok(mat) = encode_qr(&link) {
-                            qr_matrix_widget(ui, &mat, 180.0);
+                            qr_matrix_widget(ui, &mat, components::QR_SIZE_PX);
                         }
                         ui.vertical(|ui| {
                             ui.label(RichText::new("标准客户端分享链接：").strong());
                             let mut preview = link.clone();
-                            ui.add(egui::TextEdit::multiline(&mut preview).desired_rows(4));
+                            ui.add(egui::TextEdit::multiline(&mut preview).desired_rows(components::WIZARD_LINK_ROWS));
                             ui.horizontal(|ui| {
                                 if primary_btn(ui, t, "📋 复制链接").clicked() {
                                     ui.ctx().copy_text(link.clone());
@@ -405,12 +428,12 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
                                     app.tab = NavTab::Exporter;
                                 }
                             });
-                            ui.add_space(4.0);
+                            ui.add_space(layout::SPACE_XS);
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("官方客户端：");
                                 for (lbl, url) in EXTERNAL_CLIENT_LINKS {
-                                    if ui.small_button(*lbl).clicked() {
-                                        let _ = app.core.open_external_url(url);
+                                    if secondary_btn(ui, t, lbl).clicked() {
+                                        if let Err(e) = app.core.open_external_url(url) { app.toast(e.error, "red"); }
                                     }
                                 }
                             });
@@ -420,21 +443,51 @@ pub fn render_modal(ctx: &egui::Context, app: &mut NodeDeckApp, t: &ThemeTokens)
             });
 
             ui.separator();
-            ui.horizontal(|ui| {
-                if app.wizard.step > 0 && secondary_btn(ui, t, "← 上一步").clicked() {
-                    app.wizard.step -= 1;
+            let (back, next) = split_row(
+                ui,
+                |ui| {
+                    app.wizard.step > 0
+                        && ui
+                            .add_enabled_ui(!busy, |ui| secondary_btn(ui, t, "← 上一步").clicked())
+                            .inner
+                },
+                |ui| {
+                    if app.wizard.step == 3 {
+                        return false;
+                    }
+                    let label = if app.wizard.step == 4 {
+                        "完成关闭"
+                    } else {
+                        "下一步 →"
+                    };
+                    ui.add_enabled_ui(!busy, |ui| primary_btn(ui, t, label).clicked())
+                        .inner
+                },
+            );
+            if back {
+                app.wizard.step -= 1;
+                app.wizard.last_error.clear();
+            } else if next {
+                if app.wizard.step == 4 {
+                    app.wizard.open = false;
+                } else if !vps_nodes.iter().any(|n| n.id == app.wizard.node_id) {
+                    app.toast("请先添加并选择目标 VPS", "orange");
+                } else if app.wizard.step == 1
+                    && (app.wizard.tag.trim().is_empty() || app.wizard.username.trim().is_empty())
+                {
+                    app.toast("请填写入站标签和初始用户名", "orange");
+                } else {
+                    app.wizard.step += 1;
+                    app.wizard.last_error.clear();
                 }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if app.wizard.step < 3 && primary_btn(ui, t, "下一步 →").clicked() {
-                        app.wizard.step += 1;
-                    }
-                    if app.wizard.step == 4 && primary_btn(ui, t, "完成关闭").clicked() {
-                        app.wizard.open = false;
-                    }
-                });
-            });
-        });
+            }
+        },
+    );
     if !open {
-        app.wizard.open = false;
+        if app.wizard.busy_msg.is_empty() {
+            app.wizard.open = false;
+        } else {
+            app.toast("正在处理当前步骤，完成后即可关闭", "orange");
+        }
     }
 }

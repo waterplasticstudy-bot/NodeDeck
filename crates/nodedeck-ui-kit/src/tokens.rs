@@ -1,6 +1,9 @@
 //! Apple HIG 统一 Design Tokens（铁律 #1 唯一视觉基准：浅色/深色 + 6 强调色 + 紧凑密度 + Windows 中文字体加载）
 
-use eframe::egui::{self, Color32, CornerRadius, Stroke, Style, Theme, Visuals};
+use crate::ui_config::{components as c, elevation, layout, typography};
+use eframe::egui::{
+    self, epaint::Shadow, Color32, CornerRadius, FontId, Stroke, Style, TextStyle, Theme, Visuals,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccentPreset {
@@ -47,12 +50,27 @@ impl AccentPreset {
     }
 
     pub const ALL: [Self; 6] = [
-        Self::Blue, Self::Teal, Self::Purple, Self::Green, Self::Orange, Self::Graphite,
+        Self::Blue,
+        Self::Teal,
+        Self::Purple,
+        Self::Green,
+        Self::Orange,
+        Self::Graphite,
     ];
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemeTokens {
+    pub backdrop_dim: Color32,
+    pub card_shadow: Shadow,
+    pub modal_shadow: Shadow,
+    pub toast_shadow: Shadow,
+    pub accent_hover: Color32,
+    pub accent_active: Color32,
+    pub sub_hover: Color32,
+    pub sub_active: Color32,
+    pub danger_hover: Color32,
+    pub danger_active: Color32,
     pub dark: bool,
     pub compact: bool,
     pub bg: Color32,
@@ -89,32 +107,114 @@ pub struct ThemeTokens {
     pub gap: f32,
 }
 
+fn shadow((y, blur, alpha): (i8, u8, u8)) -> Shadow {
+    Shadow {
+        offset: [0, y],
+        blur,
+        spread: 0,
+        color: Color32::from_black_alpha(alpha),
+    }
+}
+
 impl ThemeTokens {
     pub fn build(dark: bool, accent_preset: AccentPreset, compact: bool) -> Self {
         let (accent, accent_bg) = match (dark, accent_preset) {
-            (false, AccentPreset::Blue) => (Color32::from_rgb(0, 122, 255), Color32::from_rgba_unmultiplied(0, 122, 255, 28)),
-            (false, AccentPreset::Teal) => (Color32::from_rgb(20, 134, 153), Color32::from_rgba_unmultiplied(20, 134, 153, 30)),
-            (false, AccentPreset::Purple) => (Color32::from_rgb(137, 56, 199), Color32::from_rgba_unmultiplied(137, 56, 199, 28)),
-            (false, AccentPreset::Green) => (Color32::from_rgb(27, 148, 60), Color32::from_rgba_unmultiplied(27, 148, 60, 28)),
-            (false, AccentPreset::Orange) => (Color32::from_rgb(204, 98, 0), Color32::from_rgba_unmultiplied(204, 98, 0, 28)),
-            (false, AccentPreset::Graphite) => (Color32::from_rgb(78, 86, 100), Color32::from_rgba_unmultiplied(78, 86, 100, 28)),
-            (true, AccentPreset::Blue) => (Color32::from_rgb(10, 132, 255), Color32::from_rgba_unmultiplied(10, 132, 255, 46)),
-            (true, AccentPreset::Teal) => (Color32::from_rgb(31, 163, 184), Color32::from_rgba_unmultiplied(31, 163, 184, 46)),
-            (true, AccentPreset::Purple) => (Color32::from_rgb(165, 82, 232), Color32::from_rgba_unmultiplied(165, 82, 232, 46)),
-            (true, AccentPreset::Green) => (Color32::from_rgb(38, 173, 75), Color32::from_rgba_unmultiplied(38, 173, 75, 46)),
-            (true, AccentPreset::Orange) => (Color32::from_rgb(230, 118, 5), Color32::from_rgba_unmultiplied(230, 118, 5, 46)),
-            (true, AccentPreset::Graphite) => (Color32::from_rgb(116, 126, 144), Color32::from_rgba_unmultiplied(116, 126, 144, 52)),
+            (false, AccentPreset::Blue) => (
+                Color32::from_rgb(0, 122, 255),
+                Color32::from_rgba_unmultiplied(0, 122, 255, 28),
+            ),
+            (false, AccentPreset::Teal) => (
+                Color32::from_rgb(20, 134, 153),
+                Color32::from_rgba_unmultiplied(20, 134, 153, 30),
+            ),
+            (false, AccentPreset::Purple) => (
+                Color32::from_rgb(137, 56, 199),
+                Color32::from_rgba_unmultiplied(137, 56, 199, 28),
+            ),
+            (false, AccentPreset::Green) => (
+                Color32::from_rgb(27, 148, 60),
+                Color32::from_rgba_unmultiplied(27, 148, 60, 28),
+            ),
+            (false, AccentPreset::Orange) => (
+                Color32::from_rgb(204, 98, 0),
+                Color32::from_rgba_unmultiplied(204, 98, 0, 28),
+            ),
+            (false, AccentPreset::Graphite) => (
+                Color32::from_rgb(78, 86, 100),
+                Color32::from_rgba_unmultiplied(78, 86, 100, 28),
+            ),
+            (true, AccentPreset::Blue) => (
+                Color32::from_rgb(10, 132, 255),
+                Color32::from_rgba_unmultiplied(10, 132, 255, 46),
+            ),
+            (true, AccentPreset::Teal) => (
+                Color32::from_rgb(31, 163, 184),
+                Color32::from_rgba_unmultiplied(31, 163, 184, 46),
+            ),
+            (true, AccentPreset::Purple) => (
+                Color32::from_rgb(165, 82, 232),
+                Color32::from_rgba_unmultiplied(165, 82, 232, 46),
+            ),
+            (true, AccentPreset::Green) => (
+                Color32::from_rgb(38, 173, 75),
+                Color32::from_rgba_unmultiplied(38, 173, 75, 46),
+            ),
+            (true, AccentPreset::Orange) => (
+                Color32::from_rgb(230, 118, 5),
+                Color32::from_rgba_unmultiplied(230, 118, 5, 46),
+            ),
+            (true, AccentPreset::Graphite) => (
+                Color32::from_rgb(116, 126, 144),
+                Color32::from_rgba_unmultiplied(116, 126, 144, 52),
+            ),
         };
 
-        let (pad_card, gap) = if compact { (11.0, 8.0) } else { (15.0, 12.0) };
+        let (pad_card, gap) = if compact {
+            (layout::CARD_PAD_COMPACT as f32, layout::GAP_COMPACT)
+        } else {
+            (layout::CARD_PAD_NORMAL as f32, layout::GAP_NORMAL)
+        };
+        let palette_index = usize::from(dark);
+        let bg_sub = if dark {
+            Color32::from_rgb(44, 44, 46)
+        } else {
+            Color32::from_rgb(242, 242, 247)
+        };
+        let red = if dark {
+            Color32::from_rgb(255, 69, 58)
+        } else {
+            Color32::from_rgb(255, 59, 48)
+        };
+        let red_bg = if dark {
+            Color32::from_rgba_unmultiplied(255, 69, 58, 44)
+        } else {
+            Color32::from_rgba_unmultiplied(255, 59, 48, 30)
+        };
+        let hover_target = if dark { Color32::WHITE } else { Color32::BLACK };
+        let accent_hover = accent.lerp_to_gamma(Color32::WHITE, c::HOVER_TINT);
+        let accent_active = accent.lerp_to_gamma(Color32::BLACK, c::ACTIVE_TINT);
+        let sub_hover = bg_sub.lerp_to_gamma(hover_target, c::HOVER_TINT);
+        let sub_active = bg_sub.lerp_to_gamma(hover_target, c::ACTIVE_TINT);
+        let danger_hover = red_bg.lerp_to_gamma(red, c::HOVER_TINT);
+        let danger_active = red_bg.lerp_to_gamma(red, c::ACTIVE_TINT);
 
         if dark {
             Self {
                 dark,
                 compact,
-                bg: Color32::from_rgb(12, 12, 14),
+                backdrop_dim: Color32::from_black_alpha(elevation::BACKDROP_ALPHA[palette_index]),
+                card_shadow: shadow(elevation::CARD[palette_index]),
+                modal_shadow: shadow(elevation::MODAL),
+                toast_shadow: shadow(elevation::TOAST),
+                accent_hover,
+                accent_active,
+                sub_hover,
+                sub_active,
+                danger_hover,
+                danger_active,
+                bg: Color32::BLACK,
                 bg_elev: Color32::from_rgb(28, 28, 30),
-                bg_sub: Color32::from_rgb(44, 44, 46),
+                bg_sub,
                 sidebar_bg: Color32::from_rgb(22, 22, 24),
                 border: Color32::from_rgba_unmultiplied(255, 255, 255, 24),
                 border_strong: Color32::from_rgba_unmultiplied(255, 255, 255, 44),
@@ -129,8 +229,8 @@ impl ThemeTokens {
                 green_bg: Color32::from_rgba_unmultiplied(48, 209, 88, 44),
                 orange: Color32::from_rgb(255, 159, 10),
                 orange_bg: Color32::from_rgba_unmultiplied(255, 159, 10, 44),
-                red: Color32::from_rgb(255, 69, 58),
-                red_bg: Color32::from_rgba_unmultiplied(255, 69, 58, 44),
+                red,
+                red_bg,
                 purple: Color32::from_rgb(191, 90, 242),
                 purple_bg: Color32::from_rgba_unmultiplied(191, 90, 242, 44),
                 teal: Color32::from_rgb(64, 200, 224),
@@ -139,9 +239,9 @@ impl ThemeTokens {
                 grid_line: Color32::from_rgba_unmultiplied(255, 255, 255, 20),
                 term_bg: Color32::from_rgb(13, 15, 19),
                 term_fg: Color32::from_rgb(230, 237, 243),
-                radius_sm: 8,
-                radius_md: 12,
-                radius_lg: 16,
+                radius_sm: layout::RADIUS_SM,
+                radius_md: layout::RADIUS_MD,
+                radius_lg: layout::RADIUS_LG,
                 pad_card,
                 gap,
             }
@@ -149,9 +249,19 @@ impl ThemeTokens {
             Self {
                 dark,
                 compact,
+                backdrop_dim: Color32::from_black_alpha(elevation::BACKDROP_ALPHA[palette_index]),
+                card_shadow: shadow(elevation::CARD[palette_index]),
+                modal_shadow: shadow(elevation::MODAL),
+                toast_shadow: shadow(elevation::TOAST),
+                accent_hover,
+                accent_active,
+                sub_hover,
+                sub_active,
+                danger_hover,
+                danger_active,
                 bg: Color32::from_rgb(245, 245, 247),
                 bg_elev: Color32::WHITE,
-                bg_sub: Color32::from_rgb(242, 242, 247),
+                bg_sub,
                 sidebar_bg: Color32::from_rgb(250, 250, 252),
                 border: Color32::from_rgba_unmultiplied(0, 0, 0, 20),
                 border_strong: Color32::from_rgba_unmultiplied(0, 0, 0, 38),
@@ -166,8 +276,8 @@ impl ThemeTokens {
                 green_bg: Color32::from_rgba_unmultiplied(52, 199, 89, 34),
                 orange: Color32::from_rgb(255, 149, 0),
                 orange_bg: Color32::from_rgba_unmultiplied(255, 149, 0, 34),
-                red: Color32::from_rgb(255, 59, 48),
-                red_bg: Color32::from_rgba_unmultiplied(255, 59, 48, 30),
+                red,
+                red_bg,
                 purple: Color32::from_rgb(175, 82, 222),
                 purple_bg: Color32::from_rgba_unmultiplied(175, 82, 222, 30),
                 teal: Color32::from_rgb(48, 176, 199),
@@ -176,9 +286,9 @@ impl ThemeTokens {
                 grid_line: Color32::from_rgba_unmultiplied(0, 0, 0, 16),
                 term_bg: Color32::from_rgb(13, 15, 19),
                 term_fg: Color32::from_rgb(230, 237, 243),
-                radius_sm: 8,
-                radius_md: 12,
-                radius_lg: 16,
+                radius_sm: layout::RADIUS_SM,
+                radius_md: layout::RADIUS_MD,
+                radius_lg: layout::RADIUS_LG,
                 pad_card,
                 gap,
             }
@@ -206,25 +316,28 @@ pub fn apply_theme(ctx: &egui::Context, t: &ThemeTokens) {
     visuals.faint_bg_color = t.bg_sub;
     visuals.override_text_color = Some(t.text);
     visuals.selection.bg_fill = t.accent_bg;
-    visuals.selection.stroke = Stroke::new(1.0, t.accent);
+    visuals.selection.stroke = Stroke::new(layout::BORDER, t.accent);
     visuals.window_corner_radius = CornerRadius::same(t.radius_lg);
-    visuals.window_stroke = Stroke::new(1.0, t.border_strong);
+    visuals.window_stroke = Stroke::new(layout::BORDER, t.border_strong);
     visuals.widgets.noninteractive.bg_fill = t.bg_elev;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, t.border);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, t.text);
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(layout::BORDER, t.border);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(layout::BORDER, t.text);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(t.radius_sm);
     visuals.widgets.inactive.bg_fill = t.bg_sub;
     visuals.widgets.inactive.weak_bg_fill = t.bg_sub;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, t.border);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, t.text);
+    visuals.widgets.inactive.bg_stroke = Stroke::new(layout::BORDER, t.border);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(layout::BORDER, t.text);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(t.radius_sm);
     visuals.widgets.hovered.bg_fill = t.accent_bg;
     visuals.widgets.hovered.weak_bg_fill = t.accent_bg;
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, t.accent);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, t.text);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(layout::BORDER, t.accent);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(layout::BORDER, t.text);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(t.radius_sm);
-    visuals.widgets.active.bg_fill = t.accent;
-    visuals.widgets.active.fg_stroke = Stroke::new(1.0, t.text);
+    visuals.widgets.active.bg_fill = t.sub_active;
+    visuals.widgets.active.weak_bg_fill = t.sub_active;
+    visuals.window_shadow = t.modal_shadow;
+    // egui 的 strong_text_color 从 active.fg_stroke 取色，保证浅色主题仍为深色字。
+    visuals.widgets.active.fg_stroke = Stroke::new(layout::BORDER, t.text);
     visuals.widgets.active.corner_radius = CornerRadius::same(t.radius_sm);
 
     let theme = if t.dark { Theme::Dark } else { Theme::Light };
@@ -232,9 +345,20 @@ pub fn apply_theme(ctx: &egui::Context, t: &ThemeTokens) {
         visuals,
         ..(*ctx.style_of(theme)).clone()
     };
-    style.spacing.item_spacing = egui::vec2(t.gap * 0.75, t.gap * 0.65);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.item_spacing = egui::vec2(t.gap * layout::SPACING_X_RATIO, t.gap * layout::SPACING_Y_RATIO);
+    style.spacing.button_padding = egui::vec2(c::BTN_PAD_X, c::BTN_PAD_Y);
     style.spacing.window_margin = egui::Margin::same(t.pad_card as i8);
+    for (kind, size) in [
+        (TextStyle::Body, typography::BODY),
+        (TextStyle::Button, typography::BODY),
+        (TextStyle::Heading, typography::SECTION_TITLE),
+        (TextStyle::Small, typography::SMALL),
+    ] {
+        style.text_styles.insert(kind, FontId::proportional(size));
+    }
+    style
+        .text_styles
+        .insert(TextStyle::Monospace, FontId::monospace(typography::MONO));
     ctx.set_style_of(theme, style);
     ctx.set_theme(theme);
 }

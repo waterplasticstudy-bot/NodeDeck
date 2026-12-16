@@ -977,7 +977,7 @@ def handle_mutate(args):
             u.get("uuid") == uid for u in disabled
         ):
             raise ValueError(f"UUID {uid} 已存在")
-        users.append({"name": name, "uuid": uid, "flow": DEFAULT_VLESS_FLOW})
+        users.append({"name": name, "uuid": uid, "flow": args.get("flow") or DEFAULT_VLESS_FLOW})
         result_msg = f"已新增成员 {name}"
         extra = {"name": name, "uuid": uid}
     elif action == "pause_user":
@@ -1459,6 +1459,9 @@ def handle_sb_config(_params):
             else (sids if isinstance(sids, str) else "")
         )
         users_detail = _extract_users_detail(raw_inb)
+        # 暂停列表由主入站维护，保留 UUID 供界面恢复，导出器跳过停用项。
+        if idx == 0 and raw_inb.get("type") == "vless":
+            users_detail.extend(dict(user, enabled=False) for user in load_disabled_users())
         inbounds_view.append(
             {
                 "index": idx,
@@ -1497,6 +1500,7 @@ def handle_sb_config(_params):
     return {
         "installed": True,
         "inbounds": inbounds_view,
+        "antichina": is_antichina_enabled(sc),
         "outbounds": sanitized.get("outbounds", []),
         "rules": sanitized.get("route", {}).get("rules", []),
         "dns": sanitized.get("dns", {}),

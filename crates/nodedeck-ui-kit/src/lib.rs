@@ -2,8 +2,11 @@
 
 #![deny(dead_code, unused_imports)]
 
+pub mod layout;
 pub mod terminal_view;
 pub mod tokens;
+pub mod ui_config;
 pub mod widgets;
 
 pub use eframe::egui;
+pub use egui_extras;

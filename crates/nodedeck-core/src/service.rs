@@ -511,14 +511,14 @@ impl NodeDeckCore {
             return restore_alpine_backup(n, &cfg.key_path, backup).await;
         }
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        let (v, _) = self.ssh.call_target(&target, "service", json!({ "action": "restore", "backup": backup }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
+        let (v, _) = self.ssh.call_target(&target, "sb_inbound", json!({ "op": "restore", "backup": backup }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
         Ok(v)
     }
 
     pub async fn toggle_antichina(&self, node_id: &str, enable: bool) -> Result<Value, CoreError> {
         let cfg = load_config_async().await;
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        let (v, _) = self.ssh.call_target(&target, "mutate", json!({ "op": "antichina", "enable": enable }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
+        let (v, _) = self.ssh.call_target(&target, "mutate", json!({ "action": "toggle_antichina", "enable": enable }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
         Ok(v)
     }
 
@@ -540,7 +540,15 @@ impl NodeDeckCore {
         }
         let cfg = load_config_async().await;
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        let mut params = json!({ "op": op, "name": name });
+        let action = match op {
+            "add" => "add_user",
+            "pause" => "pause_user",
+            "resume" => "resume_user",
+            "delete" => "delete_user",
+            "edit" => "edit_user",
+            _ => return Err(CoreError::validation("不支持的成员操作")),
+        };
+        let mut params = json!({ "action": action, "name": name });
         if let Some(u) = uuid_opt { params["uuid"] = json!(u); }
         if op == "add" && uuid_opt.is_none() { params["uuid"] = json!(Uuid::new_v4().to_string()); }
         if let Some(f) = flow { params["flow"] = json!(f); }
@@ -614,7 +622,7 @@ impl NodeDeckCore {
             return configure_alpine_audit(n, &cfg.key_path, enable).await;
         }
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
-        let (v, _) = self.ssh.call_target(&target, "mutate", json!({ "op": "enable_audit", "enable": enable }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
+        let (v, _) = self.ssh.call_target(&target, "mutate", json!({ "action": "configure_audit", "enable": enable }), SSH_MUTATE_CALL_TIMEOUT_MS).await?;
         Ok(v)
     }
 

@@ -383,7 +383,7 @@ impl Default for AppConfig {
             ui_accent: "blue".to_string(),
             ui_compact: false,
             poll_interval_sec: DEFAULT_POLL_INTERVAL_SEC,
-            term_font_size: 13.5,
+            term_font_size: crate::constants::DEFAULT_TERM_FONT,
             term_right_click_paste: true,
             extra: BTreeMap::new(),
         }

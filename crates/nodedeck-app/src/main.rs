@@ -12,6 +12,7 @@ use app::NodeDeckShell;
 use eframe::egui;
 use nodedeck_core::NodeDeckCore;
 use nodedeck_domain::constants::ENV_DATA_DIR;
+use nodedeck_ui_kit::ui_config::window;
 use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
@@ -84,8 +85,8 @@ fn main() -> eframe::Result {
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(if demo_mode { "NodeDeck v2.0 (Pure Rust · Demo)" } else { "NodeDeck" })
-        .with_inner_size([1240.0, 800.0])
-        .with_min_inner_size([900.0, 620.0]);
+        .with_inner_size([window::DEFAULT_WIDTH, window::DEFAULT_HEIGHT])
+        .with_min_inner_size([window::MIN_WIDTH, window::MIN_HEIGHT]);
     if let Some(icon) = tray::load_window_icon() {
         viewport = viewport.with_icon(Arc::new(icon));
     }

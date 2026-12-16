@@ -39,10 +39,15 @@
 
 ## 3. 原生 UI 组件库 `crates/nodedeck-ui-kit`（Apple HIG Design Tokens）
 
+Stage 1 与 Stage 2 以 `3d2469a` 的 tokens、layout、components 和 `docs/screenshots/` 五张原版截图为视觉基线。Mihomo 的工具条、排序和暂停交互参考同版本 `src/pages/mihomo.js`。表格复用 [egui 官方 egui_extras 0.38.1](https://docs.rs/egui_extras/0.38.1/egui_extras/)（MIT 或 Apache-2.0，发布包 75,152 字节），与 eframe 共用 egui 0.38.1，由 UI Kit 重导出。等高卡片需要逐行自然高度和同桶缩放失效，使用 egui 原生子布局与临时缓存。
+
 | 模块路径 | 职责说明 | 核心导出 |
 | :--- | :--- | :--- |
+| `crates/nodedeck-ui-kit/src/ui_config.rs` | 全站 UI 参数入口，窗口、主壳、视图与公共组件共用。Toast 时长与上限只改 timing。模型默认字号及内核共用的测速范围引用 domain/constants，避免两份默认值 | `timing`, `window`, `layout`, `typography`, `components`, `chart`, `demo`, `elevation`, `monitor`, `management`, `mihomo` |
+| `crates/nodedeck-ui-kit/src/layout.rs` | 总览、审计、Mihomo 和资产按总宽、列数及 16px 宽度桶缓存各行自然高度，同桶宽度变化或内容变短时重新测量。导出器按比例分栏，窄窗纵向排列。确认、二维码、机器与账号编辑、入站、向导、终端粘贴和隧道面板共用居中阻断式模态框 | `responsive_cols()`, `equal_height_grid()`, `responsive_pair()`, `split_row()`, `centered_modal()` |
 | `crates/nodedeck-ui-kit/src/tokens.rs` | 全站唯一 Apple HIG Design Tokens（浅色/深色 + 6 强调色 + 紧凑密度 + eframe 0.38 零拷贝系统字体） | `ThemeTokens`, `AccentPreset`, `apply_theme()`, `install_cjk_fonts()` |
-| `crates/nodedeck-ui-kit/src/widgets.rs` | 统一卡片、嵌套面板、语义胶囊、主/次/危险按钮、Apple Activity Ring 圆环仪表、自适应面积折线图、像素锐利原生二维码画布、空态与提示条 | `card()`, `sub_panel()`, `pill()`, `primary_btn()`, `secondary_btn()`, `danger_btn()`, `ring_card()`, `area_chart()`, `qr_matrix_widget()`, `notice_box()`, `empty_state()` |
+| `crates/nodedeck-ui-kit/src/widgets.rs` | 通栏卡片、子面板、语义徽标、四态按钮、分段选项、进度、提示、重试和空态行动 | `card()`, `card_with_min_h()`, `sub_panel()`, `sub_panel_interactive()`, `selectable_tile()`, `pill()`, `primary_btn()`, `secondary_btn()`, `danger_btn()`, `pill_primary_btn()`, `pill_secondary_btn()`, `action_btn()`, `ButtonStyle`, `segmented_toggle()`, `inline_segments()`, `progress_bar()`, `toast_card()`, `qr_matrix_widget()`, `notice_box()`, `notice_box_with_action()`, `empty_state()`, `empty_state_with_cta()` |
+| `crates/nodedeck-ui-kit/src/widgets/charts.rs` | 由 widgets 重导出，供总览渲染等高仪表、CPU 与内存、双向吞吐历史，支持时间轴及悬浮读数 | `ring_card()`, `ring_card_with_min_h()`, `RingCardSpec`, `area_chart()`, `dual_area_chart()`, `ChartSpec`, `ChartSeries` |
 | `crates/nodedeck-ui-kit/src/terminal_view.rs` | 基于 `vt100` crate 的纯 Rust ANSI/256色/真彩色终端画布（键盘编码、光标、动态缩放与粘贴拦截钩子） | `TerminalEmulator`, `render_terminal_canvas()`, `TerminalUiOutput` |
 
 ---
@@ -52,10 +57,15 @@
 | 模块路径 | 职责说明 |
 | :--- | :--- |
 | `crates/nodedeck-app/src/main.rs` | 应用入口、Windows 单实例命名互斥量守护、Tokio 多线程运行时、`--demo` 隔离沙箱开关与 `eframe` 窗口装配 |
-| `crates/nodedeck-app/src/app.rs` | 侧边栏导航、顶部状态条与节点快速切换、低功耗自动轮询调度、全部全局弹窗与 Toast 浮层 |
-| `crates/nodedeck-app/src/state.rs` | 全局应用状态、`AsyncEvent` 异步回传通道、请求防重入去重（`in_flight`）与演示缓存种子 |
+| `crates/nodedeck-app/src/app.rs` | 响应式分组侧栏、画布统一页头、节点与主题切换。Ctrl+R 刷新，Esc 关闭浮层。轮询 0 表示手动，选择即时生效，随设置保存。远端隧道面板独立轮询 |
+| `crates/nodedeck-app/src/state.rs` | `AsyncEvent` 回传与演示模式切换隔离、`is_busy()` / `is_any_prefix_busy()` / `refresh_busy()` 防重入、`ConfirmDialog` / `ConfirmAction`、限量 Toast、Mihomo 偏好、终端目标、按节点同步的 CPU / 内存 / 双向吞吐及采集时刻的本机时间轴（Windows GetLocalTime，其他平台 UTC 回退）。`sync_export_protocols()` 按节点去重同步，`merge_exit_status()` 合并 NAT 状态与独立延迟回包 |
 | `crates/nodedeck-app/src/tray.rs` | 原生 Windows 系统托盘（最小化常驻、Rule/Global/Direct 快捷切换、刷新与安全退出） |
-| `crates/nodedeck-app/src/views/{overview,setup_wizard,singbox,users,audit,mihomo,terminal,logs,assets,exporter,settings,remote_panel}.rs` | 全部 10 大功能视图 + 5 步新手向导 + 加密远端 sing-box 面板弹窗 |
+| `crates/nodedeck-app/src/views/{overview,audit}.rs` | 总览四仪表、双图、成员分布、NAT 出口选择、网络与安全体检。共用 `member_summaries()` 汇总本月账本和当前连接，成员卡跳转审计并预填搜索。审计用 TableBuilder 展示有界近期连接 |
+| `crates/nodedeck-app/src/views/mihomo.rs` | 策略组完整网格、三档密度、节点过滤排序、单节点与整组测速、暂停刷新和连接排序。活动连接与分流规则采用固定表头虚拟行 |
+| `crates/nodedeck-app/src/views/{assets,users,singbox}.rs` | 服务商等高网格、流量输入缓冲和解析预览、成员矩阵、协议入站。删除账号、移除机器、解绑主机、删除成员或入站由主壳统一确认后派发至各页 `execute_confirm()` |
+| `crates/nodedeck-app/src/views/{exporter,setup_wizard}.rs` | 真实模式按需读取缺失协议，手动全量同步，失败可重试。向导与导出器共用 `export_inbound()` 读取启用成员与真实传输参数。预览区按视口调高，窄窗上下排列 |
+| `crates/nodedeck-app/src/views/{terminal,logs,settings,remote_panel}.rs` | 独立 SSH 目标、按会话确认粘贴、可调日志行数和视口高度、铺展设置表单、隧道独立轮询与连接表 |
+
 
 ---
 
@@ -63,6 +73,8 @@
 
 | 测试入口 | 验证内容 |
 | :--- | :--- |
+| `cargo test -p nodedeck-ui-kit --lib` | 布局断点、真实卡片齐底与缩小、嵌套网格、两端折行、模态框与按钮指针状态 |
+| `cargo test -p nodedeck-app` | `src/app/tests.rs` 在隔离 Demo 中使用系统字体和 egui 布局输出，覆盖明暗主题、860 / 1280 / 1920 / 2560 / 3840 窗宽、全部 10 个 Tab 的 860×600 / 1280×820 / 1920×1080 页头及操作区、成员与出口点击、终端选点、三列账号布局、删除确认、粘贴解析、导出同步与折行、向导和浮层。`state.rs` 检查本地时钟、历史采样、NAT 测速合并、模式隔离、Toast 及配置边界。`views` 单测覆盖 Mihomo 排序与隐藏超时、账本兼容、成员删除范围、粘贴缓冲与导出参数 |
 | `cargo test --workspace` | 全量领域单测（config 无损往返、11 协议链接/QR、3 形态导出护栏、节点池与月费去重、有界审计）+ 内核单测（10 协议事务、UFW SSH 保护、DoH/CF、官方源安装、Mihomo 链式拓扑、Alpine 账单） |
 | `crates/nodedeck-core/tests/stress_and_privacy.rs` | 50 并发原子写 + 500 缓存读压测、ConPTY 高吞吐突发背压测试、1,000 节点三形态导出 / 2,001 节点池 / 200 QR / 5,000×50 审计规模基准、远端脚本严禁 CRLF 与并发池校验、`config.example.json` 兼容校验与全仓零密钥/零私配隐私门禁 |
 | `cargo clippy --workspace --all-targets -- -D warnings` | 全 Workspace 零警告与 `#![deny(dead_code, unused_imports)]` 硬门禁 |

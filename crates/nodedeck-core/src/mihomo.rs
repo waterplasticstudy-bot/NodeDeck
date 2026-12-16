@@ -4,6 +4,7 @@
 use nodedeck_domain::model::AppConfig;
 use nodedeck_domain::constants::{
     CONNECTIVITY_PROBES, MAX_MIHOMO_CONNECTIONS, MIHOMO_DELAY_TEST_URL, MIHOMO_DELAY_TIMEOUT_MS,
+    DEFAULT_MIHOMO_DELAY_MS, MIHOMO_DELAY_MIN_MS, MIHOMO_DELAY_MAX_MS,
     MIHOMO_GROUP_TYPES, MIHOMO_PRIORITY_GROUPS, MIHOMO_TIMEOUT_MS, PROBE_TIMEOUT_MS,
     PROBE_USER_AGENT,
 };
@@ -33,7 +34,7 @@ fn resolve_delay_params(
         }
         None => MIHOMO_DELAY_TEST_URL.to_string(),
     };
-    let timeout = timeout_ms.unwrap_or(5_000).clamp(1_000, 15_000);
+    let timeout = timeout_ms.unwrap_or(DEFAULT_MIHOMO_DELAY_MS).clamp(MIHOMO_DELAY_MIN_MS, MIHOMO_DELAY_MAX_MS);
     Ok((url_str, timeout))
 }
 

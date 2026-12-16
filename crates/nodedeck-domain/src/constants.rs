@@ -36,6 +36,8 @@ pub const DEFAULT_MIHOMO_MIXED_PORT: u16 = 7890;
 pub const DEFAULT_DIALER_PROXY: &str = "Proxy";
 pub const DEFAULT_SERVICE_PORT: u16 = 8443;
 pub const DEFAULT_POLL_INTERVAL_SEC: u64 = 10;
+/// 持久化模型与 UI 共用的终端初始字号，影响缺少字号字段的配置及字号重置。
+pub const DEFAULT_TERM_FONT: f32 = 13.5;
 
 /// VLESS + Reality / WireGuard 默认参数
 pub const DEFAULT_SNI: &str = "www.microsoft.com";
@@ -97,7 +99,14 @@ pub const NAT_ALPINE_MIN_POLL_MS: u64 = 30_000;
 
 /// Mihomo API 与连通性探测参数
 pub const MIHOMO_TIMEOUT_MS: u64 = 3_000;
+/// 外层 HTTP 最短等待毫秒数，给 Mihomo 内部测速留出请求开销。
 pub const MIHOMO_DELAY_TIMEOUT_MS: u64 = 7_000;
+/// 节点与策略组测速默认毫秒数，供内核缺省参数及 UI 初始化共用。
+pub const DEFAULT_MIHOMO_DELAY_MS: u64 = 5_000;
+/// 节点及策略组测速最短毫秒数，约束 UI 输入和内核校验。
+pub const MIHOMO_DELAY_MIN_MS: u64 = 1_000;
+/// 节点及策略组测速最长毫秒数，约束 UI 输入和内核校验。
+pub const MIHOMO_DELAY_MAX_MS: u64 = 15_000;
 pub const MIHOMO_DELAY_TEST_URL: &str = "https://www.gstatic.com/generate_204";
 pub const MAX_MIHOMO_CONNECTIONS: usize = 150;
 pub const MAX_MIHOMO_RULES: usize = 400;
@@ -133,6 +142,8 @@ pub const CERT_PATH_PATTERN: &str = r"^(/[A-Za-z0-9._-]+)+$";
 
 /// 端口、协议、拓扑与计费白名单
 pub const STANDARD_TLS_PORT: u16 = 443;
+/// ACME HTTP-01 校验的标准入口，供向导生成端口检查列表。
+pub const ACME_HTTP_PORT: u16 = 80;
 pub const MIN_HIGH_LISTEN_PORT: u16 = 1024;
 pub const SUPPORTED_INBOUND_PROTOS: &[&str] = &[
     "vless", "vmess", "trojan", "shadowsocks", "hysteria2", "tuic", "anytls", "socks", "http",

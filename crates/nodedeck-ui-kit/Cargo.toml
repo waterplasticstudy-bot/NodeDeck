@@ -9,4 +9,5 @@ description = "Apple HIG Design Tokens, reusable widgets, charts, QR renderer, a
 [dependencies]
 nodedeck-domain = { path = "../nodedeck-domain" }
 eframe.workspace = true
+egui_extras.workspace = true
 vt100.workspace = true
