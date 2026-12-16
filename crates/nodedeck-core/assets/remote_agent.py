@@ -3236,9 +3236,18 @@ def _v3_is_globally_routable(raw_ip):
 
 
 def handle_telemetry_caps(_params):
+    import hashlib
+
     v3_bin = "/usr/local/bin/nodedeck-telemetry.py"
     v3_manifest = os.path.join(LEDGER_DIR, "v3", "manifest.json")
     v3_installed = os.path.isfile(v3_bin)
+    v3_sha_tag = None
+    if v3_installed:
+        try:
+            with open(v3_bin, "rb") as bf:
+                v3_sha_tag = "v3sha:" + hashlib.sha256(bf.read()).hexdigest()[:16]
+        except OSError:
+            v3_sha_tag = None
     act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=3)
     v3_active = act_rc == 0 and act_out.strip() == "active"
     manifest = {}
@@ -3254,6 +3263,13 @@ def handle_telemetry_caps(_params):
         methods.append("icmp")
     sup = "systemd" if (os.path.isdir("/run/systemd/system") and shutil.which("systemctl")) else "none"
     sh_info = _read_vps_storage_health()
+    feats = (
+        ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB"]
+        if (v3_installed and v3_active)
+        else (["ledgerV2", "pagedHistory"] if ledger_schema >= 2 else ["pagedHistory"])
+    )
+    if v3_sha_tag:
+        feats.append(v3_sha_tag)
     return {
         "schema": 3 if (v3_installed and v3_active) else ledger_schema,
         "v3Installed": v3_installed,
@@ -3263,11 +3279,7 @@ def handle_telemetry_caps(_params):
         "transport": "pythonRpc",
         "supervisor": sup,
         "methods": methods,
-        "features": (
-            ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB"]
-            if (v3_installed and v3_active)
-            else (["ledgerV2", "pagedHistory"] if ledger_schema >= 2 else ["pagedHistory"])
-        ),
+        "features": feats,
         "lastHeartbeatAtMs": int(manifest.get("heartbeatAt", 0) or 0) * 1000 if manifest else int(sh_info.get("updatedAt", 0) or 0) * 1000,
         "appliedRevision": manifest.get("appliedRevision"),
         "effectiveIntervalMs": manifest.get("effectiveIntervalMs", {"ct": None, "cu": None, "cm": None}),
@@ -3393,26 +3405,27 @@ def handle_targets_apply(params):
             pass
     os.chmod(tmp, 0o600)
     os.replace(tmp, tpath)
+    # 立即向正在运行的 v3 守护发送 SIGHUP，打破 30s 休眠并在 ~1s 内完成首轮三网探测
+    if shutil.which("systemctl"):
+        run_cmd(["systemctl", "kill", "-s", "HUP", "nodedeck-telemetry"], timeout=3)
     return {"ok": True, "appliedRevision": payload.get("revision")}
 
 
 def handle_probe_once(params):
+    import concurrent.futures
     import errno
     import select
 
     candidates = params.get("candidates") or {}
-    deadline_ms = max(500, min(3000, int(params.get("deadlineMs") or 3000)))
+    deadline_ms = max(800, min(4000, int(params.get("deadlineMs") or 3500)))
     rounds = 5
     deadline = time.monotonic() + deadline_ms / 1000.0
-    results = {}
-    for carrier in ("ct", "cu", "cm"):
-        t = candidates.get(carrier)
-        if not isinstance(t, dict) or not t.get("host"):
-            continue
+
+    def _run_carrier(carrier, t):
         host = str(t.get("host")).strip()
         proto = str(t.get("proto") or "tcping")
         port = t.get("port")
-        tmo_ms = max(200, min(1000, int(t.get("timeoutMs") or 1000)))
+        tmo_ms = max(200, min(900, int(t.get("timeoutMs") or 900)))
         attempts = []
         completed = 0
         # 解析并检查所有返回 IP 均为全球可路由公网地址（防 DNS Rebinding）
@@ -3460,7 +3473,7 @@ def handle_probe_once(params):
                     env = dict(os.environ)
                     env["LC_ALL"] = "C"
                     try:
-                        pr = subprocess.run(cmd, capture_output=True, text=True, timeout=min(remain, t_s + 1.0), env=env)
+                        pr = subprocess.run(cmd, capture_output=True, text=True, timeout=min(remain, t_s + 0.6), env=env)
                         out = (pr.stdout or "") + "\n" + (pr.stderr or "")
                         if pr.returncode == 0:
                             m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", out)
@@ -3523,14 +3536,27 @@ def handle_probe_once(params):
                                 pass
             completed += 1
             attempts.append({"seq": r + 1, "tMs": int(time.time() * 1000), "code": code, "rttUs": rtt_us, "family": fam_str})
-            if r + 1 < rounds and (deadline - time.monotonic()) > 0.3:
-                time.sleep(0.06)
-        results[carrier] = {
+            if r + 1 < rounds and (deadline - time.monotonic()) > 0.25:
+                time.sleep(0.05)
+        return carrier, {
             "completed": completed,
             "pending": max(0, rounds - completed),
             "partial": completed < rounds,
             "attempts": attempts,
         }
+
+    tasks = [
+        (c, candidates.get(c))
+        for c in ("ct", "cu", "cm")
+        if isinstance(candidates.get(c), dict) and candidates.get(c).get("host")
+    ]
+    results = {}
+    if tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = [pool.submit(_run_carrier, c, t) for c, t in tasks]
+            for fut in futs:
+                c, res = fut.result()
+                results[c] = res
     return {
         "startedAtMs": int(time.time() * 1000),
         "rounds": rounds,

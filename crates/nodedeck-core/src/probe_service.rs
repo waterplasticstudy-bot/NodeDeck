@@ -244,8 +244,28 @@ impl ProbeService {
         from_sec: u64,
         to_sec: u64,
     ) -> Result<(Vec<Value>, Option<u64>, Option<Value>), CoreError> {
-        let _permit = self
-            .read_sem
+        Self::fetch_remote_pages_with(
+            &self.ssh,
+            &self.read_sem,
+            cfg,
+            node_id,
+            stream,
+            from_sec,
+            to_sec,
+        )
+        .await
+    }
+
+    async fn fetch_remote_pages_with(
+        ssh: &PersistentSshClient,
+        read_sem: &Semaphore,
+        cfg: &AppConfig,
+        node_id: &str,
+        stream: &str,
+        from_sec: u64,
+        to_sec: u64,
+    ) -> Result<(Vec<Value>, Option<u64>, Option<Value>), CoreError> {
+        let _permit = read_sem
             .acquire()
             .await
             .map_err(|_| CoreError::new("SCHEDULER_CLOSED", "调度器已关闭", None))?;
@@ -263,8 +283,7 @@ impl ProbeService {
                     .await?
             } else {
                 let target = Self::resolve_ssh_target(cfg, node_id)?;
-                match self
-                    .ssh
+                match ssh
                     .call_target(
                         &target,
                         "telemetry_page",
@@ -429,12 +448,14 @@ impl ProbeService {
         rows: &[Value],
         effective: &Tri<Option<ProbeTarget>>,
         cadence_mode: nodedeck_domain::model::ProbeCadenceMode,
+        clock_offset_ms: i64,
     ) -> Vec<ProbeAttempt> {
         let mut out = Vec::new();
         for (idx, row) in rows.iter().enumerate() {
             let Some(t_sec) = row.get("t").and_then(Value::as_u64) else {
                 continue;
             };
+            let adj_ms = ((t_sec.saturating_mul(1000) as i64) - clock_offset_ms).max(0) as u64;
             let seq = row.get("q").and_then(Value::as_u64).unwrap_or(idx as u64);
             let rev = row
                 .get("r")
@@ -484,7 +505,7 @@ impl ProbeService {
                     .unwrap_or(240_000);
                 out.push(ProbeAttempt {
                     carrier,
-                    t_ms: t_sec.saturating_mul(1000),
+                    t_ms: adj_ms,
                     seq,
                     outcome,
                     rtt_us,
@@ -828,13 +849,28 @@ impl ProbeService {
 
         if query.mode == QueryMode::Sync {
             let from_sec = spec.start_ms.saturating_sub(300_000) / 1000;
-            let to_sec = (as_of_ms / 1000).saturating_add(60);
+            let to_sec = (as_of_ms / 1000).saturating_add(120);
+            let t_req = now_ms();
+            let mut offset_ms = 0i64;
             match self
                 .fetch_remote_pages(&cfg, &query.node_id, "probe", from_sec, to_sec)
                 .await
             {
-                Ok((p_rows, _, sh)) => {
-                    attempts = Self::decode_probe_rows(&p_rows, &effective, cfg.probe_policy.cadence_mode);
+                Ok((p_rows, server_now, sh)) => {
+                    let rtt = now_ms().saturating_sub(t_req);
+                    if let Some(sn) = server_now {
+                        let mid = t_req + rtt / 2;
+                        let diff = sn as i64 - mid as i64;
+                        if diff.abs() <= 3_600_000 {
+                            offset_ms = diff;
+                        }
+                    }
+                    attempts = Self::decode_probe_rows(
+                        &p_rows,
+                        &effective,
+                        cfg.probe_policy.cadence_mode,
+                        offset_ms,
+                    );
                     last_sync = Some(now_ms());
                     storage = Self::storage_v3_from_health(sh.as_ref());
                 }
@@ -843,12 +879,23 @@ impl ProbeService {
                     warnings.push("REMOTE_UNAVAILABLE".into());
                 }
             }
-            if let Ok((m_rows, _, _)) = self
+            let t_mreq = now_ms();
+            if let Ok((m_rows, server_now_m, sh_m)) = self
                 .fetch_remote_pages(&cfg, &query.node_id, "metrics", from_sec, to_sec)
                 .await
             {
-                let (_, k) = Self::decode_remote_metrics_rows(&m_rows, 0);
+                let m_offset = if let Some(sn) = server_now_m {
+                    let mid = t_mreq + now_ms().saturating_sub(t_mreq) / 2;
+                    let diff = sn as i64 - mid as i64;
+                    if diff.abs() <= 3_600_000 { diff } else { offset_ms }
+                } else {
+                    offset_ms
+                };
+                let (_, k) = Self::decode_remote_metrics_rows(&m_rows, m_offset);
                 kernels = k;
+                if storage.is_none() {
+                    storage = Self::storage_v3_from_health(sh_m.as_ref());
+                }
             }
         }
 
@@ -880,6 +927,14 @@ impl ProbeService {
     }
 
     async fn fetch_node_caps_inner(&self, cfg: &AppConfig, node_id: &str) -> Result<AgentCaps, CoreError> {
+        Self::fetch_node_caps_with(&self.ssh, cfg, node_id).await
+    }
+
+    async fn fetch_node_caps_with(
+        ssh: &PersistentSshClient,
+        cfg: &AppConfig,
+        node_id: &str,
+    ) -> Result<AgentCaps, CoreError> {
         let binding_id = Self::binding_id_for(cfg, node_id);
         let desired_rev = &cfg.probe_policy.revision;
         let val = if Self::is_alpine_only(cfg, node_id) {
@@ -887,8 +942,7 @@ impl ProbeService {
             fetch_alpine_telemetry_caps(&nat, &cfg.key_path).await?
         } else {
             let target = Self::resolve_ssh_target(cfg, node_id)?;
-            match self
-                .ssh
+            match ssh
                 .call_target(&target, "telemetry_caps", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS)
                 .await
             {
@@ -962,63 +1016,108 @@ impl ProbeService {
             return Ok(pills);
         }
 
+        // 全节点真正并发读取能力与 15m 三网摘要（受 read_sem=8 限流，消除队头阻塞）
         let mut results: Vec<Option<FleetPill>> = vec![None; dedup_ids.len()];
+        let mut join_set: JoinSet<(usize, FleetPill)> = JoinSet::new();
         for (idx, nid) in dedup_ids.into_iter().enumerate() {
-            let binding_id = Self::binding_id_for(&cfg, &nid);
-            let caps_res = self.fetch_node_caps_inner(&cfg, &nid).await;
-            let (caps, err) = match caps_res {
-                Ok(c) => (c, None),
-                Err(e) => (
-                    Self::offline_caps(&nid, &binding_id, &cfg.probe_policy.revision, "offline"),
-                    Some(Failure {
-                        code: e.code,
-                        error: e.error,
-                        retryable: true,
-                        retry_after_ms: Some(5_000),
-                    }),
-                ),
-            };
-            let pf = self
-                .fetch_probe_history(TelemetryQuery {
-                    node_id: nid.clone(),
-                    window: WindowId::M15,
-                    plot_width_px: 260,
-                    mode: if err.is_none() && caps.status == "ready" {
-                        QueryMode::Sync
-                    } else {
-                        QueryMode::CacheOnly
-                    },
-                    request_id: format!("fleet-{idx}"),
-                    frame_id: None,
-                })
-                .await
-                .unwrap_or_else(|_| {
-                    aggregate_probes(
-                        &[],
-                        &[],
-                        &bucket_spec(WindowId::M15, now_ms()),
-                        cfg.probe_policy.baseline_rtt_ms,
-                        &nid,
-                        &binding_id,
-                        "fleet-fallback",
-                        "pf-fallback",
-                        180,
-                        DataSource::Local,
-                        &[],
-                        None,
-                        true,
-                        Vec::new(),
-                        None,
+            let ssh = self.ssh.clone();
+            let read_sem = self.read_sem.clone();
+            let cfg_c = cfg.clone();
+            join_set.spawn(async move {
+                let binding_id = Self::binding_id_for(&cfg_c, &nid);
+                let caps_res = {
+                    let _permit = read_sem.acquire().await;
+                    Self::fetch_node_caps_with(&ssh, &cfg_c, &nid).await
+                };
+                let (caps, err) = match caps_res {
+                    Ok(c) => (c, None),
+                    Err(e) => (
+                        Self::offline_caps(&nid, &binding_id, &cfg_c.probe_policy.revision, "offline"),
+                        Some(Failure {
+                            code: e.code,
+                            error: e.error,
+                            retryable: true,
+                            retry_after_ms: Some(5_000),
+                        }),
+                    ),
+                };
+
+                let as_of = now_ms();
+                let spec = bucket_spec(WindowId::M15, as_of);
+                let effective = resolve_effective_targets(&cfg_c.probe_policy, &nid);
+                let mut attempts = Vec::new();
+                let mut kernels = Vec::new();
+                let mut last_sync = None;
+                let mut stale = err.is_some();
+
+                if err.is_none() && caps.status == "ready" {
+                    let from_sec = spec.start_ms.saturating_sub(300_000) / 1000;
+                    let to_sec = (as_of / 1000).saturating_add(120);
+                    let t_req = now_ms();
+                    let mut offset_ms = 0i64;
+                    if let Ok((p_rows, server_now, _)) = Self::fetch_remote_pages_with(
+                        &ssh, &read_sem, &cfg_c, &nid, "probe", from_sec, to_sec,
                     )
-                });
-            let pill = build_fleet_pill(&nid, &binding_id, &pf, caps.clone(), err);
-            let p_clone = pill.clone();
-            let nid_clone = nid.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                record_probe_summary_snapshot(&nid_clone, Some(p_clone), Some(caps));
-            })
-            .await;
-            results[idx] = Some(pill);
+                    .await
+                    {
+                        if let Some(sn) = server_now {
+                            let mid = t_req + now_ms().saturating_sub(t_req) / 2;
+                            let diff = sn as i64 - mid as i64;
+                            if diff.abs() <= 3_600_000 {
+                                offset_ms = diff;
+                            }
+                        }
+                        attempts = Self::decode_probe_rows(
+                            &p_rows,
+                            &effective,
+                            cfg_c.probe_policy.cadence_mode,
+                            offset_ms,
+                        );
+                        last_sync = Some(now_ms());
+                    } else {
+                        stale = true;
+                    }
+                    if let Ok((m_rows, _, _)) = Self::fetch_remote_pages_with(
+                        &ssh, &read_sem, &cfg_c, &nid, "metrics", from_sec, to_sec,
+                    )
+                    .await
+                    {
+                        let (_, k) = Self::decode_remote_metrics_rows(&m_rows, offset_ms);
+                        kernels = k;
+                    }
+                }
+
+                let pf = aggregate_probes(
+                    &attempts,
+                    &kernels,
+                    &spec,
+                    cfg_c.probe_policy.baseline_rtt_ms,
+                    &nid,
+                    &binding_id,
+                    &format!("fleet-{idx}"),
+                    &format!("pf-fleet-{idx}"),
+                    260,
+                    DataSource::Remote,
+                    &[],
+                    last_sync,
+                    stale,
+                    Vec::new(),
+                    None,
+                );
+                let pill = build_fleet_pill(&nid, &binding_id, &pf, caps.clone(), err);
+                let p_clone = pill.clone();
+                let nid_clone = nid.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    record_probe_summary_snapshot(&nid_clone, Some(p_clone), Some(caps));
+                })
+                .await;
+                (idx, pill)
+            });
+        }
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, pill)) = res {
+                results[idx] = Some(pill);
+            }
         }
         Ok(results.into_iter().flatten().collect())
     }
@@ -1080,8 +1179,8 @@ impl ProbeService {
         })
     }
 
-    async fn push_targets_to_node(
-        &self,
+    async fn push_targets_with(
+        ssh: &PersistentSshClient,
         cfg: &AppConfig,
         node_id: &str,
         revision: &str,
@@ -1111,8 +1210,7 @@ impl ProbeService {
             "cadenceMode": cfg.probe_policy.cadence_mode,
             "targets": effective,
         });
-        self.ssh
-            .call_target(&target, "targets_apply", json!({ "payload": payload }), SSH_MUTATE_CALL_TIMEOUT_MS)
+        ssh.call_target(&target, "targets_apply", json!({ "payload": payload }), SSH_MUTATE_CALL_TIMEOUT_MS)
             .await?;
         Ok(())
     }
@@ -1165,33 +1263,50 @@ impl ProbeService {
                 .collect()
         };
 
-        let mut rows = Vec::with_capacity(apply_ids.len());
-        for nid in apply_ids {
-            let op_id = format!("op-{}", &Uuid::new_v4().simple().to_string()[..8]);
-            match self.push_targets_to_node(&saved_cfg, &nid, &new_rev).await {
-                Ok(()) => rows.push(SaveTargetRow {
-                    node_id: nid,
-                    state: "applied".into(),
-                    operation_id: op_id,
-                    applied_revision: Some(new_rev.clone()),
-                    next_due_at_ms: Tri::default(),
-                    error: None,
-                }),
-                Err(e) => rows.push(SaveTargetRow {
-                    node_id: nid,
-                    state: "pending".into(),
-                    operation_id: op_id,
-                    applied_revision: None,
-                    next_due_at_ms: Tri::default(),
-                    error: Some(Failure {
-                        code: e.code,
-                        error: e.error,
-                        retryable: true,
-                        retry_after_ms: Some(5_000),
-                    }),
-                }),
+        // 并发 ≤4 向全部目标节点下发配置并触发 SIGHUP 秒级首测
+        let saved_arc = Arc::new(saved_cfg);
+        let mut rows_slot: Vec<Option<SaveTargetRow>> = vec![None; apply_ids.len()];
+        let mut push_set: JoinSet<(usize, SaveTargetRow)> = JoinSet::new();
+        for (idx, nid) in apply_ids.into_iter().enumerate() {
+            let ssh = self.ssh.clone();
+            let write_sem = self.write_sem.clone();
+            let cfg_c = saved_arc.clone();
+            let rev_c = new_rev.clone();
+            push_set.spawn(async move {
+                let _permit = write_sem.acquire().await;
+                let op_id = format!("op-{}", &Uuid::new_v4().simple().to_string()[..8]);
+                let row = match Self::push_targets_with(&ssh, &cfg_c, &nid, &rev_c).await {
+                    Ok(()) => SaveTargetRow {
+                        node_id: nid,
+                        state: "applied".into(),
+                        operation_id: op_id,
+                        applied_revision: Some(rev_c),
+                        next_due_at_ms: Tri::default(),
+                        error: None,
+                    },
+                    Err(e) => SaveTargetRow {
+                        node_id: nid,
+                        state: "pending".into(),
+                        operation_id: op_id,
+                        applied_revision: None,
+                        next_due_at_ms: Tri::default(),
+                        error: Some(Failure {
+                            code: e.code,
+                            error: e.error,
+                            retryable: true,
+                            retry_after_ms: Some(5_000),
+                        }),
+                    },
+                };
+                (idx, row)
+            });
+        }
+        while let Some(res) = push_set.join_next().await {
+            if let Ok((idx, row)) = res {
+                rows_slot[idx] = Some(row);
             }
         }
+        let rows: Vec<SaveTargetRow> = rows_slot.into_iter().flatten().collect();
 
         let snapshot = self.get_probe_targets(&req.node_id, false).await?;
         Ok(SaveTargetsResult {
@@ -1413,50 +1528,74 @@ impl ProbeService {
             return Err(CoreError::validation("未找到任何可预检的托管节点"));
         }
 
-        let mut rows = Vec::with_capacity(target_ids.len());
-        for nid in &target_ids {
-            let binding_id = Self::binding_id_for(&cfg, nid);
-            match self.fetch_node_caps_inner(&cfg, nid).await {
-                Ok(caps) => {
-                    let (eligible, action, impact) = if caps.supervisor == "none" {
-                        (false, "blocked", vec!["未检测到 systemd 或 OpenRC 服务管理器".into()])
-                    } else if caps.status == "ready" {
-                        (true, "skip", vec!["已运行 v3 独立遥测与三网探针守护".into()])
-                    } else if caps.status == "legacy" {
-                        (
-                            true,
-                            "upgrade",
-                            vec![
-                                "安装独立 nodedeck-telemetry v3（保留原 nodedeck-ledger 成员账本无损）".into(),
-                                "开启 30s 连续采样 + 4 MiB 分层存储 + 三网探针能力".into(),
-                            ],
-                        )
-                    } else {
-                        (
-                            true,
-                            "install",
-                            vec![
-                                "经现有 SSH stdin 原子下发内嵌 v3 守护（不改动 sing-box 配置）".into(),
-                                "开启 30s 连续采样与三网质量探针".into(),
-                            ],
-                        )
-                    };
-                    rows.push(DeployPlanRow {
-                        node_id: nid.clone(),
-                        binding_id,
-                        caps,
-                        eligible,
-                        action: action.into(),
-                        required_bytes: 512 * 1024,
-                        impact,
-                        error: None,
-                    });
-                }
-                Err(e) => {
-                    rows.push(DeployPlanRow {
+        let (_, py_sha) = embedded_v3_py_b64_and_sha256();
+        let (_, sh_sha) = embedded_v3_sh_b64_and_sha256();
+        let expected_py_tag = format!("v3sha:{}", &py_sha[..16]);
+
+        // 并发预检全部节点，并自动比对内嵌 v3 源码 SHA-256（支持已装 v3 节点一键原地升级最新版）
+        let cfg_arc = Arc::new(cfg);
+        let mut rows_slot: Vec<Option<DeployPlanRow>> = vec![None; target_ids.len()];
+        let mut plan_set: JoinSet<(usize, DeployPlanRow)> = JoinSet::new();
+        for (idx, nid) in target_ids.iter().cloned().enumerate() {
+            let ssh = self.ssh.clone();
+            let read_sem = self.read_sem.clone();
+            let cfg_c = cfg_arc.clone();
+            let exp_tag = expected_py_tag.clone();
+            plan_set.spawn(async move {
+                let _permit = read_sem.acquire().await;
+                let binding_id = Self::binding_id_for(&cfg_c, &nid);
+                let row = match Self::fetch_node_caps_with(&ssh, &cfg_c, &nid).await {
+                    Ok(caps) => {
+                        let is_python_outdated = caps.status == "ready"
+                            && caps.transport == "pythonRpc"
+                            && !caps.features.iter().any(|f| f == &exp_tag);
+                        let (eligible, action, impact) = if caps.supervisor == "none" {
+                            (false, "blocked", vec!["未检测到 systemd 或 OpenRC 服务管理器".into()])
+                        } else if is_python_outdated {
+                            (
+                                true,
+                                "upgrade",
+                                vec![
+                                    "更新 v3 守护至最新内嵌版本（三网并发探测 + SIGHUP 秒级唤醒 + 启动预热）".into(),
+                                    "保留所有历史与成员账本无损".into(),
+                                ],
+                            )
+                        } else if caps.status == "ready" {
+                            (true, "skip", vec!["已运行最新 v3 独立遥测与三网探针守护".into()])
+                        } else if caps.status == "legacy" {
+                            (
+                                true,
+                                "upgrade",
+                                vec![
+                                    "安装独立 nodedeck-telemetry v3（保留原 nodedeck-ledger 成员账本无损）".into(),
+                                    "开启 30s 连续采样 + 4 MiB 分层存储 + 三网探针能力".into(),
+                                ],
+                            )
+                        } else {
+                            (
+                                true,
+                                "install",
+                                vec![
+                                    "经现有 SSH stdin 原子下发内嵌 v3 守护（不改动 sing-box 配置）".into(),
+                                    "开启 30s 连续采样与三网质量探针".into(),
+                                ],
+                            )
+                        };
+                        DeployPlanRow {
+                            node_id: nid,
+                            binding_id,
+                            caps,
+                            eligible,
+                            action: action.into(),
+                            required_bytes: 512 * 1024,
+                            impact,
+                            error: None,
+                        }
+                    }
+                    Err(e) => DeployPlanRow {
                         node_id: nid.clone(),
                         binding_id: binding_id.clone(),
-                        caps: Self::offline_caps(nid, &binding_id, &cfg.probe_policy.revision, "offline"),
+                        caps: Self::offline_caps(&nid, &binding_id, &cfg_c.probe_policy.revision, "offline"),
                         eligible: false,
                         action: "blocked".into(),
                         required_bytes: 0,
@@ -1467,13 +1606,18 @@ impl ProbeService {
                             retryable: true,
                             retry_after_ms: Some(5_000),
                         }),
-                    });
-                }
+                    },
+                };
+                (idx, row)
+            });
+        }
+        while let Some(res) = plan_set.join_next().await {
+            if let Ok((idx, row)) = res {
+                rows_slot[idx] = Some(row);
             }
         }
+        let rows: Vec<DeployPlanRow> = rows_slot.into_iter().flatten().collect();
 
-        let (_, py_sha) = embedded_v3_py_b64_and_sha256();
-        let (_, sh_sha) = embedded_v3_sh_b64_and_sha256();
         let asset_sha = format!("py:{}|sh:{}", &py_sha[..16], &sh_sha[..16]);
         let plan_id = format!("plan-{}", &Uuid::new_v4().simple().to_string()[..10]);
         let hash_seed = format!(
@@ -1481,7 +1625,7 @@ impl ProbeService {
             plan_id,
             target_ids.join(","),
             telemetry_only,
-            cfg.probe_policy.revision,
+            cfg_arc.probe_policy.revision,
             asset_sha
         );
         let plan_hash = sha256_hex(hash_seed.as_bytes());
@@ -1498,7 +1642,7 @@ impl ProbeService {
             CachedDeployPlan {
                 plan: plan.clone(),
                 telemetry_only,
-                expected_revision: cfg.probe_policy.revision,
+                expected_revision: cfg_arc.probe_policy.revision.clone(),
                 node_ids: target_ids,
             },
         );

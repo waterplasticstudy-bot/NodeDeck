@@ -129,6 +129,8 @@ export function GlassProbeTargetDrawer({
   })
   const [cadence, setCadence] = useState<ProbeCadenceMode>("budget20m")
   const [scope, setScope] = useState<"global" | "node">("global")
+  const [presetRegion, setPresetRegion] = useState<string>(uiConfig.probePresetRegions[0]?.id ?? "gd")
+  const [presetProto, setPresetProto] = useState<ProbeProto>("icmp")
   const [baselineRtt, setBaselineRtt] = useState<number>(constants.probeDefaultBaselineRttMs || 80)
   const [trialLoading, setTrialLoading] = useState(false)
   const [trialReqId, setTrialReqId] = useState<string | null>(null)
@@ -185,15 +187,36 @@ export function GlassProbeTargetDrawer({
   const hasValidationErr = Object.keys(validationErrors).length > 0
   const needsUpgrade = snapshot != null && snapshot.caps.status !== "ready"
 
-  function applyPreset(presetId: string) {
-    const preset = uiConfig.probePresets.find((p) => p.id === presetId)
-    if (!preset) return
+  function applySelectedPreset(regionId = presetRegion, proto = presetProto) {
+    const region = uiConfig.probePresetRegions.find((r) => r.id === regionId)
+    if (!region) return
+    const pack = proto === "icmp" ? region.icmp : region.tcping
     setDraft({
-      ct: { enabled: true, ...preset.targets.ct },
-      cu: { enabled: true, ...preset.targets.cu },
-      cm: { enabled: true, ...preset.targets.cm },
+      ct: { enabled: true, ...pack.ct },
+      cu: { enabled: true, ...pack.cu },
+      cm: { enabled: true, ...pack.cm },
     })
     setTrialResult(undefined)
+  }
+
+  /** 若用户从 itdog 等工具粘贴了 `IP:端口` 或 `域名:端口`，自动拆分到右侧端口框并切为 TCPing。 */
+  function handleHostChange(carrier: Carrier, raw: string) {
+    const trimmed = raw.trim()
+    const hp = /^([a-zA-Z0-9.-]+):(\d{1,5})$/.exec(trimmed)
+    if (hp) {
+      const portNum = Number(hp[2])
+      if (portNum >= 1 && portNum <= 65535) {
+        setDraft((prev) => ({
+          ...prev,
+          [carrier]: { ...prev[carrier], host: hp[1]!, port: String(portNum), proto: "tcping" },
+        }))
+        return
+      }
+    }
+    setDraft((prev) => ({
+      ...prev,
+      [carrier]: { ...prev[carrier], host: raw },
+    }))
   }
 
   function buildCandidates(): Record<Carrier, ProbeTarget | null> {
@@ -317,7 +340,7 @@ export function GlassProbeTargetDrawer({
         },
       })
       const appliedCnt = res.rows.filter((r) => r.state === "applied").length
-      toast(`三网目标已保存（已同步 ${appliedCnt}/${res.rows.length} 台在线节点，将在 ≤60s 内完成首测）`, "good")
+      toast(`三网目标已保存并唤醒首测（已同步 ${appliedCnt}/${res.rows.length} 台在线节点，数秒内出图）`, "good")
       onSaved()
       onClose()
     } catch (err) {
@@ -416,21 +439,45 @@ export function GlassProbeTargetDrawer({
           </div>
           <div className="stack probe-preset-box">
             <div className="row between">
-              <span className="muted">快速填入三网预设</span>
-              <span className="muted probe-preset-tip">填完可点下方「立即测速 (3s)」验证</span>
+              <span className="muted">三网回程预设（4 大区 × 双协议）</span>
+              <span className="muted probe-preset-tip">支持粘贴 IP:端口 自动拆分</span>
             </div>
-            <div className="row probe-preset-pills">
-              {uiConfig.probePresets.map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className="probe-preset-btn"
-                  disabled={loading || saving}
-                  onClick={() => applyPreset(preset.id)}
-                >
-                  {preset.label}
-                </button>
-              ))}
+            <div className="probe-preset-controls">
+              <select
+                aria-label="选择国内大区"
+                value={presetRegion}
+                disabled={loading || saving}
+                onChange={(e) => {
+                  const next = e.target.value
+                  setPresetRegion(next)
+                  applySelectedPreset(next, presetProto)
+                }}
+              >
+                {uiConfig.probePresetRegions.map((r) => (
+                  <option key={r.id} value={r.id}>
+                    {r.label}
+                  </option>
+                ))}
+              </select>
+              <GlassSegmented<ProbeProto>
+                aria-label="预设协议"
+                value={presetProto}
+                onChange={(p) => {
+                  setPresetProto(p)
+                  applySelectedPreset(presetRegion, p)
+                }}
+                options={[
+                  { value: "icmp", label: "ICMP 回程" },
+                  { value: "tcping", label: "TCP 80" },
+                ]}
+              />
+              <GlassButton
+                variant="pill"
+                disabled={loading || saving}
+                onClick={() => applySelectedPreset(presetRegion, presetProto)}
+              >
+                一键填入
+              </GlassButton>
             </div>
           </div>
         </div>
@@ -483,14 +530,9 @@ export function GlassProbeTargetDrawer({
                     <div className="probe-target-inputs">
                       <input
                         type="text"
-                        placeholder="公网 IP 或域名（严禁内网/保留地址）"
+                        placeholder="纯 IP 或域名（粘贴 IP:端口 自动拆分）"
                         value={row.host}
-                        onChange={(e) =>
-                          setDraft((prev) => ({
-                            ...prev,
-                            [c.id]: { ...prev[c.id], host: e.target.value },
-                          }))
-                        }
+                        onChange={(e) => handleHostChange(c.id, e.target.value)}
                       />
                       <input
                         type="number"
@@ -801,9 +843,11 @@ export function AgentDeployModal({
                     row.action === "skip" ? "good" : row.action === "blocked" ? "danger" : "accent"
                   const badgeText =
                     row.action === "skip"
-                      ? "已运行 v3"
+                      ? "已运行最新 v3"
                       : row.action === "upgrade"
-                        ? "v2 → v3 升级"
+                        ? row.caps.status === "ready"
+                          ? "更新 v3 守护"
+                          : "v2 → v3 升级"
                         : row.action === "install"
                           ? "新装 v3"
                           : "暂不可部署"

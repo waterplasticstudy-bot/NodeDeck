@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   Activity,
   ArrowRight,
@@ -49,6 +49,7 @@ import { MemberRow } from "../components/members"
 import { AgentDeployModal, FloatingDeployPill, GlassProbeTargetDrawer } from "../components/ProbeOverlays"
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp, useResource } from "../context/AppContext"
+import { RefreshContext } from "../context/resources"
 import { api } from "../services/api"
 import type {
   Carrier,
@@ -336,8 +337,46 @@ function FleetOverview({
     selectNode,
   } = useApp()
   const { busy, run } = useAction()
+  const readers = useContext(RefreshContext)
   const [probingNodeId, setProbingNodeId] = useState<string | null>(null)
   const [showHopModal, setShowHopModal] = useState(false)
+  const fleetSyncingRef = useRef(false)
+
+  const syncAllSilently = useCallback(async () => {
+    if (fleetSyncingRef.current || !nodes.some((n) => Boolean(n.host))) return
+    fleetSyncingRef.current = true
+    try {
+      const [rows] = await Promise.all([api.scanAllNodesOverview(), onRefreshFleetProbes().catch(() => undefined)])
+      applyOverviewScan(rows)
+    } catch {
+      // 保持已有缓存，避免静默同步打断视图
+    } finally {
+      fleetSyncingRef.current = false
+    }
+  }, [nodes, applyOverviewScan, onRefreshFleetProbes])
+
+  // 接入全局顶栏「刷新」按钮和定时轮询：在舰队页时多台 VPS 全并发同步刷新
+  useEffect(() => {
+    if (!readers) return
+    const reader = async () => {
+      await syncAllSilently()
+    }
+    readers.add(reader)
+    return () => {
+      readers.delete(reader)
+    }
+  }, [readers, syncAllSilently])
+
+  // 进入舰队页时若存在未检测或超过 15 秒未更新的节点，自动并发拉齐三台 VPS 最新状态
+  useEffect(() => {
+    const now = Date.now()
+    const needsSync = nodes.some((n) => {
+      if (!n.host) return false
+      const c = telemetryCache.nodes[n.id]
+      return !c?.updatedAtMs || now - c.updatedAtMs > 15_000
+    })
+    if (needsSync) void syncAllSilently()
+  }, [syncAllSilently])
 
   async function scanAll() {
     await run(
@@ -831,6 +870,7 @@ export default function OverviewView() {
     nodes,
     telemetryTick,
     telemetryCache,
+    applyOverviewScan,
     reloadTelemetryCache,
     navigate,
     openAudit,
@@ -859,6 +899,8 @@ export default function OverviewView() {
   const probePlotWidthRef = useRef<number>(720)
   const subGenRef = useRef<number>(0)
   const reqSeqRef = useRef<number>(0)
+  const lastProbeSyncAtRef = useRef<number>(0)
+  const probeFollowupTimersRef = useRef<number[]>([])
 
   const showExits = node?.nodeRole === "nat" && node.exitAdapter?.adapterType !== "none"
   const exits = useResource(() => api.fetchNatExits({ nodeId: node!.id }), [node?.id], {
@@ -925,7 +967,14 @@ export default function OverviewView() {
 
   useEffect(() => {
     void refreshFleetProbes(true)
-  }, [refreshFleetProbes])
+    if (configuredNodeIds.length > 1) {
+      // 启动后台并发预热全部 VPS 概览，切机零等待且全节点状态同步
+      void api
+        .scanAllNodesOverview()
+        .then(applyOverviewScan)
+        .catch(() => undefined)
+    }
+  }, [refreshFleetProbes, configuredIdsKey, applyOverviewScan])
 
   // 单节点详情：先秒出 cacheOnly，再 sync 缝合 VPS 历史（15m 默认无缝零断档）
   const syncStitchedHistory = useCallback(
@@ -980,7 +1029,10 @@ export default function OverviewView() {
   const syncProbeHistory = useCallback(
     async (targetNodeId: string, win: WindowId, modeArg: "cacheOnly" | "sync") => {
       const requestId = `pr-${++reqSeqRef.current}`
-      if (modeArg === "sync") setSyncingProbe(true)
+      if (modeArg === "sync") {
+        setSyncingProbe(true)
+        lastProbeSyncAtRef.current = Date.now()
+      }
       try {
         const frame = await api.fetchProbeHistory({
           query: {
@@ -1001,6 +1053,26 @@ export default function OverviewView() {
     [],
   )
 
+  const scheduleProbeFollowup = useCallback(
+    (targetNodeId: string, win: WindowId) => {
+      probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
+      probeFollowupTimersRef.current = [2500, 6500].map((delay) =>
+        window.setTimeout(() => {
+          void syncProbeHistory(targetNodeId, win, "sync")
+          void refreshFleetProbes(true)
+        }, delay),
+      )
+    },
+    [syncProbeHistory, refreshFleetProbes],
+  )
+
+  useEffect(
+    () => () => {
+      probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
+    },
+    [],
+  )
+
   useEffect(() => {
     if (!node?.id || !node.host || mode !== "probe") return
     setProbeFocus(null)
@@ -1013,6 +1085,13 @@ export default function OverviewView() {
       active = false
     }
   }, [node?.id, node?.host, windowId, mode, syncProbeHistory])
+
+  // 三网探针页随轮询节拍每 ~20s 自动拉取最新一轮三网与 TCP 重传，无需反复手点刷新
+  useEffect(() => {
+    if (!telemetryTick || !node?.id || !node.host || mode !== "probe") return
+    if (Date.now() - lastProbeSyncAtRef.current < 18_000) return
+    void syncProbeHistory(node.id, windowId, "sync")
+  }, [telemetryTick, node?.id, node?.host, windowId, mode, syncProbeHistory])
 
   // 窗口尺寸变化时走零 SSH `reproject` 重投影 LTTB 抽稀索引
   const handleTelemetryPlotWidth = useCallback(
@@ -1228,12 +1307,13 @@ export default function OverviewView() {
 
         {mode === "probe" && node && (
           <div className="toolbar quick-actions">
-            {nodeNeedsV3 && (
-              <GlassButton variant="primary" onClick={() => openDeployModal([node.id])}>
-                <Rocket size={15} />
-                部署 v3 探针守护
-              </GlassButton>
-            )}
+            <GlassButton
+              variant={nodeNeedsV3 ? "primary" : "ghost"}
+              onClick={() => openDeployModal([node.id])}
+            >
+              <Rocket size={15} />
+              {nodeNeedsV3 ? "部署 v3 探针守护" : "更新 / 管理 v3"}
+            </GlassButton>
             <GlassButton onClick={() => setTargetDrawerOpen(true)}>
               <SlidersHorizontal size={15} />
               目标设置与测速
@@ -1473,6 +1553,7 @@ export default function OverviewView() {
           onSaved={() => {
             void syncProbeHistory(node.id, windowId, "sync")
             void refreshFleetProbes(true)
+            scheduleProbeFollowup(node.id, windowId)
           }}
           onOpenDeploy={() => openDeployModal([node.id])}
         />
@@ -1495,6 +1576,7 @@ export default function OverviewView() {
           if (node?.id) {
             void syncStitchedHistory(node.id, windowId, "sync")
             void syncProbeHistory(node.id, windowId, "sync")
+            scheduleProbeFollowup(node.id, windowId)
           }
         }}
       />

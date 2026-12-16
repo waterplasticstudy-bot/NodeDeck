@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # NODEDECK_TELEMETRY_SCHEMA=3
 """NodeDeck v3 Independent Telemetry & Tri-Carrier Probe Daemon (Python 3 stdlib only)."""
+import concurrent.futures
 import errno
 import hashlib
 import ipaddress
@@ -65,11 +66,17 @@ CODE_OK_SUB_MS = 10
 CODE_LOCAL_ERROR = 11
 
 RUNNING = True
+RELOAD_DUE = False
 
 
 def _stop_handler(_signum, _frame):
     global RUNNING
     RUNNING = False
+
+
+def _reload_handler(_signum, _frame):
+    global RELOAD_DUE
+    RELOAD_DUE = True
 
 
 def atomic_write_json(path, obj, mode=0o600):
@@ -621,26 +628,23 @@ def read_paged_stream(stream, from_sec, to_sec, cursor_offset=0, max_rows=MAX_PA
 
 
 def run_trial_batch(payload):
-    """3 秒硬截止 5 轮错峰即时试测（0/300/600/900/1200ms），不写入持久化历史。"""
+    """3.5 秒硬截止 5 轮并发即时试测（三网并行互不拖累），不写入持久化历史。"""
     candidates = payload.get("candidates") or {}
     allow_demo = bool(payload.get("allowDemo", False))
     rounds = 5
-    deadline_ms = int(payload.get("deadlineMs", 3000) or 3000)
+    deadline_ms = int(payload.get("deadlineMs", 3500) or 3500)
     t_start = time.monotonic()
-    deadline = t_start + max(0.5, min(3.0, deadline_ms / 1000.0))
-    results = {}
-    for carrier in ("ct", "cu", "cm"):
-        target = candidates.get(carrier)
-        if not isinstance(target, dict) or not target.get("host"):
-            continue
+    deadline = t_start + max(0.8, min(4.0, deadline_ms / 1000.0))
+
+    def _run_one(carrier, target):
         attempts = []
         completed = 0
         for r in range(rounds):
             remain = deadline - time.monotonic()
-            if remain < 0.25:
+            if remain < 0.2:
                 break
             t_req = dict(target)
-            t_req["timeoutMs"] = min(int(target.get("timeoutMs", 1000) or 1000), int(remain * 1000))
+            t_req["timeoutMs"] = min(int(target.get("timeoutMs", 850) or 850), max(200, int(remain * 1000)))
             code, rtt_us, fam = execute_single_probe(t_req, allow_demo=allow_demo)
             completed += 1
             attempts.append({
@@ -650,14 +654,27 @@ def run_trial_batch(payload):
                 "rttUs": rtt_us,
                 "family": fam,
             })
-            if r + 1 < rounds and (deadline - time.monotonic()) > 0.35:
-                time.sleep(0.08)
-        results[carrier] = {
+            if r + 1 < rounds and (deadline - time.monotonic()) > 0.25:
+                time.sleep(0.05)
+        return carrier, {
             "completed": completed,
             "pending": max(0, rounds - completed),
             "partial": completed < rounds,
             "attempts": attempts,
         }
+
+    tasks = [
+        (c, candidates.get(c))
+        for c in ("ct", "cu", "cm")
+        if isinstance(candidates.get(c), dict) and candidates.get(c).get("host")
+    ]
+    results = {}
+    if tasks:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = [pool.submit(_run_one, c, t) for c, t in tasks]
+            for fut in futs:
+                c, res = fut.result()
+                results[c] = res
     return {
         "startedAtMs": int(time.time() * 1000),
         "rounds": rounds,
@@ -700,8 +717,11 @@ def build_caps_snapshot():
 
 
 def daemon_loop():
+    global RELOAD_DUE
     signal.signal(signal.SIGTERM, _stop_handler)
     signal.signal(signal.SIGINT, _stop_handler)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, _reload_handler)
     os.makedirs(V3_DIR, mode=0o700, exist_ok=True)
     manifest = load_or_init_manifest()
     manifest["epoch"] = int(manifest.get("epoch", 0) or 0) + 1
@@ -714,7 +734,15 @@ def daemon_loop():
     last_prune = time.monotonic()
     next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
 
+    # 启动短预热 2 秒，确保首个采集点即含有效 CPU/吞吐/内核 TCP 重传增量
+    warm_end = time.monotonic() + 2.0
+    while RUNNING and not RELOAD_DUE and time.monotonic() < warm_end:
+        time.sleep(0.2)
+
     while RUNNING:
+        if RELOAD_DUE:
+            RELOAD_DUE = False
+            next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
         tick_start = time.monotonic()
         now_sec = int(time.time())
         policy = load_policy()
@@ -805,6 +833,7 @@ def daemon_loop():
 
                 row_x = [None, None, None]
                 ran_any = False
+                due_jobs = []
                 for c_idx, carrier in enumerate(("ct", "cu", "cm")):
                     t_obj = slots.get(carrier)
                     if not isinstance(t_obj, dict) or not t_obj.get("host"):
@@ -828,11 +857,23 @@ def daemon_loop():
                         if cadence == "budget20m" and int(manifest.get("budgetUsedBytes", 0)) + est_b > ACTIVE_BUDGET_CAP_BYTES:
                             row_x[c_idx] = [CODE_BUDGET_PAUSED, None]
                         else:
-                            code, rtt_us, _fam = execute_single_probe(t_obj, allow_demo=False)
-                            manifest["budgetUsedBytes"] = int(manifest.get("budgetUsedBytes", 0)) + est_b
-                            row_x[c_idx] = [code, rtt_us]
+                            due_jobs.append((c_idx, carrier, t_obj, est_b))
                         next_due[carrier] = tick_start + interval_s
                     manifest["nextDueAtMs"][carrier] = int((time.time() + max(0.0, next_due[carrier] - time.monotonic())) * 1000)
+
+                if due_jobs:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(due_jobs)) as pool:
+                        fut_map = {
+                            pool.submit(execute_single_probe, t_obj, False): (c_idx, est_b)
+                            for c_idx, _carrier, t_obj, est_b in due_jobs
+                        }
+                        for fut, (c_idx, est_b) in fut_map.items():
+                            try:
+                                code, rtt_us, _fam = fut.result()
+                            except Exception:
+                                code, rtt_us = CODE_LOCAL_ERROR, None
+                            manifest["budgetUsedBytes"] = int(manifest.get("budgetUsedBytes", 0)) + est_b
+                            row_x[c_idx] = [code, rtt_us]
 
                 if ran_any:
                     manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
@@ -860,10 +901,10 @@ def daemon_loop():
         except OSError:
             pass
 
-        # 按单调时钟睡至下一 30s 槽位（每秒检查退出信号）
+        # 按单调时钟睡至下一 30s 槽位（收到 SIGHUP 立刻唤醒首测）
         next_tick = tick_start + SAMPLE_INTERVAL_SEC
-        while RUNNING and time.monotonic() < next_tick:
-            time.sleep(min(1.0, max(0.05, next_tick - time.monotonic())))
+        while RUNNING and not RELOAD_DUE and time.monotonic() < next_tick:
+            time.sleep(min(0.5, max(0.05, next_tick - time.monotonic())))
 
 
 def main():
