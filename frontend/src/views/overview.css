@@ -7,14 +7,13 @@
 .quick-actions .glass-btn:not(.btn-primary) { background: var(--card-tint); }
 .ring-card {
   display: flex; flex-direction: column; justify-content: space-between; gap: 11px; padding: var(--gap);
-  background: radial-gradient(ellipse at 15% 95%, color-mix(in srgb, var(--ring) 11%, transparent), transparent 75%), var(--card-tint);
 }
 .ring-card h3 { font-size: 14px; white-space: nowrap; }
 .ring-body { display: flex; align-items: center; gap: clamp(10px, 1.1vw, 20px); }
 .ring-gauge { display: grid; width: min(40%, 79px); aspect-ratio: 1; place-items: center; color: var(--ring); }
 .ring-gauge > * { grid-area: 1 / 1; }
-.ring-gauge > svg:first-child { transform: rotate(-90deg); width: 100%; fill: none; stroke-width: 6; overflow: visible; }
-.ring-arc { filter: drop-shadow(0 0 4px color-mix(in srgb, var(--ring) 34%, var(--accent-soft))); transition: stroke-dashoffset var(--normal) var(--spring); }
+.ring-gauge > svg:first-child { transform: rotate(-90deg); width: 100%; fill: none; stroke-width: 5.5; overflow: visible; }
+.ring-arc { transition: stroke-dashoffset var(--normal) var(--spring); }
 .ring-gauge > .lucide { width: 36%; height: 36%; }
 .ring-body strong { font-size: clamp(27px, 2.4vw, 39px); font-weight: 600; line-height: 1; letter-spacing: -.04em; }
 .ring-body small { font-size: .55em; color: var(--muted); margin-left: 2px; }
@@ -36,10 +35,10 @@
 .live-member > :first-child b { margin-right: auto; font-size: 15px; }
 .live-member > :first-child svg:first-child, .live-member > :nth-child(2) b { color: var(--accent-ink); }
 .live-member > :nth-child(2) .row { gap: 4px; font-size: 12px; }
-.live-member > :nth-child(2) svg:first-child { color: var(--aqua); }
-.live-member > :nth-child(2) svg:last-child { color: var(--accent); margin-left: 5px; }
+.live-member > :nth-child(2) svg:first-child { color: var(--muted); }
+.live-member > :nth-child(2) svg:last-child { color: var(--muted); margin-left: 5px; }
 .exit-choice { min-width: 0; justify-content: flex-start; gap: 8px; border-radius: var(--control-radius); padding: 12px; }
-.exit-choice[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); box-shadow: 0 5px 14px var(--accent-soft); opacity: 1; }
+.exit-choice[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-ink); opacity: 1; }
 .exit-choice .glass-pill { margin-left: auto; }
 .facts { margin: 0; display: grid; gap: 10px; font-size: 13px; }
 .fact { display: flex; gap: 8px; justify-content: space-between; align-items: baseline; }

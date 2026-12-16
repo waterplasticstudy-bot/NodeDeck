@@ -21,7 +21,7 @@
 .mihomo-node-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 248px), 1fr)); gap: 12px; }
 .mihomo-node { display: flex; flex-direction: column; gap: 16px; padding: 16px; min-width: 0; position: relative; transition: transform var(--fast) var(--spring), box-shadow var(--fast) var(--spring); }
 .mihomo-node:hover { transform: translateY(-2px); }
-.mihomo-node.is-selected { background: linear-gradient(140deg, var(--accent-soft), transparent), var(--surface); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 54%, transparent), 0 5px 22px color-mix(in srgb, var(--accent) 10%, transparent); }
+.mihomo-node.is-selected { background: color-mix(in srgb, var(--accent) 6%, var(--surface)); border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
 .mihomo-selected { color: var(--accent); }
 .mihomo-node-copy { display: grid; gap: 5px; flex: 1; }
 .mihomo-node-copy strong { font-size: 14px; font-weight: 600; line-height: 1.55; overflow-wrap: anywhere; }
@@ -41,7 +41,7 @@
 .mihomo-probe { display: flex; align-items: flex-start; flex-direction: column; gap: 12px; min-width: 0; padding: 15px; }
 .mihomo-probe strong, .mihomo-probe small { overflow-wrap: anywhere; }
 .mihomo-dot { width: 7px; height: 7px; border-radius: var(--pill-radius); flex-shrink: 0; }
-.mihomo-dot.is-good { background: var(--good); box-shadow: 0 0 10px color-mix(in srgb, var(--good) 45%, transparent); }
+.mihomo-dot.is-good { background: var(--good); }
 .mihomo-dot.is-failed { background: var(--danger); }
 :root[data-layout="mobile"] .mihomo-node-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 :root[data-layout="mobile"] .mihomo-node { padding: 12px; }

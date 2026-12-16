@@ -82,41 +82,51 @@ function health(value?: number, traffic = false): { status: string; tone: Tone }
   return { status: "正常", tone: "good" }
 }
 
+function ringColor(tone: Tone) {
+  if (tone === "danger") return "var(--danger)"
+  if (tone === "warn") return "var(--warn)"
+  return "var(--accent)"
+}
+
 function Indicators({ data, node, exits }: { data: Overview; node: ManagedNode; exits?: NatExits }) {
   const { cpu, mem, memTotal, memUsed, disk } = metrics(data)
   const traffic = totalTraffic(data, node, exits)
   const load = data.cpu?.load?.join(" · ") || data.system?.loadAvg || data.load
+  const cpuHealth = health(cpu)
+  const memHealth = health(mem)
+  const diskHealth = health(disk)
+  const trafficHealth = health(traffic.percent, true)
   return (
     <div className="overview-rings">
       <GlassRingCard
         title="CPU 占用"
         percent={cpu}
-        color="var(--accent)"
+        color={ringColor(cpuHealth.tone)}
         icon={Cpu}
-        {...health(cpu)}
+        {...cpuHealth}
         caption={load ? "负载 " + load : data.os || data.system?.os || "处理器"}
       />
       <GlassRingCard
         title="内存占用"
         percent={mem}
-        color="var(--violet)"
+        color={ringColor(memHealth.tone)}
         icon={MemoryStick}
-        {...health(mem)}
+        {...memHealth}
         caption={formatBytes(memUsed) + " / " + formatBytes(memTotal)}
       />
       <GlassRingCard
         title="磁盘占用"
         percent={disk}
-        color="var(--aqua)"
+        color={ringColor(diskHealth.tone)}
         icon={HardDrive}
-        {...health(disk)}
+        {...diskHealth}
         caption={
           data.disk
             ? formatBytes(data.disk.used) + " / " + formatBytes(data.disk.total)
             : data.system?.os.split(" (")[0] || "文件系统"
         }
       />
-      <GlassRingCard {...traffic} color="var(--apricot)" icon={Gauge} {...health(traffic.percent, true)} />
+      <GlassRingCard {...traffic} color={ringColor(trafficHealth.tone)} icon={Gauge} {...trafficHealth} />
     </div>
   )
 }
@@ -504,7 +514,7 @@ export default function OverviewView() {
               format={percentText}
               series={[
                 { key: "cpu", label: "CPU", color: "var(--accent)" },
-                { key: "mem", label: "内存", color: "var(--violet)" },
+                { key: "mem", label: "内存", color: "var(--series-2)" },
               ]}
             />
             <GlassDualAreaChart
@@ -513,8 +523,8 @@ export default function OverviewView() {
               samples={samples}
               format={formatRate}
               series={[
-                { key: "rx", label: "下行", color: "var(--aqua)" },
-                { key: "tx", label: "上行", color: "var(--accent)" },
+                { key: "rx", label: "下行", color: "var(--accent)" },
+                { key: "tx", label: "上行", color: "var(--aqua)" },
               ]}
             />
           </div>

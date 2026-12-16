@@ -53,11 +53,11 @@ export const uiConfig = {
     chartRowMinPx: 790, // 内容区达到此宽度时，两幅曲线并排
   },
   glass: {
-    blurPx: 26, // 玻璃卡片的背景模糊半径
-    capsuleBlurPx: 32, // 导航、状态胶囊和浮层的背景模糊半径
-    saturatePct: 185, // 背景饱和度百分比，增强透过玻璃的环境色
-    cardRadiusPx: 20, // 一级卡片和弹窗圆角
-    sidebarRadiusPx: 26, // 悬浮导航外沿圆角
+    blurPx: 22, // 玻璃卡片的背景模糊半径
+    capsuleBlurPx: 28, // 导航、状态胶囊和浮层的背景模糊半径
+    saturatePct: 120, // 克制的背景饱和度，保持清透水晶质感而不过曝发脏
+    cardRadiusPx: 18, // 一级卡片和弹窗圆角
+    sidebarRadiusPx: 24, // 悬浮导航外沿圆角
     capsuleRadiusPx: 999, // 全圆端胶囊半径
     controlRadiusPx: 12, // 输入框、内层单元与图标按钮圆角
   },
@@ -67,7 +67,6 @@ export const uiConfig = {
     springEase: "cubic-bezier(0.22, 1, 0.36, 1)", // 所有弹簧动画的缓动曲线
     spinMs: 900, // 加载图标旋转一周的毫秒数
     pulseMs: 2200, // 在线状态呼吸周期（毫秒）
-    driftMs: 24000, // 画布极光单程漂移时长（毫秒）
   },
   layout: {
     sidebarNormalPx: 252, // 桌面导航宽度
@@ -125,7 +124,6 @@ export function applyUiConfigCssVars() {
     spring: motion.springEase,
     spin: motion.spinMs + "ms",
     pulse: motion.pulseMs + "ms",
-    drift: motion.driftMs + "ms",
     "sidebar-normal": layout.sidebarNormalPx + "px",
     "sidebar-compact": layout.sidebarCompactPx + "px",
     "page-gap": layout.pageGapPx + "px",

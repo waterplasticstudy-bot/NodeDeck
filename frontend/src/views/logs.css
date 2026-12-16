@@ -3,6 +3,6 @@
 .log-search input[type="search"] { padding-left: 34px; width: 100%; }
 .logs-view .log-card { min-height: 280px; flex: 1; }
 .log-card h2 { max-width: 100%; }
-.log-lines { flex: 1; overflow: auto; padding: var(--gap); background: color-mix(in srgb, var(--panel) 45%, transparent); border: 1px solid var(--line); border-radius: var(--control-radius); box-shadow: inset 0 2px 7px #1223430a; }
+.log-lines { flex: 1; overflow: auto; padding: var(--gap); background: color-mix(in srgb, var(--panel) 45%, transparent); border: 1px solid var(--line); border-radius: var(--control-radius); box-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.04); }
 .log-lines > [data-tone], .log-lines > div:not(.empty-state) { font: 13px/1.85 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; color: var(--tone, var(--ink)); }
 .log-lines > [data-tone="accent"] { color: color-mix(in srgb, var(--accent-ink) 40%, var(--ink)); }

@@ -1,7 +1,7 @@
 .settings-grid { display: grid; gap: var(--gap); align-items: start; min-width: 0; }
 :root[data-split] .settings-grid { grid-template-columns: minmax(255px, .7fr) minmax(0, 1.65fr); }
 .settings-grid fieldset { padding: 0; margin: 0; border: 0; }
-.settings-appearance .swatches button[aria-pressed="true"] { box-shadow: 0 3px 16px color-mix(in srgb, var(--solid) 55%, transparent); }
+.settings-appearance .swatches button[aria-pressed="true"] { box-shadow: var(--soft-shadow); }
 .settings-appearance .compact-choice input { appearance: none; height: 20px; width: 34px; border-radius: var(--pill-radius); padding: 2px; margin: 0; background: var(--track); cursor: pointer; transition: background var(--fast); }
 .settings-appearance .compact-choice input::after { content: ""; display: block; background: white; width: 16px; height: 16px; border-radius: inherit; box-shadow: var(--soft-shadow); transition: transform var(--normal) var(--spring); }
 .settings-appearance .compact-choice input:checked { background: var(--solid); }

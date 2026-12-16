@@ -13,7 +13,6 @@ interface RingProps {
   tone: Tone
 }
 export function GlassRingCard({ title, icon: Icon, percent, color, caption, status, tone }: RingProps) {
-  const id = useId()
   return (
     <GlassCard className="ring-card" style={{ "--ring": color } as CSSProperties}>
       <div className="row between">
@@ -23,12 +22,6 @@ export function GlassRingCard({ title, icon: Icon, percent, color, caption, stat
       <div className="ring-body">
         <div className="ring-gauge">
           <svg viewBox="0 0 80 80" aria-hidden="true">
-            <defs>
-              <linearGradient id={id} x1="0" y1="0" x2="1" y2="1">
-                <stop stopColor="var(--ring)" />
-                <stop offset="1" stopColor="color-mix(in srgb, var(--ring), white 36%)" />
-              </linearGradient>
-            </defs>
             <circle cx="40" cy="40" r="34" stroke="var(--track)" />
             {percent != null && percent > 0 && (
               <circle
@@ -37,7 +30,7 @@ export function GlassRingCard({ title, icon: Icon, percent, color, caption, stat
                 cy="40"
                 r="34"
                 pathLength="100"
-                stroke={"url(#" + id + ")"}
+                stroke="var(--ring)"
                 strokeLinecap="round"
                 strokeDasharray="100"
                 strokeDashoffset={100 - clampPct(percent)}
@@ -190,13 +183,12 @@ export function GlassDualAreaChart({ title, icon: Icon, samples, series, format,
                 <g key={line.key}>
                   <defs>
                     <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
-                      <stop stopColor={line.color} stopOpacity=".28" />
-                      <stop offset="1" stopColor={line.color} stopOpacity=".012" />
+                      <stop stopColor={line.color} stopOpacity=".13" />
+                      <stop offset="1" stopColor={line.color} stopOpacity=".01" />
                     </linearGradient>
                   </defs>
                   <path d={d + " V" + bottom + " H" + first.x + " Z"} fill={"url(#" + gradient + ")"} />
-                  <path d={d} fill="none" stroke={line.color} strokeWidth="2.4" strokeLinecap="round" />
-                  <circle cx={last.x} cy={last.y} r="6" fill={line.color} opacity=".15" />
+                  <path d={d} fill="none" stroke={line.color} strokeWidth="2" strokeLinecap="round" />
                   <circle cx={last.x} cy={last.y} r="3" fill={line.color} />
                 </g>
               )

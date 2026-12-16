@@ -1,45 +1,42 @@
-/* 主题及语义色。尺寸、时序和断点由 uiConfig 注入。 */
+/* 主题及语义色（克制清透的 iOS 26 / 鸿蒙 NEXT 晶透玻璃体系）。尺寸、时序和断点由 uiConfig 注入。 */
 :root {
   color-scheme: light;
   --font: "Segoe UI Variable Display", "Segoe UI Variable Text", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
-  --base: #edf4ff;
-  --sky: #9edbff;
-  --lilac: #c9b9ff;
-  --mint: #9debdc;
-  --pearl: #fffdfd;
-  --ink: #172a46;
-  --muted: #50647f;
-  --line: #54719b26;
-  --track: #7b9bc52b;
-  --good: #087b60;
-  --warn: #a55c0a;
-  --danger: #c43551;
-  --aqua: #00a99a;
-  --violet: #8861ea;
-  --apricot: #f3923d;
-  --panel: #f9fcff;
-  --surface: #ffffff69;
-  --hover: #ffffffb0;
-  --card-tint: linear-gradient(126deg, #ffffffa8, #ffffff58 54%, #f4fbff7a);
-  --capsule-tint: linear-gradient(144deg, #ffffffb5, #f4f9ff6b 55%, #ffffff91);
-  --lip: #ffffffca;
-  --edge-hi: #fff;
-  --edge-lo: #ffffffad;
-  --edge-mid: #b4cbea32;
-  --shadow: 0 3px 7px #38598507, 0 14px 34px -12px #375b921e;
-  --float-shadow: 0 3px 8px #395d8810, 0 17px 42px -12px #375b9236;
-  --soft-shadow: inset 0 1px 0 var(--lip), 0 2px 4px #2c4a710c, 0 5px 12px #2c4a7108;
-  --accent: light-dark(#2868ed, #76acff);
-  --solid: #2364df;
+  --base: #f2f4f7;
+  --canvas-hi: #ffffff;
+  --canvas-lo: #e7ebf2;
+  --ink: #111827;
+  --muted: #64748b;
+  --line: rgba(15, 23, 42, 0.08);
+  --track: rgba(15, 23, 42, 0.075);
+  --good: #168a5a;
+  --warn: #c26a0a;
+  --danger: #d1384c;
+  --aqua: #0d9488;
+  --series-2: #64748b;
+  --panel: #ffffff;
+  --surface: rgba(255, 255, 255, 0.72);
+  --hover: rgba(255, 255, 255, 0.96);
+  --card-tint: linear-gradient(180deg, rgba(255, 255, 255, 0.86), rgba(255, 255, 255, 0.78));
+  --capsule-tint: linear-gradient(180deg, rgba(255, 255, 255, 0.92), rgba(248, 250, 252, 0.84));
+  --lip: rgba(255, 255, 255, 0.96);
+  --edge-hi: rgba(255, 255, 255, 0.98);
+  --edge-lo: rgba(15, 23, 42, 0.08);
+  --edge-mid: rgba(15, 23, 42, 0.05);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.04), 0 8px 24px -12px rgba(15, 23, 42, 0.09);
+  --float-shadow: 0 2px 6px rgba(15, 23, 42, 0.05), 0 14px 32px -14px rgba(15, 23, 42, 0.12);
+  --soft-shadow: inset 0 1px 0 var(--lip), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --accent: light-dark(#007aff, #0a84ff);
+  --solid: #007aff;
   --gap: var(--page-gap);
   --pad: calc(var(--gap) + 4px);
   --chart-height: var(--chart-normal);
   --sidebar-width: var(--sidebar-normal);
-  --accent-ink: color-mix(in srgb, var(--accent) 84%, var(--ink));
-  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
-  --accent-glow: color-mix(in srgb, var(--accent) 26%, transparent);
-  --primary: linear-gradient(135deg, color-mix(in srgb, var(--solid), white 14%), var(--solid) 72%, color-mix(in srgb, var(--solid), #392589 19%));
+  --accent-ink: color-mix(in srgb, var(--accent) 88%, var(--ink));
+  --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  --accent-glow: color-mix(in srgb, var(--accent) 22%, transparent);
+  --primary: linear-gradient(180deg, color-mix(in srgb, var(--solid), white 8%), var(--solid));
   font: 400 14px/1.5 var(--font);
   font-variant-numeric: tabular-nums;
   font-synthesis: none;
@@ -49,40 +46,37 @@
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --base: #070A12;
-  --sky: #103c77;
-  --lilac: #3b236a;
-  --mint: #074e46;
-  --pearl: #0d1527;
-  --ink: #ecf3ff;
-  --muted: #abbbd3;
-  --line: #b3cffa23;
-  --track: #a4bce423;
-  --good: #50dbad;
-  --warn: #ffc079;
-  --danger: #ff8193;
-  --aqua: #27dbc3;
-  --violet: #b59bff;
-  --apricot: #ffb467;
-  --panel: #172136;
-  --surface: #abcaff0d;
-  --hover: #bdd7ff1c;
-  --card-tint: linear-gradient(130deg, #29365080, #151f356e 53%, #19243c80);
-  --capsule-tint: linear-gradient(145deg, #303d576e, #141e32a8 60%, #27324d78);
-  --lip: #ffffff14;
-  --edge-hi: #e8f3ff4d;
-  --edge-lo: #b7d8ff29;
-  --edge-mid: #728ba40b;
-  --shadow: 0 3px 8px #0002, 0 16px 38px -10px #0004;
-  --float-shadow: 0 4px 12px #0003, 0 18px 54px -10px #0007;
-  --soft-shadow: inset 0 1px 0 var(--lip), 0 2px 5px #0001, 0 6px 14px #0002;
+  --base: #0b0d12;
+  --canvas-hi: #141923;
+  --canvas-lo: #080a0e;
+  --ink: #f1f5f9;
+  --muted: #94a3b8;
+  --line: rgba(255, 255, 255, 0.08);
+  --track: rgba(255, 255, 255, 0.08);
+  --good: #34d399;
+  --warn: #fbbf24;
+  --danger: #f87171;
+  --aqua: #2dd4bf;
+  --series-2: #94a3b8;
+  --panel: #161922;
+  --surface: rgba(255, 255, 255, 0.045);
+  --hover: rgba(255, 255, 255, 0.085);
+  --card-tint: linear-gradient(180deg, rgba(28, 32, 42, 0.82), rgba(20, 23, 31, 0.76));
+  --capsule-tint: linear-gradient(180deg, rgba(32, 37, 49, 0.88), rgba(22, 26, 35, 0.82));
+  --lip: rgba(255, 255, 255, 0.09);
+  --edge-hi: rgba(255, 255, 255, 0.16);
+  --edge-lo: rgba(255, 255, 255, 0.06);
+  --edge-mid: rgba(255, 255, 255, 0.04);
+  --shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -12px rgba(0, 0, 0, 0.42);
+  --float-shadow: 0 2px 8px rgba(0, 0, 0, 0.30), 0 16px 38px -14px rgba(0, 0, 0, 0.52);
+  --soft-shadow: inset 0 1px 0 var(--lip), 0 1px 3px rgba(0, 0, 0, 0.22);
 }
-[data-accent="teal"], [data-swatch="teal"] { --accent: light-dark(#008686, #47d5cc); --solid: #007c80; }
-[data-accent="purple"], [data-swatch="purple"] { --accent: light-dark(#7d45db, #b995ff); --solid: #7640d6; }
-[data-accent="green"], [data-swatch="green"] { --accent: light-dark(#16814d, #64d99a); --solid: #128350; }
-[data-accent="orange"], [data-swatch="orange"] { --accent: light-dark(#c35d0d, #ffab64); --solid: #bf570c; }
-[data-accent="slate"], [data-swatch="slate"] { --accent: light-dark(#506582, #b3c7e0); --solid: #536781; }
-[data-swatch="blue"] { --solid: #2364df; }
+[data-accent="teal"], [data-swatch="teal"] { --accent: light-dark(#0d9488, #2dd4bf); --solid: #0d9488; }
+[data-accent="purple"], [data-swatch="purple"] { --accent: light-dark(#6d4aff, #a78bfa); --solid: #6d4aff; }
+[data-accent="green"], [data-swatch="green"] { --accent: light-dark(#15803d, #4ade80); --solid: #16a34a; }
+[data-accent="orange"], [data-swatch="orange"] { --accent: light-dark(#d97706, #fb923c); --solid: #ea580c; }
+[data-accent="slate"], [data-swatch="slate"] { --accent: light-dark(#475569, #94a3b8); --solid: #475569; }
+[data-swatch="blue"] { --solid: #007aff; }
 [data-tone="good"] { --tone: var(--good); }
 [data-tone="warn"] { --tone: var(--warn); }
 [data-tone="danger"] { --tone: var(--danger); }
