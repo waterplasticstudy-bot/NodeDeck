@@ -837,6 +837,8 @@ export interface CachedNodeTelemetry {
   overview?: Overview | null;
   sharing?: NodeSharingSummary | null;
   storageHealth?: StorageHealth | null;
+  probeSummary?: FleetPill | null;
+  agentCaps?: AgentCaps | null;
   samples: TelemetrySample[];
 }
 
@@ -1029,4 +1031,514 @@ export interface RemotePanelSnapshot {
   version: JsonValue;
   connections: JsonValue;
   rules: JsonValue;
+}
+
+// ---------- v3 遥测缝合、三网质量探针、3 秒对比测速与嵌入式批量部署契约 ----------
+
+export type Carrier = 'ct' | 'cu' | 'cm';
+export type Tri<T> = Record<Carrier, T>;
+export type WindowId = '15m' | '1h' | '6h' | '1d' | '7d';
+export type ProbeProto = 'tcping' | 'icmp';
+export type ProbeCadenceMode = 'budget20m' | 'highFreq60s';
+export type DataSource = 'local' | 'remote' | 'merged' | 'demo';
+export type MetricId = 'cpu' | 'mem' | 'disk' | 'rx' | 'tx';
+export type GapReason =
+  | 'unknown'
+  | 'daemonOffline'
+  | 'reboot'
+  | 'collectionFailed'
+  | 'clockJump'
+  | 'retention'
+  | 'budgetPaused'
+  | 'diskGuard'
+  | 'corruptRecord'
+  | 'dnsError'
+  | 'unsupported'
+  | 'notInstalled'
+  | 'readFailed';
+
+export interface GapSpan {
+  from: number;
+  to: number;
+  reason?: GapReason;
+  tracks: string[];
+  evidence: 'confirmed' | 'inferred' | 'unavailable';
+}
+
+export interface SourceSpan {
+  from: number;
+  to: number;
+  tracks: string[];
+  source: DataSource;
+  resolutionMs: number;
+  coarse: boolean;
+  epoch: string;
+}
+
+export interface TelemetryQuery {
+  nodeId: string;
+  window: WindowId;
+  plotWidthPx: number;
+  mode: 'cacheOnly' | 'sync' | 'reproject';
+  requestId: string;
+  frameId?: string;
+}
+
+export interface StorageStreamRange {
+  stream: string;
+  oldestMs: number | null;
+  newestMs: number | null;
+  effectiveCoverageMs: number;
+  evictedBeforeMs: number | null;
+  reason: string | null;
+}
+
+export interface StorageBudget {
+  usedBytes: number;
+  reservedBytes: number;
+  limitBytes: number;
+  metering: string;
+  resetAtMs: number | null;
+}
+
+export interface StorageV3 {
+  requestedDays: number;
+  usedBytes: number;
+  maxBytes: number;
+  ledgerBytes: number;
+  metricsBytes: number;
+  probeBytes: number;
+  reservedBytes: number;
+  otherBytes: number;
+  allocatedBytes: number;
+  diskFreeBytes: number;
+  diskUsedPct: number | null;
+  guard: string;
+  ranges: StorageStreamRange[];
+  budget: StorageBudget;
+  problems: { code: string; severity: string; message: string }[];
+}
+
+export interface FrameMeta {
+  schemaVersion: number;
+  nodeId: string;
+  requestId: string;
+  frameId: string;
+  bindingId: string;
+  window: WindowId;
+  asOfMs: number;
+  startMs: number;
+  endMs: number;
+  windowMs: number;
+  bucketMs: number;
+  source: DataSource;
+  sources: SourceSpan[];
+  gaps: GapSpan[];
+  stale: boolean;
+  partial: boolean;
+  coveragePct: number | null;
+  lastSyncAtMs: number | null;
+  clockUncertaintyMs: number | null;
+  warnings: string[];
+  storage: StorageV3 | null;
+}
+
+export interface TelemetryPoint {
+  t: number;
+  v: number;
+  vMax?: number;
+  vMin?: number;
+  peakAtMs?: number;
+  n: number;
+  coveredMs: number;
+  coarse: boolean;
+  partial: boolean;
+}
+
+export interface TelemetrySeries {
+  id: MetricId;
+  label: string;
+  colorVar: string;
+  role?: 'primary' | 'secondary' | string;
+  points: TelemetryPoint[];
+  drawIndices: number[];
+  peakIndices: number[];
+  unit: 'pct' | 'Bps' | string;
+  current: number | null;
+  mean: number | null;
+  p95: number | null;
+}
+
+export interface TelemetryFrame extends FrameMeta {
+  series: TelemetrySeries[];
+  summary: {
+    avgDown?: number;
+    avgUp?: number;
+    p95Down?: number;
+    p95Up?: number;
+  };
+}
+
+export type ProbeState =
+  | 'ok'
+  | 'partial'
+  | 'timeout'
+  | 'refused'
+  | 'unreachable'
+  | 'dnsError'
+  | 'denied'
+  | 'unsupported'
+  | 'budgetPaused'
+  | 'skipped'
+  | 'disabled'
+  | 'warming'
+  | 'stale'
+  | 'parseError'
+  | 'localError'
+  | 'cancelled';
+
+export interface CarrierSample {
+  rttAvg: number | null;
+  rttMin: number | null;
+  rttP95: number | null;
+  rttMax: number | null;
+  jitterMs: number | null;
+  lossPct: number | null;
+  sent: number;
+  recv: number;
+  timed: number;
+  lost: number;
+  attempted: number;
+  refused: number;
+  unreachable: number;
+  unknownAttempts: number;
+  pairCount: number;
+  connectFailPct: number | null;
+  state: ProbeState;
+  targetVersion: string;
+  endpointEpoch: string;
+  effectiveProto: ProbeProto;
+  family: string;
+  intervalMs: number;
+  lastAtMs: number | null;
+  lastSuccessAtMs: number | null;
+  lossPeakPct: number | null;
+  lossEvents: number;
+  deltaPrevMs: number | null;
+  precisionMs: number | null;
+  lowN: boolean;
+  flags: string[];
+}
+
+export interface KernelRatio {
+  num: string;
+  den: string;
+  pct: number | null;
+  peakPct: number | null;
+  peakAtMs: number | null;
+  count: number;
+  coveredMs: number;
+}
+
+export interface ProbeBucket {
+  t: number;
+  ct?: CarrierSample;
+  cu?: CarrierSample;
+  cm?: CarrierSample;
+  tcpRetransPct: number | null;
+  nicDropPct: number | null;
+  rxDropPct: number | null;
+  txDropPct: number | null;
+  tcpRetransPeakPct: number | null;
+  nicDropPeakPct: number | null;
+  kernel: {
+    tcp: KernelRatio | null;
+    rx: KernelRatio | null;
+    tx: KernelRatio | null;
+    nic: KernelRatio | null;
+  };
+  parts?: { carrier: Carrier; from: number; to: number; sample: CarrierSample }[];
+  partial: boolean;
+}
+
+export interface ProbeEvent {
+  from: number;
+  to: number;
+  track: string;
+  kind: string;
+  pct: number | null;
+  num: string;
+  den: string;
+  count: number;
+  severity: 'info' | 'warn' | 'danger' | string;
+  breakLine: boolean;
+  version: string;
+}
+
+export interface CarrierSummary {
+  sample: CarrierSample | null;
+  score: number | null;
+  grade: 'A' | 'B' | 'C' | string | null;
+  provisional: boolean;
+  reason: string | null;
+  coveragePct: number | null;
+}
+
+export interface ProbeThresholds {
+  lossOnLine: number;
+  lossAlarm: number;
+  lossBreak: number;
+  retransWarn: number;
+  retransDanger: number;
+}
+
+export interface ProbeFrame extends FrameMeta {
+  buckets: ProbeBucket[];
+  events: ProbeEvent[];
+  scores: Tri<number | null>;
+  carriers: Tri<CarrierSummary>;
+  drawIndices: Tri<number[]>;
+  tcpP95Pct: number | null;
+  tcpCurrentPct: number | null;
+  thresholds: ProbeThresholds;
+}
+
+export interface ProbeTarget {
+  host: string;
+  proto: ProbeProto;
+  port?: number;
+  timeoutMs: number;
+}
+
+export interface CatalogTarget {
+  id: string;
+  carrier: Carrier;
+  name: string;
+  region: string;
+  provenance: string;
+  verifiedAtMs: number | null;
+  target: ProbeTarget;
+  fallback: ProbeTarget | null;
+}
+
+export type ProbeSlot = { mode: 'inherit' } | { mode: 'off' } | { mode: 'use'; id: string };
+
+export interface ApprovedEndpoint {
+  host: string;
+  proto: ProbeProto;
+  port?: number;
+}
+
+export interface ProbePolicy {
+  version: number;
+  revision: string;
+  enabled: boolean;
+  preset: string;
+  primary: Carrier | null;
+  cadenceMode: ProbeCadenceMode;
+  baselineRttMs: number;
+  catalog: CatalogTarget[];
+  defaults: Tri<string | null>;
+  overrides: Record<string, Tri<ProbeSlot>>;
+  approvedEndpoints: ApprovedEndpoint[];
+}
+
+export interface MonitoringConfig {
+  version: number;
+  liveWindow: string;
+  backgroundEnabled: boolean;
+  backgroundNodeIds: string[];
+  bindingIds: Record<string, string>;
+}
+
+export interface Failure {
+  code: string;
+  error: string;
+  retryable: boolean;
+  retryAfterMs: number | null;
+}
+
+export interface AgentCaps {
+  nodeId: string;
+  bindingId: string;
+  installationId: string | null;
+  status: 'unknown' | 'absent' | 'legacy' | 'ready' | 'degraded' | 'liveOnly' | 'offline' | string;
+  agentSchema: number | null;
+  historySchema: number | null;
+  ledgerFormat: number | null;
+  transport: string;
+  supervisor: string;
+  methods: ProbeProto[];
+  features: string[];
+  limitations: string[];
+  lastHeartbeatAtMs: number | null;
+  effectiveIntervalMs: Tri<number | null>;
+  nextDueAtMs: Tri<number | null>;
+  desiredRevision: string;
+  appliedRevision: string | null;
+}
+
+export interface TargetSnapshot {
+  nodeId: string;
+  policy: ProbePolicy;
+  effective: Tri<ProbeTarget | null>;
+  applied: Tri<ProbeTarget | null> | null;
+  caps: AgentCaps;
+  syncError: string | null;
+}
+
+export interface SaveTargetsInput {
+  nodeId: string;
+  expectedRevision: string;
+  clientRequestId: string;
+  scope: 'global' | 'node';
+  policy: ProbePolicy;
+  applyNodeIds: string[];
+}
+
+export interface SaveTargetRow {
+  nodeId: string;
+  state: string;
+  operationId: string;
+  appliedRevision: string | null;
+  nextDueAtMs: Tri<number | null>;
+  error: Failure | null;
+}
+
+export interface SaveTargetsResult {
+  savedRevision: string;
+  snapshot: TargetSnapshot;
+  rows: SaveTargetRow[];
+}
+
+export interface FleetCarrierPill {
+  state: ProbeState;
+  rttAvg: number | null;
+  jitterMs: number | null;
+  lossPct: number | null;
+  sent: number;
+  recv: number;
+  lastAtMs: number | null;
+  lastSuccessAtMs: number | null;
+  score: number | null;
+  stale: boolean;
+  spark5m: { t: number; v: number | null }[];
+}
+
+export interface FleetPill {
+  nodeId: string;
+  bindingId: string;
+  asOfMs: number;
+  stale: boolean;
+  carriers: Tri<FleetCarrierPill>;
+  maxLossPct: number | null;
+  worstCarrier: Carrier | null;
+  tcpRetransPct: number | null;
+  tcpRetransPeakPct: number | null;
+  nicDropPct: number | null;
+  caps: AgentCaps;
+  error: Failure | null;
+}
+
+export interface TrialInput {
+  nodeId: string;
+  bindingId: string;
+  expectedRevision: string;
+  clientRequestId: string;
+  candidates: Tri<ProbeTarget | null>;
+}
+
+export interface TrialRow {
+  carrier: Carrier;
+  candidate: CarrierSample;
+  baseline: CarrierSample | null;
+  baselineFromMs: number;
+  baselineToMs: number;
+  baselineCoveragePct: number | null;
+  differentTarget: boolean;
+  comparable: boolean;
+  reason: string | null;
+  deltaRttMs: number | null;
+  deltaJitterMs: number | null;
+  deltaLossPp: number | null;
+  completed: number;
+  pending: number;
+  partial: boolean;
+  recommendation: 'candidateBetter' | 'keepCurrent' | 'insufficient' | 'inconclusive' | string;
+}
+
+export interface TrialResult {
+  trialId: string;
+  nodeId: string;
+  clientRequestId: string;
+  startedAtMs: number;
+  deadlineMs: number;
+  rounds: number;
+  rows: TrialRow[];
+  partial: boolean;
+}
+
+export interface DeployPlanRow {
+  nodeId: string;
+  bindingId: string;
+  caps: AgentCaps;
+  eligible: boolean;
+  action: 'install' | 'upgrade' | 'repair' | 'skip' | 'blocked' | string;
+  requiredBytes: number;
+  impact: string[];
+  error: Failure | null;
+}
+
+export interface DeployPlan {
+  planId: string;
+  planHash: string;
+  expiresAtMs: number;
+  concurrency: number;
+  assetSha256: string;
+  rows: DeployPlanRow[];
+}
+
+export interface DeployInput {
+  planId: string;
+  planHash: string;
+  clientRequestId: string;
+  nodeIds: string[];
+  expectedRevision: string;
+  telemetryOnly: boolean;
+}
+
+export interface DeployRow {
+  nodeId: string;
+  operationId: string;
+  phase: string;
+  retryable: boolean;
+  previousVersion: number | null;
+  runningVersion: number | null;
+  startedAtMs: number | null;
+  endedAtMs: number | null;
+  firstSampleAtMs: number | null;
+  error: Failure | null;
+  warnings: string[];
+}
+
+export interface DeployJob {
+  jobId: string;
+  revision: number;
+  concurrency: number;
+  startedAtMs: number;
+  endedAtMs: number | null;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  rows: DeployRow[];
+}
+
+export interface AgentDeployEvent {
+  jobId: string;
+  revision: number;
+  row: DeployRow;
+  completed: number;
+  total: number;
 }

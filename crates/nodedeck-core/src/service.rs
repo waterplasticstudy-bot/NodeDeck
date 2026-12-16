@@ -18,6 +18,7 @@ use crate::config_store::{
 };
 use crate::dns_check::{self, DnsVerifyReport};
 use crate::mihomo::MihomoClient;
+use crate::probe_service::{DeployProgressCallback, ProbeService};
 use crate::provision::{self, InstallReport, InstallSingboxRequest, PreflightReport};
 use crate::ssh_client::{
     launch_ssh_key_wizard, probe_ssh_target_quick_fill, PersistentSshClient, SshTarget,
@@ -44,6 +45,10 @@ use nodedeck_domain::constants::{
 use nodedeck_domain::model::{
     AppConfig, CoreError, ExportPresetConfig, MemberPolicy, NatNodeConfig, ProviderAccountConfig,
     TerminalSnippet, TrafficSnapshot, TrustedCidrEntry,
+};
+use nodedeck_domain::telemetry_agg::{
+    DeployInput, DeployJob, DeployPlan, FleetPill, ProbeFrame, SaveTargetsInput, SaveTargetsResult,
+    TargetSnapshot, TelemetryFrame, TelemetryQuery, TrialInput, TrialResult,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -266,6 +271,7 @@ pub struct NodeDeckCore {
     pub mihomo: MihomoClient,
     pub tunnels: TunnelManager,
     pub terminal: TerminalManager,
+    pub probe: Arc<ProbeService>,
     prev_net: Mutex<HashMap<String, NetSample>>,
 }
 
@@ -277,16 +283,20 @@ impl Default for NodeDeckCore {
 
 impl NodeDeckCore {
     pub fn new() -> Self {
+        let ssh = Arc::new(PersistentSshClient::new());
+        let probe = Arc::new(ProbeService::new(Arc::clone(&ssh)));
         Self {
-            ssh: Arc::new(PersistentSshClient::new()),
+            ssh,
             mihomo: MihomoClient::new(),
             tunnels: TunnelManager::new(),
             terminal: TerminalManager::new(),
+            probe,
             prev_net: Mutex::new(HashMap::new()),
         }
     }
 
     pub async fn shutdown(&self) {
+        self.probe.shutdown().await;
         self.terminal.close_all();
         self.tunnels.close_all().await;
         self.ssh.reset().await;
@@ -401,7 +411,13 @@ impl NodeDeckCore {
                 next.member_policy_version = cfg.member_policy_version;
                 next.member_policies = std::mem::take(&mut cfg.member_policies);
                 next.terminal_snippets = std::mem::take(&mut cfg.terminal_snippets);
+                next.monitoring = std::mem::take(&mut cfg.monitoring);
+                next.probe_policy = std::mem::take(&mut cfg.probe_policy);
             } else {
+                // 防止普通偏好保存的旧全量快照覆盖更新过的探针策略
+                if next.probe_policy.revision == "rev-0" && cfg.probe_policy.revision != "rev-0" {
+                    next.probe_policy = std::mem::take(&mut cfg.probe_policy);
+                }
                 cfg.extra.append(&mut next.extra);
             }
             next.extra = std::mem::take(&mut cfg.extra);
@@ -662,6 +678,7 @@ impl NodeDeckCore {
             if let Some(v) = delta.rx_drop_delta { net.insert("rxDropDelta".into(), json!(v)); }
             if let Some(v) = delta.tx_drop_delta { net.insert("txDropDelta".into(), json!(v)); }
             if let Some(v) = delta.rx_drop_pct { net.insert("rxDropPct".into(), json!(v)); }
+            if let Some(v) = delta.tx_drop_pct { net.insert("txDropPct".into(), json!(v)); }
             if let Some(v) = delta.wg_rx_bps {
                 if let Some(wg) = net.get_mut("wireguard").and_then(Value::as_object_mut) {
                     wg.insert("rxBps".into(), json!(v));
@@ -1562,6 +1579,78 @@ impl NodeDeckCore {
         let dir = exports_root_dir();
         let _ = std::fs::create_dir_all(&dir);
         open::that(&dir).map_err(|e| CoreError::new("OPEN_ERR", format!("打开导出目录失败: {e}"), None))
+    }
+
+    // ---------- v3 遥测缝合、三网探针、3 秒试测与嵌入式批量部署 ----------
+    pub async fn fetch_stitched_history(&self, query: TelemetryQuery) -> Result<TelemetryFrame, CoreError> {
+        self.probe.fetch_stitched_history(query).await
+    }
+
+    pub async fn fetch_probe_history(&self, query: TelemetryQuery) -> Result<ProbeFrame, CoreError> {
+        self.probe.fetch_probe_history(query).await
+    }
+
+    pub async fn fetch_fleet_probe_summary(&self, node_ids: Vec<String>, mode: &str) -> Result<Vec<FleetPill>, CoreError> {
+        self.probe.fetch_fleet_probe_summary(node_ids, mode).await
+    }
+
+    pub async fn get_probe_targets(&self, node_id: &str, refresh: bool) -> Result<TargetSnapshot, CoreError> {
+        self.probe.get_probe_targets(node_id, refresh).await
+    }
+
+    pub async fn save_probe_targets(&self, req: SaveTargetsInput) -> Result<SaveTargetsResult, CoreError> {
+        self.probe.save_probe_targets(req).await
+    }
+
+    pub async fn run_probe_now(&self, req: TrialInput) -> Result<TrialResult, CoreError> {
+        self.probe.run_probe_now(req).await
+    }
+
+    pub async fn cancel_probe_trial(&self, client_request_id: &str) -> bool {
+        self.probe.cancel_probe_trial(client_request_id).await
+    }
+
+    pub async fn plan_agent_deploy(&self, node_ids: Vec<String>, telemetry_only: bool) -> Result<DeployPlan, CoreError> {
+        self.probe.plan_agent_deploy(node_ids, telemetry_only).await
+    }
+
+    pub async fn deploy_agents_v3(
+        &self,
+        req: DeployInput,
+        on_progress: Option<DeployProgressCallback>,
+    ) -> Result<DeployJob, CoreError> {
+        self.probe.deploy_agents_v3(req, on_progress).await
+    }
+
+    pub async fn get_agent_deploy_job(&self, job_id: &str) -> Result<DeployJob, CoreError> {
+        self.probe.get_agent_deploy_job(job_id).await
+    }
+
+    pub async fn cancel_agent_deploy(&self, job_id: &str) -> Result<DeployJob, CoreError> {
+        self.probe.cancel_agent_deploy(job_id).await
+    }
+
+    pub async fn retry_agent_deploy(
+        &self,
+        job_id: &str,
+        node_ids: Vec<String>,
+        client_request_id: &str,
+        on_progress: Option<DeployProgressCallback>,
+    ) -> Result<DeployJob, CoreError> {
+        self.probe
+            .retry_agent_deploy(job_id, node_ids, client_request_id, on_progress)
+            .await
+    }
+
+    pub async fn set_telemetry_subscription(
+        &self,
+        node_id: Option<String>,
+        page: String,
+        generation: u64,
+    ) -> u64 {
+        self.probe
+            .set_telemetry_subscription(node_id, page, generation)
+            .await
     }
 }
 

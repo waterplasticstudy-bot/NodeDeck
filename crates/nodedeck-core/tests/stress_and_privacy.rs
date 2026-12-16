@@ -219,9 +219,18 @@ fn pure_rust_domain_scale_benchmark_beats_js_baseline() {
 fn remote_agent_scripts_are_strict_lf_and_concurrent() {
     let py = include_str!("../assets/remote_agent.py");
     let sh = include_str!("../assets/remote_agent_alpine.sh");
+    let v3_py = include_str!("../assets/nodedeck_telemetry_v3.py");
+    let v3_sh = include_str!("../assets/nodedeck_telemetry_alpine.sh");
     assert!(!py.contains('\r'), "remote_agent.py must use LF line endings");
     assert!(!sh.contains('\r'), "remote_agent_alpine.sh must use LF line endings");
+    assert!(!v3_py.contains('\r'), "nodedeck_telemetry_v3.py must use LF line endings");
+    assert!(!v3_sh.contains('\r'), "nodedeck_telemetry_alpine.sh must use LF line endings");
     assert!(py.contains("ThreadPoolExecutor"), "remote_agent.py must dispatch RPCs concurrently");
+    assert!(v3_py.contains("NODEDECK_TELEMETRY_SCHEMA=3"), "v3 python daemon must carry schema=3");
+    assert!(v3_sh.contains("NODEDECK_TELEMETRY_SCHEMA=3"), "v3 alpine helper must carry schema=3");
+    let hashes = nodedeck_core::probe_service::ProbeService::embedded_asset_hashes();
+    assert_eq!(hashes["py"].len(), 64);
+    assert_eq!(hashes["sh"].len(), 64);
 }
 
 #[test]

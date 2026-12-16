@@ -289,6 +289,65 @@ class RemoteAgentRegressions(unittest.TestCase):
             ["http://127.0.0.1:19090/connections/c_alice_1", "http://127.0.0.1:19090/connections/c_gone"],
         )
 
+    def test_v3_telemetry_daemon_snmp_paging_ssrf_and_quota(self):
+        import importlib.util
+        import time
+
+        v3_path = Path(__file__).resolve().parents[1] / "assets" / "nodedeck_telemetry_v3.py"
+        spec = importlib.util.spec_from_file_location("nodedeck_telemetry_v3", v3_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1. Shuffled /proc/net/snmp column headers map accurately by column name
+        snmp_file = Path(self.directory.name) / "snmp"
+        snmp_file.write_text(
+            "Tcp: ActiveOpens RetransSegs OutSegs InSegs\n"
+            "Tcp: 12 35 1000 950\n",
+            encoding="utf-8",
+        )
+        parsed = mod.read_snmp_tcp(str(snmp_file))
+        self.assertEqual(parsed, {"outSegs": 1000, "retransSegs": 35})
+
+        # 2. SSRF guard rejects private, loopback, metadata, mapped v6; allows demo doc IPs only when allow_demo=True
+        for bad in ("127.0.0.1", "10.0.0.5", "169.254.169.254", "192.168.1.1", "192.0.2.10", "::1", "::ffff:127.0.0.1"):
+            self.assertFalse(mod.is_globally_routable_ip(bad, allow_demo=False), bad)
+        self.assertTrue(mod.is_globally_routable_ip("192.0.2.10", allow_demo=True))
+        self.assertTrue(mod.is_globally_routable_ip("1.1.1.1", allow_demo=False))
+
+        # 3. Paginated stream reads ALL 420 legacy v2 records without 360-point pre-sampling, keeping unique peak
+        root = Path(self.directory.name) / "v3_root"
+        v3_dir = root / "v3"
+        v3_dir.mkdir(parents=True)
+        mod.ROOT_DIR = str(root)
+        mod.V3_DIR = str(v3_dir)
+        mod.METRICS_V3_PATH = str(v3_dir / "metrics_history.jsonl")
+        mod.PROBE_V3_PATH = str(v3_dir / "probe_history.jsonl")
+        mod.LEGACY_METRICS_PATH = str(root / "metrics_history.jsonl")
+        mod.LEDGER_JSON_PATH = str(root / "traffic_ledger.json")
+        mod.LEDGER_JSON_PATH_FILE = Path(mod.LEDGER_JSON_PATH)
+        mod.LEDGER_JSON_PATH_FILE.write_text('{"version":2,"users":{"Alice":{"monthDown":999}}}\n', encoding="utf-8")
+
+        now_sec = int(time.time())
+        legacy_lines = []
+        for i in range(420):
+            rx_val = 9_999_999 if i == 210 else 1000
+            legacy_lines.append(json.dumps({"t": now_sec - (420 - i) * 60, "c": 10.0, "m": 30.0, "rx": rx_val, "tx": 500}))
+        Path(mod.LEGACY_METRICS_PATH).write_text("\n".join(legacy_lines) + "\n", encoding="utf-8")
+
+        page = mod.read_paged_stream("metrics", now_sec - 30_000, now_sec + 60, 0, 512)
+        self.assertEqual(len(page["rows"]), 420)
+        self.assertTrue(any(r.get("rx") == 9_999_999 for r in page["rows"]))
+
+        # 4. Quota enforcement trims oversized v3 metrics without touching traffic_ledger.json
+        v3_lines = [
+            json.dumps({"v": 3, "t": now_sec - (1000 - i) * 30, "w": 30, "e": 1, "q": i, "i": 0, "d": 30000, "x": [100, 300, 100, 500, 500], "k": [100, 1, 10, 0, 0, 10, 0, 0]})
+            for i in range(1000)
+        ]
+        Path(mod.METRICS_V3_PATH).write_text("\n".join(v3_lines) + "\n", encoding="utf-8")
+        mod.enforce_quota_and_retention({"retentionDays": 7, "maxBytes": 300 * 1024})
+        self.assertLessEqual(os.path.getsize(mod.METRICS_V3_PATH), 120 * 1024)
+        self.assertEqual(json.loads(Path(mod.LEDGER_JSON_PATH).read_text(encoding="utf-8"))["users"]["Alice"]["monthDown"], 999)
+
 
 if __name__ == "__main__":
     unittest.main()

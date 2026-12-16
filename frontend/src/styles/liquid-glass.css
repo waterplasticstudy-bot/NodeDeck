@@ -176,3 +176,4 @@ body::before {
 .toast > svg { color: var(--tone); }
 .toast-timer { position: absolute; inset: auto 0 0; height: 2.5px; background: var(--tone); transform-origin: left; animation: drain var(--toast-duration) linear forwards; }
 .toast[data-tone="danger"] .toast-timer { animation-duration: var(--toast-error-duration); }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }

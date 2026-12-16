@@ -28,10 +28,15 @@ use nodedeck_domain::{
     model::{AppConfig, CoreError, TrafficSnapshot, TrustedCidrEntry},
     node_pool::{cost_for_pool, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
     qr::encode_qr,
+    telemetry_agg::{
+        DeployInput, DeployJob, DeployPlan, FleetPill, ProbeFrame, SaveTargetsInput,
+        SaveTargetsResult, TargetSnapshot, TelemetryFrame, TelemetryQuery, TrialInput, TrialResult,
+    },
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
@@ -87,6 +92,16 @@ fn domain_get_constants() -> DomainConstants {
         member_sharing_carrier_prefix_v4: MEMBER_SHARING_CARRIER_PREFIX_V4,
         member_sharing_sustain_min_secs: MEMBER_SHARING_SUSTAIN_MIN_SECS,
         window_visibility_event: WINDOW_VISIBILITY_EVENT,
+        remote_telemetry_schema_version: REMOTE_TELEMETRY_SCHEMA_VERSION,
+        remote_v3_max_bytes: REMOTE_V3_MAX_BYTES,
+        probe_monthly_budget_bytes: PROBE_MONTHLY_BUDGET_BYTES,
+        probe_default_baseline_rtt_ms: PROBE_DEFAULT_BASELINE_RTT_MS,
+        probe_deploy_max_concurrency: PROBE_DEPLOY_MAX_CONCURRENCY,
+        probe_trial_deadline_ms: PROBE_TRIAL_DEADLINE_MS,
+        telemetry_windows: TELEMETRY_WINDOWS,
+        agent_deploy_event: AGENT_DEPLOY_EVENT,
+        probe_trial_event: PROBE_TRIAL_EVENT,
+        telemetry_ready_event: TELEMETRY_READY_EVENT,
     }
 }
 
@@ -791,6 +806,185 @@ async fn pty_kill<R: Runtime>(
     }
 }
 
+// ---------- v3 遥测缝合、三网探针、3 秒试测与嵌入式批量部署 ----------
+
+#[tauri::command]
+async fn fetch_stitched_history(
+    state: Desktop<'_>,
+    query: TelemetryQuery,
+) -> IpcResult<TelemetryFrame> {
+    dispatch!(state, fetch_stitched_history(query))
+}
+
+#[tauri::command]
+async fn fetch_probe_history(
+    state: Desktop<'_>,
+    query: TelemetryQuery,
+) -> IpcResult<ProbeFrame> {
+    dispatch!(state, fetch_probe_history(query))
+}
+
+#[tauri::command]
+async fn fetch_fleet_probe_summary(
+    state: Desktop<'_>,
+    node_ids: Vec<String>,
+    mode: String,
+) -> IpcResult<Vec<FleetPill>> {
+    if !matches!(mode.as_str(), "cacheOnly" | "sync") {
+        return Err(CoreError::validation("mode 仅允许 cacheOnly 或 sync"));
+    }
+    dispatch!(state, fetch_fleet_probe_summary(node_ids, &mode))
+}
+
+#[tauri::command]
+async fn get_probe_targets(
+    state: Desktop<'_>,
+    node_id: String,
+    refresh: bool,
+) -> IpcResult<TargetSnapshot> {
+    dispatch!(state, get_probe_targets(&node_id, refresh))
+}
+
+#[tauri::command]
+async fn save_probe_targets(
+    state: Desktop<'_>,
+    request: SaveTargetsInput,
+) -> IpcResult<SaveTargetsResult> {
+    dispatch!(state, save_probe_targets(request))
+}
+
+#[tauri::command]
+async fn run_probe_now(state: Desktop<'_>, request: TrialInput) -> IpcResult<TrialResult> {
+    dispatch!(state, run_probe_now(request))
+}
+
+#[tauri::command]
+async fn cancel_probe_trial(
+    state: Desktop<'_>,
+    client_request_id: String,
+) -> IpcResult<CancelAck> {
+    let accepted = match &state.session.read().await.backend {
+        Backend::Demo(demo) => demo.lock().await.cancel_probe_trial(&client_request_id),
+        Backend::Live(core) => core.cancel_probe_trial(&client_request_id).await,
+    };
+    Ok(CancelAck { accepted })
+}
+
+#[tauri::command]
+async fn plan_agent_deploy(
+    state: Desktop<'_>,
+    node_ids: Vec<String>,
+    telemetry_only: bool,
+) -> IpcResult<DeployPlan> {
+    dispatch!(state, plan_agent_deploy(node_ids, telemetry_only))
+}
+
+fn build_deploy_emitter<R: Runtime>(
+    app: AppHandle<R>,
+) -> nodedeck_core::probe_service::DeployProgressCallback {
+    Arc::new(move |job_id, revision, row, completed, total| {
+        let _ = app.emit(
+            AGENT_DEPLOY_EVENT,
+            json!({
+                "jobId": job_id,
+                "revision": revision,
+                "row": row,
+                "completed": completed,
+                "total": total,
+            }),
+        );
+    })
+}
+
+#[tauri::command]
+async fn deploy_agents_v3<R: Runtime>(
+    app: AppHandle<R>,
+    state: Desktop<'_>,
+    request: DeployInput,
+) -> IpcResult<DeployJob> {
+    match &state.session.read().await.backend {
+        Backend::Demo(demo) => {
+            let job = demo.lock().await.deploy_agents_v3(request)?;
+            for row in &job.rows {
+                let _ = app.emit(
+                    AGENT_DEPLOY_EVENT,
+                    json!({
+                        "jobId": job.job_id,
+                        "revision": job.revision,
+                        "row": row,
+                        "completed": job.completed,
+                        "total": job.total,
+                    }),
+                );
+            }
+            Ok(job)
+        }
+        Backend::Live(core) => {
+            core.deploy_agents_v3(request, Some(build_deploy_emitter(app)))
+                .await
+        }
+    }
+}
+
+#[tauri::command]
+async fn get_agent_deploy_job(state: Desktop<'_>, job_id: String) -> IpcResult<DeployJob> {
+    dispatch!(state, get_agent_deploy_job(&job_id))
+}
+
+#[tauri::command]
+async fn cancel_agent_deploy(state: Desktop<'_>, job_id: String) -> IpcResult<DeployJob> {
+    dispatch!(state, cancel_agent_deploy(&job_id))
+}
+
+#[tauri::command]
+async fn retry_agent_deploy<R: Runtime>(
+    app: AppHandle<R>,
+    state: Desktop<'_>,
+    job_id: String,
+    node_ids: Vec<String>,
+    client_request_id: String,
+) -> IpcResult<DeployJob> {
+    match &state.session.read().await.backend {
+        Backend::Demo(demo) => {
+            demo.lock()
+                .await
+                .retry_agent_deploy(&job_id, node_ids, &client_request_id)
+        }
+        Backend::Live(core) => {
+            core.retry_agent_deploy(
+                &job_id,
+                node_ids,
+                &client_request_id,
+                Some(build_deploy_emitter(app)),
+            )
+            .await
+        }
+    }
+}
+
+#[tauri::command]
+async fn set_telemetry_subscription(
+    state: Desktop<'_>,
+    node_id: Option<String>,
+    page: String,
+    generation: u64,
+) -> IpcResult<SubscriptionAck> {
+    if !matches!(page.as_str(), "detail" | "probe" | "fleet" | "other") {
+        return Err(CoreError::validation("订阅页面标识无效"));
+    }
+    let gen = match &state.session.read().await.backend {
+        Backend::Demo(demo) => demo
+            .lock()
+            .await
+            .set_telemetry_subscription(node_id, page, generation),
+        Backend::Live(core) => {
+            core.set_telemetry_subscription(node_id, page, generation)
+                .await
+        }
+    };
+    Ok(SubscriptionAck { generation: gen })
+}
+
 pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         get_app_meta,
@@ -816,6 +1010,19 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         clear_telemetry_cache,
         scan_all_nodes_overview,
         fetch_node_history,
+        fetch_stitched_history,
+        fetch_probe_history,
+        fetch_fleet_probe_summary,
+        get_probe_targets,
+        save_probe_targets,
+        run_probe_now,
+        cancel_probe_trial,
+        plan_agent_deploy,
+        deploy_agents_v3,
+        get_agent_deploy_job,
+        cancel_agent_deploy,
+        retry_agent_deploy,
+        set_telemetry_subscription,
         run_ipcheck,
         fetch_nat_exits,
         switch_nat_exit,

@@ -1,0 +1,892 @@
+#!/usr/bin/env python3
+# NODEDECK_TELEMETRY_SCHEMA=3
+"""NodeDeck v3 Independent Telemetry & Tri-Carrier Probe Daemon (Python 3 stdlib only)."""
+import errno
+import hashlib
+import ipaddress
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import uuid
+
+SCHEMA_VERSION = 3
+ROOT_DIR = os.environ.get("NODEDECK_DATA_DIR", "/var/lib/nodedeck")
+V3_DIR = os.path.join(ROOT_DIR, "v3")
+METRICS_V3_PATH = os.path.join(V3_DIR, "metrics_history.jsonl")
+PROBE_V3_PATH = os.path.join(V3_DIR, "probe_history.jsonl")
+MANIFEST_PATH = os.path.join(V3_DIR, "manifest.json")
+TARGETS_PATH = os.path.join(ROOT_DIR, "probe_targets.json")
+POLICY_PATH = os.path.join(ROOT_DIR, "storage_policy.json")
+LEGACY_METRICS_PATH = os.path.join(ROOT_DIR, "metrics_history.jsonl")
+LEDGER_JSON_PATH = os.path.join(ROOT_DIR, "traffic_ledger.json")
+
+SAMPLE_INTERVAL_SEC = 30
+PRUNE_INTERVAL_SEC = 600
+DEFAULT_RETENTION_DAYS = 7
+ALLOWED_RETENTION_DAYS = (1, 3, 7, 14, 30)
+MAX_DIR_BYTES = 4 * 1024 * 1024
+LOW_DISK_FREE_BYTES = 512 * 1024 * 1024
+LOW_DISK_USED_PCT = 92.0
+RECOVER_DISK_FREE_BYTES = 768 * 1024 * 1024
+RECOVER_DISK_USED_PCT = 90.0
+MONTHLY_BUDGET_BYTES = 20_000_000
+ACTIVE_BUDGET_CAP_BYTES = 18_900_000
+TCP_V4_INTERVAL_SEC = 240
+TCP_V6_INTERVAL_SEC = 300
+ICMP_INTERVAL_SEC = 60
+HIGH_FREQ_INTERVAL_SEC = 60
+TCP_V4_EST_BYTES = 512
+TCP_V6_EST_BYTES = 640
+ICMP_EST_BYTES = 128
+MAX_PAGE_ROWS = 512
+MAX_PAGE_BYTES = 128 * 1024
+VIRTUAL_IFACE_PREFIXES = (
+    "lo", "wg", "usvpswg", "tun", "tap", "docker", "veth", "br-", "virbr", "tailscale", "cni", "flannel",
+)
+
+CODE_OK = 0
+CODE_TIMEOUT = 1
+CODE_REFUSED = 2
+CODE_UNREACHABLE = 3
+CODE_DNS_ERROR = 4
+CODE_DENIED = 5
+CODE_UNSUPPORTED = 6
+CODE_BUDGET_PAUSED = 7
+CODE_SKIPPED = 8
+CODE_PARSE_ERROR = 9
+CODE_OK_SUB_MS = 10
+CODE_LOCAL_ERROR = 11
+
+RUNNING = True
+
+
+def _stop_handler(_signum, _frame):
+    global RUNNING
+    RUNNING = False
+
+
+def atomic_write_json(path, obj, mode=0o600):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(data)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def is_globally_routable_ip(raw_ip, allow_demo=False):
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return False
+        if allow_demo and ip in ipaddress.ip_network("2001:db8::/32"):
+            return True
+        if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_private:
+            return False
+        if ip not in ipaddress.ip_network("2000::/3"):
+            return False
+        for blocked in ("2001:0::/32", "2001:2::/48", "2001:db8::/32", "2002::/16"):
+            if ip in ipaddress.ip_network(blocked):
+                return False
+        return True
+    # IPv4
+    if allow_demo:
+        for doc_net in ("192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24"):
+            if ip in ipaddress.ip_network(doc_net):
+                return True
+    o = ip.packed
+    if (
+        o[0] in (0, 10, 127)
+        or (o[0] == 100 and (o[1] & 0xC0) == 64)
+        or (o[0] == 169 and o[1] == 254)
+        or (o[0] == 172 and 16 <= o[1] <= 31)
+        or (o[0] == 192 and o[1] == 0 and o[2] in (0, 2))
+        or (o[0] == 192 and o[1] == 88 and o[2] == 99)
+        or (o[0] == 192 and o[1] == 168)
+        or (o[0] == 198 and o[1] in (18, 19))
+        or (o[0] == 198 and o[1] == 51 and o[2] == 100)
+        or (o[0] == 203 and o[1] == 0 and o[2] == 113)
+        or o[0] >= 224
+    ):
+        return False
+    return True
+
+
+def resolve_safe_ip(host, allow_demo=False):
+    h = str(host or "").strip()
+    if not h or len(h) > 253:
+        return None, None, CODE_DNS_ERROR
+    try:
+        ip = ipaddress.ip_address(h)
+        if not is_globally_routable_ip(str(ip), allow_demo=allow_demo):
+            return None, None, CODE_DENIED
+        fam = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
+        return str(ip), fam, CODE_OK
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except OSError:
+        return None, None, CODE_DNS_ERROR
+    if not infos:
+        return None, None, CODE_DNS_ERROR
+    picked = None
+    for fam, _stype, _proto, _canon, sockaddr in infos:
+        cand = sockaddr[0]
+        if not is_globally_routable_ip(cand, allow_demo=allow_demo):
+            return None, None, CODE_DENIED
+        if picked is None:
+            picked = (cand, fam)
+    if picked is None:
+        return None, None, CODE_DNS_ERROR
+    return picked[0], picked[1], CODE_OK
+
+
+def probe_tcping_ip(ip_str, family, port, timeout_ms):
+    timeout_sec = max(0.2, min(1.0, float(timeout_ms) / 1000.0))
+    sock = None
+    try:
+        sock = socket.socket(family, socket.SOCK_STREAM)
+        sock.setblocking(False)
+        addr = (ip_str, int(port), 0, 0) if family == socket.AF_INET6 else (ip_str, int(port))
+        t0 = time.monotonic_ns()
+        rc = sock.connect_ex(addr)
+        if rc == 0:
+            elapsed_us = max(1, (time.monotonic_ns() - t0) // 1000)
+            return CODE_OK, int(elapsed_us)
+        if rc not in (errno.EINPROGRESS, errno.EWOULDBLOCK, 10035, 115):
+            if rc in (errno.ECONNREFUSED, 10061, 111):
+                return CODE_REFUSED, None
+            if rc in (errno.ENETUNREACH, errno.EHOSTUNREACH, 10051, 10065):
+                return CODE_UNREACHABLE, None
+            return CODE_LOCAL_ERROR, None
+        _, writable, _ = select.select([], [sock], [], timeout_sec)
+        if not writable:
+            return CODE_TIMEOUT, None
+        so_err = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        elapsed_us = max(1, (time.monotonic_ns() - t0) // 1000)
+        if so_err == 0:
+            return CODE_OK, int(elapsed_us)
+        if so_err in (errno.ECONNREFUSED, 10061, 111):
+            return CODE_REFUSED, None
+        if so_err in (errno.ETIMEDOUT, 10060, 110):
+            return CODE_TIMEOUT, None
+        if so_err in (errno.ENETUNREACH, errno.EHOSTUNREACH, 10051, 10065):
+            return CODE_UNREACHABLE, None
+        return CODE_LOCAL_ERROR, None
+    except PermissionError:
+        return CODE_DENIED, None
+    except OSError:
+        return CODE_LOCAL_ERROR, None
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def probe_icmp_ip(ip_str, family, timeout_ms):
+    ping_bin = shutil.which("ping")
+    if not ping_bin:
+        return CODE_UNSUPPORTED, None
+    timeout_sec = max(1, int((int(timeout_ms) + 999) // 1000))
+    cmd = [ping_bin, "-n", "-c", "1", "-s", "16", "-W", str(timeout_sec)]
+    if family == socket.AF_INET6:
+        cmd.append("-6")
+    else:
+        cmd.append("-4")
+    cmd.append(ip_str)
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec + 1.5,
+            env=env,
+        )
+    except subprocess.TimeoutExpired:
+        return CODE_TIMEOUT, None
+    except PermissionError:
+        return CODE_DENIED, None
+    except OSError:
+        return CODE_UNSUPPORTED, None
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    low = out.lower()
+    if "operation not permitted" in low or "permission denied" in low:
+        return CODE_DENIED, None
+    if "network is unreachable" in low or "host unreachable" in low:
+        return CODE_UNREACHABLE, None
+    m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", out)
+    if proc.returncode == 0:
+        if "time<" in low:
+            return CODE_OK_SUB_MS, None
+        if m:
+            return CODE_OK, max(1, int(round(float(m.group(1)) * 1000.0)))
+        return CODE_PARSE_ERROR, None
+    return CODE_TIMEOUT, None
+
+
+def execute_single_probe(target, allow_demo=False):
+    host = target.get("host", "")
+    proto = target.get("proto", "tcping")
+    port = target.get("port")
+    timeout_ms = int(target.get("timeoutMs", 1000) or 1000)
+    ip_str, fam, rc = resolve_safe_ip(host, allow_demo=allow_demo)
+    if rc != CODE_OK or ip_str is None:
+        return rc, None, "unknown"
+    fam_str = "v6" if fam == socket.AF_INET6 else "v4"
+    if proto == "icmp":
+        code, rtt_us = probe_icmp_ip(ip_str, fam, timeout_ms)
+        return code, rtt_us, fam_str
+    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+        return CODE_LOCAL_ERROR, None, fam_str
+    code, rtt_us = probe_tcping_ip(ip_str, fam, port, timeout_ms)
+    return code, rtt_us, fam_str
+
+
+def read_snmp_tcp(path="/proc/net/snmp"):
+    """按列名映射读取 /proc/net/snmp 的 Tcp OutSegs / RetransSegs，抵抗内核列重排。"""
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    header = None
+    for line in lines:
+        if not line.startswith("Tcp:"):
+            continue
+        parts = line.split()
+        if header is None:
+            header = parts[1:]
+        else:
+            vals = parts[1:]
+            if len(vals) != len(header):
+                return None
+            mapping = {}
+            for k, v in zip(header, vals):
+                if k in mapping:
+                    return None
+                try:
+                    mapping[k] = int(v)
+                except ValueError:
+                    return None
+            if "OutSegs" in mapping and "RetransSegs" in mapping:
+                return {"outSegs": mapping["OutSegs"], "retransSegs": mapping["RetransSegs"]}
+            return None
+    return None
+
+
+def read_default_iface(route_path="/proc/net/route"):
+    try:
+        with open(route_path, "r", encoding="utf-8", errors="ignore") as f:
+            for idx, line in enumerate(f):
+                if idx == 0:
+                    continue
+                cols = line.strip().split()
+                if len(cols) >= 3 and cols[1] == "00000000":
+                    return cols[0]
+    except OSError:
+        pass
+    return None
+
+
+def read_net_dev(dev_path="/proc/net/dev", preferred_iface=None):
+    """按冒号分割并严格索引读取 /proc/net/dev，区分单向包与丢弃计数。"""
+    try:
+        with open(dev_path, "r", encoding="utf-8", errors="ignore") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    parsed = {}
+    for line in lines[2:]:
+        if ":" not in line:
+            continue
+        name, rest = line.split(":", 1)
+        iface = name.strip()
+        cols = rest.split()
+        if len(cols) < 12:
+            continue
+        try:
+            nums = [int(cols[i]) for i in range(12)]
+        except ValueError:
+            continue
+        parsed[iface] = {
+            "iface": iface,
+            "rxBytes": nums[0],
+            "rxPackets": nums[1],
+            "rxErrs": nums[2],
+            "rxDrops": nums[3],
+            "txBytes": nums[8],
+            "txPackets": nums[9],
+            "txErrs": nums[10],
+            "txDrops": nums[11],
+        }
+    if preferred_iface and preferred_iface in parsed:
+        chosen = parsed[preferred_iface]
+    else:
+        def_if = read_default_iface()
+        if def_if and def_if in parsed and not def_if.startswith("lo"):
+            chosen = parsed[def_if]
+        else:
+            candidates = [
+                v for k, v in parsed.items()
+                if not any(k.startswith(p) for p in VIRTUAL_IFACE_PREFIXES)
+            ]
+            if not candidates:
+                candidates = [v for k, v in parsed.items() if k != "lo"]
+            if not candidates:
+                return None
+            candidates.sort(key=lambda x: x["rxBytes"] + x["txBytes"], reverse=True)
+            chosen = candidates[0]
+    ifindex = 0
+    try:
+        with open(f"/sys/class/net/{chosen['iface']}/ifindex", "r", encoding="utf-8") as f:
+            ifindex = int(f.read().strip())
+    except OSError:
+        pass
+    chosen["ifindex"] = ifindex
+    return chosen
+
+
+def read_cpu_jiffies(stat_path="/proc/stat"):
+    try:
+        with open(stat_path, "r", encoding="utf-8") as f:
+            first = f.readline().split()
+        if len(first) >= 5 and first[0] == "cpu":
+            nums = [int(x) for x in first[1:9]]
+            idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+            total = sum(nums)
+            return total, idle
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def read_mem_pct(meminfo_path="/proc/meminfo"):
+    try:
+        vals = {}
+        with open(meminfo_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    parts = v.strip().split()
+                    if parts:
+                        vals[k.strip()] = int(parts[0])
+        total = vals.get("MemTotal", 0)
+        avail = vals.get("MemAvailable", vals.get("MemFree", 0))
+        if total > 0:
+            return round(max(0.0, min(100.0, (total - avail) * 100.0 / total)), 1)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def read_disk_stats(path=None):
+    target = path or ROOT_DIR
+    try:
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        st = os.statvfs(target)
+        total = st.f_blocks * st.f_frsize
+        free = st.f_bavail * st.f_frsize
+        used = max(0, total - st.f_bfree * st.f_frsize)
+        used_pct = round(used * 100.0 / total, 1) if total > 0 else None
+        readonly = bool(st.f_flag & getattr(os, "ST_RDONLY", 1))
+        return {
+            "total": total,
+            "used": used,
+            "free": free,
+            "usedPct": used_pct,
+            "readonly": readonly,
+        }
+    except OSError:
+        return None
+
+
+def compute_dir_bytes(root_dir):
+    seen_inodes = set()
+    total = 0
+    for base, _dirs, files in os.walk(root_dir):
+        for name in files:
+            p = os.path.join(base, name)
+            try:
+                st = os.lstat(p)
+                if not os.path.isfile(p) or os.path.islink(p):
+                    continue
+                key = (st.st_dev, st.st_ino)
+                if key in seen_inodes:
+                    continue
+                seen_inodes.add(key)
+                total += st.st_size
+            except OSError:
+                continue
+    return total
+
+
+def load_policy():
+    policy = {
+        "retentionDays": DEFAULT_RETENTION_DAYS,
+        "maxBytes": MAX_DIR_BYTES,
+        "lastPruneAt": 0,
+        "lowDiskGuard": False,
+    }
+    if os.path.isfile(POLICY_PATH):
+        try:
+            with open(POLICY_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                rd = int(raw.get("retentionDays", DEFAULT_RETENTION_DAYS) or DEFAULT_RETENTION_DAYS)
+                if rd in ALLOWED_RETENTION_DAYS:
+                    policy["retentionDays"] = rd
+                mb = int(raw.get("maxBytes", MAX_DIR_BYTES) or MAX_DIR_BYTES)
+                if 262144 <= mb <= 8 * 1024 * 1024:
+                    policy["maxBytes"] = min(mb, MAX_DIR_BYTES)
+                policy["lastPruneAt"] = int(raw.get("lastPruneAt", 0) or 0)
+                policy["lowDiskGuard"] = bool(raw.get("lowDiskGuard", False))
+        except Exception:
+            pass
+    return policy
+
+
+def load_targets():
+    if not os.path.isfile(TARGETS_PATH):
+        return None
+    try:
+        if os.path.islink(TARGETS_PATH) or os.path.getsize(TARGETS_PATH) > 16 * 1024:
+            return None
+        with open(TARGETS_PATH, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            return raw
+    except Exception:
+        pass
+    return None
+
+
+def load_or_init_manifest():
+    if os.path.isfile(MANIFEST_PATH):
+        try:
+            with open(MANIFEST_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and data.get("schema") == SCHEMA_VERSION:
+                return data
+        except Exception:
+            pass
+    now = int(time.time())
+    return {
+        "schema": SCHEMA_VERSION,
+        "installationId": f"inst-{uuid.uuid4().hex[:12]}",
+        "epoch": 1,
+        "metricsSeq": 0,
+        "probeSeq": 0,
+        "heartbeatAt": now,
+        "appliedRevision": None,
+        "budgetUsedBytes": 0,
+        "budgetResetAt": now + 31 * 86400,
+        "lowDiskGuard": False,
+        "recoverOkCount": 0,
+        "effectiveIntervalMs": {"ct": None, "cu": None, "cm": None},
+        "nextDueAtMs": {"ct": None, "cu": None, "cm": None},
+    }
+
+
+def prune_jsonl_file(path, cutoff_sec, max_bytes_for_file):
+    if not os.path.isfile(path):
+        return
+    kept = []
+    try:
+        with open(path, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                    ts = int(rec.get("t", 0) or 0)
+                except Exception:
+                    continue
+                if ts >= cutoff_sec:
+                    kept.append(s)
+    except OSError:
+        return
+    # 若超出本流配额，从最旧完整记录开始裁剪，绝不删账本
+    total_b = sum(len(x.encode("utf-8")) + 1 for x in kept)
+    start_idx = 0
+    while total_b > max_bytes_for_file and start_idx < len(kept):
+        total_b -= len(kept[start_idx].encode("utf-8")) + 1
+        start_idx += 1
+    kept = kept[start_idx:]
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        if kept:
+            f.write("\n".join(kept) + "\n")
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def enforce_quota_and_retention(policy):
+    now_sec = int(time.time())
+    cutoff = now_sec - max(1, int(policy["retentionDays"])) * 86400
+    ledger_bytes = os.path.getsize(LEDGER_JSON_PATH) if os.path.isfile(LEDGER_JSON_PATH) else 0
+    reserve = 256 * 1024 + ledger_bytes
+    avail = max(128 * 1024, int(policy["maxBytes"]) - reserve)
+    metrics_budget = int(avail * 0.62)
+    probe_budget = max(64 * 1024, avail - metrics_budget)
+    prune_jsonl_file(METRICS_V3_PATH, cutoff, metrics_budget)
+    prune_jsonl_file(PROBE_V3_PATH, cutoff, probe_budget)
+
+
+def read_paged_stream(stream, from_sec, to_sec, cursor_offset=0, max_rows=MAX_PAGE_ROWS):
+    """有界分页读取 v3 或兼容 v2 JSONL（不作 360 点预抽样，保留全部峰值与事件）。"""
+    max_rows = max(1, min(MAX_PAGE_ROWS, int(max_rows)))
+    files = []
+    if stream == "metrics":
+        if os.path.isfile(METRICS_V3_PATH):
+            files.append(("v3", METRICS_V3_PATH))
+        elif os.path.isfile(LEGACY_METRICS_PATH):
+            files.append(("v2", LEGACY_METRICS_PATH))
+    elif stream == "probe":
+        if os.path.isfile(PROBE_V3_PATH):
+            files.append(("v3", PROBE_V3_PATH))
+    rows = []
+    used_bytes = 0
+    next_cursor = None
+    complete = True
+    line_idx = 0
+    for fmt, path in files:
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    if line_idx < cursor_offset:
+                        line_idx += 1
+                        continue
+                    s = raw.strip()
+                    line_idx += 1
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    ts = int(rec.get("t", 0) or 0)
+                    if ts < from_sec or ts > to_sec:
+                        continue
+                    if fmt == "v2":
+                        rec["_fmt"] = "v2"
+                    row_b = len(s.encode("utf-8"))
+                    if len(rows) >= max_rows or (used_bytes + row_b > MAX_PAGE_BYTES and rows):
+                        next_cursor = str(line_idx - 1)
+                        complete = False
+                        break
+                    rows.append(rec)
+                    used_bytes += row_b
+        except OSError:
+            pass
+    return {
+        "schema": SCHEMA_VERSION,
+        "serverNowMs": int(time.time() * 1000),
+        "rows": rows,
+        "nextCursor": next_cursor,
+        "complete": complete,
+    }
+
+
+def run_trial_batch(payload):
+    """3 秒硬截止 5 轮错峰即时试测（0/300/600/900/1200ms），不写入持久化历史。"""
+    candidates = payload.get("candidates") or {}
+    allow_demo = bool(payload.get("allowDemo", False))
+    rounds = 5
+    deadline_ms = int(payload.get("deadlineMs", 3000) or 3000)
+    t_start = time.monotonic()
+    deadline = t_start + max(0.5, min(3.0, deadline_ms / 1000.0))
+    results = {}
+    for carrier in ("ct", "cu", "cm"):
+        target = candidates.get(carrier)
+        if not isinstance(target, dict) or not target.get("host"):
+            continue
+        attempts = []
+        completed = 0
+        for r in range(rounds):
+            remain = deadline - time.monotonic()
+            if remain < 0.25:
+                break
+            t_req = dict(target)
+            t_req["timeoutMs"] = min(int(target.get("timeoutMs", 1000) or 1000), int(remain * 1000))
+            code, rtt_us, fam = execute_single_probe(t_req, allow_demo=allow_demo)
+            completed += 1
+            attempts.append({
+                "seq": r + 1,
+                "tMs": int(time.time() * 1000),
+                "code": code,
+                "rttUs": rtt_us,
+                "family": fam,
+            })
+            if r + 1 < rounds and (deadline - time.monotonic()) > 0.35:
+                time.sleep(0.08)
+        results[carrier] = {
+            "completed": completed,
+            "pending": max(0, rounds - completed),
+            "partial": completed < rounds,
+            "attempts": attempts,
+        }
+    return {
+        "startedAtMs": int(time.time() * 1000),
+        "rounds": rounds,
+        "results": results,
+        "partial": any(v["partial"] for v in results.values()),
+    }
+
+
+def build_caps_snapshot():
+    manifest = load_or_init_manifest()
+    disk = read_disk_stats()
+    methods = ["tcping"]
+    if shutil.which("ping"):
+        methods.append("icmp")
+    sup = "none"
+    if os.path.isdir("/run/systemd/system") and shutil.which("systemctl"):
+        sup = "systemd"
+    elif shutil.which("rc-service"):
+        sup = "openrc"
+    used_bytes = compute_dir_bytes(ROOT_DIR) if os.path.isdir(ROOT_DIR) else 0
+    return {
+        "schema": SCHEMA_VERSION,
+        "installationId": manifest.get("installationId"),
+        "transport": "pythonRpc",
+        "supervisor": sup,
+        "methods": methods,
+        "features": ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB"],
+        "lastHeartbeatAtMs": int(manifest.get("heartbeatAt", 0) or 0) * 1000,
+        "appliedRevision": manifest.get("appliedRevision"),
+        "effectiveIntervalMs": manifest.get("effectiveIntervalMs", {"ct": None, "cu": None, "cm": None}),
+        "nextDueAtMs": manifest.get("nextDueAtMs", {"ct": None, "cu": None, "cm": None}),
+        "usedBytes": used_bytes,
+        "maxBytes": MAX_DIR_BYTES,
+        "diskFreeBytes": disk["free"] if disk else 0,
+        "diskUsedPct": disk["usedPct"] if disk else None,
+        "lowDiskGuard": bool(manifest.get("lowDiskGuard", False)),
+        "budgetUsedBytes": int(manifest.get("budgetUsedBytes", 0) or 0),
+        "budgetLimitBytes": MONTHLY_BUDGET_BYTES,
+    }
+
+
+def daemon_loop():
+    signal.signal(signal.SIGTERM, _stop_handler)
+    signal.signal(signal.SIGINT, _stop_handler)
+    os.makedirs(V3_DIR, mode=0o700, exist_ok=True)
+    manifest = load_or_init_manifest()
+    manifest["epoch"] = int(manifest.get("epoch", 0) or 0) + 1
+    atomic_write_json(MANIFEST_PATH, manifest)
+
+    prev_cpu = read_cpu_jiffies()
+    prev_net = read_net_dev()
+    prev_snmp = read_snmp_tcp()
+    prev_mono = time.monotonic()
+    last_prune = time.monotonic()
+    next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
+
+    while RUNNING:
+        tick_start = time.monotonic()
+        now_sec = int(time.time())
+        policy = load_policy()
+        disk = read_disk_stats()
+
+        # 低盘滞回保护（<512MiB OR >=92% 进入；>=768MiB AND <=90% 连续 3 次退出）
+        low_disk = bool(manifest.get("lowDiskGuard", False))
+        if disk is None or disk["readonly"] or disk["free"] < LOW_DISK_FREE_BYTES or (disk["usedPct"] or 0.0) >= LOW_DISK_USED_PCT:
+            low_disk = True
+            manifest["recoverOkCount"] = 0
+        elif low_disk:
+            if disk["free"] >= RECOVER_DISK_FREE_BYTES and (disk["usedPct"] or 100.0) <= RECOVER_DISK_USED_PCT:
+                manifest["recoverOkCount"] = int(manifest.get("recoverOkCount", 0)) + 1
+                if manifest["recoverOkCount"] >= 3:
+                    low_disk = False
+                    manifest["recoverOkCount"] = 0
+            else:
+                manifest["recoverOkCount"] = 0
+        manifest["lowDiskGuard"] = low_disk
+
+        cur_cpu = read_cpu_jiffies()
+        cur_net = read_net_dev(prev_net["iface"] if prev_net else None)
+        cur_snmp = read_snmp_tcp()
+        dt_ms = int(round((tick_start - prev_mono) * 1000.0))
+        valid_dt = 0 < dt_ms <= 120_000
+
+        cpu_10 = None
+        if valid_dt and prev_cpu and cur_cpu:
+            dtot = cur_cpu[0] - prev_cpu[0]
+            didle = cur_cpu[1] - prev_cpu[1]
+            if dtot > 0:
+                cpu_10 = int(round(max(0.0, min(100.0, (dtot - didle) * 100.0 / dtot)) * 10.0))
+        mem_pct = read_mem_pct()
+        mem_10 = int(round(mem_pct * 10.0)) if mem_pct is not None else None
+        disk_10 = int(round(disk["usedPct"] * 10.0)) if (disk and disk["usedPct"] is not None) else None
+
+        rx_d = tx_d = None
+        k_arr = [None] * 8
+        ifindex = cur_net["ifindex"] if cur_net else 0
+        if valid_dt and prev_net and cur_net and prev_net["iface"] == cur_net["iface"] and prev_net["ifindex"] == cur_net["ifindex"]:
+            if cur_net["rxBytes"] >= prev_net["rxBytes"]:
+                rx_d = cur_net["rxBytes"] - prev_net["rxBytes"]
+            if cur_net["txBytes"] >= prev_net["txBytes"]:
+                tx_d = cur_net["txBytes"] - prev_net["txBytes"]
+            for idx_k, key in ((2, "rxPackets"), (3, "rxDrops"), (4, "rxErrs"), (5, "txPackets"), (6, "txDrops"), (7, "txErrs")):
+                if cur_net[key] >= prev_net[key]:
+                    k_arr[idx_k] = cur_net[key] - prev_net[key]
+        if valid_dt and prev_snmp and cur_snmp:
+            if cur_snmp["outSegs"] >= prev_snmp["outSegs"]:
+                k_arr[0] = cur_snmp["outSegs"] - prev_snmp["outSegs"]
+            if cur_snmp["retransSegs"] >= prev_snmp["retransSegs"]:
+                k_arr[1] = cur_snmp["retransSegs"] - prev_snmp["retransSegs"]
+
+        prev_cpu = cur_cpu
+        prev_net = cur_net
+        prev_snmp = cur_snmp
+        prev_mono = tick_start
+
+        if not low_disk:
+            manifest["metricsSeq"] = int(manifest.get("metricsSeq", 0)) + 1
+            rec = {
+                "v": SCHEMA_VERSION,
+                "t": now_sec,
+                "w": SAMPLE_INTERVAL_SEC,
+                "e": manifest["epoch"],
+                "q": manifest["metricsSeq"],
+                "i": ifindex,
+                "d": max(1, dt_ms),
+                "x": [cpu_10, mem_10, disk_10, rx_d, tx_d],
+                "k": k_arr,
+            }
+            try:
+                with open(METRICS_V3_PATH, "a", encoding="utf-8") as mf:
+                    mf.write(json.dumps(rec, separators=(",", ":")) + "\n")
+            except OSError:
+                pass
+
+            # 独立执行到期的主动三网探测（带 31 天滚动预算账本）
+            targets_cfg = load_targets()
+            if isinstance(targets_cfg, dict) and targets_cfg.get("enabled"):
+                rev = str(targets_cfg.get("revision") or "rev-0")
+                manifest["appliedRevision"] = rev
+                cadence = str(targets_cfg.get("cadenceMode") or "budget20m")
+                slots = targets_cfg.get("targets") or {}
+                if now_sec >= int(manifest.get("budgetResetAt", 0) or 0):
+                    manifest["budgetUsedBytes"] = 0
+                    manifest["budgetResetAt"] = now_sec + 31 * 86400
+
+                row_x = [None, None, None]
+                ran_any = False
+                for c_idx, carrier in enumerate(("ct", "cu", "cm")):
+                    t_obj = slots.get(carrier)
+                    if not isinstance(t_obj, dict) or not t_obj.get("host"):
+                        manifest["effectiveIntervalMs"][carrier] = None
+                        manifest["nextDueAtMs"][carrier] = None
+                        continue
+                    proto = t_obj.get("proto", "tcping")
+                    is_v6 = ":" in str(t_obj.get("host", ""))
+                    if proto == "icmp":
+                        interval_s = ICMP_INTERVAL_SEC
+                        est_b = ICMP_EST_BYTES
+                    elif cadence == "highFreq60s":
+                        interval_s = HIGH_FREQ_INTERVAL_SEC
+                        est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
+                    else:
+                        interval_s = TCP_V6_INTERVAL_SEC if is_v6 else TCP_V4_INTERVAL_SEC
+                        est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
+                    manifest["effectiveIntervalMs"][carrier] = interval_s * 1000
+                    if tick_start >= next_due[carrier]:
+                        ran_any = True
+                        if cadence == "budget20m" and int(manifest.get("budgetUsedBytes", 0)) + est_b > ACTIVE_BUDGET_CAP_BYTES:
+                            row_x[c_idx] = [CODE_BUDGET_PAUSED, None]
+                        else:
+                            code, rtt_us, _fam = execute_single_probe(t_obj, allow_demo=False)
+                            manifest["budgetUsedBytes"] = int(manifest.get("budgetUsedBytes", 0)) + est_b
+                            row_x[c_idx] = [code, rtt_us]
+                        next_due[carrier] = tick_start + interval_s
+                    manifest["nextDueAtMs"][carrier] = int((time.time() + max(0.0, next_due[carrier] - time.monotonic())) * 1000)
+
+                if ran_any:
+                    manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
+                    p_rec = {
+                        "v": SCHEMA_VERSION,
+                        "t": now_sec,
+                        "e": manifest["epoch"],
+                        "q": manifest["probeSeq"],
+                        "r": rev,
+                        "x": row_x,
+                    }
+                    try:
+                        with open(PROBE_V3_PATH, "a", encoding="utf-8") as pf:
+                            pf.write(json.dumps(p_rec, separators=(",", ":")) + "\n")
+                    except OSError:
+                        pass
+
+        if tick_start - last_prune >= PRUNE_INTERVAL_SEC or compute_dir_bytes(ROOT_DIR) > int(MAX_DIR_BYTES * 0.85):
+            enforce_quota_and_retention(policy)
+            last_prune = tick_start
+
+        manifest["heartbeatAt"] = now_sec
+        try:
+            atomic_write_json(MANIFEST_PATH, manifest)
+        except OSError:
+            pass
+
+        # 按单调时钟睡至下一 30s 槽位（每秒检查退出信号）
+        next_tick = tick_start + SAMPLE_INTERVAL_SEC
+        while RUNNING and time.monotonic() < next_tick:
+            time.sleep(min(1.0, max(0.05, next_tick - time.monotonic())))
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] == "--daemon":
+        daemon_loop()
+        return
+    if args[0] == "--caps":
+        sys.stdout.write(json.dumps(build_caps_snapshot(), ensure_ascii=False) + "\n")
+        return
+    if args[0] == "--page" and len(args) >= 6:
+        res = read_paged_stream(args[1], int(args[2]), int(args[3]), int(args[4]), int(args[5]))
+        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        return
+    if args[0] == "--once-trial":
+        raw = sys.stdin.read()
+        payload = json.loads(raw) if raw.strip() else {}
+        res = run_trial_batch(payload)
+        sys.stdout.write(json.dumps(res, ensure_ascii=False) + "\n")
+        return
+    sys.stderr.write("Unsupported telemetry v3 command\n")
+    sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

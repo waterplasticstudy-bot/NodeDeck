@@ -1,8 +1,32 @@
-import { useId, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
+import {
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react"
 import type { LucideIcon } from "lucide-react"
+import { AlertTriangle, SlidersHorizontal } from "lucide-react"
 import { uiConfig } from "../../config/uiConfig"
-import { clampPct, formatDateTime, formatTime, type Sample } from "../../utils/format"
-import { GlassCard, GlassPill, type Tone } from "./Controls"
+import type {
+  Carrier,
+  CarrierSample,
+  FleetPill,
+  GapReason,
+  GapSpan,
+  ProbeFrame,
+  TelemetryPoint,
+  TelemetrySeries,
+} from "../../types/ipc"
+import { clampPct, formatDateTime, formatRate, formatTime } from "../../utils/format"
+import { GlassButton, GlassCard, GlassPill, type Tone } from "./Controls"
+
+// ============================================================================
+// 共享 KPI 环与迷你趋势线
+// ============================================================================
 
 interface RingProps {
   title: string
@@ -13,6 +37,7 @@ interface RingProps {
   status: string
   tone: Tone
 }
+
 export function GlassRingCard({ title, icon: Icon, percent, color, caption, status, tone }: RingProps) {
   return (
     <GlassCard className="ring-card" style={{ "--ring": color } as CSSProperties}>
@@ -50,130 +75,419 @@ export function GlassRingCard({ title, icon: Icon, percent, color, caption, stat
   )
 }
 
-type Series = { key: "cpu" | "mem" | "rx" | "tx"; label: string; color: string }
-interface ChartProps {
-  title: string
-  icon: LucideIcon
-  samples: Sample[]
-  series: [Series, Series]
-  format: (value: number) => string
-  maximum?: number
-  gapBreakMs?: number
-  badge?: ReactNode
-}
-interface Point {
+interface XYPoint {
   x: number
   y: number
-  time: number
+  t: number
+  v: number
 }
 
-// 在相邻采样点之间用水平切线插值，避免过冲产生负速率或大于 100% 的占用率。
-function curve(points: Point[]) {
-  const head = points[0]
-  if (!head) return ""
-  let d = "M" + head.x + " " + head.y
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1]!
-    const next = points[i]!
-    const mid = (prev.x + next.x) / 2
-    d += " C" + [mid, prev.y, mid, next.y, next.x, next.y].join(" ")
+/**
+ * Fritsch–Carlson 单调三次 Hermite 样条：永不产生过冲、永不画出假负值。
+ * 点数 < 8 时退化为折线；连续平台锁零切线。
+ */
+export function monotonePath(pts: XYPoint[]): string {
+  const n = pts.length
+  if (n === 0) return ""
+  if (n === 1) return `M${pts[0]!.x.toFixed(2)},${pts[0]!.y.toFixed(2)}`
+  if (n < 8) {
+    return pts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(2)},${p.y.toFixed(2)}`).join("")
+  }
+
+  const dx: number[] = new Array(n - 1)
+  const dy: number[] = new Array(n - 1)
+  const slope: number[] = new Array(n - 1)
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = Math.max(0.001, pts[i + 1]!.x - pts[i]!.x)
+    dy[i] = pts[i + 1]!.y - pts[i]!.y
+    slope[i] = dy[i]! / dx[i]!
+  }
+
+  const m: number[] = new Array(n)
+  m[0] = slope[0]!
+  m[n - 1] = slope[n - 2]!
+  for (let i = 1; i < n - 1; i++) {
+    const sPrev = slope[i - 1]!
+    const sCurr = slope[i]!
+    if (sPrev * sCurr <= 0) {
+      m[i] = 0
+    } else {
+      const w1 = 2 * dx[i]! + dx[i - 1]!
+      const w2 = dx[i]! + 2 * dx[i - 1]!
+      m[i] = (w1 + w2) / (w1 / sPrev + w2 / sCurr)
+    }
+  }
+
+  // α² + β² ≤ 9 约束防过冲
+  for (let i = 0; i < n - 1; i++) {
+    const s = slope[i]!
+    if (Math.abs(s) < 1e-9) {
+      m[i] = 0
+      m[i + 1] = 0
+      continue
+    }
+    const a = m[i]! / s
+    const b = m[i + 1]! / s
+    const hypot = Math.hypot(a, b)
+    if (hypot > 3) {
+      const tau = 3 / hypot
+      m[i] = tau * a * s
+      m[i + 1] = tau * b * s
+    }
+  }
+
+  let d = `M${pts[0]!.x.toFixed(2)},${pts[0]!.y.toFixed(2)}`
+  for (let i = 0; i < n - 1; i++) {
+    const p0 = pts[i]!
+    const p1 = pts[i + 1]!
+    const h = dx[i]! / 3
+    const c1x = p0.x + h
+    const c1y = p0.y + m[i]! * h
+    const c2x = p1.x - h
+    const c2y = p1.y - m[i + 1]! * h
+    d += `C${c1x.toFixed(2)},${c1y.toFixed(2)} ${c2x.toFixed(2)},${c2y.toFixed(2)} ${p1.x.toFixed(2)},${p1.y.toFixed(2)}`
   }
   return d
 }
 
-function splitSegments(points: Point[], gapBreakMs: number): Point[][] {
-  if (!points.length) return []
-  const segments: Point[][] = []
-  let current: Point[] = [points[0]!]
-  for (let i = 1; i < points.length; i++) {
-    const prev = points[i - 1]!
-    const next = points[i]!
-    if (gapBreakMs > 0 && next.time - prev.time > gapBreakMs) {
-      segments.push(current)
-      current = [next]
-    } else {
-      current.push(next)
-    }
+function niceUpperBound(rawMax: number, kind: "pct" | "Bps" | "ms"): number {
+  if (!Number.isFinite(rawMax) || rawMax <= 0) {
+    return kind === "pct" ? 100 : kind === "ms" ? 50 : 1024
   }
-  segments.push(current)
-  return segments
+  if (kind === "pct") return 100
+  if (kind === "ms") {
+    const steps = [10, 20, 50, 100, 150, 200, 250, 300, 400, 500, 750, 1000]
+    for (const s of steps) {
+      if (rawMax * 1.12 <= s) return s
+    }
+    return Math.ceil((rawMax * 1.15) / 100) * 100
+  }
+  // 人类可读速率档位（1024 基，细腻档位避免波形压扁）
+  const base = Math.pow(1024, Math.floor(Math.log(Math.max(1024, rawMax)) / Math.log(1024)))
+  const norm = (rawMax * 1.15) / base
+  const steps = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 32, 48, 64, 80, 100]
+  const nice = steps.find((s) => norm <= s) ?? Math.ceil(norm / 10) * 10
+  return nice * base
 }
 
-export function GlassDualAreaChart({
+function splitByGaps<T extends { t: number }>(
+  pts: T[],
+  gaps: GapSpan[],
+  bucketMs: number,
+  trackId: string,
+): T[][] {
+  if (!pts.length) return []
+  const relevantGaps = gaps.filter((g) => !g.tracks.length || g.tracks.includes(trackId))
+  const segs: T[][] = []
+  let cur: T[] = [pts[0]!]
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1]!
+    const next = pts[i]!
+    const dt = next.t - prev.t
+    const hasExplicit = relevantGaps.some((g) => g.from >= prev.t && g.to <= next.t + bucketMs && g.to > g.from)
+    // 严格遵守：仅缺失 >= 2 整桶时切段，微断不撕裂曲线
+    if (hasExplicit || dt >= bucketMs * 2.5) {
+      segs.push(cur)
+      cur = [next]
+    } else {
+      cur.push(next)
+    }
+  }
+  segs.push(cur)
+  return segs
+}
+
+function gapReasonLabel(reason?: GapReason): string {
+  switch (reason) {
+    case "daemonOffline":
+      return "守护离线"
+    case "reboot":
+      return "节点重启"
+    case "collectionFailed":
+      return "采集失败"
+    case "clockJump":
+      return "时钟跳变"
+    case "retention":
+      return "超出保留期"
+    case "budgetPaused":
+      return "预算暂停"
+    case "diskGuard":
+      return "磁盘保护"
+    case "readFailed":
+      return "读取失败"
+    default:
+      return "该时段未采集"
+  }
+}
+
+function formatDurationMinutes(ms: number): string {
+  const mins = Math.max(1, Math.round(ms / 60_000))
+  if (mins >= 60) {
+    const h = Math.floor(mins / 60)
+    const m = mins % 60
+    return m ? `${h} 小时 ${m} 分钟` : `${h} 小时`
+  }
+  return `${mins} 分钟`
+}
+
+// ============================================================================
+// 共享克制断档刻度条（彻底删除大灰块）
+// ============================================================================
+
+interface GapMarkerProps {
+  gaps: GapSpan[]
+  startMs: number
+  endMs: number
+  xAt: (t: number) => number
+  baselineY: number
+  midY: number
+  activeGapIndex: number | null
+}
+
+export function GlassGapMarker({
+  gaps,
+  startMs,
+  endMs,
+  xAt,
+  baselineY,
+  midY,
+  activeGapIndex,
+}: GapMarkerProps) {
+  const windowMs = Math.max(1, endMs - startMs)
+  return (
+    <g className="glass-gap-markers" aria-hidden="true">
+      {gaps.map((g, idx) => {
+        const x1 = xAt(Math.max(startMs, g.from))
+        const x2 = xAt(Math.min(endMs, g.to))
+        const width = Math.max(2, x2 - x1)
+        const ratio = (g.to - g.from) / windowMs
+        const isLarge = ratio >= 0.35
+        const hovered = activeGapIndex === idx
+        return (
+          <g key={`gap-${g.from}-${idx}`}>
+            {!isLarge ? (
+              <>
+                <rect
+                  x={x1}
+                  y={baselineY - 4}
+                  width={width}
+                  height={3}
+                  rx={1.5}
+                  fill="var(--chart-gap)"
+                  opacity={hovered ? 0.95 : 0.72}
+                />
+                <line x1={x1} x2={x1} y1={baselineY - 6} y2={baselineY} stroke="var(--chart-gap)" strokeWidth={1} />
+                <line x1={x2} x2={x2} y1={baselineY - 6} y2={baselineY} stroke="var(--chart-gap)" strokeWidth={1} />
+              </>
+            ) : (
+              <>
+                <line
+                  x1={x1}
+                  x2={x2}
+                  y1={midY}
+                  y2={midY}
+                  stroke="var(--chart-gap)"
+                  strokeWidth={1}
+                  strokeDasharray="2 4"
+                />
+                {width >= 92 && (
+                  <text x={(x1 + x2) / 2} y={midY - 6} textAnchor="middle" className="chart-gap-label">
+                    该时段无采集
+                  </text>
+                )}
+              </>
+            )}
+          </g>
+        )
+      })}
+    </g>
+  )
+}
+
+// ============================================================================
+// 增强纯 SVG 遥测趋势图（单调样条 + 单渐变 / 镜面双向流 + 峰值伴随 + 键盘准星）
+// ============================================================================
+
+export interface GlassTelemetryChartProps {
+  title: string
+  icon: LucideIcon
+  mode: "area" | "mirror"
+  series: TelemetrySeries[]
+  startMs: number
+  endMs: number
+  bucketMs: number
+  gaps?: GapSpan[]
+  height?: number
+  defaultShowPeak?: boolean
+  maximum?: number
+  valueFormat: (v: number) => string
+  summary?: { avgDown?: number; avgUp?: number; p95Down?: number; p95Up?: number }
+  badge?: ReactNode
+  emptyText?: string
+  ariaLabel: string
+  onPlotWidthChange?: (plotWidthPx: number) => void
+}
+
+export function GlassTelemetryChart({
   title,
   icon: Icon,
-  samples,
+  mode,
   series,
-  format,
+  startMs,
+  endMs,
+  bucketMs,
+  gaps = [],
+  height,
+  defaultShowPeak = false,
   maximum,
-  gapBreakMs = 120_000,
+  valueFormat,
+  summary,
   badge,
-}: ChartProps) {
-  const id = useId()
-  const frame = useRef<HTMLDivElement>(null)
+  emptyText = "等待首个采集周期（30s）",
+  ariaLabel,
+  onPlotWidthChange,
+}: GlassTelemetryChartProps) {
+  const uid = useId()
+  const frameRef = useRef<HTMLDivElement>(null)
   const [size, setSize] = useState({ width: 0, height: 0 })
-  const [hover, setHover] = useState<number>()
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+  const [hoverGapIdx, setHoverGapIdx] = useState<number | null>(null)
+  const [showPeak, setShowPeak] = useState(defaultShowPeak)
+
   useLayoutEffect(() => {
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setSize({ width: entry.contentRect.width, height: entry.contentRect.height })
+    const el = frameRef.current
+    if (!el) return
+    const obs = new ResizeObserver(([entry]) => {
+      if (!entry) return
+      const w = Math.round(entry.contentRect.width)
+      const h = Math.round(entry.contentRect.height)
+      setSize({ width: w, height: h })
+      const plotW = Math.max(48, w - 58)
+      onPlotWidthChange?.(plotW)
     })
-    observer.observe(frame.current!)
-    return () => observer.disconnect()
-  }, [])
-  const ordered = [...samples].sort((a, b) => a.time - b.time)
-  const latest = ordered.at(-1)
-  const start = ordered[0]?.time ?? 0
-  const span = (latest?.time ?? start) - start
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [onPlotWidthChange])
+
+  const span = Math.max(1, endMs - startMs)
   const longSpan = span >= 12 * 3_600_000
-  const formatAxisTime = (ts: number) => (longSpan ? formatDateTime(ts) : formatTime(ts))
-  const maxValue = Math.max(1, ...ordered.flatMap((sample) => series.map((line) => sample[line.key] ?? 0)))
-  const top = maximum ?? 2 ** Math.ceil(Math.log2(maxValue))
-  const left = maximum ? 37 : 68
-  const right = Math.max(left, size.width - 8)
-  const bottom = size.height - 26
-  const xAt = (time: number) => (span ? left + ((time - start) / span) * (right - left) : right)
-  const yAt = (v: number) => bottom - ((bottom - 11) * v) / top
+  const fmtAxisTime = (ts: number) => (longSpan ? formatDateTime(ts) : formatTime(ts))
 
-  // 统计有效采样间隙（超过断档阈值自动渲染“未采集空档”底带，避免跨 40 分钟拉假直线）
-  const gaps: { x1: number; x2: number }[] = []
-  if (span > 0 && gapBreakMs > 0) {
-    for (let i = 1; i < ordered.length; i++) {
-      const prev = ordered[i - 1]!
-      const next = ordered[i]!
-      if (next.time - prev.time > gapBreakMs) {
-        gaps.push({ x1: xAt(prev.time), x2: xAt(next.time) })
+  const padL = maximum === 100 ? 38 : 54
+  const padR = 12
+  const padT = 14
+  const padB = 24
+  const plotW = Math.max(1, size.width - padL - padR)
+  const plotH = Math.max(1, size.height - padT - padB)
+  const effectiveMirror = mode === "mirror" && plotW >= uiConfig.timing.chartMirrorMinPx
+  const baselineY = effectiveMirror ? padT + plotH / 2 : padT + plotH
+
+  // 合并所有可见时间槽供准星与键盘遍历（使用完整未抽稀 points）
+  const timeline = useMemo(() => {
+    const set = new Set<number>()
+    for (const s of series) {
+      for (const p of s.points) set.add(p.t)
+    }
+    return Array.from(set).sort((a, b) => a - b)
+  }, [series])
+
+  const pointLookup = useMemo(() => {
+    const maps = new Map<string, Map<number, TelemetryPoint>>()
+    for (const s of series) {
+      const m = new Map<number, TelemetryPoint>()
+      for (const p of s.points) m.set(p.t, p)
+      maps.set(s.id, m)
+    }
+    return maps
+  }, [series])
+
+  const top = useMemo(() => {
+    if (maximum != null) return maximum
+    let mx = 0
+    for (const s of series) {
+      for (const p of s.points) {
+        mx = Math.max(mx, p.v, showPeak ? (p.vMax ?? p.v) : p.v)
       }
     }
+    return niceUpperBound(mx, series[0]?.unit === "pct" ? "pct" : "Bps")
+  }, [maximum, series, showPeak])
+
+  const xAt = (t: number) => padL + ((t - startMs) / span) * plotW
+  const yArea = (v: number) => padT + plotH - (Math.max(0, Math.min(top, v)) / top) * plotH
+  const yMirror = (v: number, dir: "up" | "down") => {
+    const half = plotH / 2
+    const frac = Math.max(0, Math.min(top, v)) / top
+    return dir === "up" ? baselineY - frac * (half - 4) : baselineY + frac * (half - 4)
   }
 
-  let selected: Sample | undefined
-  let hoverGapTime: number | undefined
-  if (hover != null && ordered.length > 0) {
-    let closest = ordered[0]!
-    let minDist = Math.abs(xAt(closest.time) - hover)
-    for (let i = 1; i < ordered.length; i++) {
-      const cand = ordered[i]!
-      const dist = Math.abs(xAt(cand.time) - hover)
-      if (dist < minDist) {
-        minDist = dist
-        closest = cand
+  function handlePointerMove(clientX: number) {
+    const el = frameRef.current
+    if (!el || !size.width) return
+    const x = clientX - el.getBoundingClientRect().left
+    // 检查是否悬浮在真实缺口热区
+    const gIdx = gaps.findIndex((g) => {
+      const x1 = xAt(Math.max(startMs, g.from))
+      const x2 = xAt(Math.min(endMs, g.to))
+      return x >= x1 + 4 && x <= x2 - 4 && x2 - x1 >= 10
+    })
+    if (gIdx >= 0) {
+      setHoverGapIdx(gIdx)
+      setHoverIdx(null)
+      return
+    }
+    setHoverGapIdx(null)
+    if (!timeline.length) {
+      setHoverIdx(null)
+      return
+    }
+    let best = 0
+    let bestDist = Math.abs(xAt(timeline[0]!) - x)
+    for (let i = 1; i < timeline.length; i++) {
+      const d = Math.abs(xAt(timeline[i]!) - x)
+      if (d < bestDist) {
+        bestDist = d
+        best = i
       }
     }
-    const inGap = gaps.some((g) => hover > g.x1 + 6 && hover < g.x2 - 6)
-    if (inGap && minDist > uiConfig.timing.chartHoverSnapPx) {
-      const ratio = right > left ? Math.max(0, Math.min(1, (hover - left) / (right - left))) : 1
-      hoverGapTime = start + span * ratio
-    } else {
-      selected = closest
+    setHoverIdx(best)
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (!timeline.length) return
+    if (e.key === "ArrowRight") {
+      e.preventDefault()
+      setHoverGapIdx(null)
+      setHoverIdx((cur) => (cur == null ? 0 : Math.min(timeline.length - 1, cur + 1)))
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault()
+      setHoverGapIdx(null)
+      setHoverIdx((cur) => (cur == null ? timeline.length - 1 : Math.max(0, cur - 1)))
+    } else if (e.key === "Home") {
+      e.preventDefault()
+      setHoverIdx(0)
+    } else if (e.key === "End") {
+      e.preventDefault()
+      setHoverIdx(timeline.length - 1)
+    } else if (e.key === "Escape") {
+      setHoverIdx(null)
+      setHoverGapIdx(null)
     }
   }
 
-  const read = (sample: Sample | undefined, key: Series["key"]) => {
-    const value = sample?.[key]
-    return value == null ? "—" : format(value)
-  }
-  const tickCount = Math.min(Math.max(ordered.length, 1), Math.max(2, Math.floor((right - left) / 84)))
-  const validSeriesCount = ordered.filter((s) => series.some((line) => s[line.key] != null)).length
+  const activeTime = hoverIdx != null ? timeline[hoverIdx] : undefined
+  const activeGap = hoverGapIdx != null ? gaps[hoverGapIdx] : undefined
+  const xTicks = [startMs, startMs + span / 2, endMs]
+  const hasAnyPeak = series.some((s) => s.peakIndices.length > 0)
+  const frameStyle = height ? ({ height } as CSSProperties) : undefined
+
+  const hoverX =
+    activeTime != null
+      ? xAt(activeTime)
+      : activeGap
+        ? (xAt(Math.max(startMs, activeGap.from)) + xAt(Math.min(endMs, activeGap.to))) / 2
+        : 0
+  const flipLeft = hoverX > size.width - 190
+
   return (
     <GlassCard className="chart-card stack">
       <div className="toolbar between chart-head">
@@ -182,171 +496,1006 @@ export function GlassDualAreaChart({
           {title}
           {badge}
         </h3>
-        <div className="row chart-legend">
-          {series.map((line) => (
-            <span key={line.key}>
-              <i style={{ background: line.color }} />
-              {line.label} <b>{read(latest, line.key)}</b>
-            </span>
-          ))}
+        <div className="row chart-head-right">
+          <div className="row chart-legend">
+            {series.map((s) => (
+              <span key={s.id}>
+                <i style={{ background: `var(${s.colorVar})` }} />
+                {s.label} <b>{s.current == null ? "—" : valueFormat(s.current)}</b>
+              </span>
+            ))}
+          </div>
+          {hasAnyPeak && (
+            <button
+              type="button"
+              className="chart-peak-toggle"
+              aria-pressed={showPeak}
+              onClick={() => setShowPeak((v) => !v)}
+              title="切换显示每桶峰值伴随虚线"
+            >
+              峰线
+            </button>
+          )}
         </div>
       </div>
+      {summary && (summary.avgDown != null || summary.avgUp != null) ? (
+        <div className="chart-subline muted">
+          均值 ↓ {summary.avgDown != null ? formatRate(summary.avgDown) : "—"} · ↑{" "}
+          {summary.avgUp != null ? formatRate(summary.avgUp) : "—"}
+          {summary.p95Down != null && ` · P95 ${formatRate(Math.max(summary.p95Down, summary.p95Up ?? 0))}`}
+        </div>
+      ) : (
+        <div className="chart-subline muted" aria-hidden="true">
+          {series
+            .map((s) => `${s.label} 均 ${s.mean != null ? valueFormat(s.mean) : "—"}`)
+            .join(" · ")}
+        </div>
+      )}
+
       <div
         className="chart-frame"
-        ref={frame}
-        onPointerMove={(event) => setHover(event.clientX - event.currentTarget.getBoundingClientRect().left)}
-        onPointerLeave={() => setHover(undefined)}
-        onPointerCancel={() => setHover(undefined)}
+        style={frameStyle}
+        ref={frameRef}
+        tabIndex={0}
+        role="img"
+        aria-label={ariaLabel}
+        onKeyDown={handleKeyDown}
+        onPointerMove={(e) => handlePointerMove(e.clientX)}
+        onPointerLeave={() => {
+          setHoverIdx(null)
+          setHoverGapIdx(null)
+        }}
+        onPointerCancel={() => {
+          setHoverIdx(null)
+          setHoverGapIdx(null)
+        }}
       >
         {size.height > 0 && (
-          <svg width="100%" height="100%" role="img" aria-label={title + "，本机时间"}>
-            {[0, 1, 2, 3, 4].map((tick) => {
-              const val = (top * tick) / 4
-              return (
-                <g key={tick}>
-                  <line
-                    x1={left}
-                    x2={right}
-                    y1={yAt(val)}
-                    y2={yAt(val)}
-                    stroke="var(--line)"
-                    strokeDasharray={tick ? "3 4" : undefined}
-                  />
-                  <text x="0" y={yAt(val)} dy="0.35em">
-                    {format(val)}
-                  </text>
-                </g>
-              )
-            })}
-            {gaps.map((g, idx) => (
-              <g key={`gap-${idx}`}>
-                <rect
-                  x={g.x1}
-                  y={11}
-                  width={Math.max(1, g.x2 - g.x1)}
-                  height={Math.max(0, bottom - 11)}
-                  fill="var(--line)"
-                  fillOpacity="0.28"
-                />
-                {g.x2 - g.x1 >= 64 && (
-                  <text x={(g.x1 + g.x2) / 2} y={Math.max(24, (11 + bottom) / 2)} textAnchor="middle" opacity="0.72">
-                    未采集空档
-                  </text>
-                )}
-              </g>
-            ))}
-            {ordered.length > 0 &&
-              Array.from({ length: tickCount }, (_, i) => {
-                const fraction = tickCount === 1 ? 1 : i / (tickCount - 1)
-                const time = start + span * fraction
+          <svg width="100%" height="100%" className="chart-svg">
+            <defs>
+              {series.map((s, idx) => {
+                const isUpMirror = effectiveMirror && idx === 1
                 return (
-                  <text
-                    key={i}
-                    x={xAt(time)}
-                    y={size.height - 3}
-                    textAnchor={fraction === 1 ? "end" : fraction === 0 ? "start" : "middle"}
+                  <linearGradient
+                    key={s.id}
+                    id={`${uid}-grad-${s.id}`}
+                    x1="0"
+                    y1={isUpMirror ? "1" : "0"}
+                    x2="0"
+                    y2={isUpMirror ? "0" : "1"}
                   >
-                    {formatAxisTime(time)}
-                  </text>
+                    <stop offset="0%" stopColor={`var(${s.colorVar})`} stopOpacity={effectiveMirror ? 0.15 : 0.18} />
+                    <stop offset="55%" stopColor={`var(${s.colorVar})`} stopOpacity={0.04} />
+                    <stop offset="100%" stopColor={`var(${s.colorVar})`} stopOpacity={0} />
+                  </linearGradient>
                 )
               })}
-            {series.map((line) => {
-              const points: Point[] = ordered.flatMap((sample) => {
-                const value = sample[line.key]
-                return value == null ? [] : [{ x: xAt(sample.time), y: yAt(value), time: sample.time }]
-              })
-              if (!points.length) return null
-              const segments = splitSegments(points, gapBreakMs)
-              const gradient = id + line.key
+            </defs>
+
+            {/* 网格线：至多 2 条极淡水平实线，零竖网格 */}
+            {effectiveMirror ? (
+              <>
+                <line x1={padL} x2={padL + plotW} y1={yMirror(top * 0.5, "up")} y2={yMirror(top * 0.5, "up")} stroke="var(--chart-grid)" strokeWidth={1} />
+                <line x1={padL} x2={padL + plotW} y1={yMirror(top * 0.5, "down")} y2={yMirror(top * 0.5, "down")} stroke="var(--chart-grid)" strokeWidth={1} />
+                <line x1={padL} x2={padL + plotW} y1={baselineY} y2={baselineY} stroke="var(--line)" strokeWidth={1} />
+                <text x={padL - 6} y={padT + 4} textAnchor="end">{valueFormat(top)}</text>
+                <text x={padL - 6} y={baselineY + 3.5} textAnchor="end">0</text>
+                <text x={padL - 6} y={padT + plotH - 2} textAnchor="end">{valueFormat(top)}</text>
+                <text x={padL + 6} y={padT + 10} className="chart-corner-tag">↓ 下行</text>
+                <text x={padL + 6} y={padT + plotH - 6} className="chart-corner-tag">↑ 上行</text>
+              </>
+            ) : (
+              <>
+                <line x1={padL} x2={padL + plotW} y1={yArea(top * 0.5)} y2={yArea(top * 0.5)} stroke="var(--chart-grid)" strokeWidth={1} />
+                <line x1={padL} x2={padL + plotW} y1={yArea(top)} y2={yArea(top)} stroke="var(--chart-grid)" strokeWidth={1} />
+                <line x1={padL} x2={padL + plotW} y1={baselineY} y2={baselineY} stroke="var(--line)" strokeWidth={1} />
+                <text x={padL - 6} y={yArea(top) + 3.5} textAnchor="end">{valueFormat(top)}</text>
+                <text x={padL - 6} y={yArea(top * 0.5) + 3.5} textAnchor="end">{valueFormat(top * 0.5)}</text>
+                <text x={padL - 6} y={baselineY + 3.5} textAnchor="end">{valueFormat(0)}</text>
+              </>
+            )}
+
+            {/* X 轴时间刻度（首 / 中 / 尾） */}
+            {xTicks.map((ts, i) => (
+              <text
+                key={i}
+                x={xAt(ts)}
+                y={size.height - 4}
+                textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}
+              >
+                {fmtAxisTime(ts)}
+              </text>
+            ))}
+
+            {/* 曲线、单渐变填充、断档虚线桥与峰值伴随线 */}
+            {series.map((s, sIdx) => {
+              const drawnPts = (s.drawIndices.length ? s.drawIndices.map((i) => s.points[i]).filter(Boolean) : s.points) as TelemetryPoint[]
+              if (!drawnPts.length) return null
+              const isMirrorDown = effectiveMirror && sIdx === 0
+              const isMirrorUp = effectiveMirror && sIdx === 1
+              const isPrimaryFill = effectiveMirror ? true : s.role !== "secondary" && sIdx === 0
+              const isNarrowSecondary = mode === "mirror" && !effectiveMirror && sIdx === 1
+              const yFn = (val: number) =>
+                isMirrorDown ? yMirror(val, "up") : isMirrorUp ? yMirror(val, "down") : yArea(val)
+
+              const xyPts: XYPoint[] = drawnPts.map((p) => ({ x: xAt(p.t), y: yFn(p.v), t: p.t, v: p.v }))
+              const segs = splitByGaps(xyPts, gaps, bucketMs, s.id)
+              const peakSegs = showPeak
+                ? splitByGaps(
+                    drawnPts.map((p) => ({ x: xAt(p.t), y: yFn(p.vMax ?? p.v), t: p.t, v: p.vMax ?? p.v })),
+                    gaps,
+                    bucketMs,
+                    s.id,
+                  )
+                : []
+              const color = `var(${s.colorVar})`
+
               return (
-                <g key={line.key}>
-                  <defs>
-                    <linearGradient id={gradient} x1="0" y1="0" x2="0" y2="1">
-                      <stop stopColor={line.color} stopOpacity=".13" />
-                      <stop offset="1" stopColor={line.color} stopOpacity=".01" />
-                    </linearGradient>
-                  </defs>
-                  {segments.map((seg, segIdx) => {
+                <g key={s.id}>
+                  {/* 断档两端空心收笔圆点 + 1px 22% 透明直虚线桥 */}
+                  {segs.slice(0, -1).map((seg, idx) => {
+                    const endP = seg.at(-1)!
+                    const nextStartP = segs[idx + 1]![0]!
+                    return (
+                      <g key={`bridge-${idx}`} aria-hidden="true">
+                        <line
+                          x1={endP.x}
+                          y1={endP.y}
+                          x2={nextStartP.x}
+                          y2={nextStartP.y}
+                          stroke={color}
+                          strokeWidth={1}
+                          strokeDasharray="2 4"
+                          opacity="var(--chart-bridge-opacity)"
+                        />
+                        <circle cx={endP.x} cy={endP.y} r={2.5} fill="var(--panel)" stroke={color} strokeWidth={1.25} opacity={0.72} />
+                        <circle cx={nextStartP.x} cy={nextStartP.y} r={2.5} fill="var(--panel)" stroke={color} strokeWidth={1.25} opacity={0.72} />
+                      </g>
+                    )
+                  })}
+
+                  {/* 峰值伴随虚线（无填充） */}
+                  {peakSegs.map((pseg, idx) =>
+                    pseg.length >= 2 ? (
+                      <path
+                        key={`peak-${idx}`}
+                        d={monotonePath(pseg)}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={1}
+                        strokeDasharray="1 3"
+                        opacity="var(--chart-peak-opacity)"
+                      />
+                    ) : null,
+                  )}
+
+                  {/* 主曲线 + 克制单填充 */}
+                  {segs.map((seg, idx) => {
+                    if (seg.length === 1) {
+                      return <circle key={`pt-${idx}`} cx={seg[0]!.x} cy={seg[0]!.y} r={2.6} fill={color} />
+                    }
+                    const d = monotonePath(seg)
                     const first = seg[0]!
                     const last = seg.at(-1)!
-                    if (seg.length === 1) {
-                      return <circle key={segIdx} cx={first.x} cy={first.y} r="3.2" fill={line.color} />
-                    }
-                    const d = curve(seg)
                     return (
-                      <g key={segIdx}>
-                        <path d={d + " V" + bottom + " H" + first.x + " Z"} fill={"url(#" + gradient + ")"} />
-                        <path d={d} fill="none" stroke={line.color} strokeWidth="2" strokeLinecap="round" />
-                        <circle cx={last.x} cy={last.y} r="2.8" fill={line.color} />
+                      <g key={`seg-${idx}`}>
+                        {isPrimaryFill && (
+                          <path
+                            d={`${d} L${last.x.toFixed(2)},${baselineY.toFixed(2)} L${first.x.toFixed(2)},${baselineY.toFixed(2)} Z`}
+                            fill={`url(#${uid}-grad-${s.id})`}
+                          />
+                        )}
+                        <path
+                          d={d}
+                          fill="none"
+                          stroke={color}
+                          strokeWidth={isPrimaryFill ? 1.6 : 1.25}
+                          strokeDasharray={isNarrowSecondary ? "4 3" : undefined}
+                          opacity={isPrimaryFill ? 1 : 0.6}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                          vectorEffect="non-scaling-stroke"
+                        />
+                        {seg.length <= 12 &&
+                          seg.map((pt, pIdx) => (
+                            <circle key={pIdx} cx={pt.x} cy={pt.y} r={2.2} fill={color} opacity={0.85} />
+                          ))}
                       </g>
                     )
                   })}
                 </g>
               )
             })}
-            {selected && (
-              <g>
+
+            {/* 底部缺失刻度条（零灰块） */}
+            <GlassGapMarker
+              gaps={gaps}
+              startMs={startMs}
+              endMs={endMs}
+              xAt={xAt}
+              baselineY={padT + plotH}
+              midY={padT + plotH / 2}
+              activeGapIndex={hoverGapIdx}
+            />
+
+            {/* 悬浮准星 */}
+            {activeTime != null && (
+              <g aria-hidden="true">
                 <line
-                  x1={xAt(selected.time)}
-                  x2={xAt(selected.time)}
-                  y1="8"
-                  y2={bottom}
-                  stroke="var(--muted)"
+                  x1={xAt(activeTime)}
+                  x2={xAt(activeTime)}
+                  y1={padT}
+                  y2={padT + plotH}
+                  stroke="var(--chart-crosshair)"
+                  strokeWidth={1}
                   strokeDasharray="3 3"
                 />
-                {series.map((line) => {
-                  const v = selected[line.key]
-                  return v == null ? null : (
+                {series.map((s, sIdx) => {
+                  const pt = pointLookup.get(s.id)?.get(activeTime)
+                  if (!pt) return null
+                  const yPos =
+                    effectiveMirror && sIdx === 0
+                      ? yMirror(pt.v, "up")
+                      : effectiveMirror && sIdx === 1
+                        ? yMirror(pt.v, "down")
+                        : yArea(pt.v)
+                  return (
                     <circle
-                      key={line.key}
-                      cx={xAt(selected.time)}
-                      cy={yAt(v)}
-                      r="4"
-                      fill={line.color}
+                      key={s.id}
+                      cx={xAt(activeTime)}
+                      cy={yPos}
+                      r={3.5}
+                      fill={`var(${s.colorVar})`}
                       stroke="var(--panel)"
-                      strokeWidth="2"
+                      strokeWidth={1.5}
                     />
                   )
                 })}
               </g>
             )}
-            {hoverGapTime != null && hover != null && (
-              <line x1={hover} x2={hover} y1="8" y2={bottom} stroke="var(--muted)" strokeDasharray="2 4" opacity="0.6" />
-            )}
           </svg>
         )}
-        {validSeriesCount < 2 && !selected && hoverGapTime == null && (
-          <span className="chart-wait muted">
-            {validSeriesCount === 1 ? "已采集首点，等待下一次采样" : "等待节点数据"}
-          </span>
+
+        {timeline.length === 0 && (
+          <span className="chart-wait muted">{emptyText}</span>
         )}
-        {selected && (
+
+        {/* 玻璃悬浮卡 */}
+        {activeTime != null && (
           <div
-            className="glass chart-float"
-            style={{ left: Math.max(0, Math.min(size.width - 158, xAt(selected.time) + 10)) }}
+            className="glass chart-tooltip"
+            style={{
+              left: flipLeft ? Math.max(8, hoverX - 182) : Math.min(size.width - 178, hoverX + 12),
+            }}
           >
-            <time>{formatAxisTime(selected.time)}</time>
-            {series.map((line) => (
-              <div className="row between" key={line.key}>
-                <span>{line.label}</span>
-                <b style={{ color: line.color }}>{read(selected, line.key)}</b>
-              </div>
-            ))}
+            <time>{fmtAxisTime(activeTime)}</time>
+            {series.map((s) => {
+              const pt = pointLookup.get(s.id)?.get(activeTime)
+              return (
+                <div className="row between chart-tooltip-row" key={s.id}>
+                  <span className="row">
+                    <i style={{ background: `var(${s.colorVar})` }} />
+                    {s.label}
+                  </span>
+                  <b>
+                    {pt ? valueFormat(pt.v) : "—"}
+                    {showPeak && pt?.vMax != null && pt.vMax > pt.v * 1.15 && (
+                      <small className="muted"> 峰 {valueFormat(pt.vMax)}</small>
+                    )}
+                  </b>
+                </div>
+              )
+            })}
           </div>
         )}
-        {hoverGapTime != null && hover != null && (
+
+        {activeGap && (
           <div
-            className="glass chart-float"
-            style={{ left: Math.max(0, Math.min(size.width - 158, hover + 10)) }}
+            className="glass chart-tooltip"
+            style={{
+              left: flipLeft ? Math.max(8, hoverX - 186) : Math.min(size.width - 182, hoverX + 12),
+            }}
           >
-            <time>{formatAxisTime(hoverGapTime)}</time>
-            <span className="muted">该时段未采集数据</span>
+            <time>
+              {formatTime(activeGap.from)} – {formatTime(activeGap.to)}
+            </time>
+            <div className="chart-tooltip-row">
+              <span>未采集 · {formatDurationMinutes(activeGap.to - activeGap.from)}</span>
+            </div>
+            <div className="muted chart-tooltip-sub">{gapReasonLabel(activeGap.reason)}</div>
           </div>
         )}
+
+        <span className="sr-only" aria-live="polite">
+          {activeTime != null
+            ? `${fmtAxisTime(activeTime)} ${series
+                .map((s) => {
+                  const pt = pointLookup.get(s.id)?.get(activeTime)
+                  return `${s.label} ${pt ? valueFormat(pt.v) : "无"}`
+                })
+                .join(" ")}`
+            : ""}
+        </span>
       </div>
     </GlassCard>
   )
 }
+
+// ============================================================================
+// 5 段健康评分胶囊（GlassProbeScore）
+// ============================================================================
+
+export function GlassProbeScore({
+  score,
+  grade,
+  provisional = false,
+}: {
+  score: number | null
+  grade: string | null
+  provisional?: boolean
+}) {
+  const tone: Tone = score == null ? "neutral" : score >= 85 ? "good" : score >= 70 ? "warn" : "danger"
+  return (
+    <span className="probe-score" data-tone={tone} title={provisional ? "样本量较小，评分仅供参考" : undefined}>
+      <span className="probe-score-bars" aria-hidden="true">
+        {[0, 1, 2, 3, 4].map((i) => {
+          const fill = score == null ? 0 : Math.max(0, Math.min(1, score / 20 - i))
+          return (
+            <span key={i} className="probe-score-seg">
+              <i style={{ transform: `scaleY(${fill})` }} />
+            </span>
+          )
+        })}
+      </span>
+      <strong className="probe-score-text">
+        {score == null ? "—" : `${grade ?? ""} · ${score}`}
+      </strong>
+      {provisional && score != null && <small className="muted">小样本</small>}
+    </span>
+  )
+}
+
+// ============================================================================
+// 三网紧凑三联胶囊（用于单节点详情页头 & Fleet 列表行）
+// ============================================================================
+
+const CARRIER_META: { id: Carrier; short: string; name: string; colorVar: string }[] = [
+  { id: "ct", short: "CT", name: "电信", colorVar: "--chart-ct" },
+  { id: "cu", short: "CU", name: "联通", colorVar: "--chart-cu" },
+  { id: "cm", short: "CM", name: "移动", colorVar: "--chart-cm" },
+]
+
+export function GlassTriCarrierPill({
+  pill,
+  compact = false,
+  onClick,
+}: {
+  pill?: FleetPill | null
+  compact?: boolean
+  onClick?: () => void
+}) {
+  const ready = pill?.caps.status === "ready"
+  const hasLoss = (pill?.maxLossPct ?? 0) >= 1
+  const hasRetrans = (pill?.tcpRetransPeakPct ?? 0) > 1
+  const content = (
+    <>
+      {CARRIER_META.map((c, idx) => {
+        const item = pill?.carriers[c.id]
+        const unreachable = !item || item.rttAvg == null
+        return (
+          <span key={c.id} className="tri-pill-cell">
+            {idx > 0 && <span className="tri-pill-sep" aria-hidden="true" />}
+            <i
+              className={unreachable ? "tri-dot tri-dot-hollow" : "tri-dot"}
+              style={{ "--dot-color": `var(${c.colorVar})` } as CSSProperties}
+            />
+            <span className="tri-code">{c.short}</span>
+            <b className="tri-val">{item?.rttAvg != null ? Math.round(item.rttAvg) : "—"}</b>
+          </span>
+        )
+      })}
+      {hasLoss && (
+        <span className="tri-pill-alert" data-tone="danger">
+          <AlertTriangle size={11} />
+          丢 {pill!.maxLossPct!.toFixed(1)}%
+        </span>
+      )}
+      {!hasLoss && hasRetrans && (
+        <span className="tri-pill-alert" data-tone={(pill?.tcpRetransPeakPct ?? 0) > 3 ? "danger" : "warn"}>
+          重传 {pill!.tcpRetransPeakPct!.toFixed(1)}%
+        </span>
+      )}
+      {!ready && pill && (
+        <span className="tri-pill-status muted">
+          {pill.caps.status === "legacy" ? "待升 v3" : pill.caps.status === "offline" ? "离线" : "未开探针"}
+        </span>
+      )}
+    </>
+  )
+
+  return (
+    <button
+      type="button"
+      className={`tri-carrier-pill ${compact ? "tri-compact" : ""}`}
+      onClick={onClick}
+      title="点击查看三网质量探针大屏（电信 / 联通 / 移动 延迟、丢包与 TCP 重传）"
+    >
+      {content}
+    </button>
+  )
+}
+
+// ============================================================================
+// 三网探针四维共轴大屏（延迟多线 + 3×12px 丢包轨道 + 32px TCP 重传微图 + 摘要评分）
+// ============================================================================
+
+export interface GlassProbeChartProps {
+  frame: ProbeFrame
+  focus: Carrier | null
+  onFocusChange: (c: Carrier | null) => void
+  onOpenTargets?: () => void
+  onPlotWidthChange?: (plotWidthPx: number) => void
+}
+
+export function GlassProbeChart({
+  frame,
+  focus,
+  onFocusChange,
+  onOpenTargets,
+  onPlotWidthChange,
+}: GlassProbeChartProps) {
+  const frameRef = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null)
+  const [showP95Band, setShowP95Band] = useState(false)
+
+  useLayoutEffect(() => {
+    const el = frameRef.current
+    if (!el) return
+    const obs = new ResizeObserver(([entry]) => {
+      if (!entry) return
+      const w = Math.round(entry.contentRect.width)
+      setWidth(w)
+      onPlotWidthChange?.(Math.max(48, w - 58))
+    })
+    obs.observe(el)
+    return () => obs.disconnect()
+  }, [onPlotWidthChange])
+
+  const buckets = frame.buckets
+  const startMs = frame.startMs
+  const endMs = frame.endMs
+  const span = Math.max(1, endMs - startMs)
+  const longSpan = span >= 12 * 3_600_000
+  const fmtAxisTime = (ts: number) => (longSpan ? formatDateTime(ts) : formatTime(ts))
+
+  const padL = 44
+  const padR = 14
+  const rttTopPad = 14
+  const rttH = uiConfig.layout.probeChartHeightPx
+  const lossTop = rttTopPad + rttH + 20
+  const lossRowH = 6
+  const lossGap = 6
+  const lossBlockH = lossRowH * 3 + lossGap * 2
+  const retransTop = lossTop + lossBlockH + 18
+  const retransH = 36
+  const totalSvgH = retransTop + retransH + 22
+  const plotW = Math.max(1, width - padL - padR)
+
+  const rttMax = useMemo(() => {
+    let mx = 0
+    for (const b of buckets) {
+      for (const c of CARRIER_META) {
+        const s = b[c.id]
+        if (s?.rttAvg != null) mx = Math.max(mx, s.rttAvg)
+        if (showP95Band && s?.rttP95 != null) mx = Math.max(mx, s.rttP95)
+      }
+    }
+    return niceUpperBound(mx, "ms")
+  }, [buckets, showP95Band])
+
+  const retransMax = useMemo(() => {
+    let mx = 1.5
+    for (const b of buckets) {
+      if (b.tcpRetransPct != null) mx = Math.max(mx, b.tcpRetransPct)
+      if (b.tcpRetransPeakPct != null) mx = Math.max(mx, b.tcpRetransPeakPct)
+    }
+    return Math.min(100, Math.max(4, Math.ceil(mx * 1.2)))
+  }, [buckets])
+
+  const xAt = (t: number) => padL + ((t - startMs) / span) * plotW
+  const yRtt = (ms: number) => rttTopPad + rttH - (Math.max(0, Math.min(rttMax, ms)) / rttMax) * rttH
+  const yRetrans = (pct: number) =>
+    retransTop + retransH - (Math.max(0, Math.min(retransMax, pct)) / retransMax) * (retransH - 4)
+
+  const bucketPixelW = Math.max(2, plotW / Math.max(1, buckets.length) - 1)
+
+  function handlePointer(clientX: number) {
+    const el = frameRef.current
+    if (!el || !buckets.length) return
+    const x = clientX - el.getBoundingClientRect().left
+    let best = 0
+    let minDist = Math.abs(xAt(buckets[0]!.t) - x)
+    for (let i = 1; i < buckets.length; i++) {
+      const d = Math.abs(xAt(buckets[i]!.t) - x)
+      if (d < minDist) {
+        minDist = d
+        best = i
+      }
+    }
+    setHoverIdx(best)
+  }
+
+  function handleKeyDown(e: KeyboardEvent<HTMLDivElement>) {
+    if (!buckets.length) return
+    if (e.key === "ArrowRight") {
+      e.preventDefault()
+      setHoverIdx((i) => (i == null ? 0 : Math.min(buckets.length - 1, i + 1)))
+    } else if (e.key === "ArrowLeft") {
+      e.preventDefault()
+      setHoverIdx((i) => (i == null ? buckets.length - 1 : Math.max(0, i - 1)))
+    } else if (e.key === "Escape") {
+      setHoverIdx(null)
+      onFocusChange(null)
+    }
+  }
+
+  const activeBucket = hoverIdx != null ? buckets[hoverIdx] : undefined
+  const activeX = activeBucket ? xAt(activeBucket.t) : 0
+  const flipLeft = activeX > width - 250
+  const xTicks = [startMs, startMs + span / 2, endMs]
+
+  return (
+    <GlassCard className="probe-board stack">
+      {/* 顶部三张等高运营商摘要块（点击即聚焦该运营商曲线） */}
+      <div className="probe-summary-grid">
+        {CARRIER_META.map((c) => {
+          const sum = frame.carriers[c.id]
+          const s = sum.sample
+          const selected = focus === c.id
+          const dimmed = focus != null && !selected
+          const lossHigh = (s?.lossPct ?? 0) >= frame.thresholds.lossAlarm
+          return (
+            <button
+              key={c.id}
+              type="button"
+              className="probe-carrier-card"
+              aria-pressed={selected}
+              data-dimmed={dimmed ? "true" : undefined}
+              style={{ "--carrier-color": `var(${c.colorVar})` } as CSSProperties}
+              onClick={() => onFocusChange(selected ? null : c.id)}
+            >
+              <div className="row between">
+                <span className="row probe-carrier-title">
+                  <i className="tri-dot" style={{ "--dot-color": `var(${c.colorVar})` } as CSSProperties} />
+                  <strong>
+                    {c.short} {c.name}
+                  </strong>
+                  {s?.effectiveProto && <GlassPill>{s.effectiveProto.toUpperCase()}</GlassPill>}
+                </span>
+                <GlassProbeScore score={sum.score} grade={sum.grade} provisional={sum.provisional} />
+              </div>
+              <div className="row between probe-carrier-metrics">
+                <span className="probe-rtt-big">
+                  {s?.rttAvg != null ? `${Math.round(s.rttAvg)}` : "—"}
+                  {s?.rttAvg != null && <small>ms</small>}
+                </span>
+                <span className="row probe-sub-stats muted">
+                  <span>抖动 {s?.jitterMs != null ? `${s.jitterMs.toFixed(1)}ms` : "—"}</span>
+                  <span className={lossHigh ? "probe-loss-bad" : undefined}>
+                    丢包 {s?.lossPct != null ? `${s.lossPct.toFixed(1)}%` : "—"}
+                  </span>
+                </span>
+              </div>
+              <div className="row between probe-carrier-foot muted">
+                <span>
+                  {s ? `有效 ${s.recv}/${s.sent}` : "待配置目标"}
+                  {s?.rttP95 != null ? ` · P95 ${Math.round(s.rttP95)}ms` : ""}
+                </span>
+                {s?.lowN && <span>小样本</span>}
+              </div>
+            </button>
+          )
+        })}
+      </div>
+
+      {/* 交互控制栏 */}
+      <div className="toolbar between probe-chart-controls">
+        <div className="row probe-legend-pills">
+          {CARRIER_META.map((c) => {
+            const s = frame.carriers[c.id].sample
+            const active = focus === c.id
+            return (
+              <button
+                key={c.id}
+                type="button"
+                className="probe-legend-chip"
+                aria-pressed={active}
+                disabled={!s}
+                onClick={() => onFocusChange(active ? null : c.id)}
+              >
+                <i className="tri-dot" style={{ "--dot-color": `var(${c.colorVar})` } as CSSProperties} />
+                <span>{c.name} {c.short}</span>
+                <b>{s?.rttAvg != null ? `${Math.round(s.rttAvg)}ms` : "—"}</b>
+              </button>
+            )
+          })}
+          {focus && (
+            <button type="button" className="probe-reset-focus" onClick={() => onFocusChange(null)}>
+              恢复三线
+            </button>
+          )}
+        </div>
+        <div className="row">
+          <button
+            type="button"
+            className="chart-peak-toggle"
+            aria-pressed={showP95Band}
+            onClick={() => setShowP95Band((v) => !v)}
+          >
+            P95 线
+          </button>
+          {onOpenTargets && (
+            <GlassButton variant="ghost" onClick={onOpenTargets}>
+              <SlidersHorizontal size={14} />
+              目标设置与测速
+            </GlassButton>
+          )}
+        </div>
+      </div>
+
+      {/* 三层共轴 SVG 大屏 */}
+      <div
+        className="probe-svg-frame"
+        ref={frameRef}
+        tabIndex={0}
+        role="img"
+        aria-label="三网质量探针：延迟多线图、丢包柱轨道与 TCP 重传微图"
+        onKeyDown={handleKeyDown}
+        onPointerMove={(e) => handlePointer(e.clientX)}
+        onPointerLeave={() => setHoverIdx(null)}
+        onPointerCancel={() => setHoverIdx(null)}
+      >
+        {width > 0 && (
+          <svg width="100%" height={totalSvgH} className="chart-svg">
+            {/* Layer 1: RTT 水平网格与刻度 */}
+            <line x1={padL} x2={padL + plotW} y1={yRtt(rttMax)} y2={yRtt(rttMax)} stroke="var(--chart-grid)" strokeWidth={1} />
+            <line x1={padL} x2={padL + plotW} y1={yRtt(rttMax / 2)} y2={yRtt(rttMax / 2)} stroke="var(--chart-grid)" strokeWidth={1} />
+            <line x1={padL} x2={padL + plotW} y1={rttTopPad + rttH} y2={rttTopPad + rttH} stroke="var(--line)" strokeWidth={1} />
+            <text x={padL - 6} y={yRtt(rttMax) + 3.5} textAnchor="end">{Math.round(rttMax)}ms</text>
+            <text x={padL - 6} y={yRtt(rttMax / 2) + 3.5} textAnchor="end">{Math.round(rttMax / 2)}ms</text>
+            <text x={padL - 6} y={rttTopPad + rttH + 3.5} textAnchor="end">0</text>
+
+            {/* Layer 1: 三网 RTT 纯线（永不填充，高丢包标红圈 / ≥50% 断开） */}
+            {CARRIER_META.map((c) => {
+              const color = `var(${c.colorVar})`
+              const dimmed = focus != null && focus !== c.id
+              const opacity = dimmed ? 0.18 : 1
+              const indices = frame.drawIndices[c.id]
+              const drawnBuckets = indices.length ? indices.map((i) => buckets[i]).filter(Boolean) : buckets
+
+              const validPts: (XYPoint & { sample: CarrierSample })[] = []
+              for (const b of drawnBuckets) {
+                const s = b?.[c.id]
+                if (s && s.rttAvg != null && (s.lossPct ?? 0) < frame.thresholds.lossBreak) {
+                  validPts.push({ x: xAt(b.t), y: yRtt(s.rttAvg), t: b.t, v: s.rttAvg, sample: s })
+                }
+              }
+              const segs = splitByGaps(validPts, frame.gaps, frame.bucketMs, c.id)
+
+              return (
+                <g key={c.id} opacity={opacity}>
+                  {showP95Band && (!focus || focus === c.id) && segs.map((seg, idx) => {
+                    const p95Pts = seg.map((pt) => ({
+                      ...pt,
+                      y: yRtt(pt.sample.rttP95 ?? pt.v),
+                    }))
+                    return p95Pts.length >= 2 ? (
+                      <path
+                        key={`p95-${idx}`}
+                        d={monotonePath(p95Pts)}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={1}
+                        strokeDasharray="1 3"
+                        opacity={0.35}
+                      />
+                    ) : null
+                  })}
+                  {segs.map((seg, idx) =>
+                    seg.length === 1 ? (
+                      <circle key={`p-${idx}`} cx={seg[0]!.x} cy={seg[0]!.y} r={2.5} fill={color} />
+                    ) : (
+                      <path
+                        key={`s-${idx}`}
+                        d={monotonePath(seg)}
+                        fill="none"
+                        stroke={color}
+                        strokeWidth={focus === c.id ? 2 : 1.5}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                    ),
+                  )}
+                  {/* 丢包 ≥ 1% 的红圈锚点（直接读取完整未抽稀 buckets，绝不漏失） */}
+                  {buckets.map((b, idx) => {
+                    const s = b[c.id]
+                    if (!s || s.rttAvg == null) return null
+                    const loss = Math.max(s.lossPct ?? 0, s.lossPeakPct ?? 0)
+                    if (loss < frame.thresholds.lossOnLine) return null
+                    return (
+                      <circle
+                        key={`loss-ring-${idx}`}
+                        cx={xAt(b.t)}
+                        cy={yRtt(s.rttAvg)}
+                        r={3.2}
+                        fill="var(--panel)"
+                        stroke="var(--danger)"
+                        strokeWidth={1.5}
+                      />
+                    )
+                  })}
+                </g>
+              )
+            })}
+
+            {/* 缺口底部齿条（共享 X 轴） */}
+            <GlassGapMarker
+              gaps={frame.gaps}
+              startMs={startMs}
+              endMs={endMs}
+              xAt={xAt}
+              baselineY={rttTopPad + rttH}
+              midY={rttTopPad + rttH / 2}
+              activeGapIndex={null}
+            />
+
+            {/* Layer 2: 三行丢包柱轨道（CT / CU / CM 完整事件保真，永不被 LTTB 抽掉） */}
+            <g className="probe-loss-strip">
+              {CARRIER_META.map((c, rowIdx) => {
+                const y = lossTop + rowIdx * (lossRowH + lossGap)
+                const dimmed = focus != null && focus !== c.id
+                return (
+                  <g key={c.id} opacity={dimmed ? 0.22 : 1}>
+                    <text x={padL - 6} y={y + lossRowH - 0.2} textAnchor="end" className="probe-strip-label">
+                      {c.short}
+                    </text>
+                    <line x1={padL} x2={padL + plotW} y1={y + lossRowH / 2} y2={y + lossRowH / 2} stroke="var(--chart-grid)" strokeWidth={1} />
+                    {buckets.map((b, bIdx) => {
+                      const s = b[c.id]
+                      if (!s) return null
+                      const loss = Math.max(s.lossPct ?? 0, s.lossPeakPct ?? 0)
+                      if (loss <= 0) return null
+                      const isAlarm = loss >= frame.thresholds.lossAlarm
+                      return (
+                        <rect
+                          key={bIdx}
+                          x={xAt(b.t) - bucketPixelW / 2}
+                          y={y}
+                          width={bucketPixelW}
+                          height={lossRowH}
+                          rx={1}
+                          fill={isAlarm ? "var(--danger)" : `var(${c.colorVar})`}
+                          opacity={isAlarm ? 0.85 : 0.6}
+                        />
+                      )
+                    })}
+                  </g>
+                )
+              })}
+              {/* 正交事件层补充：即使桶整体低丢包，有损原生子窗也绝不消失 */}
+              {frame.events
+                .filter((ev) => ev.kind === "loss")
+                .map((ev, i) => {
+                  const rowIdx = ev.track === "ct" ? 0 : ev.track === "cu" ? 1 : 2
+                  const y = lossTop + rowIdx * (lossRowH + lossGap)
+                  const x1 = xAt(Math.max(startMs, ev.from))
+                  const x2 = xAt(Math.min(endMs, ev.to))
+                  return (
+                    <rect
+                      key={`ev-loss-${i}`}
+                      x={x1}
+                      y={y}
+                      width={Math.max(2.5, x2 - x1)}
+                      height={lossRowH}
+                      rx={1}
+                      fill={ev.severity === "danger" ? "var(--danger)" : "var(--warn)"}
+                      opacity={0.9}
+                    />
+                  )
+                })}
+            </g>
+
+            {/* Layer 3: 34px Linux 内核 TCP 重传微图（常态石板灰，>1% 琥珀，>3% 红） */}
+            <g className="probe-retrans-strip">
+              <text x={padL - 6} y={retransTop + 12} textAnchor="end" className="probe-strip-label">
+                重传
+              </text>
+              <text x={padL + plotW} y={retransTop + 9} textAnchor="end" className="probe-strip-label">
+                TCP {frame.tcpCurrentPct != null ? `${frame.tcpCurrentPct.toFixed(2)}%` : "—"}
+                {frame.tcpP95Pct != null ? ` · P95 ${frame.tcpP95Pct.toFixed(2)}%` : ""}
+              </text>
+              <line x1={padL} x2={padL + plotW} y1={retransTop + retransH} y2={retransTop + retransH} stroke="var(--line)" strokeWidth={1} />
+              {(() => {
+                const rPts = buckets
+                  .filter((b) => b.tcpRetransPct != null)
+                  .map((b) => ({ x: xAt(b.t), y: yRetrans(b.tcpRetransPct!), t: b.t, v: b.tcpRetransPct! }))
+                if (rPts.length < 2) return null
+                const lineD = rPts.map((p, i) => `${i ? "L" : "M"}${p.x.toFixed(2)},${p.y.toFixed(2)}`).join("")
+                return (
+                  <>
+                    <path
+                      d={`${lineD} L${rPts.at(-1)!.x.toFixed(2)},${(retransTop + retransH).toFixed(2)} L${rPts[0]!.x.toFixed(2)},${(retransTop + retransH).toFixed(2)} Z`}
+                      fill="var(--chart-retrans)"
+                      opacity={0.09}
+                    />
+                    <path d={lineD} fill="none" stroke="var(--chart-retrans)" strokeWidth={1.1} />
+                  </>
+                )
+              })()}
+              {/* 重传异常点高亮（读取原生峰值与事件，永不漏尖峰） */}
+              {buckets.map((b, idx) => {
+                const peak = Math.max(b.tcpRetransPct ?? 0, b.tcpRetransPeakPct ?? 0)
+                if (peak <= frame.thresholds.retransWarn) return null
+                const color = peak > frame.thresholds.retransDanger ? "var(--danger)" : "var(--warn)"
+                return (
+                  <circle
+                    key={`ret-${idx}`}
+                    cx={xAt(b.t)}
+                    cy={yRetrans(peak)}
+                    r={2.8}
+                    fill={color}
+                    stroke="var(--panel)"
+                    strokeWidth={1}
+                  />
+                )
+              })}
+            </g>
+
+            {/* 底部共用 X 轴时间刻度 */}
+            {xTicks.map((ts, i) => (
+              <text
+                key={i}
+                x={xAt(ts)}
+                y={totalSvgH - 4}
+                textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}
+              >
+                {fmtAxisTime(ts)}
+              </text>
+            ))}
+
+            {/* 贯穿三层的同步准星 */}
+            {activeBucket && (
+              <g aria-hidden="true">
+                <line
+                  x1={activeX}
+                  x2={activeX}
+                  y1={rttTopPad}
+                  y2={retransTop + retransH}
+                  stroke="var(--chart-crosshair)"
+                  strokeWidth={1}
+                  strokeDasharray="3 3"
+                />
+                {CARRIER_META.map((c) => {
+                  const s = activeBucket[c.id]
+                  if (!s || s.rttAvg == null) return null
+                  return (
+                    <circle
+                      key={c.id}
+                      cx={activeX}
+                      cy={yRtt(s.rttAvg)}
+                      r={3.5}
+                      fill={`var(${c.colorVar})`}
+                      stroke="var(--panel)"
+                      strokeWidth={1.5}
+                    />
+                  )
+                })}
+              </g>
+            )}
+          </svg>
+        )}
+
+        {/* 同步三网 + 内核玻璃悬浮卡 */}
+        {activeBucket && (
+          <div
+            className="glass chart-tooltip probe-tooltip"
+            style={{
+              left: flipLeft ? Math.max(8, activeX - 246) : Math.min(width - 242, activeX + 12),
+            }}
+          >
+            <time>{fmtAxisTime(activeBucket.t)}</time>
+            {CARRIER_META.map((c) => {
+              const s = activeBucket[c.id]
+              const lossAlarm = (s?.lossPct ?? 0) >= frame.thresholds.lossAlarm
+              return (
+                <div key={c.id} className="probe-tip-group">
+                  <div className="row between chart-tooltip-row">
+                    <span className="row">
+                      <i style={{ background: `var(${c.colorVar})` }} />
+                      <span>
+                        {c.short} {c.name}
+                      </span>
+                    </span>
+                    <b>
+                      {s?.rttAvg != null ? `${Math.round(s.rttAvg)} ms` : s ? s.state : "—"}
+                      {s?.deltaPrevMs != null && Math.abs(s.deltaPrevMs) >= 1 && (
+                        <small className="muted">
+                          {" "}
+                          {s.deltaPrevMs > 0 ? `↑${Math.round(s.deltaPrevMs)}` : `↓${Math.round(Math.abs(s.deltaPrevMs))}`}
+                        </small>
+                      )}
+                    </b>
+                  </div>
+                  {s && (
+                    <div className="row between chart-tooltip-sub muted">
+                      <span>
+                        抖动 {s.jitterMs != null ? `${s.jitterMs.toFixed(1)}ms` : "—"} ·{" "}
+                        {s.rttMin != null ? `${Math.round(s.rttMin)}/${Math.round(s.rttP95 ?? s.rttAvg ?? 0)}/${Math.round(s.rttMax ?? 0)}` : "无实测"}
+                      </span>
+                      <span className={lossAlarm ? "probe-loss-bad" : undefined}>
+                        丢 {s.lossPct != null ? `${s.lossPct.toFixed(1)}%` : "—"} ({s.recv}/{s.sent})
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            <div className="probe-tip-divider" />
+            <div className="row between chart-tooltip-sub">
+              <span>
+                TCP 重传{" "}
+                <b className={(activeBucket.tcpRetransPeakPct ?? 0) > frame.thresholds.retransDanger ? "probe-loss-bad" : undefined}>
+                  {activeBucket.tcpRetransPct != null ? `${activeBucket.tcpRetransPct.toFixed(2)}%` : "—"}
+                </b>
+                {activeBucket.tcpRetransPeakPct != null &&
+                  activeBucket.tcpRetransPct != null &&
+                  activeBucket.tcpRetransPeakPct > activeBucket.tcpRetransPct + 0.5 && (
+                    <small className="muted"> (峰 {activeBucket.tcpRetransPeakPct.toFixed(1)}%)</small>
+                  )}
+              </span>
+              <span>
+                网卡丢弃 <b>{activeBucket.nicDropPct != null ? `${activeBucket.nicDropPct.toFixed(2)}%` : "—"}</b>
+              </span>
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* 无障碍隐藏数据表（读屏友好） */}
+      <details className="sr-only">
+        <summary>三网探针逐桶原始数据表</summary>
+        <table>
+          <thead>
+            <tr>
+              <th>时间</th>
+              <th>CT RTT</th>
+              <th>CU RTT</th>
+              <th>CM RTT</th>
+              <th>TCP 重传</th>
+            </tr>
+          </thead>
+          <tbody>
+            {buckets.slice(-12).map((b) => (
+              <tr key={b.t}>
+                <td>{fmtAxisTime(b.t)}</td>
+                <td>{b.ct?.rttAvg ?? "—"}</td>
+                <td>{b.cu?.rttAvg ?? "—"}</td>
+                <td>{b.cm?.rttAvg ?? "—"}</td>
+                <td>{b.tcpRetransPct ?? "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </details>
+    </GlassCard>
+  )
+}
+
+// ============================================================================
+// 紧凑 Sparkline（供审计成员抽屉等复用）
+// ============================================================================
 
 interface SparklineProps {
   points: number[]
@@ -370,15 +1519,16 @@ export function GlassSparkline({
   const padY = 3
   const baseline = height - padY
   const maxVal = clean.length ? Math.max(...clean) : 0
-  const plotted: Point[] =
+  const plotted: XYPoint[] =
     clean.length >= 2
       ? clean.map((v, i) => ({
           x: (i / (clean.length - 1)) * width,
           y: maxVal > 0 ? baseline - ((baseline - padY) * v) / maxVal : baseline,
-          time: i,
+          t: i,
+          v,
         }))
       : []
-  const d = plotted.length >= 2 ? curve(plotted) : ""
+  const d = plotted.length >= 2 ? monotonePath(plotted) : ""
   const last = plotted.at(-1)
   return (
     <span className="glass-sparkline" data-tone={idle ? "neutral" : tone}>

@@ -3,6 +3,7 @@
 use nodedeck_core::alpine::InboundMutateInput;
 use nodedeck_core::config_store::{clear_primary_binding, promote_primary_binding};
 use nodedeck_core::dns_check::{DnsVerifyReport, PortResult};
+use nodedeck_core::probe_service::{embedded_v3_py_b64_and_sha256, embedded_v3_sh_b64_and_sha256};
 use nodedeck_core::provision::{InstallReport, InstallSingboxRequest, PreflightReport};
 use nodedeck_core::service::{NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult};
 use nodedeck_core::ssh_client::SshTarget;
@@ -19,18 +20,33 @@ use nodedeck_domain::constants::{
     AUDIT_GLOBAL_SENTINEL, DEFAULT_CLASH_API_PORT, DEFAULT_VPS_SINGBOX_CONFIG, DEMO_EXPORT_ROOT,
     DEMO_LATENCY_MS, DEMO_TERMINAL_GREETING, DEMO_TERMINAL_UNSUPPORTED,
     DEMO_TRAFFIC_INCREMENT_BYTES, DEMO_VERSION, EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID,
-    MEMBER_NAME_PATTERN, MEMBER_SHARING_MAX_TRUSTED_CIDRS, PROTOCOL_SPECS, PTY_COALESCE_MAX_BYTES,
-    REMOTE_HISTORY_ALLOWED_RETENTION_DAYS, REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
+    MEMBER_NAME_PATTERN, MEMBER_SHARING_MAX_TRUSTED_CIDRS, PROBE_DEPLOY_MAX_CONCURRENCY,
+    PROBE_DEPLOY_PLAN_TTL_MS, PROBE_TRIAL_DEADLINE_MS, PROBE_TRIAL_ROUNDS, PROTOCOL_SPECS,
+    PTY_COALESCE_MAX_BYTES, REMOTE_HISTORY_ALLOWED_RETENTION_DAYS,
+    REMOTE_HISTORY_DEFAULT_RETENTION_DAYS, REMOTE_TELEMETRY_SCHEMA_VERSION,
     UNATTRIBUTED_MEMBER_LABEL,
 };
 use nodedeck_domain::demo_data::{
-    demo_audit, demo_config, demo_metrics_history, demo_mihomo_status, demo_nat_exits,
-    demo_overview, demo_singbox_config, demo_storage_health,
+    demo_agent_caps, demo_audit, demo_config, demo_metrics_history, demo_mihomo_status,
+    demo_nat_exits, demo_overview, demo_raw_metrics, demo_raw_probes, demo_singbox_config,
+    demo_storage_health, demo_storage_v3,
 };
 use nodedeck_domain::model::{
-    AppConfig, CoreError, ManagedNode, MemberPolicy, TrafficSnapshot, TrustedCidrEntry,
+    AppConfig, Carrier, CoreError, ManagedNode, MemberPolicy, TrafficSnapshot, Tri,
+    TrustedCidrEntry,
 };
 use nodedeck_domain::node_pool::normalize_node_pool;
+use nodedeck_domain::probe_policy::{
+    compute_target_version, resolve_effective_targets, sha256_hex, validate_probe_policy,
+    validate_probe_target,
+};
+use nodedeck_domain::telemetry_agg::{
+    aggregate_probes, aggregate_telemetry, bucket_spec, build_fleet_pill,
+    evaluate_trial_comparison, select_render_indices, summarize_attempts, AttemptOutcome,
+    DataSource, DeployInput, DeployJob, DeployPlan, DeployPlanRow, DeployRow, FleetPill,
+    ProbeAttempt, ProbeFrame, QueryMode, SaveTargetRow, SaveTargetsInput, SaveTargetsResult,
+    TargetSnapshot, TelemetryFrame, TelemetryQuery, TrialInput, TrialResult, WindowId,
+};
 use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -92,6 +108,12 @@ pub struct DemoState {
     profiles: HashMap<String, String>,
     exports: HashMap<String, String>,
     terminals: HashMap<String, DemoTerminal>,
+    v3_upgraded: HashSet<String>,
+    telemetry_frames: HashMap<String, TelemetryFrame>,
+    probe_frames: HashMap<String, ProbeFrame>,
+    deploy_plans: HashMap<String, DeployPlan>,
+    deploy_jobs: HashMap<String, DeployJob>,
+    sub_generation: u64,
 }
 
 impl Default for DemoState {
@@ -109,6 +131,12 @@ impl Default for DemoState {
             profiles: HashMap::new(),
             exports: HashMap::new(),
             terminals: HashMap::new(),
+            v3_upgraded: HashSet::new(),
+            telemetry_frames: HashMap::new(),
+            probe_frames: HashMap::new(),
+            deploy_plans: HashMap::new(),
+            deploy_jobs: HashMap::new(),
+            sub_generation: 0,
         }
     }
 }
@@ -322,6 +350,12 @@ impl DemoState {
             } else {
                 serde_json::from_value(demo_metrics_history(&info.id, 1)).unwrap_or_default()
             };
+            let upgraded = self.v3_upgraded.contains(&info.id);
+            let caps = demo_agent_caps(&info.id, upgraded, &self.config.probe_policy.revision, now);
+            let probe_summary = self
+                .fetch_fleet_probe_summary(vec![info.id.clone()], "cacheOnly")
+                .ok()
+                .and_then(|mut v| v.pop());
             nodes_map.insert(
                 info.id.clone(),
                 CachedNodeTelemetry {
@@ -331,6 +365,8 @@ impl DemoState {
                     last_error: None,
                     last_error_at_ms: None,
                     storage_health: ov.get("storageHealth").cloned(),
+                    probe_summary,
+                    agent_caps: Some(caps),
                     overview: Some(ov),
                     sharing,
                     samples,
@@ -744,6 +780,460 @@ impl DemoState {
         }
         exits["current"] = json!(code);
         Ok(exits.clone())
+    }
+
+    // ---------- v3 遥测缝合、三网探针与嵌入式部署离线演示引擎 ----------
+    pub fn fetch_stitched_history(
+        &mut self,
+        query: TelemetryQuery,
+    ) -> Result<TelemetryFrame, CoreError> {
+        self.node_info(&query.node_id)?;
+        if query.plot_width_px == 0 || query.plot_width_px > 8192 {
+            return Err(CoreError::validation("plotWidthPx 必须在 1–8192 之间"));
+        }
+        let binding_id = format!("bind-{}", query.node_id);
+        if query.mode == QueryMode::Reproject {
+            if let Some(ref fid) = query.frame_id {
+                if let Some(existing) = self.telemetry_frames.get_mut(fid) {
+                    if existing.meta.binding_id == binding_id && existing.meta.window == query.window {
+                        for s in &mut existing.series {
+                            s.draw_indices =
+                                select_render_indices(&s.points, &existing.meta.gaps, query.plot_width_px);
+                        }
+                        existing.meta.request_id = query.request_id;
+                        return Ok(existing.clone());
+                    }
+                }
+            }
+            return Err(CoreError::new("FRAME_EXPIRED", "演示投影缓存已过期", None));
+        }
+        let as_of = now_ms();
+        let spec = bucket_spec(query.window, as_of);
+        let retention = self
+            .nodes
+            .get(&query.node_id)
+            .map(|n| n.retention_days)
+            .unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
+        let cleared = self
+            .nodes
+            .get(&query.node_id)
+            .is_some_and(|n| n.metrics_cleared);
+        let (frames, gaps) = if cleared {
+            (Vec::new(), Vec::new())
+        } else {
+            demo_raw_metrics(&query.node_id, &spec)
+        };
+        let frame_id = format!("demo-tf-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let tf = aggregate_telemetry(
+            &frames,
+            &spec,
+            &query.node_id,
+            &binding_id,
+            &query.request_id,
+            &frame_id,
+            query.plot_width_px,
+            &gaps,
+            Some(as_of),
+            Some(12),
+            false,
+            Vec::new(),
+            Some(demo_storage_v3(&query.node_id, retention, as_of)),
+        );
+        self.telemetry_frames.insert(frame_id, tf.clone());
+        Ok(tf)
+    }
+
+    pub fn fetch_probe_history(
+        &mut self,
+        query: TelemetryQuery,
+    ) -> Result<ProbeFrame, CoreError> {
+        self.node_info(&query.node_id)?;
+        let binding_id = format!("bind-{}", query.node_id);
+        if query.mode == QueryMode::Reproject {
+            if let Some(ref fid) = query.frame_id {
+                if let Some(existing) = self.probe_frames.get_mut(fid) {
+                    if existing.meta.binding_id == binding_id && existing.meta.window == query.window {
+                        existing.meta.request_id = query.request_id;
+                        return Ok(existing.clone());
+                    }
+                }
+            }
+            return Err(CoreError::new("FRAME_EXPIRED", "演示探针投影缓存已过期", None));
+        }
+        let as_of = now_ms();
+        let spec = bucket_spec(query.window, as_of);
+        let upgraded = self.v3_upgraded.contains(&query.node_id);
+        let retention = self
+            .nodes
+            .get(&query.node_id)
+            .map(|n| n.retention_days)
+            .unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
+        let (attempts, kernels) =
+            demo_raw_probes(&query.node_id, &spec, &self.config.probe_policy, upgraded);
+        let frame_id = format!("demo-pf-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let pf = aggregate_probes(
+            &attempts,
+            &kernels,
+            &spec,
+            self.config.probe_policy.baseline_rtt_ms,
+            &query.node_id,
+            &binding_id,
+            &query.request_id,
+            &frame_id,
+            query.plot_width_px,
+            DataSource::Demo,
+            &[],
+            Some(as_of),
+            false,
+            Vec::new(),
+            Some(demo_storage_v3(&query.node_id, retention, as_of)),
+        );
+        self.probe_frames.insert(frame_id, pf.clone());
+        Ok(pf)
+    }
+
+    pub fn fetch_fleet_probe_summary(
+        &self,
+        node_ids: Vec<String>,
+        _mode: &str,
+    ) -> Result<Vec<FleetPill>, CoreError> {
+        let pool = normalize_node_pool(&self.config);
+        let target_ids: Vec<String> = if node_ids.is_empty() {
+            pool.into_iter().map(|n| n.id).collect()
+        } else {
+            let valid: HashSet<String> = pool.into_iter().map(|n| n.id).collect();
+            node_ids.into_iter().filter(|id| valid.contains(id)).collect()
+        };
+        let as_of = now_ms();
+        let spec = bucket_spec(WindowId::M15, as_of);
+        let mut pills = Vec::with_capacity(target_ids.len());
+        for nid in target_ids {
+            let binding_id = format!("bind-{nid}");
+            let upgraded = self.v3_upgraded.contains(&nid);
+            let caps = demo_agent_caps(&nid, upgraded, &self.config.probe_policy.revision, as_of);
+            let (attempts, kernels) =
+                demo_raw_probes(&nid, &spec, &self.config.probe_policy, upgraded);
+            let pf = aggregate_probes(
+                &attempts,
+                &kernels,
+                &spec,
+                self.config.probe_policy.baseline_rtt_ms,
+                &nid,
+                &binding_id,
+                "demo-fleet",
+                "demo-pf",
+                240,
+                DataSource::Demo,
+                &[],
+                Some(as_of),
+                false,
+                Vec::new(),
+                None,
+            );
+            pills.push(build_fleet_pill(&nid, &binding_id, &pf, caps, None));
+        }
+        Ok(pills)
+    }
+
+    pub fn get_probe_targets(&self, node_id: &str, _refresh: bool) -> Result<TargetSnapshot, CoreError> {
+        self.node_info(node_id)?;
+        let as_of = now_ms();
+        let upgraded = self.v3_upgraded.contains(node_id);
+        let caps = demo_agent_caps(node_id, upgraded, &self.config.probe_policy.revision, as_of);
+        let effective = resolve_effective_targets(&self.config.probe_policy, node_id);
+        let applied = if caps.status == "ready" {
+            Some(effective.clone())
+        } else {
+            None
+        };
+        Ok(TargetSnapshot {
+            node_id: node_id.to_string(),
+            policy: self.config.probe_policy.clone(),
+            effective,
+            applied,
+            caps,
+            sync_error: None,
+        })
+    }
+
+    pub fn save_probe_targets(
+        &mut self,
+        req: SaveTargetsInput,
+    ) -> Result<SaveTargetsResult, CoreError> {
+        self.node_info(&req.node_id)?;
+        if !req.expected_revision.is_empty()
+            && self.config.probe_policy.revision != req.expected_revision
+        {
+            return Err(CoreError::new("REVISION_CONFLICT", "演示探针策略版本冲突，请刷新后重试", None));
+        }
+        let valid_ids: Vec<String> = normalize_node_pool(&self.config)
+            .into_iter()
+            .map(|n| n.id)
+            .collect();
+        let mut clean = validate_probe_policy(&req.policy, &valid_ids, true)?;
+        let new_rev = format!("rev-demo-{}", &Uuid::new_v4().simple().to_string()[..6]);
+        clean.revision = new_rev.clone();
+        self.config.probe_policy = clean;
+        let apply_ids = if req.apply_node_ids.is_empty() {
+            vec![req.node_id.clone()]
+        } else {
+            req.apply_node_ids
+        };
+        let now = now_ms();
+        let rows = apply_ids
+            .into_iter()
+            .map(|nid| SaveTargetRow {
+                node_id: nid,
+                state: "applied".into(),
+                operation_id: format!("demo-op-{}", &Uuid::new_v4().simple().to_string()[..6]),
+                applied_revision: Some(new_rev.clone()),
+                next_due_at_ms: Tri {
+                    ct: Some(now + 15_000),
+                    cu: Some(now + 20_000),
+                    cm: Some(now + 25_000),
+                },
+                error: None,
+            })
+            .collect();
+        let snapshot = self.get_probe_targets(&req.node_id, false)?;
+        Ok(SaveTargetsResult {
+            saved_revision: new_rev,
+            snapshot,
+            rows,
+        })
+    }
+
+    pub fn run_probe_now(&self, req: TrialInput) -> Result<TrialResult, CoreError> {
+        self.node_info(&req.node_id)?;
+        let started = now_ms();
+        let baseline_spec = bucket_spec(WindowId::D1, started);
+        let upgraded = self.v3_upgraded.contains(&req.node_id);
+        let (base_att, base_k) =
+            demo_raw_probes(&req.node_id, &baseline_spec, &self.config.probe_policy, upgraded);
+        let base_frame = aggregate_probes(
+            &base_att,
+            &base_k,
+            &baseline_spec,
+            self.config.probe_policy.baseline_rtt_ms,
+            &req.node_id,
+            &req.binding_id,
+            "demo-base",
+            "demo-base-f",
+            240,
+            DataSource::Demo,
+            &[],
+            Some(started),
+            false,
+            Vec::new(),
+            None,
+        );
+        let current_eff = resolve_effective_targets(&self.config.probe_policy, &req.node_id);
+
+        let mut rows = Vec::new();
+        for (carrier, sim_rtts) in [
+            (Carrier::Ct, [117_000u64, 119_500, 118_200, 120_100, 117_800]),
+            (Carrier::Cu, [136_000u64, 138_200, 137_400, 139_100, 137_000]),
+            (Carrier::Cm, [152_000u64, 155_400, 153_200, 154_800, 151_900]),
+        ] {
+            let Some(raw_cand) = req.candidates.get(carrier) else {
+                continue;
+            };
+            let cand = validate_probe_target(raw_cand, &self.config.probe_policy.approved_endpoints, true)?;
+            let ver = compute_target_version(&cand);
+            let atts: Vec<ProbeAttempt> = sim_rtts
+                .iter()
+                .enumerate()
+                .map(|(i, &us)| ProbeAttempt {
+                    carrier,
+                    t_ms: started + (i as u64) * 300,
+                    seq: (i + 1) as u64,
+                    outcome: AttemptOutcome::Ok,
+                    rtt_us: Some(us),
+                    target_version: ver.clone(),
+                    endpoint_epoch: "demo-trial".into(),
+                    effective_proto: cand.proto,
+                    family: if cand.host.contains(':') { "v6" } else { "v4" }.into(),
+                    interval_ms: 300,
+                    precision_ms: Some(0.1),
+                    is_trial: true,
+                })
+                .collect();
+            let refs: Vec<&ProbeAttempt> = atts.iter().collect();
+            let cs = summarize_attempts(&refs, None).expect("5 demo attempts");
+            let base_sum = base_frame.carriers.get(carrier);
+            let different_target = current_eff
+                .get(carrier)
+                .as_ref()
+                .is_some_and(|old| old.host != cand.host || old.port != cand.port);
+            rows.push(evaluate_trial_comparison(
+                carrier,
+                cs,
+                base_sum.sample.clone(),
+                started.saturating_sub(86_400_000),
+                started,
+                base_sum.coverage_pct,
+                different_target,
+                5,
+                0,
+                false,
+            ));
+        }
+        if rows.is_empty() {
+            return Err(CoreError::validation("请至少勾选一个待测运营商候选目标"));
+        }
+        Ok(TrialResult {
+            trial_id: format!("demo-trial-{}", &Uuid::new_v4().simple().to_string()[..8]),
+            node_id: req.node_id,
+            client_request_id: req.client_request_id,
+            started_at_ms: started,
+            deadline_ms: started + PROBE_TRIAL_DEADLINE_MS,
+            rounds: PROBE_TRIAL_ROUNDS,
+            rows,
+            partial: false,
+        })
+    }
+
+    pub fn cancel_probe_trial(&self, _client_request_id: &str) -> bool {
+        true
+    }
+
+    pub fn plan_agent_deploy(
+        &mut self,
+        node_ids: Vec<String>,
+        telemetry_only: bool,
+    ) -> Result<DeployPlan, CoreError> {
+        let pool = normalize_node_pool(&self.config);
+        let ids: Vec<String> = if node_ids.is_empty() {
+            pool.into_iter().map(|n| n.id).collect()
+        } else {
+            let valid: HashSet<String> = pool.into_iter().map(|n| n.id).collect();
+            node_ids.into_iter().filter(|id| valid.contains(id)).collect()
+        };
+        let as_of = now_ms();
+        let rows: Vec<DeployPlanRow> = ids
+            .iter()
+            .map(|nid| {
+                let upgraded = self.v3_upgraded.contains(nid);
+                let caps = demo_agent_caps(nid, upgraded, &self.config.probe_policy.revision, as_of);
+                let action = if caps.status == "ready" { "skip" } else { "upgrade" };
+                DeployPlanRow {
+                    node_id: nid.clone(),
+                    binding_id: caps.binding_id.clone(),
+                    caps,
+                    eligible: true,
+                    action: action.into(),
+                    required_bytes: 512 * 1024,
+                    impact: vec![if action == "skip" {
+                        "已运行 v3 独立遥测与三网探针守护".into()
+                    } else {
+                        "升级为独立 nodedeck-telemetry v3（保留原成员账本无损）".into()
+                    }],
+                    error: None,
+                }
+            })
+            .collect();
+        let (_, py_sha) = embedded_v3_py_b64_and_sha256();
+        let (_, sh_sha) = embedded_v3_sh_b64_and_sha256();
+        let asset_sha = format!("py:{}|sh:{}", &py_sha[..16], &sh_sha[..16]);
+        let plan_id = format!("demo-plan-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let plan_hash = sha256_hex(format!("{plan_id}|{}|{telemetry_only}|{asset_sha}", ids.join(",")).as_bytes());
+        let plan = DeployPlan {
+            plan_id: plan_id.clone(),
+            plan_hash,
+            expires_at_ms: as_of + PROBE_DEPLOY_PLAN_TTL_MS,
+            concurrency: PROBE_DEPLOY_MAX_CONCURRENCY as u8,
+            asset_sha256: asset_sha,
+            rows,
+        };
+        self.deploy_plans.insert(plan_id, plan.clone());
+        Ok(plan)
+    }
+
+    pub fn deploy_agents_v3(&mut self, req: DeployInput) -> Result<DeployJob, CoreError> {
+        let plan = self
+            .deploy_plans
+            .get(&req.plan_id)
+            .ok_or_else(|| CoreError::new("PLAN_STALE", "演示部署计划已失效，请重新预检", None))?;
+        if plan.plan_hash != req.plan_hash {
+            return Err(CoreError::new("PLAN_STALE", "演示部署计划摘要不匹配", None));
+        }
+        let now = now_ms();
+        let job_id = format!("demo-job-{}", &Uuid::new_v4().simple().to_string()[..8]);
+        let mut rows = Vec::with_capacity(req.node_ids.len());
+        for nid in req.node_ids {
+            self.v3_upgraded.insert(nid.clone());
+            rows.push(DeployRow {
+                node_id: nid,
+                operation_id: format!("demo-op-{}", &Uuid::new_v4().simple().to_string()[..6]),
+                phase: "ready".into(),
+                retryable: false,
+                previous_version: Some(2),
+                running_version: Some(REMOTE_TELEMETRY_SCHEMA_VERSION),
+                started_at_ms: Some(now),
+                ended_at_ms: Some(now + 420),
+                first_sample_at_ms: Some(now + 420),
+                error: None,
+                warnings: Vec::new(),
+            });
+        }
+        let total = rows.len();
+        let job = DeployJob {
+            job_id: job_id.clone(),
+            revision: 2,
+            concurrency: PROBE_DEPLOY_MAX_CONCURRENCY as u8,
+            started_at_ms: now,
+            ended_at_ms: Some(now + 420),
+            total,
+            completed: total,
+            succeeded: total,
+            failed: 0,
+            cancelled: 0,
+            rows,
+        };
+        self.deploy_jobs.insert(job_id, job.clone());
+        Ok(job)
+    }
+
+    pub fn get_agent_deploy_job(&self, job_id: &str) -> Result<DeployJob, CoreError> {
+        self.deploy_jobs
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| CoreError::validation(format!("未找到演示部署任务: {job_id}")))
+    }
+
+    pub fn cancel_agent_deploy(&mut self, job_id: &str) -> Result<DeployJob, CoreError> {
+        let job = self
+            .deploy_jobs
+            .get_mut(job_id)
+            .ok_or_else(|| CoreError::validation(format!("未找到演示部署任务: {job_id}")))?;
+        job.revision += 1;
+        Ok(job.clone())
+    }
+
+    pub fn retry_agent_deploy(
+        &mut self,
+        job_id: &str,
+        _node_ids: Vec<String>,
+        _client_request_id: &str,
+    ) -> Result<DeployJob, CoreError> {
+        let job = self
+            .deploy_jobs
+            .get_mut(job_id)
+            .ok_or_else(|| CoreError::validation(format!("未找到演示部署任务: {job_id}")))?;
+        job.revision += 1;
+        Ok(job.clone())
+    }
+
+    pub fn set_telemetry_subscription(
+        &mut self,
+        _node_id: Option<String>,
+        _page: String,
+        generation: u64,
+    ) -> u64 {
+        if generation >= self.sub_generation {
+            self.sub_generation = generation;
+        }
+        self.sub_generation
     }
 }
 

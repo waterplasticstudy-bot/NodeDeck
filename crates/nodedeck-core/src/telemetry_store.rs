@@ -6,6 +6,7 @@ use nodedeck_domain::constants::{
     TELEMETRY_CACHE_FILE_NAME, TELEMETRY_LOCAL_MAX_BYTES, TELEMETRY_LOCAL_MAX_SAMPLES,
     TELEMETRY_MERGE_BUCKET_MS,
 };
+use nodedeck_domain::telemetry_agg::{AgentCaps, FleetPill};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -66,6 +67,10 @@ pub struct CachedNodeTelemetry {
     pub sharing: Option<NodeSharingSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_health: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_summary: Option<FleetPill>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_caps: Option<AgentCaps>,
     pub samples: Vec<TelemetrySample>,
 }
 
@@ -264,7 +269,7 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     snap.version = 1;
     snap.updated_at_ms = now_ms();
 
-    // 严格遵守单节点上限与总文件 4 MB 硬上限，超限时自动裁剪最旧采样点。
+    // 严格遵守单节点上限与总文件 4 MB 硬上限，超限时逐级裁剪：最旧采样 -> 全部采样 -> 冷节点快照。
     for node in snap.nodes.values_mut() {
         if node.samples.len() > TELEMETRY_LOCAL_MAX_SAMPLES {
             let drop_n = node.samples.len() - TELEMETRY_LOCAL_MAX_SAMPLES;
@@ -275,16 +280,35 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     while body.len() > TELEMETRY_LOCAL_MAX_BYTES {
         let mut trimmed_any = false;
         for node in snap.nodes.values_mut() {
-            if node.samples.len() > 16 {
+            if !node.samples.is_empty() {
                 let drop_n = (node.samples.len() / 2).max(1);
                 node.samples.drain(0..drop_n);
                 trimmed_any = true;
             }
         }
         if !trimmed_any {
+            // 若所有采样点已清零仍超限，按更新时间从最冷节点逐出 overview 快照以严守 4 MiB 硬顶
+            let coldest_key = snap
+                .nodes
+                .iter()
+                .filter(|(_, n)| n.overview.is_some())
+                .min_by_key(|(_, n)| n.updated_at_ms)
+                .map(|(k, _)| k.clone());
+            if let Some(key) = coldest_key {
+                if let Some(entry) = snap.nodes.get_mut(&key) {
+                    entry.overview = None;
+                    entry.probe_summary = None;
+                    trimmed_any = true;
+                }
+            }
+        }
+        if !trimmed_any {
             break;
         }
         body = serde_json::to_string(snap).map_err(|e| format!("序列化缓存失败: {e}"))?;
+    }
+    if body.len() > TELEMETRY_LOCAL_MAX_BYTES {
+        return Err("本机监控缓存超出 4 MiB 硬上限且无可裁剪项".into());
     }
     snap.cache_bytes = body.len() as u64;
 
@@ -352,6 +376,32 @@ pub fn record_overview_snapshot(
         entry.storage_health = storage_health;
     }
     entry.samples = merge_samples(&entry.samples, &[sample], TELEMETRY_LOCAL_MAX_SAMPLES);
+    let _ = write_cache_disk(&path, &mut snap);
+}
+
+/// 缓存单节点三网探针 Fleet 摘要与能力快照（仅存聚合指标与状态，不落盘目标地址或凭据）。
+pub fn record_probe_summary_snapshot(
+    node_id: &str,
+    pill: Option<FleetPill>,
+    caps: Option<AgentCaps>,
+) {
+    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = telemetry_cache_path();
+    let mut snap = read_cache_disk(&path);
+    let entry = snap
+        .nodes
+        .entry(node_id.to_string())
+        .or_insert_with(|| CachedNodeTelemetry {
+            node_id: node_id.to_string(),
+            ..Default::default()
+        });
+    entry.node_id = node_id.to_string();
+    if pill.is_some() {
+        entry.probe_summary = pill;
+    }
+    if caps.is_some() {
+        entry.agent_caps = caps;
+    }
     let _ = write_cache_disk(&path, &mut snap);
 }
 

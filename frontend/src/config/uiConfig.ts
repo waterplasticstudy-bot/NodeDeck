@@ -8,9 +8,9 @@ export const uiConfig = {
     remotePanelPollMs: 2000, // 远端面板的独立轮询间隔（毫秒）
     exportPreviewDelayMs: 220, // 编辑导出表单后等待输入稳定再请求 Rust 生成成品（毫秒）
     clockMs: 1000, // 本机时钟刷新间隔（毫秒）
-    chartSamples: 360, // 每个节点在内存中最多保留的采样点数（与本机持久化缓存对齐）
     maxRateDeltaSec: 120, // 网卡计数差值推算瞬时网速的最大间隔（秒），超长断档不推算失真均值
     chartHoverSnapPx: 26, // 鼠标悬停时吸附最近采样点的最大像素距离，落入空档时提示未采集
+    chartMirrorMinPx: 360, // 网络吞吐启用上下镜面双向流的最小绘图区宽度，低于此宽度自动回落单轴模式
     sparklinePoints: 60, // 实时速率 Sparkline 环形缓冲区点数（约 10 分钟 @ 10s 轮询）
     unfocusedThrottleGraceMs: 30_000, // 窗口失焦超过此时长后将轮询周期降频至 30 秒，降低后台 SSH 开销
     unfocusedPollSec: 30, // 窗口失焦超时后的后台节流轮询间隔（秒）
@@ -78,8 +78,9 @@ export const uiConfig = {
     sidebarNormalPx: 252, // 桌面导航宽度
     sidebarCompactPx: 76, // 半屏图标轨宽度
     pageGapPx: 16, // 常规卡片与网格间距
-    chartHeightNormalPx: 188, // 普通趋势图绘图区高度
-    chartHeightWidePx: 220, // 宽屏趋势图绘图区高度
+    chartHeightNormalPx: 200, // 普通趋势图绘图区高度
+    chartHeightWidePx: 220, // 宽屏趋势图与镜面吞吐绘图区高度
+    probeChartHeightPx: 220, // 三网探针主延迟多线图绘图区高度
     modalMaxWidthRatio: 0.92, // 弹窗宽度占视口的上限（0 到 1）
     modalMaxHeightRatio: 0.86, // 弹窗高度占视口的上限（0 到 1）
     insetPx: 12, // 主壳距窗口边缘留白
@@ -96,13 +97,6 @@ export const uiConfig = {
     rttWarnMs: 350, // 从此往返延迟起使用危险色
     trafficWarnPct: 80, // 流量达到此配额百分比时提示预警
     resourceWarnPct: 80, // CPU、内存或磁盘达到此占用百分比时提示偏高
-  },
-  demoTelemetry: {
-    stepSec: 10, // 演示模式初始历史采样点的时间间隔（秒）
-    cpuOffsets: [-4.1, -1.8, 2.6, -0.9, 4.4, 1.9, 3.2, 0], // 演示 CPU 初始波动偏移（百分点）
-    memOffsets: [-2.4, -1.7, -0.5, -0.9, 0.4, 0.1, 0.3, 0], // 演示内存初始波动偏移（百分点）
-    rxFactors: [0.54, 0.72, 0.88, 0.67, 1.04, 0.92, 1.14, 1.0], // 演示下行吞吐初始波动系数
-    txFactors: [0.49, 0.65, 0.82, 0.62, 0.97, 0.89, 1.09, 1.0], // 演示上行吞吐初始波动系数
   },
 }
 

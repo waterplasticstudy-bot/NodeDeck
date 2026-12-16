@@ -34,7 +34,7 @@ import InboundEditorModal from "../components/InboundEditorModal"
 import SetupWizardModal from "../components/SetupWizardModal"
 import RemotePanelModal from "../components/RemotePanelModal"
 import { accents, uiConfig } from "../config/uiConfig"
-import { errorMessage, sampleOverview, type Sample } from "../utils/format"
+import { errorMessage } from "../utils/format"
 import { RefreshContext, useResource } from "./resources"
 export { useResource } from "./resources"
 
@@ -225,56 +225,14 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     enabled: !!node?.host,
     initialData: cachedOverview,
   })
-  const [histories, setHistories] = useState<Map<string, Sample[]>>(() => {
-    const initial = new Map<string, Sample[]>()
-    for (const item of session.pool.nodes) {
-      const cached = session.telemetryCache.nodes[item.id]
-      if (!cached?.samples?.length) continue
-      const key = JSON.stringify([item.id, item.host, item.sshPort, item.sshUser, item.sshKeyPath])
-      initial.set(key, cached.samples.slice(-uiConfig.timing.chartSamples))
-    }
-    return initial
-  })
+  const [telemetryTick, setTelemetryTick] = useState(0)
   useEffect(() => {
     const data = overview.data
     if (!data || !nodeId || (data.nodeId && data.nodeId !== nodeId)) return
-    // 跳过初始直接回显的旧缓存快照，避免在未发新请求时重复追加当前时间点。
+    // 跳过初始直接回显的旧缓存快照，避免在未发新请求时重复推进时序水位。
     if (data === cachedOverview) return
     const time = Date.now()
-    setHistories((previous) => {
-      const past = previous.get(nodeKey) ?? []
-      const base = sampleOverview(data, time, past.at(-1))
-      if (meta.demoMode && past.length === 0) {
-        const { stepSec, cpuOffsets, memOffsets, rxFactors, txFactors } = uiConfig.demoTelemetry
-        const count = cpuOffsets.length
-        const seeded: Sample[] = cpuOffsets.map((cpuDelta, i) => ({
-          ...base,
-          time: time - (count - 1 - i) * stepSec * 1000,
-          cpu: base.cpu == null ? undefined : Math.max(1, Math.min(99, Number((base.cpu + cpuDelta).toFixed(1)))),
-          mem: base.mem == null ? undefined : Math.max(1, Math.min(99, Number((base.mem + (memOffsets[i] ?? 0)).toFixed(1)))),
-          rx: base.rx == null ? undefined : Math.max(0, Math.round(base.rx * (rxFactors[i] ?? 1))),
-          tx: base.tx == null ? undefined : Math.max(0, Math.round(base.tx * (txFactors[i] ?? 1))),
-        }))
-        return new Map(previous).set(nodeKey, seeded.slice(-uiConfig.timing.chartSamples))
-      }
-      let sample = base
-      if (meta.demoMode && past.length > 0) {
-        const idx = past.length % uiConfig.demoTelemetry.cpuOffsets.length
-        const cpuDelta = (uiConfig.demoTelemetry.cpuOffsets[idx] ?? 0) * 0.45
-        const memDelta = (uiConfig.demoTelemetry.memOffsets[idx] ?? 0) * 0.35
-        const rxFactor = 0.85 + ((uiConfig.demoTelemetry.rxFactors[idx] ?? 1) - 0.85) * 0.65
-        const txFactor = 0.85 + ((uiConfig.demoTelemetry.txFactors[idx] ?? 1) - 0.85) * 0.65
-        sample = {
-          ...base,
-          cpu: base.cpu == null ? undefined : Math.max(1, Math.min(99, Number((base.cpu + cpuDelta).toFixed(1)))),
-          mem: base.mem == null ? undefined : Math.max(1, Math.min(99, Number((base.mem + memDelta).toFixed(1)))),
-          rx: base.rx == null ? undefined : Math.max(0, Math.round(base.rx * rxFactor)),
-          tx: base.tx == null ? undefined : Math.max(0, Math.round(base.tx * txFactor)),
-        }
-      }
-      const history = [...past, sample].slice(-uiConfig.timing.chartSamples)
-      return new Map(previous).set(nodeKey, history)
-    })
+    setTelemetryTick((n) => n + 1)
     setTelemetryCache((prev) => {
       const existing = prev.nodes[nodeId]
       return {
@@ -290,6 +248,8 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
             overview: data,
             sharing: data.sharingSummary ?? existing?.sharing ?? null,
             storageHealth: data.storageHealth ?? existing?.storageHealth ?? null,
+            probeSummary: existing?.probeSummary ?? null,
+            agentCaps: existing?.agentCaps ?? null,
             samples: existing?.samples ?? [],
           },
         },
@@ -304,17 +264,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   const clearTelemetryCache = useCallback(async (targetNodeId?: string | null) => {
     const fresh = await api.clearTelemetryCache({ nodeId: targetNodeId ?? null })
     setTelemetryCache(fresh)
-    if (!targetNodeId) {
-      setHistories(new Map())
-    } else {
-      setHistories((prev) => {
-        const next = new Map(prev)
-        for (const key of next.keys()) {
-          if (key.startsWith(`[${JSON.stringify(targetNodeId)},`)) next.delete(key)
-        }
-        return next
-      })
-    }
+    setTelemetryTick((n) => n + 1)
     return fresh
   }, [])
   const applyOverviewScan = useCallback((rows: NodeOverviewScanResult[]) => {
@@ -330,6 +280,8 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
           overview: row.overview ?? existing?.overview ?? null,
           sharing: row.sharing ?? existing?.sharing ?? null,
           storageHealth: row.storageHealth ?? existing?.storageHealth ?? null,
+          probeSummary: existing?.probeSummary ?? null,
+          agentCaps: existing?.agentCaps ?? null,
           samples: existing?.samples ?? [],
         }
       }
@@ -493,7 +445,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     toggleDemo,
     switching,
     overview,
-    samples: histories.get(nodeKey) ?? [],
+    telemetryTick,
     telemetryCache,
     reloadTelemetryCache,
     clearTelemetryCache,

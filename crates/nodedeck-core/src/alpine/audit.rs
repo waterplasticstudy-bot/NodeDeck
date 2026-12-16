@@ -709,3 +709,143 @@ pub async fn close_alpine_member_conns(
         "message": format!("已断开成员「{target_member}」{closed}/{matched} 条连接")
     }))
 }
+
+/// 读取 Alpine / 无 Python 节点 v3 遥测与探针能力快照
+pub async fn fetch_alpine_telemetry_caps(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+) -> Result<Value, SshError> {
+    let (stdout, _) = exec_alpine_script(node, fallback_key_path, "telemetry_caps", None).await?;
+    serde_json::from_str::<Value>(stdout.trim())
+        .map_err(|e| SshError::new("RESPONSE_FORMAT", format!("解析 Alpine 能力快照失败: {e}"), None))
+}
+
+/// 分页读取 Alpine / 无 Python 节点 v3 或兼容 v2 时序记录（绕过旧 360 点预抽样）
+pub async fn fetch_alpine_telemetry_page(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    stream: &str,
+    from_sec: u64,
+    to_sec: u64,
+    cursor: u64,
+) -> Result<Value, SshError> {
+    if !matches!(stream, "metrics" | "probe") {
+        return Err(SshError::new("VALIDATION_ERROR", "不支持的时序流类型", None));
+    }
+    let extra = format!("{stream}|{from_sec}|{to_sec}|{cursor}");
+    let (stdout, _) =
+        exec_alpine_script(node, fallback_key_path, "telemetry_page", Some(&extra)).await?;
+    serde_json::from_str::<Value>(stdout.trim())
+        .map_err(|e| SshError::new("RESPONSE_FORMAT", format!("解析 Alpine 分页历史失败: {e}"), None))
+}
+
+/// 经 SSH stdin 原子安装/升级 Alpine v3 独立遥测守护（携带 SHA-256 摘要校验，零公网下载）
+pub async fn deploy_alpine_telemetry_v3(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    script_b64: &str,
+    expected_sha256: &str,
+) -> Result<Value, SshError> {
+    if script_b64.is_empty()
+        || !script_b64.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        || expected_sha256.len() != 64
+        || !expected_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(SshError::new("VALIDATION_ERROR", "嵌入式脚本载荷或 SHA-256 摘要无效", None));
+    }
+    let installer = format!(
+        r#"#!/bin/sh
+set -eu
+mkdir -p /usr/local/bin /var/lib/nodedeck/v3
+chmod 700 /var/lib/nodedeck /var/lib/nodedeck/v3
+TMP=/usr/local/bin/nodedeck-telemetry.sh.tmp.$$
+cat <<'NODEDECK_B64_EOF' | base64 -d > "$TMP"
+{script_b64}
+NODEDECK_B64_EOF
+if command -v sha256sum >/dev/null 2>&1; then
+  GOT=$(sha256sum "$TMP" | awk '{{print $1}}')
+  if [ "$GOT" != "{expected_sha256}" ]; then
+    rm -f "$TMP"
+    echo "ERROR: SHA-256 mismatch" >&2
+    exit 1
+  fi
+fi
+chmod 700 "$TMP"
+mv -f "$TMP" /usr/local/bin/nodedeck-telemetry.sh
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  cat <<'UNIT_EOF' > /etc/systemd/system/nodedeck-telemetry.service
+[Unit]
+Description=NodeDeck v3 Independent Telemetry Daemon (POSIX)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /usr/local/bin/nodedeck-telemetry.sh --daemon
+Restart=always
+RestartSec=5
+Nice=10
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+  systemctl daemon-reload
+  systemctl enable --now nodedeck-telemetry >/dev/null 2>&1 || systemctl restart nodedeck-telemetry
+  systemctl is-active --quiet nodedeck-telemetry
+elif command -v rc-service >/dev/null 2>&1; then
+  mkdir -p /etc/init.d
+  cat <<'INIT_EOF' > /etc/init.d/nodedeck-telemetry
+#!/sbin/openrc-run
+description="NodeDeck v3 Independent Telemetry Daemon (POSIX)"
+command="/bin/sh"
+command_args="/usr/local/bin/nodedeck-telemetry.sh --daemon"
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+pidfile="/run/nodedeck-telemetry.pid"
+
+depend() {{
+    need net
+}}
+INIT_EOF
+  chmod 755 /etc/init.d/nodedeck-telemetry
+  command -v rc-update >/dev/null 2>&1 && rc-update add nodedeck-telemetry default >/dev/null 2>&1 || true
+  rc-service nodedeck-telemetry restart >/dev/null 2>&1 || rc-service nodedeck-telemetry start
+else
+  echo "ERROR: 未检测到 systemd 或 OpenRC 服务管理器" >&2
+  exit 1
+fi
+/usr/local/bin/nodedeck-telemetry.sh --caps
+"#
+    );
+    let out = crate::alpine::ssh::exec_alpine_stdin_script(node, fallback_key_path, &installer).await?;
+    let caps = serde_json::from_str::<Value>(out.trim()).unwrap_or_else(|_| json!({ "schema": 3 }));
+    Ok(json!({ "ok": true, "runningVersion": 3, "caps": caps }))
+}
+
+/// 经 SSH stdin 原子下发已验证的 Alpine 探针受限目标投影表（仅允许已验证字符）
+pub async fn apply_alpine_probe_targets(
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    tsv_projection: &str,
+) -> Result<Value, SshError> {
+    if tsv_projection.contains('\'') || tsv_projection.len() > 4096 {
+        return Err(SshError::new("VALIDATION_ERROR", "探针投影载荷无效", None));
+    }
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+mkdir -p /var/lib/nodedeck/v3
+chmod 700 /var/lib/nodedeck /var/lib/nodedeck/v3
+TMP=/var/lib/nodedeck/v3/targets.tsv.tmp.$$
+cat <<'NODEDECK_TSV_EOF' > "$TMP"
+{tsv_projection}
+NODEDECK_TSV_EOF
+chmod 600 "$TMP"
+mv -f "$TMP" /var/lib/nodedeck/v3/targets.tsv
+echo ok
+"#
+    );
+    crate::alpine::ssh::exec_alpine_stdin_script(node, fallback_key_path, &script).await?;
+    Ok(json!({ "ok": true }))
+}

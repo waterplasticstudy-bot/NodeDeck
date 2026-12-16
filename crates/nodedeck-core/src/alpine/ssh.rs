@@ -94,6 +94,8 @@ fn is_idempotent_alpine_action(action: &str) -> bool {
             | "audit"
             | "audit_bundle"
             | "metrics_history"
+            | "telemetry_caps"
+            | "telemetry_page"
             | "clash_info"
             | "backups"
             | "logs"

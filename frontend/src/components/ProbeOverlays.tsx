@@ -1,0 +1,875 @@
+import { useEffect, useMemo, useState, type CSSProperties } from "react"
+import {
+  CheckCircle2,
+  LoaderCircle,
+  Minimize2,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  ShieldCheck,
+  Sparkles,
+  XCircle,
+} from "lucide-react"
+import {
+  GlassButton,
+  GlassDrawer,
+  GlassModal,
+  GlassNoticeBanner,
+  GlassPill,
+  GlassProgressBar,
+  GlassSegmented,
+  type Tone,
+} from "./glass"
+import { useApp } from "../context/AppContext"
+import { api, isDesktop } from "../services/api"
+import type {
+  Carrier,
+  DeployJob,
+  DeployPlan,
+  ManagedNode,
+  ProbeCadenceMode,
+  ProbePolicy,
+  ProbeProto,
+  ProbeTarget,
+  TargetSnapshot,
+  TrialResult,
+} from "../types/ipc"
+import { errorMessage, formatBytes } from "../utils/format"
+
+const CARRIERS: { id: Carrier; short: string; label: string; colorVar: string }[] = [
+  { id: "ct", short: "CT", label: "中国电信", colorVar: "--chart-ct" },
+  { id: "cu", short: "CU", label: "中国联通", colorVar: "--chart-cu" },
+  { id: "cm", short: "CM", label: "中国移动", colorVar: "--chart-cm" },
+]
+
+interface DraftRow {
+  enabled: boolean
+  host: string
+  proto: ProbeProto
+  port: string
+  timeoutMs: number
+}
+
+type DraftMap = Record<Carrier, DraftRow>
+
+function snapshotToDraft(snap: TargetSnapshot): DraftMap {
+  const mk = (c: Carrier): DraftRow => {
+    const t = snap.effective[c]
+    return {
+      enabled: Boolean(t),
+      host: t?.host ?? "",
+      proto: t?.proto ?? "tcping",
+      port: String(t?.port ?? 443),
+      timeoutMs: t?.timeoutMs ?? 1000,
+    }
+  }
+  return { ct: mk("ct"), cu: mk("cu"), cm: mk("cm") }
+}
+
+function estimateMonthlyBytes(draft: DraftMap, cadence: ProbeCadenceMode): number {
+  const monthMs = 31 * 86_400 * 1000
+  let total = 0
+  for (const c of CARRIERS) {
+    const row = draft[c.id]
+    if (!row.enabled || !row.host.trim()) continue
+    const isV6 = row.host.includes(":")
+    if (row.proto === "icmp") {
+      total += Math.floor(monthMs / 60_000) * 128
+    } else if (cadence === "highFreq60s") {
+      total += Math.floor(monthMs / 60_000) * (isV6 ? 640 : 512)
+    } else {
+      total += Math.floor(monthMs / (isV6 ? 300_000 : 240_000)) * (isV6 ? 640 : 512)
+    }
+  }
+  return total
+}
+
+function validateHostDraft(host: string): string | null {
+  const h = host.trim()
+  if (!h) return "请输入公网 IP 或域名"
+  if (/[\s/\\[\]%@?#;|&$`'"*]/.test(h)) return "包含非法字符（禁止 URL、CIDR 与命令字符）"
+  return null
+}
+
+function recommendationMeta(rec: string): { label: string; tone: Tone } {
+  switch (rec) {
+    case "candidateBetter":
+      return { label: "候选更优", tone: "good" }
+    case "keepCurrent":
+      return { label: "建议保留当前", tone: "warn" }
+    case "insufficient":
+      return { label: "基线样本不足", tone: "neutral" }
+    default:
+      return { label: "差异不显著", tone: "neutral" }
+  }
+}
+
+export function GlassProbeTargetDrawer({
+  open,
+  node,
+  onClose,
+  onSaved,
+  onOpenDeploy,
+}: {
+  open: boolean
+  node: ManagedNode
+  onClose: () => void
+  onSaved: () => void
+  onOpenDeploy: () => void
+}) {
+  const { toast, nodes, constants } = useApp()
+  const [snapshot, setSnapshot] = useState<TargetSnapshot>()
+  const [loading, setLoading] = useState(false)
+  const [loadErr, setLoadErr] = useState("")
+  const [draft, setDraft] = useState<DraftMap>({
+    ct: { enabled: false, host: "", proto: "tcping", port: "443", timeoutMs: 1000 },
+    cu: { enabled: false, host: "", proto: "tcping", port: "443", timeoutMs: 1000 },
+    cm: { enabled: false, host: "", proto: "tcping", port: "443", timeoutMs: 1000 },
+  })
+  const [cadence, setCadence] = useState<ProbeCadenceMode>("budget20m")
+  const [scope, setScope] = useState<"global" | "node">("global")
+  const [baselineRtt, setBaselineRtt] = useState<number>(constants.probeDefaultBaselineRttMs || 80)
+  const [trialLoading, setTrialLoading] = useState(false)
+  const [trialReqId, setTrialReqId] = useState<string | null>(null)
+  const [trialResult, setTrialResult] = useState<TrialResult>()
+  const [saving, setSaving] = useState(false)
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    setLoading(true)
+    setLoadErr("")
+    setTrialResult(undefined)
+    api
+      .getProbeTargets({ nodeId: node.id, refresh: true })
+      .then((snap) => {
+        if (cancelled) return
+        setSnapshot(snap)
+        setDraft(snapshotToDraft(snap))
+        setCadence(snap.policy.cadenceMode ?? "budget20m")
+        setBaselineRtt(snap.policy.baselineRttMs || 80)
+      })
+      .catch((err) => {
+        if (!cancelled) setLoadErr(errorMessage(err))
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [open, node.id])
+
+  const validationErrors = useMemo(() => {
+    const errs: Partial<Record<Carrier, string>> = {}
+    for (const c of CARRIERS) {
+      const r = draft[c.id]
+      if (!r.enabled) continue
+      const hErr = validateHostDraft(r.host)
+      if (hErr) {
+        errs[c.id] = hErr
+        continue
+      }
+      if (r.proto === "tcping") {
+        const p = Number(r.port)
+        if (!Number.isInteger(p) || p < 1 || p > 65535) {
+          errs[c.id] = "TCPing 端口必须为 1–65535 整数"
+        }
+      }
+    }
+    return errs
+  }, [draft])
+
+  const estBytes = useMemo(() => estimateMonthlyBytes(draft, cadence), [draft, cadence])
+  const hasValidationErr = Object.keys(validationErrors).length > 0
+  const needsUpgrade = snapshot != null && snapshot.caps.status !== "ready"
+
+  function buildCandidates(): Record<Carrier, ProbeTarget | null> {
+    const mk = (c: Carrier): ProbeTarget | null => {
+      const r = draft[c]
+      if (!r.enabled || !r.host.trim()) return null
+      return r.proto === "icmp"
+        ? { host: r.host.trim(), proto: "icmp", timeoutMs: r.timeoutMs }
+        : { host: r.host.trim(), proto: "tcping", port: Number(r.port) || 443, timeoutMs: r.timeoutMs }
+    }
+    return { ct: mk("ct"), cu: mk("cu"), cm: mk("cm") }
+  }
+
+  async function handleRunTrial() {
+    if (!snapshot || hasValidationErr) return
+    const reqId = `trial-${Date.now()}`
+    setTrialReqId(reqId)
+    setTrialLoading(true)
+    setTrialResult(undefined)
+    try {
+      const res = await api.runProbeNow({
+        request: {
+          nodeId: node.id,
+          bindingId: snapshot.caps.bindingId,
+          expectedRevision: snapshot.policy.revision,
+          clientRequestId: reqId,
+          candidates: buildCandidates(),
+        },
+      })
+      setTrialResult(res)
+    } catch (err) {
+      toast(errorMessage(err), "danger")
+    } finally {
+      setTrialLoading(false)
+      setTrialReqId(null)
+    }
+  }
+
+  async function handleClose() {
+    if (trialReqId) {
+      void api.cancelProbeTrial({ clientRequestId: trialReqId }).catch(() => undefined)
+    }
+    onClose()
+  }
+
+  async function handleSave() {
+    if (!snapshot || hasValidationErr) return
+    setSaving(true)
+    try {
+      const candidates = buildCandidates()
+      const nextPolicy: ProbePolicy = {
+        ...snapshot.policy,
+        enabled: Boolean(candidates.ct || candidates.cu || candidates.cm),
+        preset: "custom",
+        cadenceMode: cadence,
+        baselineRttMs: Math.max(20, Math.min(500, Math.round(baselineRtt))),
+        catalog: [...snapshot.policy.catalog],
+        defaults: { ...snapshot.policy.defaults },
+        overrides: { ...snapshot.policy.overrides },
+        approvedEndpoints: [...snapshot.policy.approvedEndpoints],
+      }
+
+      for (const c of CARRIERS) {
+        const cand = candidates[c.id]
+        const catId = `user_${scope === "node" ? `${node.id}_` : ""}${c.id}`
+        if (cand) {
+          // 若使用非 80/443 端口，随用户明确保存一并加入精确授权白名单
+          if (cand.proto === "tcping" && cand.port && cand.port !== 80 && cand.port !== 443) {
+            const exists = nextPolicy.approvedEndpoints.some(
+              (ep) => ep.host.toLowerCase() === cand.host.toLowerCase() && ep.port === cand.port && ep.proto === "tcping",
+            )
+            if (!exists) {
+              nextPolicy.approvedEndpoints.push({ host: cand.host, proto: "tcping", port: cand.port })
+            }
+          }
+          const idx = nextPolicy.catalog.findIndex((item) => item.id === catId)
+          const entry = {
+            id: catId,
+            carrier: c.id,
+            name: `${c.label}自定义目标`,
+            region: c.short,
+            provenance: "user",
+            verifiedAtMs: Date.now(),
+            target: cand,
+            fallback: null,
+          }
+          if (idx >= 0) nextPolicy.catalog[idx] = entry
+          else nextPolicy.catalog.push(entry)
+
+          if (scope === "global") {
+            nextPolicy.defaults[c.id] = catId
+          } else {
+            const curOv = nextPolicy.overrides[node.id] ?? {
+              ct: { mode: "inherit" as const },
+              cu: { mode: "inherit" as const },
+              cm: { mode: "inherit" as const },
+            }
+            nextPolicy.overrides[node.id] = { ...curOv, [c.id]: { mode: "use", id: catId } }
+          }
+        } else if (scope === "global") {
+          nextPolicy.defaults[c.id] = null
+        } else {
+          const curOv = nextPolicy.overrides[node.id] ?? {
+            ct: { mode: "inherit" as const },
+            cu: { mode: "inherit" as const },
+            cm: { mode: "inherit" as const },
+          }
+          nextPolicy.overrides[node.id] = { ...curOv, [c.id]: { mode: "off" } }
+        }
+      }
+
+      const applyIds = scope === "global" ? nodes.filter((n) => Boolean(n.host)).map((n) => n.id) : [node.id]
+      const res = await api.saveProbeTargets({
+        request: {
+          nodeId: node.id,
+          expectedRevision: snapshot.policy.revision,
+          clientRequestId: `save-${Date.now()}`,
+          scope,
+          policy: nextPolicy,
+          applyNodeIds: applyIds,
+        },
+      })
+      const appliedCnt = res.rows.filter((r) => r.state === "applied").length
+      toast(`三网目标已保存（已同步 ${appliedCnt}/${res.rows.length} 台在线节点，将在 ≤60s 内完成首测）`, "good")
+      onSaved()
+      onClose()
+    } catch (err) {
+      toast(errorMessage(err), "danger")
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <GlassDrawer
+      open={open}
+      mode="modal"
+      title="三网探针目标与 3 秒测速"
+      subtitle={`${node.name} · 配置与试测均在抽屉内完成，未保存不改动主图`}
+      onClose={() => void handleClose()}
+      footer={
+        <div className="row between probe-drawer-footer">
+          <GlassButton
+            variant="ghost"
+            disabled={!snapshot || saving || trialLoading}
+            onClick={() => snapshot && setDraft(snapshotToDraft(snapshot))}
+          >
+            <RotateCcw size={14} />
+            还原
+          </GlassButton>
+          <div className="row">
+            <GlassButton
+              disabled={loading || hasValidationErr || trialLoading || saving || needsUpgrade}
+              loading={trialLoading}
+              onClick={() => void handleRunTrial()}
+            >
+              <Play size={14} />
+              立即测速 (3s)
+            </GlassButton>
+            <GlassButton
+              variant="primary"
+              disabled={loading || hasValidationErr || saving}
+              loading={saving}
+              onClick={() => void handleSave()}
+            >
+              保存并应用
+            </GlassButton>
+          </div>
+        </div>
+      }
+    >
+      <div className="stack probe-drawer-body">
+        {loadErr && <GlassNoticeBanner message={loadErr} />}
+        {needsUpgrade && (
+          <GlassNoticeBanner
+            tone="warn"
+            message="当前节点尚未运行 v3 探针守护；你可先编辑并保存全局目标模板，再一键部署 v3 守护。"
+            actionLabel="部署 v3 守护"
+            onRetry={() => {
+              onClose()
+              onOpenDeploy()
+            }}
+          />
+        )}
+
+        <div className="probe-drawer-controls stack">
+          <div className="row between">
+            <span className="muted">生效范围</span>
+            <GlassSegmented<"global" | "node">
+              aria-label="生效范围"
+              value={scope}
+              onChange={setScope}
+              options={[
+                { value: "global", label: "全局模板" },
+                { value: "node", label: "仅当前节点" },
+              ]}
+            />
+          </div>
+          <div className="row between">
+            <span className="muted">采样频率档</span>
+            <GlassSegmented<ProbeCadenceMode>
+              aria-label="探针频率档位"
+              value={cadence}
+              onChange={setCadence}
+              options={[
+                { value: "budget20m", label: "省流档 <20MB" },
+                { value: "highFreq60s", label: "高频档 60s" },
+              ]}
+            />
+          </div>
+          <div className="row between probe-budget-hint">
+            <span className="muted">
+              {cadence === "budget20m"
+                ? "TCPing IPv4 每 4 分钟 / ICMP 每 60 秒"
+                : "TCPing 每 60 秒高频监测（适合充裕流量机器）"}
+            </span>
+            <GlassPill tone={estBytes <= constants.probeMonthlyBudgetBytes ? "good" : "warn"}>
+              预估 {formatBytes(estBytes)} / 31天
+            </GlassPill>
+          </div>
+        </div>
+
+        {/* 三网运营商目标卡片 */}
+        <div className="stack probe-target-cards">
+          {CARRIERS.map((c) => {
+            const row = draft[c.id]
+            const err = validationErrors[c.id]
+            return (
+              <div
+                key={c.id}
+                className="subcard stack probe-target-card"
+                style={{ "--carrier-color": `var(${c.colorVar})` } as CSSProperties}
+              >
+                <div className="row between">
+                  <label className="row probe-enable-toggle">
+                    <input
+                      type="checkbox"
+                      checked={row.enabled}
+                      onChange={(e) =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          [c.id]: { ...prev[c.id], enabled: e.target.checked },
+                        }))
+                      }
+                    />
+                    <i className="tri-dot" style={{ "--dot-color": `var(${c.colorVar})` } as CSSProperties} />
+                    <strong>
+                      {c.short} {c.label}
+                    </strong>
+                  </label>
+                  <GlassSegmented<ProbeProto>
+                    aria-label={`${c.label}协议`}
+                    value={row.proto}
+                    onChange={(proto) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        [c.id]: { ...prev[c.id], proto },
+                      }))
+                    }
+                    options={[
+                      { value: "tcping", label: "TCPing" },
+                      { value: "icmp", label: "ICMP" },
+                    ]}
+                  />
+                </div>
+                {row.enabled && (
+                  <>
+                    <div className="probe-target-inputs">
+                      <input
+                        type="text"
+                        placeholder="公网 IP 或域名（严禁内网/保留地址）"
+                        value={row.host}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            [c.id]: { ...prev[c.id], host: e.target.value },
+                          }))
+                        }
+                      />
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        disabled={row.proto === "icmp"}
+                        placeholder="443"
+                        value={row.proto === "icmp" ? "" : row.port}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            [c.id]: { ...prev[c.id], port: e.target.value },
+                          }))
+                        }
+                      />
+                      <select
+                        aria-label="超时毫秒"
+                        value={row.timeoutMs}
+                        onChange={(e) =>
+                          setDraft((prev) => ({
+                            ...prev,
+                            [c.id]: { ...prev[c.id], timeoutMs: Number(e.target.value) },
+                          }))
+                        }
+                      >
+                        <option value={500}>500ms</option>
+                        <option value={800}>800ms</option>
+                        <option value={1000}>1000ms</option>
+                      </select>
+                    </div>
+                    {err && <p className="probe-inline-err">{err}</p>}
+                  </>
+                )}
+              </div>
+            )
+          })}
+        </div>
+
+        {/* 3 秒即时对比测速结果区 */}
+        {trialResult && (
+          <div className="subcard stack probe-trial-panel">
+            <div className="row between">
+              <strong className="row">
+                <Sparkles size={14} />
+                即时测速 vs 24h 基线对比
+              </strong>
+              <GlassPill tone={trialResult.partial ? "warn" : "good"}>
+                {trialResult.partial ? "3s 截止 · 部分完成" : `${trialResult.rounds} 轮完成`}
+              </GlassPill>
+            </div>
+            <div className="stack probe-trial-rows">
+              {trialResult.rows.map((r) => {
+                const meta = recommendationMeta(r.recommendation)
+                const deltaSign = r.deltaRttMs == null ? "" : r.deltaRttMs > 0 ? `+${r.deltaRttMs}ms` : `${r.deltaRttMs}ms`
+                const deltaTone: Tone =
+                  r.deltaRttMs == null
+                    ? "neutral"
+                    : r.deltaRttMs <= -5
+                      ? "good"
+                      : r.deltaRttMs >= 5
+                        ? "warn"
+                        : "neutral"
+                return (
+                  <div key={r.carrier} className="row between probe-trial-row">
+                    <div>
+                      <strong>{r.carrier.toUpperCase()}</strong>{" "}
+                      <span className="mono">
+                        {r.candidate.rttAvg != null ? `${Math.round(r.candidate.rttAvg)}ms` : r.candidate.state}
+                      </span>
+                      <span className="muted">
+                        {" "}
+                        · 抖 {r.candidate.jitterMs != null ? `${r.candidate.jitterMs.toFixed(1)}ms` : "—"} · 丢{" "}
+                        {r.candidate.lossPct != null ? `${r.candidate.lossPct.toFixed(0)}%` : "—"} ({r.completed}/
+                        {trialResult.rounds})
+                      </span>
+                    </div>
+                    <div className="row">
+                      {r.baseline?.rttAvg != null && (
+                        <span className="muted mono">旧 {Math.round(r.baseline.rttAvg)}ms</span>
+                      )}
+                      {deltaSign && <GlassPill tone={deltaTone}>Δ {deltaSign}</GlassPill>}
+                      <GlassPill tone={meta.tone}>{meta.label}</GlassPill>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </GlassDrawer>
+  )
+}
+
+// ============================================================================
+// 全节点嵌入式 v3 守护原子部署弹窗（并发 4 + SHA-256 核验 + 可最小化浮动胶囊）
+// ============================================================================
+
+export function AgentDeployModal({
+  open,
+  nodes,
+  initialNodeIds,
+  activeJob,
+  onJobChange,
+  onMinimize,
+  onClose,
+  onCompletedRefresh,
+}: {
+  open: boolean
+  nodes: ManagedNode[]
+  initialNodeIds?: string[]
+  activeJob: DeployJob | null
+  onJobChange: (job: DeployJob | null) => void
+  onMinimize: () => void
+  onClose: () => void
+  onCompletedRefresh: () => void
+}) {
+  const { toast, constants } = useApp()
+  const [plan, setPlan] = useState<DeployPlan>()
+  const [loadingPlan, setLoadingPlan] = useState(false)
+  const [planErr, setPlanErr] = useState("")
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [deploying, setDeploying] = useState(false)
+
+  const nameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes])
+
+  async function loadPlan() {
+    setLoadingPlan(true)
+    setPlanErr("")
+    try {
+      const targetIds = initialNodeIds?.length
+        ? initialNodeIds
+        : nodes.filter((n) => Boolean(n.host)).map((n) => n.id)
+      const p = await api.planAgentDeploy({ nodeIds: targetIds, telemetryOnly: true })
+      setPlan(p)
+      setSelectedIds(p.rows.filter((r) => r.eligible && r.action !== "skip").map((r) => r.nodeId))
+    } catch (err) {
+      setPlanErr(errorMessage(err))
+    } finally {
+      setLoadingPlan(false)
+    }
+  }
+
+  useEffect(() => {
+    if (!open || activeJob) return
+    void loadPlan()
+  }, [open])
+
+  // 订阅实时部署进度事件并在终态前同步快照
+  useEffect(() => {
+    if (!activeJob || !isDesktop || !constants.agentDeployEvent) return
+    let stop: (() => void) | undefined
+    let mounted = true
+    void api
+      .onAgentDeployEvent(constants.agentDeployEvent, (ev) => {
+        if (!mounted || ev.jobId !== activeJob.jobId) return
+        void api
+          .getAgentDeployJob({ jobId: activeJob.jobId })
+          .then((fresh) => {
+            if (mounted) onJobChange(fresh)
+          })
+          .catch(() => undefined)
+      })
+      .then((unlisten) => {
+        if (mounted) stop = unlisten
+        else unlisten()
+      })
+      .catch(() => undefined)
+    return () => {
+      mounted = false
+      stop?.()
+    }
+  }, [activeJob?.jobId, constants.agentDeployEvent])
+
+  async function handleStartDeploy() {
+    if (!plan || !selectedIds.length) return
+    setDeploying(true)
+    try {
+      const job = await api.deployAgentsV3({
+        request: {
+          planId: plan.planId,
+          planHash: plan.planHash,
+          clientRequestId: `deploy-${Date.now()}`,
+          nodeIds: selectedIds,
+          expectedRevision: "",
+          telemetryOnly: true,
+        },
+      })
+      onJobChange(job)
+    } catch (err) {
+      toast(errorMessage(err), "danger")
+    } finally {
+      setDeploying(false)
+    }
+  }
+
+  async function handleRetryNode(nodeId: string) {
+    if (!activeJob) return
+    try {
+      const next = await api.retryAgentDeploy({
+        jobId: activeJob.jobId,
+        nodeIds: [nodeId],
+        clientRequestId: `retry-${Date.now()}`,
+      })
+      onJobChange(next)
+    } catch (err) {
+      toast(errorMessage(err), "danger")
+    }
+  }
+
+  if (!open) return null
+
+  const done = activeJob != null && activeJob.completed >= activeJob.total
+  const progressPct = activeJob && activeJob.total > 0 ? (activeJob.completed / activeJob.total) * 100 : 0
+
+  return (
+    <GlassModal
+      title="嵌入式原子部署 v3 遥测与三网探针守护"
+      onClose={activeJob && !done ? onMinimize : onClose}
+      footer={
+        activeJob ? (
+          <div className="row between probe-drawer-footer">
+            {!done ? (
+              <GlassButton variant="ghost" onClick={onMinimize}>
+                <Minimize2 size={14} />
+                收起后台运行
+              </GlassButton>
+            ) : (
+              <span className="muted">
+                成功 {activeJob.succeeded} · 失败 {activeJob.failed}
+              </span>
+            )}
+            <div className="row">
+              {!done && (
+                <GlassButton
+                  variant="ghost"
+                  onClick={() =>
+                    void api
+                      .cancelAgentDeploy({ jobId: activeJob.jobId })
+                      .then(onJobChange)
+                      .catch((e) => toast(errorMessage(e), "danger"))
+                  }
+                >
+                  取消排队项
+                </GlassButton>
+              )}
+              {done && (
+                <GlassButton
+                  variant="primary"
+                  onClick={() => {
+                    onCompletedRefresh()
+                    onJobChange(null)
+                    onClose()
+                  }}
+                >
+                  <RefreshCw size={14} />
+                  刷新探针数据
+                </GlassButton>
+              )}
+            </div>
+          </div>
+        ) : (
+          <div className="row between probe-drawer-footer">
+            <GlassButton variant="ghost" loading={loadingPlan} onClick={() => void loadPlan()}>
+              重新预检
+            </GlassButton>
+            <div className="row">
+              <GlassButton onClick={onClose}>取消</GlassButton>
+              <GlassButton
+                variant="primary"
+                disabled={!plan || !selectedIds.length || deploying}
+                loading={deploying}
+                onClick={() => void handleStartDeploy()}
+              >
+                经 SSH 原子部署 ({selectedIds.length})
+              </GlassButton>
+            </div>
+          </div>
+        )
+      }
+    >
+      <div className="stack deploy-modal-body">
+        {!activeJob ? (
+          <>
+            <p className="muted">
+              仅使用随桌面应用编译内嵌的纯净脚本经现有 SSH stdin 原子下发并校验 SHA-256（零公网脚本下载、不修改 sing-box、不覆盖成员账本）。并发上限 4 台。
+            </p>
+            {planErr && <GlassNoticeBanner message={planErr} onRetry={() => void loadPlan()} />}
+            {plan && (
+              <div className="subcard row between deploy-sha-bar">
+                <span className="row">
+                  <ShieldCheck size={15} />
+                  内嵌源码 SHA-256 校验摘要
+                </span>
+                <code className="mono">{plan.assetSha256}</code>
+              </div>
+            )}
+            {loadingPlan ? (
+              <div className="row deploy-loading">
+                <LoaderCircle size={16} className="spinner" />
+                正在逐节点预检服务管理器与当前版本…
+              </div>
+            ) : (
+              <div className="stack deploy-row-list">
+                {plan?.rows.map((row) => {
+                  const checked = selectedIds.includes(row.nodeId)
+                  const badgeTone: Tone =
+                    row.action === "skip" ? "good" : row.action === "blocked" ? "danger" : "accent"
+                  const badgeText =
+                    row.action === "skip"
+                      ? "已运行 v3"
+                      : row.action === "upgrade"
+                        ? "v2 → v3 升级"
+                        : row.action === "install"
+                          ? "新装 v3"
+                          : "暂不可部署"
+                  return (
+                    <label key={row.nodeId} className="subcard row between deploy-plan-row">
+                      <div className="row">
+                        <input
+                          type="checkbox"
+                          disabled={!row.eligible}
+                          checked={checked}
+                          onChange={(e) => {
+                            setSelectedIds((prev) =>
+                              e.target.checked
+                                ? [...prev, row.nodeId]
+                                : prev.filter((id) => id !== row.nodeId),
+                            )
+                          }}
+                        />
+                        <div>
+                          <strong>{nameById.get(row.nodeId) ?? row.nodeId}</strong>
+                          <p className="muted">
+                            {row.error?.error ?? row.impact[0] ?? `${row.caps.transport} · ${row.caps.supervisor}`}
+                          </p>
+                        </div>
+                      </div>
+                      <GlassPill tone={badgeTone}>{badgeText}</GlassPill>
+                    </label>
+                  )
+                })}
+              </div>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="row between">
+              <strong>
+                部署进度 {activeJob.completed} / {activeJob.total}
+              </strong>
+              <GlassPill tone={done ? (activeJob.failed ? "warn" : "good") : "accent"}>
+                {done ? "执行完成" : `并发 ${activeJob.concurrency} 执行中`}
+              </GlassPill>
+            </div>
+            <GlassProgressBar value={progressPct} tone={activeJob.failed ? "warn" : "accent"} />
+            <div className="stack deploy-row-list">
+              {activeJob.rows.map((row) => {
+                const isOk = row.phase === "ready"
+                const isFail = row.phase === "failed"
+                return (
+                  <div key={row.nodeId} className="subcard row between deploy-plan-row">
+                    <div>
+                      <strong className="row">
+                        {isOk ? (
+                          <CheckCircle2 size={15} color="var(--good)" />
+                        ) : isFail ? (
+                          <XCircle size={15} color="var(--danger)" />
+                        ) : (
+                          <LoaderCircle size={15} className="spinner" />
+                        )}
+                        {nameById.get(row.nodeId) ?? row.nodeId}
+                      </strong>
+                      {row.error && <p className="fleet-err">{row.error.error}</p>}
+                    </div>
+                    <div className="row">
+                      <GlassPill tone={isOk ? "good" : isFail ? "danger" : "neutral"}>
+                        {isOk ? "v3 运行中" : isFail ? "失败" : row.phase === "staging" ? "下发校验中" : "排队中"}
+                      </GlassPill>
+                      {row.retryable && (
+                        <GlassButton variant="ghost" onClick={() => void handleRetryNode(row.nodeId)}>
+                          重试
+                        </GlassButton>
+                      )}
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          </>
+        )}
+      </div>
+    </GlassModal>
+  )
+}
+
+export function FloatingDeployPill({
+  job,
+  onExpand,
+}: {
+  job: DeployJob
+  onExpand: () => void
+}) {
+  const done = job.completed >= job.total
+  return (
+    <button type="button" className="glass floating-deploy-pill row" onClick={onExpand}>
+      {done ? <CheckCircle2 size={15} color="var(--good)" /> : <LoaderCircle size={15} className="spinner" />}
+      <span>
+        v3 探针部署 {job.completed}/{job.total} · 查看
+      </span>
+    </button>
+  )
+}

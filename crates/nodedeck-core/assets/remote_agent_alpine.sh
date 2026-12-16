@@ -1394,5 +1394,54 @@ if [ "$ACTION" = "exit_diag" ]; then
   exit $?
 fi
 
+if [ "$ACTION" = "telemetry_caps" ]; then
+  if [ -x /usr/local/bin/nodedeck-telemetry.sh ]; then
+    /usr/local/bin/nodedeck-telemetry.sh --caps
+    exit $?
+  fi
+  SUP="none"
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    SUP="systemd"
+  elif command -v rc-service >/dev/null 2>&1; then
+    SUP="openrc"
+  fi
+  SCHEMA=0
+  [ -f /usr/local/bin/nodedeck-ledger.sh ] && SCHEMA=2
+  printf '{"schema":%s,"transport":"posix","supervisor":"%s","methods":["icmp"],"features":["ledgerV2"],"lastHeartbeatAtMs":0}\n' "$SCHEMA" "$SUP"
+  exit 0
+fi
+
+if [ "$ACTION" = "telemetry_page" ]; then
+  STREAM=$(printf '%s' "$EXTRA" | cut -d'|' -f1)
+  FROM_S=$(printf '%s' "$EXTRA" | cut -d'|' -f2)
+  TO_S=$(printf '%s' "$EXTRA" | cut -d'|' -f3)
+  CUR=$(printf '%s' "$EXTRA" | cut -d'|' -f4)
+  if [ -x /usr/local/bin/nodedeck-telemetry.sh ]; then
+    /usr/local/bin/nodedeck-telemetry.sh --page "${STREAM:-metrics}" "${FROM_S:-0}" "${TO_S:-9999999999}" "${CUR:-0}" 512
+    exit $?
+  fi
+  METRICS_F="${SB_DIR}/metrics_history.jsonl"
+  [ ! -f "$METRICS_F" ] && [ -f /var/lib/nodedeck/metrics_history.jsonl ] && METRICS_F="/var/lib/nodedeck/metrics_history.jsonl"
+  NOW_S=$(date +%s)
+  printf '{"schema":2,"format":"v2","serverNowMs":%s000,"rows":[' "$NOW_S"
+  if [ "$STREAM" = "metrics" ] && [ -f "$METRICS_F" ]; then
+    awk -v from="${FROM_S:-0}" -v to="${TO_S:-9999999999}" -v cur="${CUR:-0}" '
+      NR > cur {
+        if (match($0, /"t":[0-9]+/)) {
+          ts = substr($0, RSTART+4, RLENGTH-4) + 0
+          if (ts >= from && ts <= to) {
+            if (cnt >= 512) exit
+            if (cnt > 0) printf ","
+            printf "%s", $0
+            cnt++
+          }
+        }
+      }
+    ' "$METRICS_F"
+  fi
+  printf '],"nextCursor":null,"complete":true}\n'
+  exit 0
+fi
+
 echo "ERROR: 未知动作 $ACTION" >&2
 exit 1

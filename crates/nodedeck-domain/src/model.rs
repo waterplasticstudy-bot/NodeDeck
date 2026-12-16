@@ -4,6 +4,7 @@ use crate::constants::{
     DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY, DEFAULT_HOST, DEFAULT_KEY_PATH,
     DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB, DEFAULT_NAT_SINGBOX_CONFIG,
     DEFAULT_POLL_INTERVAL_SEC, DEFAULT_SERVER_NAME, DEFAULT_SSH_PORT, DEFAULT_SSH_USER,
+    PROBE_DEFAULT_BASELINE_RTT_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -121,6 +122,209 @@ pub struct MemberPolicy {
     pub trust_multi_exit: bool,
     pub trusted_cidrs: Vec<TrustedCidrEntry>,
     pub updated_at: u64,
+}
+
+/// 三网运营商枚举（固定顺序：电信 CT / 联通 CU / 移动 CM）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Carrier {
+    #[serde(rename = "ct")]
+    Ct,
+    #[serde(rename = "cu")]
+    Cu,
+    #[serde(rename = "cm")]
+    Cm,
+}
+
+impl Carrier {
+    pub const ALL: [Carrier; 3] = [Carrier::Ct, Carrier::Cu, Carrier::Cm];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ct => "ct",
+            Self::Cu => "cu",
+            Self::Cm => "cm",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Ct => "电信",
+            Self::Cu => "联通",
+            Self::Cm => "移动",
+        }
+    }
+}
+
+/// 泛型三网固定三槽容器（严格序列化为 `{ ct, cu, cm }`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Tri<T> {
+    pub ct: T,
+    pub cu: T,
+    pub cm: T,
+}
+
+impl<T> Tri<T> {
+    pub fn get(&self, carrier: Carrier) -> &T {
+        match carrier {
+            Carrier::Ct => &self.ct,
+            Carrier::Cu => &self.cu,
+            Carrier::Cm => &self.cm,
+        }
+    }
+
+    pub fn get_mut(&mut self, carrier: Carrier) -> &mut T {
+        match carrier {
+            Carrier::Ct => &mut self.ct,
+            Carrier::Cu => &mut self.cu,
+            Carrier::Cm => &mut self.cm,
+        }
+    }
+
+    pub fn map<U>(self, mut f: impl FnMut(Carrier, T) -> U) -> Tri<U> {
+        Tri {
+            ct: f(Carrier::Ct, self.ct),
+            cu: f(Carrier::Cu, self.cu),
+            cm: f(Carrier::Cm, self.cm),
+        }
+    }
+
+    pub fn map_ref<U>(&self, mut f: impl FnMut(Carrier, &T) -> U) -> Tri<U> {
+        Tri {
+            ct: f(Carrier::Ct, &self.ct),
+            cu: f(Carrier::Cu, &self.cu),
+            cm: f(Carrier::Cm, &self.cm),
+        }
+    }
+}
+
+/// 主动探针协议（仅允许无应用载荷的 TCP 建连测速或 ICMP 回显）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum ProbeProto {
+    #[serde(rename = "tcping")]
+    #[default]
+    Tcping,
+    #[serde(rename = "icmp")]
+    Icmp,
+}
+
+/// 主动探针频率档位：默认 `budget20m`（严格 <20 MB/31天），可选 `highFreq60s`（TCPing 60s ~43 MB/31天）
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, Default)]
+pub enum ProbeCadenceMode {
+    #[serde(rename = "budget20m")]
+    #[default]
+    Budget20m,
+    #[serde(rename = "highFreq60s")]
+    HighFreq60s,
+}
+
+/// 单个出站探测目标（TCPing 必含 1–65535 端口；ICMP 省略端口）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeTarget {
+    pub host: String,
+    pub proto: ProbeProto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub timeout_ms: u16,
+}
+
+/// 目标目录条目（本地用户授权或经复核的预设条目）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogTarget {
+    pub id: String,
+    pub carrier: Carrier,
+    pub name: String,
+    pub region: String,
+    pub provenance: String,
+    pub verified_at_ms: Option<u64>,
+    pub target: ProbeTarget,
+    pub fallback: Option<ProbeTarget>,
+}
+
+/// 单节点单运营商覆盖槽位
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum ProbeSlot {
+    #[default]
+    Inherit,
+    Off,
+    Use { id: String },
+}
+
+/// 用户显式批准的非 80/443 精确端点白名单
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovedEndpoint {
+    pub host: String,
+    pub proto: ProbeProto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+}
+
+/// 全局 + 单机覆盖三网探针策略（本机配置持久化，支持 revision 乐观锁）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProbePolicy {
+    pub version: u32,
+    pub revision: String,
+    pub enabled: bool,
+    pub preset: String,
+    pub primary: Option<Carrier>,
+    pub cadence_mode: ProbeCadenceMode,
+    pub baseline_rtt_ms: u16,
+    pub catalog: Vec<CatalogTarget>,
+    pub defaults: Tri<Option<String>>,
+    pub overrides: BTreeMap<String, Tri<ProbeSlot>>,
+    pub approved_endpoints: Vec<ApprovedEndpoint>,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for ProbePolicy {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            revision: "rev-0".to_string(),
+            enabled: false,
+            preset: "triDefault".to_string(),
+            primary: None,
+            cadence_mode: ProbeCadenceMode::Budget20m,
+            baseline_rtt_ms: PROBE_DEFAULT_BASELINE_RTT_MS,
+            catalog: Vec::new(),
+            defaults: Tri::default(),
+            overrides: BTreeMap::new(),
+            approved_endpoints: Vec::new(),
+            extra: BTreeMap::new(),
+        }
+    }
+}
+
+/// 多节点后台遥测与物理绑定代际配置（默认关闭后台轻采，零隐蔽网络行为）
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MonitoringConfig {
+    pub version: u32,
+    pub live_window: String,
+    pub background_enabled: bool,
+    pub background_node_ids: Vec<String>,
+    pub binding_ids: BTreeMap<String, String>,
+    #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Value>,
+}
+
+impl Default for MonitoringConfig {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            live_window: "15m".to_string(),
+            background_enabled: false,
+            background_node_ids: Vec::new(),
+            binding_ids: BTreeMap::new(),
+            extra: BTreeMap::new(),
+        }
+    }
 }
 
 /// 流量快照（订阅头同步 / 剪贴板识别 / 宿主机计费）
@@ -362,6 +566,10 @@ pub struct AppConfig {
     pub poll_interval_sec: u64,
     pub term_font_size: f32,
     pub term_right_click_paste: bool,
+    /// 多节点后台遥测、实时窗口与物理绑定代际配置（兼容旧 config.json 缺省）
+    pub monitoring: MonitoringConfig,
+    /// 三网探针全局模板、单机覆盖与授权目标目录（兼容旧 config.json 缺省）
+    pub probe_policy: ProbePolicy,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -431,6 +639,8 @@ impl Default for AppConfig {
             poll_interval_sec: DEFAULT_POLL_INTERVAL_SEC,
             term_font_size: crate::constants::DEFAULT_TERM_FONT,
             term_right_click_paste: true,
+            monitoring: MonitoringConfig::default(),
+            probe_policy: ProbePolicy::default(),
             extra: BTreeMap::new(),
         }
     }

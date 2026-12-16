@@ -3206,6 +3206,402 @@ def handle_probe_tcp_hop(params):
     }
 
 
+def _v3_is_globally_routable(raw_ip):
+    try:
+        ip = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return False
+        if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local or ip.is_private:
+            return False
+        return ip in ipaddress.ip_network("2000::/3") and not any(
+            ip in ipaddress.ip_network(b) for b in ("2001:0::/32", "2001:2::/48", "2001:db8::/32", "2002::/16")
+        )
+    o = ip.packed
+    return not (
+        o[0] in (0, 10, 127)
+        or (o[0] == 100 and (o[1] & 0xC0) == 64)
+        or (o[0] == 169 and o[1] == 254)
+        or (o[0] == 172 and 16 <= o[1] <= 31)
+        or (o[0] == 192 and o[1] == 0 and o[2] in (0, 2))
+        or (o[0] == 192 and o[1] == 88 and o[2] == 99)
+        or (o[0] == 192 and o[1] == 168)
+        or (o[0] == 198 and o[1] in (18, 19))
+        or (o[0] == 198 and o[1] == 51 and o[2] == 100)
+        or (o[0] == 203 and o[1] == 0 and o[2] == 113)
+        or o[0] >= 224
+    )
+
+
+def handle_telemetry_caps(_params):
+    v3_bin = "/usr/local/bin/nodedeck-telemetry.py"
+    v3_manifest = os.path.join(LEDGER_DIR, "v3", "manifest.json")
+    v3_installed = os.path.isfile(v3_bin)
+    act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=3)
+    v3_active = act_rc == 0 and act_out.strip() == "active"
+    manifest = {}
+    if os.path.isfile(v3_manifest):
+        try:
+            with open(v3_manifest, "r", encoding="utf-8") as f:
+                manifest = json.load(f) or {}
+        except Exception:
+            manifest = {}
+    ledger_schema = _installed_ledger_schema_version()
+    methods = ["tcping"]
+    if shutil.which("ping"):
+        methods.append("icmp")
+    sup = "systemd" if (os.path.isdir("/run/systemd/system") and shutil.which("systemctl")) else "none"
+    sh_info = _read_vps_storage_health()
+    return {
+        "schema": 3 if (v3_installed and v3_active) else ledger_schema,
+        "v3Installed": v3_installed,
+        "v3Active": v3_active,
+        "ledgerFormat": ledger_schema if ledger_schema > 0 else None,
+        "installationId": manifest.get("installationId"),
+        "transport": "pythonRpc",
+        "supervisor": sup,
+        "methods": methods,
+        "features": (
+            ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB"]
+            if (v3_installed and v3_active)
+            else (["ledgerV2", "pagedHistory"] if ledger_schema >= 2 else ["pagedHistory"])
+        ),
+        "lastHeartbeatAtMs": int(manifest.get("heartbeatAt", 0) or 0) * 1000 if manifest else int(sh_info.get("updatedAt", 0) or 0) * 1000,
+        "appliedRevision": manifest.get("appliedRevision"),
+        "effectiveIntervalMs": manifest.get("effectiveIntervalMs", {"ct": None, "cu": None, "cm": None}),
+        "nextDueAtMs": manifest.get("nextDueAtMs", {"ct": None, "cu": None, "cm": None}),
+        "budgetUsedBytes": int(manifest.get("budgetUsedBytes", 0) or 0),
+        "storageHealth": sh_info,
+    }
+
+
+def handle_telemetry_page(params):
+    """分页读取 v3 时序或兼容 v2 历史（绕过旧 360 点预抽样，保留所有原始峰值）。"""
+    stream = str(params.get("stream") or "metrics")
+    if stream not in ("metrics", "probe"):
+        raise ValueError("不支持的时序流类型")
+    from_sec = int(params.get("fromSec") or 0)
+    to_sec = int(params.get("toSec") or int(time.time()) + 60)
+    cursor_offset = max(0, int(params.get("cursor") or 0))
+    max_rows = max(1, min(512, int(params.get("maxRows") or 512)))
+    max_bytes = max(4096, min(131072, int(params.get("maxBytes") or 131072)))
+    v3_metrics = os.path.join(LEDGER_DIR, "v3", "metrics_history.jsonl")
+    v3_probe = os.path.join(LEDGER_DIR, "v3", "probe_history.jsonl")
+    if stream == "metrics":
+        if os.path.isfile(v3_metrics):
+            src_path, fmt = v3_metrics, "v3"
+        elif os.path.isfile(METRICS_HISTORY_PATH):
+            src_path, fmt = METRICS_HISTORY_PATH, "v2"
+        else:
+            src_path, fmt = None, "none"
+    else:
+        src_path, fmt = (v3_probe, "v3") if os.path.isfile(v3_probe) else (None, "none")
+
+    rows = []
+    used_bytes = 0
+    next_cursor = None
+    complete = True
+    if src_path:
+        line_idx = 0
+        try:
+            with open(src_path, "r", encoding="utf-8", errors="ignore") as f:
+                for raw in f:
+                    if line_idx < cursor_offset:
+                        line_idx += 1
+                        continue
+                    s = raw.strip()
+                    line_idx += 1
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except Exception:
+                        continue
+                    ts = int(rec.get("t", 0) or 0)
+                    if ts < from_sec or ts > to_sec:
+                        continue
+                    if fmt == "v2":
+                        rec["_fmt"] = "v2"
+                    rb = len(s.encode("utf-8"))
+                    if len(rows) >= max_rows or (used_bytes + rb > max_bytes and rows):
+                        next_cursor = str(line_idx - 1)
+                        complete = False
+                        break
+                    rows.append(rec)
+                    used_bytes += rb
+        except OSError:
+            pass
+    return {
+        "schema": 3 if fmt == "v3" else 2,
+        "format": fmt,
+        "serverNowMs": int(time.time() * 1000),
+        "rows": rows,
+        "nextCursor": next_cursor,
+        "complete": complete,
+        "storageHealth": _read_vps_storage_health(),
+    }
+
+
+def handle_probe_targets_get(_params):
+    tpath = os.path.join(LEDGER_DIR, "probe_targets.json")
+    if not os.path.isfile(tpath) or os.path.islink(tpath):
+        return {"exists": False, "targets": None}
+    if os.path.getsize(tpath) > 16384:
+        raise ValueError("probe_targets.json 体积超过 16 KiB 限制")
+    with open(tpath, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    return {"exists": True, "targets": data}
+
+
+def handle_targets_apply(params):
+    payload = params.get("payload")
+    if not isinstance(payload, dict):
+        raise ValueError("缺少有效探针目标配置")
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if len(encoded.encode("utf-8")) > 16384:
+        raise ValueError("探针目标配置超过 16 KiB 上限")
+    targets = payload.get("targets") or {}
+    for carrier in ("ct", "cu", "cm"):
+        t = targets.get(carrier)
+        if t is None:
+            continue
+        if not isinstance(t, dict):
+            raise ValueError(f"{carrier} 目标格式无效")
+        host = str(t.get("host") or "").strip()
+        if not host or len(host) > 253:
+            raise ValueError(f"{carrier} 目标主机无效")
+        try:
+            ipaddress.ip_address(host)
+            if not _v3_is_globally_routable(host):
+                raise ValueError(f"{carrier} 目标为非公网保留地址，已拒绝")
+        except ValueError as exc:
+            if "非公网" in str(exc):
+                raise
+    os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+    tpath = os.path.join(LEDGER_DIR, "probe_targets.json")
+    if os.path.islink(tpath):
+        raise RuntimeError("目标文件为符号链接，已拒绝覆盖")
+    tmp = tpath + f".tmp.{os.getpid()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(encoded)
+        f.flush()
+        try:
+            os.fsync(f.fileno())
+        except OSError:
+            pass
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, tpath)
+    return {"ok": True, "appliedRevision": payload.get("revision")}
+
+
+def handle_probe_once(params):
+    import errno
+    import select
+
+    candidates = params.get("candidates") or {}
+    deadline_ms = max(500, min(3000, int(params.get("deadlineMs") or 3000)))
+    rounds = 5
+    deadline = time.monotonic() + deadline_ms / 1000.0
+    results = {}
+    for carrier in ("ct", "cu", "cm"):
+        t = candidates.get(carrier)
+        if not isinstance(t, dict) or not t.get("host"):
+            continue
+        host = str(t.get("host")).strip()
+        proto = str(t.get("proto") or "tcping")
+        port = t.get("port")
+        tmo_ms = max(200, min(1000, int(t.get("timeoutMs") or 1000)))
+        attempts = []
+        completed = 0
+        # 解析并检查所有返回 IP 均为全球可路由公网地址（防 DNS Rebinding）
+        resolved_ip, fam, dns_code = None, None, 0
+        try:
+            ip = ipaddress.ip_address(host)
+            if not _v3_is_globally_routable(str(ip)):
+                dns_code = 5
+            else:
+                resolved_ip = str(ip)
+                fam = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
+        except ValueError:
+            try:
+                infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+                if not infos:
+                    dns_code = 4
+                else:
+                    for af, _, _, _, sa in infos:
+                        if not _v3_is_globally_routable(sa[0]):
+                            dns_code = 5
+                            resolved_ip = None
+                            break
+                        if resolved_ip is None:
+                            resolved_ip, fam = sa[0], af
+            except OSError:
+                dns_code = 4
+
+        for r in range(rounds):
+            remain = deadline - time.monotonic()
+            if remain < 0.2:
+                break
+            if dns_code != 0 or resolved_ip is None:
+                completed += 1
+                attempts.append({"seq": r + 1, "tMs": int(time.time() * 1000), "code": dns_code, "rttUs": None, "family": "unknown"})
+                break
+            fam_str = "v6" if fam == socket.AF_INET6 else "v4"
+            code, rtt_us = 11, None
+            if proto == "icmp":
+                ping_bin = shutil.which("ping")
+                if not ping_bin:
+                    code = 6
+                else:
+                    t_s = max(1, int((min(tmo_ms, int(remain * 1000)) + 999) // 1000))
+                    cmd = [ping_bin, "-n", "-c", "1", "-s", "16", "-W", str(t_s), "-6" if fam == socket.AF_INET6 else "-4", resolved_ip]
+                    env = dict(os.environ)
+                    env["LC_ALL"] = "C"
+                    try:
+                        pr = subprocess.run(cmd, capture_output=True, text=True, timeout=min(remain, t_s + 1.0), env=env)
+                        out = (pr.stdout or "") + "\n" + (pr.stderr or "")
+                        if pr.returncode == 0:
+                            m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", out)
+                            if "time<" in out.lower():
+                                code = 10
+                            elif m:
+                                code, rtt_us = 0, max(1, int(round(float(m.group(1)) * 1000.0)))
+                            else:
+                                code = 9
+                        elif "permission" in out.lower() or "not permitted" in out.lower():
+                            code = 5
+                        else:
+                            code = 1
+                    except subprocess.TimeoutExpired:
+                        code = 1
+                    except OSError:
+                        code = 6
+            else:
+                if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+                    code = 11
+                else:
+                    sock = None
+                    try:
+                        sock = socket.socket(fam, socket.SOCK_STREAM)
+                        sock.setblocking(False)
+                        addr = (resolved_ip, port, 0, 0) if fam == socket.AF_INET6 else (resolved_ip, port)
+                        t0 = time.monotonic_ns()
+                        rc = sock.connect_ex(addr)
+                        if rc == 0:
+                            code, rtt_us = 0, max(1, int((time.monotonic_ns() - t0) // 1000))
+                        elif rc in (errno.EINPROGRESS, errno.EWOULDBLOCK, 115):
+                            _, w, _ = select.select([], [sock], [], min(remain, tmo_ms / 1000.0))
+                            if not w:
+                                code = 1
+                            else:
+                                se = sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                                if se == 0:
+                                    code, rtt_us = 0, max(1, int((time.monotonic_ns() - t0) // 1000))
+                                elif se in (errno.ECONNREFUSED, 111):
+                                    code = 2
+                                elif se in (errno.ETIMEDOUT, 110):
+                                    code = 1
+                                elif se in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+                                    code = 3
+                                else:
+                                    code = 11
+                        elif rc in (errno.ECONNREFUSED, 111):
+                            code = 2
+                        elif rc in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+                            code = 3
+                        else:
+                            code = 11
+                    except OSError:
+                        code = 11
+                    finally:
+                        if sock is not None:
+                            try:
+                                sock.close()
+                            except OSError:
+                                pass
+            completed += 1
+            attempts.append({"seq": r + 1, "tMs": int(time.time() * 1000), "code": code, "rttUs": rtt_us, "family": fam_str})
+            if r + 1 < rounds and (deadline - time.monotonic()) > 0.3:
+                time.sleep(0.06)
+        results[carrier] = {
+            "completed": completed,
+            "pending": max(0, rounds - completed),
+            "partial": completed < rounds,
+            "attempts": attempts,
+        }
+    return {
+        "startedAtMs": int(time.time() * 1000),
+        "rounds": rounds,
+        "results": results,
+        "partial": any(v["partial"] for v in results.values()),
+    }
+
+
+def handle_deploy_v3(params):
+    import base64
+    import hashlib
+
+    script_b64 = str(params.get("scriptB64") or "")
+    expected_sha = str(params.get("sha256") or "").strip().lower()
+    if not script_b64 or len(expected_sha) != 64:
+        raise ValueError("部署载荷或 SHA-256 摘要无效")
+    raw = base64.b64decode(script_b64.encode("ascii"))
+    if b"\r" in raw:
+        raise ValueError("远端脚本必须为严格 LF 换行")
+    actual_sha = hashlib.sha256(raw).hexdigest().lower()
+    if actual_sha != expected_sha:
+        raise ValueError(f"内嵌脚本 SHA-256 校验失败: {actual_sha} != {expected_sha}")
+    os.makedirs(os.path.join(LEDGER_DIR, "v3"), mode=0o700, exist_ok=True)
+    bin_path = "/usr/local/bin/nodedeck-telemetry.py"
+    tmp_bin = bin_path + f".tmp.{os.getpid()}"
+    with open(tmp_bin, "wb") as f:
+        f.write(raw)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp_bin, 0o700)
+    os.replace(tmp_bin, bin_path)
+
+    unit_path = "/etc/systemd/system/nodedeck-telemetry.service"
+    unit = (
+        "[Unit]\n"
+        "Description=NodeDeck v3 Independent Telemetry & Tri-Carrier Probe Daemon\n"
+        "After=network.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart=/usr/bin/python3 -u {bin_path} --daemon\n"
+        "Restart=always\n"
+        "RestartSec=5\n"
+        "Nice=10\n"
+        "MemoryMax=48M\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+    tmp_unit = unit_path + f".tmp.{os.getpid()}"
+    with open(tmp_unit, "w", encoding="utf-8") as f:
+        f.write(unit)
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp_unit, 0o644)
+    os.replace(tmp_unit, unit_path)
+
+    run_cmd(["systemctl", "daemon-reload"], timeout=8)
+    out, err, rc = run_cmd(["systemctl", "enable", "--now", "nodedeck-telemetry"], timeout=10)
+    if rc != 0:
+        raise RuntimeError(f"启动 nodedeck-telemetry 失败: {err or out}")
+    run_cmd(["systemctl", "restart", "nodedeck-telemetry"], timeout=8)
+    act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=5)
+    if act_rc != 0 or act_out.strip() != "active":
+        raise RuntimeError("nodedeck-telemetry 启动后未能进入 active 状态")
+    return {
+        "ok": True,
+        "runningVersion": 3,
+        "sha256": actual_sha,
+        "caps": handle_telemetry_caps({}),
+    }
+
+
 HANDLERS = {
     "ping": lambda _: {"pong": True},
     "overview": handle_overview,
@@ -3223,6 +3619,12 @@ HANDLERS = {
     "ledger_manage": handle_ledger_manage,
     "history": handle_history,
     "probe_tcp_hop": handle_probe_tcp_hop,
+    "telemetry_caps": handle_telemetry_caps,
+    "telemetry_page": handle_telemetry_page,
+    "probe_targets_get": handle_probe_targets_get,
+    "targets_apply": handle_targets_apply,
+    "probe_once": handle_probe_once,
+    "deploy_v3": handle_deploy_v3,
 }
 
 import concurrent.futures

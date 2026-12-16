@@ -35,6 +35,16 @@ export interface DomainConstants {
   memberSharingCarrierPrefixV4: number
   memberSharingSustainMinSecs: number
   windowVisibilityEvent: string
+  remoteTelemetrySchemaVersion: number
+  remoteV3MaxBytes: number
+  probeMonthlyBudgetBytes: number
+  probeDefaultBaselineRttMs: number
+  probeDeployMaxConcurrency: number
+  probeTrialDeadlineMs: number
+  telemetryWindows: M.WindowId[]
+  agentDeployEvent: string
+  probeTrialEvent: string
+  telemetryReadyEvent: string
 }
 
 export interface NodePool {
@@ -105,6 +115,19 @@ export interface IpcCommands {
   clear_telemetry_cache: Command<{ nodeId?: string | null }, M.TelemetryCacheSnapshot>
   scan_all_nodes_overview: Command<void, M.NodeOverviewScanResult[]>
   fetch_node_history: Command<{ nodeId: string; hours: number }, M.NodeHistoryResult>
+  fetch_stitched_history: Command<{ query: M.TelemetryQuery }, M.TelemetryFrame>
+  fetch_probe_history: Command<{ query: M.TelemetryQuery }, M.ProbeFrame>
+  fetch_fleet_probe_summary: Command<{ nodeIds: string[]; mode: "cacheOnly" | "sync" }, M.FleetPill[]>
+  get_probe_targets: Command<{ nodeId: string; refresh: boolean }, M.TargetSnapshot>
+  save_probe_targets: Command<{ request: M.SaveTargetsInput }, M.SaveTargetsResult>
+  run_probe_now: Command<{ request: M.TrialInput }, M.TrialResult>
+  cancel_probe_trial: Command<{ clientRequestId: string }, { accepted: boolean }>
+  plan_agent_deploy: Command<{ nodeIds: string[]; telemetryOnly: boolean }, M.DeployPlan>
+  deploy_agents_v3: Command<{ request: M.DeployInput }, M.DeployJob>
+  get_agent_deploy_job: Command<{ jobId: string }, M.DeployJob>
+  cancel_agent_deploy: Command<{ jobId: string }, M.DeployJob>
+  retry_agent_deploy: Command<{ jobId: string; nodeIds: string[]; clientRequestId: string }, M.DeployJob>
+  set_telemetry_subscription: Command<{ nodeId: string | null; page: "detail" | "probe" | "fleet" | "other"; generation: number }, { generation: number }>
   run_ipcheck: Command<{ nodeId: string }, M.IpCheckResult>
   fetch_nat_exits: Command<{ nodeId: string }, M.NatExits>
   switch_nat_exit: Command<{ nodeId: string; code: string }, M.NatExits>

@@ -78,28 +78,3 @@ export function metrics(data: Overview) {
     txBytes: network.txBytes,
   }
 }
-export type Sample = {
-  time: number
-  cpu?: number
-  mem?: number
-  disk?: number
-  rx?: number
-  tx?: number
-  rxBytes?: number
-  txBytes?: number
-  memTotal?: number
-  memUsed?: number
-}
-
-export function sampleOverview(data: Overview, time: number, previous?: Sample): Sample {
-  const sample: Sample = { ...metrics(data), time }
-  // 跨长断档不推算失真平均速率；若后端已返回瞬时速率则直接使用。
-  if (!previous || previous.time >= time) return sample
-  const seconds = (time - previous.time) / 1000
-  if (seconds > uiConfig.timing.maxRateDeltaSec) return sample
-  if (sample.rx == null && sample.rxBytes != null && previous.rxBytes != null && sample.rxBytes >= previous.rxBytes)
-    sample.rx = (sample.rxBytes - previous.rxBytes) / seconds
-  if (sample.tx == null && sample.txBytes != null && previous.txBytes != null && sample.txBytes >= previous.txBytes)
-    sample.tx = (sample.txBytes - previous.txBytes) / seconds
-  return sample
-}

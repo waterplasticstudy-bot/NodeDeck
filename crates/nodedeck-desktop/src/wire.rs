@@ -88,6 +88,28 @@ pub struct DomainConstants {
     pub member_sharing_carrier_prefix_v4: u8,
     pub member_sharing_sustain_min_secs: u64,
     pub window_visibility_event: &'static str,
+    pub remote_telemetry_schema_version: u32,
+    pub remote_v3_max_bytes: u64,
+    pub probe_monthly_budget_bytes: u64,
+    pub probe_default_baseline_rtt_ms: u16,
+    pub probe_deploy_max_concurrency: usize,
+    pub probe_trial_deadline_ms: u64,
+    pub telemetry_windows: &'static [&'static str],
+    pub agent_deploy_event: &'static str,
+    pub probe_trial_event: &'static str,
+    pub telemetry_ready_event: &'static str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelAck {
+    pub accepted: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubscriptionAck {
+    pub generation: u64,
 }
 
 #[derive(Serialize, Deserialize)]

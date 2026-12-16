@@ -526,7 +526,30 @@ impl PersistentSshClient {
                 | "clash_info"
                 | "history"
                 | "member_connections"
+                | "telemetry_caps"
+                | "telemetry_page"
+                | "probe_targets_get"
         )
+    }
+
+    async fn check_backoff(&self, node_id: &str) -> Result<(), SshError> {
+        let now = monotonic_now_ms();
+        let mut map = self.backoff.lock().await;
+        if let Some(st) = map.get_mut(node_id) {
+            if now < st.next_allowed_ms {
+                let wait_ms = st.next_allowed_ms - now;
+                let code = st.terminal_code.as_deref().unwrap_or("SSH_BACKOFF");
+                let msg = if st.terminal_code.is_some() {
+                    format!("SSH 通道处于退避保护期（剩余 {} 秒），请先修复认证或环境配置后重试", wait_ms.div_ceil(1000))
+                } else {
+                    format!("节点连接退避中（剩余 {} 秒），已避免重复重连风暴", wait_ms.div_ceil(1000))
+                };
+                return Err(SshError::new(code, msg, None));
+            }
+            // 半开窗口：推后下一次截止以防并发雪崩，请求成功后由 clear_backoff 彻底清除
+            st.next_allowed_ms = now.saturating_add(SSH_BACKOFF_BASE_MS);
+        }
+        Ok(())
     }
 
     fn is_terminal_auth_or_env_error(code: &str) -> bool {
@@ -584,6 +607,8 @@ impl PersistentSshClient {
                 if let Some(existing) = guard.as_ref() {
                     (Arc::clone(existing), true)
                 } else {
+                    // 仅在需要重新建连时检查退避表，已健康复用连接不拦截
+                    self.check_backoff(&target.node_id).await?;
                     match Self::connect_fresh(target).await {
                         Ok(fresh) => {
                             *guard = Some(Arc::clone(&fresh));

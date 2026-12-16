@@ -189,6 +189,97 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         json!({"nodeId":MAIN_VPS_NODE_ID,"hours":24}),
     );
     assert!(!hist["samples"].as_array().unwrap().is_empty());
+
+    // v3 stitched telemetry, tri-carrier probes, 3s trial comparison & batch deploy roundtrip
+    let stitched = call(
+        "fetch_stitched_history",
+        json!({"query":{"nodeId":MAIN_VPS_NODE_ID,"window":"15m","plotWidthPx":506,"mode":"sync","requestId":"r-tf-1"}}),
+    );
+    assert_eq!(stitched["windowMs"], 900_000);
+    assert_eq!(stitched["bucketMs"], 30_000);
+    assert_eq!(stitched["gaps"].as_array().unwrap().len(), 0);
+    let probe_frame = call(
+        "fetch_probe_history",
+        json!({"query":{"nodeId":MAIN_VPS_NODE_ID,"window":"1h","plotWidthPx":506,"mode":"sync","requestId":"r-pf-1"}}),
+    );
+    assert_eq!(probe_frame["buckets"].as_array().unwrap().len(), 60);
+    assert!(probe_frame["scores"]["ct"].is_number());
+    assert!(!probe_frame["events"].as_array().unwrap().is_empty());
+    let fleet_pills = call(
+        "fetch_fleet_probe_summary",
+        json!({"nodeIds":[MAIN_VPS_NODE_ID, nat],"mode":"sync"}),
+    );
+    assert_eq!(fleet_pills.as_array().unwrap().len(), 2);
+    let targets = call(
+        "get_probe_targets",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"refresh":true}),
+    );
+    let rev = targets["policy"]["revision"].as_str().unwrap().to_string();
+    let saved_targets = call(
+        "save_probe_targets",
+        json!({
+            "request": {
+                "nodeId": MAIN_VPS_NODE_ID,
+                "expectedRevision": rev,
+                "clientRequestId": "save-t-1",
+                "scope": "global",
+                "policy": targets["policy"],
+                "applyNodeIds": [MAIN_VPS_NODE_ID]
+            }
+        }),
+    );
+    assert!(saved_targets["savedRevision"].is_string());
+    let trial = call(
+        "run_probe_now",
+        json!({
+            "request": {
+                "nodeId": MAIN_VPS_NODE_ID,
+                "bindingId": "bind-vps_main",
+                "expectedRevision": saved_targets["savedRevision"],
+                "clientRequestId": "trial-1",
+                "candidates": {
+                    "ct": {"host":"192.0.2.111","proto":"tcping","port":443,"timeoutMs":1000},
+                    "cu": null,
+                    "cm": null
+                }
+            }
+        }),
+    );
+    assert_eq!(trial["rows"].as_array().unwrap().len(), 1);
+    let cancelled = call("cancel_probe_trial", json!({"clientRequestId":"trial-1"}));
+    assert_eq!(cancelled["accepted"], true);
+    let plan = call(
+        "plan_agent_deploy",
+        json!({"nodeIds":[MAIN_VPS_NODE_ID, nat],"telemetryOnly":true}),
+    );
+    assert_eq!(plan["concurrency"], 4);
+    let job = call(
+        "deploy_agents_v3",
+        json!({
+            "request": {
+                "planId": plan["planId"],
+                "planHash": plan["planHash"],
+                "clientRequestId": "dep-1",
+                "nodeIds": [nat],
+                "expectedRevision": saved_targets["savedRevision"],
+                "telemetryOnly": true
+            }
+        }),
+    );
+    assert_eq!(job["succeeded"], 1);
+    let job_id = job["jobId"].as_str().unwrap().to_string();
+    call("get_agent_deploy_job", json!({"jobId": job_id}));
+    call("cancel_agent_deploy", json!({"jobId": job_id}));
+    call(
+        "retry_agent_deploy",
+        json!({"jobId": job_id, "nodeIds": [nat], "clientRequestId": "retry-1"}),
+    );
+    let sub = call(
+        "set_telemetry_subscription",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"page":"probe","generation":1}),
+    );
+    assert_eq!(sub["generation"], 1);
+
     call(
         "clear_telemetry_cache",
         json!({"nodeId":MAIN_VPS_NODE_ID}),

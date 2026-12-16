@@ -9,7 +9,9 @@ pub mod demo_data;
 pub mod format;
 pub mod model;
 pub mod node_pool;
+pub mod probe_policy;
 pub mod qr;
+pub mod telemetry_agg;
 
 #[cfg(test)]
 mod tests {

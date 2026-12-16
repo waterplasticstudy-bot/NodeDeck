@@ -6,8 +6,10 @@ pub mod exits;
 pub mod ssh;
 
 pub use audit::{
-    close_alpine_conn, close_alpine_member_conns, configure_alpine_audit, fetch_alpine_audit,
-    fetch_alpine_clash_info, fetch_alpine_metrics_history, manage_alpine_ledger,
+    apply_alpine_probe_targets, close_alpine_conn, close_alpine_member_conns,
+    configure_alpine_audit, deploy_alpine_telemetry_v3, fetch_alpine_audit,
+    fetch_alpine_clash_info, fetch_alpine_metrics_history, fetch_alpine_telemetry_caps,
+    fetch_alpine_telemetry_page, manage_alpine_ledger,
 };
 pub use config::{
     fetch_alpine_config, mutate_alpine_inbound, InboundMutateInput,

@@ -1,12 +1,13 @@
 import { invoke, isTauri } from "@tauri-apps/api/core"
 import { listen } from "@tauri-apps/api/event"
 import { getCurrentWindow } from "@tauri-apps/api/window"
-import type { Args, CommandName, PtyEvent, ResultOf } from "../types/ipc"
+import type { AgentDeployEvent, Args, CommandName, PtyEvent, ResultOf } from "../types/ipc"
 
 export interface Transport {
   call<K extends CommandName>(command: K, ...args: Args<K>): Promise<ResultOf<K>>
   onPtyEvent(listener: (event: PtyEvent) => void): Promise<() => void>
   onWindowVisibility(eventName: string, listener: (visible: boolean) => void): Promise<() => void>
+  onAgentDeployEvent(eventName: string, listener: (event: AgentDeployEvent) => void): Promise<() => void>
 }
 
 const tauriTransport: Transport = {
@@ -15,6 +16,8 @@ const tauriTransport: Transport = {
   onPtyEvent: listener => listen<PtyEvent>("pty-event", event => listener(event.payload)),
   onWindowVisibility: (eventName, listener) =>
     listen<{ visible?: boolean }>(eventName, event => listener(Boolean(event.payload?.visible))),
+  onAgentDeployEvent: (eventName, listener) =>
+    listen<AgentDeployEvent>(eventName, event => listener(event.payload)),
 }
 
 export function createApi(transport: Transport) {
@@ -44,6 +47,19 @@ export function createApi(transport: Transport) {
     clearTelemetryCache: bind("clear_telemetry_cache"),
     scanAllNodesOverview: bind("scan_all_nodes_overview"),
     fetchNodeHistory: bind("fetch_node_history"),
+    fetchStitchedHistory: bind("fetch_stitched_history"),
+    fetchProbeHistory: bind("fetch_probe_history"),
+    fetchFleetProbeSummary: bind("fetch_fleet_probe_summary"),
+    getProbeTargets: bind("get_probe_targets"),
+    saveProbeTargets: bind("save_probe_targets"),
+    runProbeNow: bind("run_probe_now"),
+    cancelProbeTrial: bind("cancel_probe_trial"),
+    planAgentDeploy: bind("plan_agent_deploy"),
+    deployAgentsV3: bind("deploy_agents_v3"),
+    getAgentDeployJob: bind("get_agent_deploy_job"),
+    cancelAgentDeploy: bind("cancel_agent_deploy"),
+    retryAgentDeploy: bind("retry_agent_deploy"),
+    setTelemetrySubscription: bind("set_telemetry_subscription"),
     runIpcheck: bind("run_ipcheck"),
     fetchNatExits: bind("fetch_nat_exits"),
     switchNatExit: bind("switch_nat_exit"),
@@ -87,6 +103,8 @@ export function createApi(transport: Transport) {
     onPtyEvent: (listener: (event: PtyEvent) => void) => transport.onPtyEvent(listener),
     onWindowVisibility: (eventName: string, listener: (visible: boolean) => void) =>
       transport.onWindowVisibility(eventName, listener),
+    onAgentDeployEvent: (eventName: string, listener: (event: AgentDeployEvent) => void) =>
+      transport.onAgentDeployEvent(eventName, listener),
   }
 }
 

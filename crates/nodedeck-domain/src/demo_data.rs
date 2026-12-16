@@ -2,11 +2,19 @@
 
 use crate::constants::{
     DEFAULT_VPS_SINGBOX_CONFIG, DEMO_VERSION, EXPORT_ANTI_LOCATION_DOMAINS, MAIN_VPS_NODE_ID,
-    REMOTE_HISTORY_DEFAULT_RETENTION_DAYS, REMOTE_HISTORY_MAX_BYTES, REMOTE_LEDGER_SCHEMA_VERSION,
+    PROBE_DEFAULT_BASELINE_RTT_MS, PROBE_MONTHLY_BUDGET_BYTES, REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
+    REMOTE_HISTORY_MAX_BYTES, REMOTE_LEDGER_SCHEMA_VERSION, REMOTE_TELEMETRY_SCHEMA_VERSION,
+    REMOTE_V3_MAX_BYTES,
 };
 use crate::model::{
-    AppConfig, EngineProfileConfig, ExitAdapterConfig, NatNodeConfig, ProviderAccountConfig,
-    TrafficSnapshot,
+    AppConfig, Carrier, CatalogTarget, EngineProfileConfig, ExitAdapterConfig, NatNodeConfig,
+    ProbeCadenceMode, ProbePolicy, ProbeProto, ProbeTarget, ProviderAccountConfig, TrafficSnapshot,
+    Tri,
+};
+use crate::probe_policy::compute_target_version;
+use crate::telemetry_agg::{
+    AgentCaps, AttemptOutcome, BucketSpec, DataSource, GapEvidence, GapReason, GapSpan,
+    KernelInterval, MetricFrame, ProbeAttempt, StorageBudget, StorageStreamRange, StorageV3,
 };
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -121,8 +129,371 @@ pub fn demo_config() -> AppConfig {
             (format!("{MAIN_VPS_NODE_ID}:Me"), 200.0),
             (format!("{MAIN_VPS_NODE_ID}:Alice"), 100.0),
         ]),
+        probe_policy: demo_probe_policy(),
         ..Default::default()
     }
+}
+
+/// 离线演示专用三网探针配置（严格采用 RFC 5737 保留网段，绝不含真实第三方地址）
+pub fn demo_probe_policy() -> ProbePolicy {
+    let mk = |id: &str, carrier: Carrier, name: &str, region: &str, host: &str| CatalogTarget {
+        id: id.into(),
+        carrier,
+        name: name.into(),
+        region: region.into(),
+        provenance: "preset".into(),
+        verified_at_ms: Some(1_765_900_000_000),
+        target: ProbeTarget {
+            host: host.into(),
+            proto: ProbeProto::Tcping,
+            port: Some(443),
+            timeout_ms: 1000,
+        },
+        fallback: Some(ProbeTarget {
+            host: host.into(),
+            proto: ProbeProto::Icmp,
+            port: None,
+            timeout_ms: 1000,
+        }),
+    };
+    ProbePolicy {
+        version: 1,
+        revision: "rev-demo-1".into(),
+        enabled: true,
+        preset: "triDefault".into(),
+        primary: None,
+        cadence_mode: ProbeCadenceMode::Budget20m,
+        baseline_rtt_ms: PROBE_DEFAULT_BASELINE_RTT_MS,
+        catalog: vec![
+            mk("demo_ct", Carrier::Ct, "电信演示探测点", "华东 CT", "192.0.2.101"),
+            mk("demo_cu", Carrier::Cu, "联通演示探测点", "华东 CU", "198.51.100.102"),
+            mk("demo_cm", Carrier::Cm, "移动演示探测点", "华南 CM", "203.0.113.103"),
+        ],
+        defaults: Tri {
+            ct: Some("demo_ct".into()),
+            cu: Some("demo_cu".into()),
+            cm: Some("demo_cm".into()),
+        },
+        overrides: std::collections::BTreeMap::new(),
+        approved_endpoints: Vec::new(),
+        extra: std::collections::BTreeMap::new(),
+    }
+}
+
+/// 离线演示节点能力握手视图（`nat_jp_softbank` 默认 v2 以便一键升级 v3 演练）
+pub fn demo_agent_caps(node_id: &str, upgraded_v3: bool, revision: &str, as_of_ms: u64) -> AgentCaps {
+    let is_nat = node_id.starts_with("nat_");
+    let ready_v3 = !is_nat || upgraded_v3;
+    AgentCaps {
+        node_id: node_id.to_string(),
+        binding_id: format!("bind-{node_id}"),
+        installation_id: Some(format!("inst-{node_id}")),
+        status: if ready_v3 { "ready" } else { "legacy" }.into(),
+        agent_schema: Some(if ready_v3 { REMOTE_TELEMETRY_SCHEMA_VERSION } else { REMOTE_LEDGER_SCHEMA_VERSION }),
+        history_schema: Some(if ready_v3 { REMOTE_TELEMETRY_SCHEMA_VERSION } else { REMOTE_LEDGER_SCHEMA_VERSION }),
+        ledger_format: Some(REMOTE_LEDGER_SCHEMA_VERSION),
+        transport: if is_nat { "posix" } else { "pythonRpc" }.into(),
+        supervisor: if is_nat { "openrc" } else { "systemd" }.into(),
+        methods: if ready_v3 {
+            vec![ProbeProto::Tcping, ProbeProto::Icmp]
+        } else {
+            vec![ProbeProto::Tcping]
+        },
+        features: if ready_v3 {
+            vec![
+                "telemetry30s".into(),
+                "triProbe".into(),
+                "kernelSnmp".into(),
+                "pagedHistory".into(),
+                "quota4MiB".into(),
+            ]
+        } else {
+            vec!["ledgerV2".into()]
+        },
+        limitations: if is_nat && !ready_v3 {
+            vec!["需升级至 v3 独立遥测守护以启用三网探针与 30s 连续采样".into()]
+        } else if is_nat {
+            vec!["Alpine BusyBox POSIX 模式：支持 30s 采样与轻量探测".into()]
+        } else {
+            Vec::new()
+        },
+        last_heartbeat_at_ms: Some(as_of_ms.saturating_sub(14_000)),
+        effective_interval_ms: if ready_v3 {
+            Tri {
+                ct: Some(60_000),
+                cu: Some(60_000),
+                cm: Some(60_000),
+            }
+        } else {
+            Tri::default()
+        },
+        next_due_at_ms: if ready_v3 {
+            Tri {
+                ct: Some(as_of_ms.saturating_add(18_000)),
+                cu: Some(as_of_ms.saturating_add(24_000)),
+                cm: Some(as_of_ms.saturating_add(31_000)),
+            }
+        } else {
+            Tri::default()
+        },
+        desired_revision: revision.to_string(),
+        applied_revision: if ready_v3 { Some(revision.to_string()) } else { None },
+    }
+}
+
+pub fn demo_storage_v3(node_id: &str, retention_days: u32, as_of_ms: u64) -> StorageV3 {
+    let is_nat = node_id.starts_with("nat_");
+    let metrics_bytes = u64::from(retention_days).min(30) * 42_000;
+    let probe_bytes = if is_nat { 18_400 } else { u64::from(retention_days).min(30) * 28_500 };
+    let ledger_bytes = 6_420u64;
+    let reserved_bytes = 262_144u64;
+    let used_bytes = metrics_bytes + probe_bytes + ledger_bytes;
+    let oldest = as_of_ms.saturating_sub(u64::from(retention_days) * 86_400_000);
+    StorageV3 {
+        requested_days: retention_days,
+        used_bytes,
+        max_bytes: REMOTE_V3_MAX_BYTES,
+        ledger_bytes,
+        metrics_bytes,
+        probe_bytes,
+        reserved_bytes,
+        other_bytes: 4_096,
+        allocated_bytes: used_bytes + 16_384,
+        disk_free_bytes: if is_nat { 2_400_000_000 } else { 18_600_000_000 },
+        disk_used_pct: Some(if is_nat { 40.0 } else { 24.5 }),
+        guard: "ok".into(),
+        ranges: vec![
+            StorageStreamRange {
+                stream: "metrics".into(),
+                oldest_ms: Some(oldest),
+                newest_ms: Some(as_of_ms.saturating_sub(12_000)),
+                effective_coverage_ms: u64::from(retention_days) * 86_400_000,
+                evicted_before_ms: None,
+                reason: None,
+            },
+            StorageStreamRange {
+                stream: "probe".into(),
+                oldest_ms: Some(oldest),
+                newest_ms: Some(as_of_ms.saturating_sub(18_000)),
+                effective_coverage_ms: u64::from(retention_days) * 86_400_000,
+                evicted_before_ms: None,
+                reason: None,
+            },
+        ],
+        budget: StorageBudget {
+            used_bytes: 5_420_000,
+            reserved_bytes: 1_200_000,
+            limit_bytes: PROBE_MONTHLY_BUDGET_BYTES,
+            metering: "estimated".into(),
+            reset_at_ms: Some(as_of_ms.saturating_add(14 * 86_400_000)),
+        },
+        problems: Vec::new(),
+    }
+}
+
+/// 确定性离线演示原始系统指标流（由 Rust 统一聚合器处理；6h/1d 注入一段真实 13 分钟守护离线缺口以验证优雅断档）
+pub fn demo_raw_metrics(node_id: &str, spec: &BucketSpec) -> (Vec<MetricFrame>, Vec<GapSpan>) {
+    let is_main = node_id == MAIN_VPS_NODE_ID;
+    let is_nat = node_id.starts_with("nat_");
+    let seed: u64 = node_id.bytes().fold(17u64, |a, b| a.wrapping_mul(31).wrapping_add(u64::from(b)));
+
+    // 针对 15m/1h 采用 30s 真实热采样，更长窗口用 1/3 桶步长保证每桶均能体现真实均/峰差异
+    let step_ms = (spec.bucket_ms / 3).clamp(10_000, 300_000);
+    let mut frames = Vec::new();
+    let mut confirmed_gaps = Vec::new();
+
+    // 在 6h/1d/7d 中段制造一段确定性的 13 分钟真实守护离线缺口（15m 保持 100% 连续无空档）
+    let gap_window = if spec.window_ms >= 21_600_000 {
+        let g_from = spec.start_ms + spec.window_ms / 3;
+        let g_len = (13 * 60_000u64).max(spec.bucket_ms * 2);
+        let g_to = (g_from + g_len).min(spec.as_of_ms.saturating_sub(spec.bucket_ms));
+        if g_to > g_from {
+            confirmed_gaps.push(GapSpan {
+                from: g_from,
+                to: g_to,
+                reason: Some(GapReason::DaemonOffline),
+                tracks: vec!["cpu".into(), "mem".into(), "disk".into(), "rx".into(), "tx".into()],
+                evidence: GapEvidence::Confirmed,
+            });
+            Some((g_from, g_to))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut t = spec.start_ms;
+    let mut seq = 1u64;
+    while t <= spec.as_of_ms {
+        if let Some((gf, gt)) = gap_window {
+            if t >= gf && t < gt {
+                t = t.saturating_add(step_ms);
+                seq += 1;
+                continue;
+            }
+        }
+        let phase = (t / 30_000) as f64 * 0.22 + (seed % 19) as f64 * 0.3;
+        let cpu_base = if is_main { 14.2 } else if is_nat { 7.4 } else { 11.0 };
+        let mem_base = if is_main { 34.8 } else if is_nat { 31.2 } else { 28.4 };
+        let rx_base = if is_main { 4_200_000.0 } else if is_nat { 1_350_000.0 } else { 2_600_000.0 };
+        let tx_base = if is_main { 3_850_000.0 } else if is_nat { 1_180_000.0 } else { 2_450_000.0 };
+
+        let burst = if seq.is_multiple_of(11) { 1.95 } else if seq.is_multiple_of(7) { 1.35 } else { 1.0 };
+        let cpu = (cpu_base + phase.sin() * 4.5 + (phase * 0.37).cos() * 2.1 + if burst > 1.5 { 8.5 } else { 0.0 })
+            .clamp(1.2, 94.0);
+        let mem = (mem_base + (phase * 0.14).sin() * 1.9).clamp(8.0, 92.0);
+        let rx = (rx_base * (0.48 + 0.42 * (phase * 0.45).sin().abs()) * burst).max(0.0);
+        let tx = (tx_base * (0.42 + 0.38 * (phase * 0.39).cos().abs()) * if seq.is_multiple_of(13) { 1.8 } else { 1.0 }).max(0.0);
+
+        frames.push(MetricFrame {
+            t_ms: t,
+            width_ms: step_ms,
+            covered_ms: step_ms,
+            source: DataSource::Demo,
+            epoch: "e1".into(),
+            seq,
+            coarse: false,
+            cpu: Some((cpu * 10.0).round() / 10.0),
+            cpu_min: Some(((cpu - 1.4).max(0.5) * 10.0).round() / 10.0),
+            cpu_max: Some(((cpu * burst.min(1.45)).min(98.0) * 10.0).round() / 10.0),
+            cpu_peak_at_ms: Some(t + step_ms / 2),
+            mem: Some((mem * 10.0).round() / 10.0),
+            mem_min: Some(((mem - 0.5).max(1.0) * 10.0).round() / 10.0),
+            mem_max: Some(((mem + 0.6).min(98.0) * 10.0).round() / 10.0),
+            mem_peak_at_ms: Some(t + step_ms / 3),
+            disk: Some(if is_nat { 31.0 } else { 24.5 }),
+            rx_bps: Some(rx.round()),
+            rx_min_bps: Some((rx * 0.72).round()),
+            rx_max_bps: Some((rx * (1.15 + if burst > 1.5 { 0.45 } else { 0.1 })).round()),
+            rx_peak_at_ms: Some(t + step_ms / 2),
+            tx_bps: Some(tx.round()),
+            tx_min_bps: Some((tx * 0.70).round()),
+            tx_max_bps: Some((tx * 1.28).round()),
+            tx_peak_at_ms: Some(t + (step_ms * 2) / 3),
+        });
+        t = t.saturating_add(step_ms);
+        seq += 1;
+    }
+    (frames, confirmed_gaps)
+}
+
+/// 确定性离线演示三网原始试次与内核重传/丢弃区间（完整涵盖晚高峰 CT 丢包簇、CU 稳定、CM 轻抖与 TCP 3.5% 重传尖峰）
+pub fn demo_raw_probes(
+    node_id: &str,
+    spec: &BucketSpec,
+    policy: &ProbePolicy,
+    upgraded_v3: bool,
+) -> (Vec<ProbeAttempt>, Vec<KernelInterval>) {
+    let is_nat = node_id.starts_with("nat_");
+    if is_nat && !upgraded_v3 {
+        return (Vec::new(), Vec::new());
+    }
+    let is_main = node_id == MAIN_VPS_NODE_ID;
+    let seed: u64 = node_id.bytes().fold(29u64, |a, b| a.wrapping_mul(37).wrapping_add(u64::from(b)));
+
+    let effective = crate::probe_policy::resolve_effective_targets(policy, node_id);
+    let step_ms = if spec.bucket_ms <= 60_000 {
+        30_000u64
+    } else if spec.bucket_ms <= 300_000 {
+        60_000u64
+    } else if spec.bucket_ms <= 900_000 {
+        180_000u64
+    } else {
+        600_000u64
+    };
+
+    let mut attempts = Vec::new();
+    let mut kernels = Vec::new();
+    let start_with_pre = spec.start_ms.saturating_sub(step_ms);
+    let mut t = start_with_pre;
+    let mut seq = 1u64;
+    let total_steps = ((spec.as_of_ms.saturating_sub(start_with_pre)) / step_ms).max(1);
+
+    while t <= spec.as_of_ms {
+        let rel = (seq as f64) / (total_steps as f64);
+        let phase = seq as f64 * 0.28 + (seed % 11) as f64 * 0.4;
+
+        // CT 电信：基准 142ms，在后半段晚高峰区间出现成簇超时（模拟典型晚高峰电信拥塞）
+        for (carrier, base_ms, jitter_amp) in [
+            (Carrier::Ct, if is_main { 142.0 } else { 158.0 }, 4.2),
+            (Carrier::Cu, if is_main { 138.0 } else { 146.0 }, 2.6),
+            (Carrier::Cm, if is_main { 165.0 } else { 174.0 }, 6.8),
+        ] {
+            let Some(target) = effective.get(carrier) else {
+                continue;
+            };
+            let ver = compute_target_version(target);
+            let is_ct_peak_loss = is_main
+                && carrier == Carrier::Ct
+                && (0.62..=0.78).contains(&rel)
+                && seq.is_multiple_of(4);
+            let is_cm_single_drop = is_main && carrier == Carrier::Cm && seq == (total_steps * 4 / 5);
+            let (outcome, rtt_us) = if is_ct_peak_loss || is_cm_single_drop {
+                (AttemptOutcome::Timeout, None)
+            } else {
+                let peak_bump = if carrier == Carrier::Ct && (0.58..=0.82).contains(&rel) {
+                    24.0
+                } else if carrier == Carrier::Cm && rel >= 0.70 {
+                    11.0
+                } else {
+                    0.0
+                };
+                let rtt = (base_ms
+                    + peak_bump
+                    + phase.sin() * jitter_amp
+                    + (phase * 1.7).cos() * (jitter_amp * 0.55))
+                    .max(12.0);
+                (AttemptOutcome::Ok, Some((rtt * 1000.0).round() as u64))
+            };
+
+            attempts.push(ProbeAttempt {
+                carrier,
+                t_ms: t,
+                seq,
+                outcome,
+                rtt_us,
+                target_version: ver,
+                endpoint_epoch: "ep-demo-1".into(),
+                effective_proto: target.proto,
+                family: if target.host.contains(':') { "v6" } else { "v4" }.into(),
+                interval_ms: step_ms,
+                precision_ms: Some(0.1),
+                is_trial: false,
+            });
+        }
+
+        // Linux 内核 TCP 重传（常态 0.12%，在 40%–45% 区间出现 3.5% 重传尖峰且三网健康，展示精准解耦）
+        if t >= spec.start_ms {
+            let retrans_spike = is_main && (0.38..=0.44).contains(&rel);
+            let retrans_warn = is_main && (0.72..=0.76).contains(&rel);
+            let out_segs = 10_000u64;
+            let retrans_segs = if retrans_spike {
+                350
+            } else if retrans_warn {
+                160
+            } else {
+                12 + (seq % 7)
+            };
+            let rx_drops = if retrans_spike { 18 } else { 0 };
+            kernels.push(KernelInterval {
+                t_ms: t,
+                width_ms: step_ms,
+                covered_ms: step_ms,
+                out_segs: Some(out_segs),
+                retrans_segs: Some(retrans_segs),
+                rx_packets: Some(25_000),
+                rx_drops: Some(rx_drops),
+                tx_packets: Some(24_000),
+                tx_drops: Some(0),
+            });
+        }
+
+        t = t.saturating_add(step_ms);
+        seq += 1;
+    }
+
+    (attempts, kernels)
 }
 
 pub fn demo_overview(node_id: &str) -> Value {

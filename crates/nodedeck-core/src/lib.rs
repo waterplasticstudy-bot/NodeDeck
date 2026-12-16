@@ -7,6 +7,7 @@ pub mod alpine;
 pub mod config_store;
 pub mod dns_check;
 pub mod mihomo;
+pub mod probe_service;
 pub mod provision;
 pub mod service;
 pub mod ssh_client;

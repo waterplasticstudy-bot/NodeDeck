@@ -433,3 +433,59 @@ pub const MEMBER_SHARING_SUSTAIN_MAX_GAP_SECS: u64 = 45;
 pub const MEMBER_SHARING_WINDOW_SEC: u64 = 86_400;
 pub const MEMBER_IP_HISTORY_MAX_ENTRIES: usize = 24;
 pub const MEMBER_SHARING_MAX_TRUSTED_CIDRS: usize = 32;
+
+/// v3 独立遥测守护与三网探针协议版本、存储上限及窗口网格（全仓与远端同源）。
+pub const REMOTE_TELEMETRY_SCHEMA_VERSION: u32 = 3;
+/// v3 受管目录 `/var/lib/nodedeck/` 总字节硬上限（4 MiB，包含账本、热/温/冷时序与元数据预留）。
+pub const REMOTE_V3_MAX_BYTES: u64 = 4 * 1024 * 1024;
+/// v3 独立系统采样守护默认周期（秒），对齐 15 分钟 30 秒实时桶。
+pub const TELEMETRY_V3_SAMPLE_INTERVAL_SECS: u64 = 30;
+/// 前端与 Rust 共享的标准时间窗标识白名单（严格 5 档）。
+pub const TELEMETRY_WINDOWS: &[&str] = &["15m", "1h", "6h", "1d", "7d"];
+/// 单图水平像素预算点数下限与硬上限（每点至少 2px，避免锯齿草坪）。
+pub const TELEMETRY_PLOT_MIN_POINTS: usize = 48;
+pub const TELEMETRY_PLOT_MAX_POINTS: usize = 240;
+
+/// 三网主动探针月流量预算与默认发包周期（十进制 20,000,000 B / 31 天硬上限）。
+pub const PROBE_MONTHLY_BUDGET_BYTES: u64 = 20_000_000;
+pub const PROBE_ACTIVE_BUDGET_CAP_BYTES: u64 = 18_900_000;
+pub const PROBE_STEADY_BUDGET_BYTES: u64 = 17_200_000;
+/// 预算优先档（< 20 MB / 31 天）各协议单路周期（毫秒）与单次双向预扣字节。
+pub const PROBE_TCP_V4_DEFAULT_INTERVAL_MS: u64 = 240_000;
+pub const PROBE_TCP_V6_DEFAULT_INTERVAL_MS: u64 = 300_000;
+pub const PROBE_ICMP_DEFAULT_INTERVAL_MS: u64 = 60_000;
+/// 高频档（TCPing 60s，约 43 MB / 31 天，由用户显式勾选开启）。
+pub const PROBE_HIGH_FREQ_TCP_INTERVAL_MS: u64 = 60_000;
+pub const PROBE_TCP_V4_EST_BYTES: u64 = 512;
+pub const PROBE_TCP_V6_EST_BYTES: u64 = 640;
+pub const PROBE_ICMP_EST_BYTES: u64 = 128;
+
+/// 三网探针目标校验、评分基准、阈值与试测/部署硬限。
+pub const PROBE_DEFAULT_BASELINE_RTT_MS: u16 = 80;
+pub const PROBE_MIN_BASELINE_RTT_MS: u16 = 20;
+pub const PROBE_MAX_BASELINE_RTT_MS: u16 = 500;
+pub const PROBE_ALLOWED_TIMEOUTS_MS: &[u16] = &[500, 800, 1000];
+pub const PROBE_DEFAULT_ALLOWED_PORTS: &[u16] = &[80, 443];
+pub const PROBE_MAX_CATALOG_ENTRIES: usize = 32;
+pub const PROBE_TRIAL_ROUNDS: u8 = 5;
+pub const PROBE_TRIAL_DEADLINE_MS: u64 = 3_000;
+pub const PROBE_TRIAL_COOLDOWN_SECS: u64 = 30;
+pub const PROBE_DEPLOY_MAX_CONCURRENCY: usize = 4;
+pub const PROBE_DEPLOY_PLAN_TTL_MS: u64 = 600_000;
+pub const TELEMETRY_READ_MAX_CONCURRENCY: usize = 8;
+pub const TELEMETRY_BG_MAX_CONCURRENCY: usize = 4;
+pub const TELEMETRY_BG_SHORT_MAX_CONCURRENCY: usize = 2;
+
+/// 探针视觉与告警阈值（百分点刻度，前后端同源）。
+pub const PROBE_LOSS_ON_LINE_PCT: f64 = 1.0;
+pub const PROBE_LOSS_ALARM_PCT: f64 = 1.0;
+pub const PROBE_LOSS_BREAK_PCT: f64 = 50.0;
+pub const PROBE_RETRANS_WARN_PCT: f64 = 1.0;
+pub const PROBE_RETRANS_DANGER_PCT: f64 = 3.0;
+pub const PROBE_SCORE_GRADE_A: u8 = 85;
+pub const PROBE_SCORE_GRADE_B: u8 = 70;
+
+/// Tauri v2 探针部署、试测进度与遥测就绪事件名（前后端统一订阅）。
+pub const AGENT_DEPLOY_EVENT: &str = "nodedeck-agent-deploy";
+pub const PROBE_TRIAL_EVENT: &str = "nodedeck-probe-trial";
+pub const TELEMETRY_READY_EVENT: &str = "nodedeck-telemetry-ready";
