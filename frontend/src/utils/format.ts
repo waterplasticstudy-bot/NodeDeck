@@ -6,13 +6,22 @@ export const clampPct = (value: number) => Math.max(0, Math.min(100, value || 0)
 export const usesReality = (inbound: SingboxInbound) =>
   inbound.type === "vless" && (inbound.reality ?? Boolean(inbound.shortId))
 const units = ["B", "KB", "MB", "GB", "TB", "PB"]
+const rateUnits = ["B/s", "KiB/s", "MiB/s", "GiB/s", "TiB/s", "PiB/s"]
 export function formatBytes(bytes?: number | null) {
   if (bytes == null || !Number.isFinite(bytes)) return "—"
   const index = Math.min(units.length - 1, Math.floor(Math.log2(Math.max(bytes, 1)) / 10))
   const value = bytes / 1024 ** index
   return Number(value.toFixed(index === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2)) + " " + units[index]
 }
-export const formatRate = (bytes?: number | null) => (bytes == null ? "—" : formatBytes(bytes) + "/s")
+export function formatRate(bytes?: number | null, compact = false) {
+  if (bytes == null || !Number.isFinite(bytes)) return "—"
+  const index = Math.min(rateUnits.length - 1, Math.floor(Math.log2(Math.max(bytes, 1)) / 10))
+  const value = bytes / 1024 ** index
+  const digits = compact
+    ? (index === 0 || value >= 10 ? 0 : 1)
+    : (index === 0 || value >= 100 ? 0 : value >= 10 ? 1 : 2)
+  return Number(value.toFixed(digits)) + " " + rateUnits[index]
+}
 export const formatRtt = (ms?: number | null) => (ms == null || ms < 0 ? "—" : Math.round(ms) + " ms")
 export function rttTone(ms?: number | null) {
   if (ms == null || ms < 0) return "neutral"

@@ -24,7 +24,8 @@ use crate::ssh_client::{
     launch_ssh_key_wizard, probe_ssh_target_quick_fill, PersistentSshClient, SshTarget,
 };
 use crate::telemetry_store::{
-    clear_telemetry_cache_async, downsample_samples, load_telemetry_cache_async, merge_samples,
+    cache_generation, clear_telemetry_cache_async, load_telemetry_cache_async, merge_samples,
+    prune_orphan_nodes, update_storage_health,
     now_ms, record_overview_error, record_overview_snapshot, TelemetryCacheSnapshot,
     TelemetrySample,
 };
@@ -40,10 +41,11 @@ use nodedeck_domain::constants::{
     INBOUND_APPLY_TIMEOUT_MS, MAIN_VPS_NODE_ID, MEMBER_NAME_PATTERN,
     MEMBER_SHARING_MAX_TRUSTED_CIDRS, NODE_SCAN_CONCURRENCY, REMOTE_HISTORY_ALLOWED_HOURS,
     REMOTE_HISTORY_ALLOWED_RETENTION_DAYS, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS,
-    TELEMETRY_LOCAL_MAX_SAMPLES, TELEMETRY_MAX_RATE_DELTA_SEC,
+    MONITOR_CONCURRENCY, ORPHAN_RECHECK_SECS, TELEMETRY_LOCAL_MAX_SAMPLES,
+    TELEMETRY_MAX_RATE_DELTA_SEC, TELEMETRY_MIN_RATE_DELTA_SEC,
 };
 use nodedeck_domain::model::{
-    AppConfig, CoreError, ExportPresetConfig, MemberPolicy, NatNodeConfig, ProviderAccountConfig,
+    AppConfig, CoreError, ExportPresetConfig, MemberPolicy, MonitoringConfig, NatNodeConfig, ProviderAccountConfig,
     TerminalSnippet, TrafficSnapshot, TrustedCidrEntry,
 };
 use nodedeck_domain::telemetry_agg::{
@@ -53,10 +55,11 @@ use nodedeck_domain::telemetry_agg::{
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
-use tokio::sync::{mpsc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -171,7 +174,9 @@ pub struct NetSample {
     pub tx_errs: u64,
     pub wg_rx_bytes: Option<u64>,
     pub wg_tx_bytes: Option<u64>,
-    pub timestamp: f64,
+    pub monotonic_sec: Option<f64>,
+    pub agent_epoch: Option<String>,
+    pub local_instant: Instant,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,16 +220,37 @@ pub struct NetDeltaMetrics {
     pub wg_tx_bps: Option<u64>,
 }
 
+/// C2: never divide across interface changes or a remote restart. Legacy
+/// agents without an epoch use the local monotonic clock for both samples.
+fn sample_interval(prev: &NetSample, curr: &NetSample) -> Option<f64> {
+    if curr.iface.is_empty() || prev.iface != curr.iface || prev.agent_epoch != curr.agent_epoch {
+        return None;
+    }
+    if let (Some(_), Some(a), Some(b)) = (&curr.agent_epoch, prev.monotonic_sec, curr.monotonic_sec) {
+        if b > a {
+            return Some(b - a);
+        }
+    }
+    Some(curr.local_instant.saturating_duration_since(prev.local_instant).as_secs_f64())
+}
+
+fn advance_baseline(map: &mut HashMap<String, NetSample>, node_id: &str, curr: NetSample) -> NetDeltaMetrics {
+    let prev = map.get(node_id);
+    let delta = compute_net_deltas(prev, &curr);
+    let too_soon = prev.and_then(|p| sample_interval(p, &curr)).is_some_and(|dt| dt < TELEMETRY_MIN_RATE_DELTA_SEC);
+    if !too_soon {
+        map.insert(node_id.to_owned(), curr);
+    }
+    delta
+}
+
 pub fn compute_net_deltas(prev: Option<&NetSample>, curr: &NetSample) -> NetDeltaMetrics {
     let mut out = NetDeltaMetrics::default();
     let Some(p) = prev else {
         return out;
     };
-    if p.iface != curr.iface || curr.timestamp <= p.timestamp {
-        return out;
-    }
-    let dt = curr.timestamp - p.timestamp;
-    if dt > TELEMETRY_MAX_RATE_DELTA_SEC {
+    let Some(dt) = sample_interval(p, curr) else { return out };
+    if !(TELEMETRY_MIN_RATE_DELTA_SEC..=TELEMETRY_MAX_RATE_DELTA_SEC).contains(&dt) {
         return out;
     }
     if curr.rx_bytes >= p.rx_bytes {
@@ -266,13 +292,35 @@ pub fn compute_net_deltas(prev: Option<&NetSample>, curr: &NetSample) -> NetDelt
     out
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalLinkLatency {
+    pub node_id: String,
+    pub ssh_rtt_ms: Option<f64>,
+    pub tcp_handshake_ms: Option<f64>,
+    pub measured_at_sec: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PruneRemoteResult {
+    pub applied: bool,
+    pub bytes_freed: Option<u64>,
+    pub reason: Option<String>,
+    pub storage_health: Option<Value>,
+}
+
+mod overview;
+use overview::OverviewPipeline;
+
 pub struct NodeDeckCore {
     pub ssh: Arc<PersistentSshClient>,
     pub mihomo: MihomoClient,
     pub tunnels: TunnelManager,
     pub terminal: TerminalManager,
     pub probe: Arc<ProbeService>,
-    prev_net: Mutex<HashMap<String, NetSample>>,
+    overview: Arc<OverviewPipeline>,
+    maintenance: OnceLock<tokio::task::AbortHandle>,
 }
 
 impl Default for NodeDeckCore {
@@ -291,11 +339,15 @@ impl NodeDeckCore {
             tunnels: TunnelManager::new(),
             terminal: TerminalManager::new(),
             probe,
-            prev_net: Mutex::new(HashMap::new()),
+            overview: Arc::new(OverviewPipeline::default()),
+            maintenance: OnceLock::new(),
         }
     }
 
     pub async fn shutdown(&self) {
+        if let Some(task) = self.maintenance.get() {
+            task.abort();
+        }
         self.probe.shutdown().await;
         self.terminal.close_all();
         self.tunnels.close_all().await;
@@ -359,6 +411,9 @@ impl NodeDeckCore {
             return Ok(NatNodeConfig {
                 id: MAIN_VPS_NODE_ID.into(),
                 name: cfg.name.clone(),
+                monthly_quota_gb: cfg.monthly_quota_gb,
+                traffic_billing_mode: cfg.traffic_billing_mode.clone(),
+                port_bandwidth_mbps: cfg.port_bandwidth_mbps,
                 node_role: "vps".into(),
                 public_ip: cfg.host.clone(),
                 ssh_port: cfg.ssh_port,
@@ -383,7 +438,34 @@ impl NodeDeckCore {
 
     // ---------- 配置与资产事务 ----------
     pub async fn get_config(&self) -> AppConfig {
-        load_config_async().await
+        let cfg = load_config_async().await;
+        if self.maintenance.get().is_some() {
+            return cfg;
+        }
+        Self::prune_telemetry(&cfg, &self.probe).await;
+        self.maintenance.get_or_init(|| {
+            let weak = Arc::downgrade(&self.probe);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(ORPHAN_RECHECK_SECS)).await;
+                    let Some(probe) = weak.upgrade() else { break };
+                    Self::prune_telemetry(&load_config_async().await, &probe).await;
+                }
+            }).abort_handle()
+        });
+        cfg
+    }
+
+    async fn prune_telemetry(cfg: &AppConfig, probe: &ProbeService) {
+        let valid = scan_nodes(cfg).into_iter().map(|node| node.node_id).collect();
+        let active = probe.cached_node_ids().await;
+        let _ = tokio::task::spawn_blocking(move || prune_orphan_nodes(&valid, &active)).await;
+    }
+
+    pub async fn set_monitoring_config(&self, mut monitoring: MonitoringConfig) -> Result<AppConfig, CoreError> {
+        monitoring.normalize();
+        update_config_async(move |cfg| cfg.monitoring = monitoring).await
+            .map_err(|error| CoreError::new("CONFIG_ERR", error, None))
     }
 
     /// Settings edits from older clients never replace independently managed collections.
@@ -634,299 +716,6 @@ impl NodeDeckCore {
         Some(summarize_node_sharing(&assessed))
     }
 
-    async fn apply_net_deltas_and_record(&self, cfg: &AppConfig, node_id: &str, mut data: Value) -> Value {
-        if let Some(net) = data.get_mut("network").and_then(Value::as_object_mut) {
-            let wg_rx = net.get("wireguard").and_then(|w| w.get("rxBytes")).and_then(Value::as_u64);
-            let wg_tx = net.get("wireguard").and_then(|w| w.get("txBytes")).and_then(Value::as_u64);
-            let nic_drops = net.get("nicDrops").and_then(Value::as_object);
-            let read_nic = |key: &str| {
-                net.get(key)
-                    .and_then(Value::as_u64)
-                    .or_else(|| nic_drops.and_then(|d| d.get(key)).and_then(Value::as_u64))
-                    .unwrap_or(0)
-            };
-            let curr = NetSample {
-                iface: net.get("iface").and_then(Value::as_str).unwrap_or("").into(),
-                rx_bytes: net.get("rxBytes").and_then(Value::as_u64).unwrap_or(0),
-                tx_bytes: net.get("txBytes").and_then(Value::as_u64).unwrap_or(0),
-                rx_packets: read_nic("rxPackets"),
-                tx_packets: read_nic("txPackets"),
-                rx_drops: read_nic("rxDrops"),
-                tx_drops: read_nic("txDrops"),
-                rx_errs: read_nic("rxErrs"),
-                tx_errs: read_nic("txErrs"),
-                wg_rx_bytes: wg_rx,
-                wg_tx_bytes: wg_tx,
-                timestamp: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs_f64())
-                    .unwrap_or(0.0),
-            };
-            let mut map = self.prev_net.lock().await;
-            let delta = compute_net_deltas(map.get(node_id), &curr);
-            map.insert(node_id.to_string(), curr);
-            if let Some(v) = delta.rx_bps {
-                net.insert("rxBps".into(), json!(v));
-            } else {
-                net.remove("rxBps");
-            }
-            if let Some(v) = delta.tx_bps {
-                net.insert("txBps".into(), json!(v));
-            } else {
-                net.remove("txBps");
-            }
-            if let Some(v) = delta.rx_drop_delta { net.insert("rxDropDelta".into(), json!(v)); }
-            if let Some(v) = delta.tx_drop_delta { net.insert("txDropDelta".into(), json!(v)); }
-            if let Some(v) = delta.rx_drop_pct { net.insert("rxDropPct".into(), json!(v)); }
-            if let Some(v) = delta.tx_drop_pct { net.insert("txDropPct".into(), json!(v)); }
-            if let Some(v) = delta.wg_rx_bps {
-                if let Some(wg) = net.get_mut("wireguard").and_then(Value::as_object_mut) {
-                    wg.insert("rxBps".into(), json!(v));
-                }
-            }
-            if let Some(v) = delta.wg_tx_bps {
-                if let Some(wg) = net.get_mut("wireguard").and_then(Value::as_object_mut) {
-                    wg.insert("txBps".into(), json!(v));
-                }
-            }
-        }
-        if let Some(obj) = data.as_object_mut() {
-            obj.insert("nodeId".into(), json!(node_id));
-        }
-        let sharing = Self::assess_overview_sharing(cfg, node_id, &data);
-        if let (Some(obj), Some(summary)) = (data.as_object_mut(), sharing.as_ref()) {
-            obj.insert("sharingSummary".into(), json!(summary));
-        }
-        let nid = node_id.to_string();
-        let data_clone = data.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            record_overview_snapshot(&nid, &data_clone, sharing);
-        })
-        .await;
-        data
-    }
-
-    // ---------- 总览、体检、搭建向导 ----------
-    pub async fn get_overview(&self, node_id: &str) -> Result<Value, CoreError> {
-        let cfg = load_config_async().await;
-        let is_nat = node_id != MAIN_VPS_NODE_ID
-            && cfg.nat_nodes.iter().any(|n| n.id == node_id && n.node_role != "vps");
-        if is_nat {
-            let n = Self::find_nat_node(&cfg, node_id)?;
-            match fetch_alpine_overview(n, &cfg.key_path).await {
-                Ok(mut data) => {
-                    if let Some(obj) = data.as_object_mut() {
-                        obj.insert("serverName".into(), json!(n.name));
-                        obj.insert("monthlyQuotaGB".into(), json!(n.monthly_quota_gb));
-                        obj.insert("trafficBillingMode".into(), json!(n.traffic_billing_mode));
-                        obj.insert("portBandwidthMbps".into(), json!(n.port_bandwidth_mbps));
-                    }
-                    return Ok(self.apply_net_deltas_and_record(&cfg, node_id, data).await);
-                }
-                Err(e) => {
-                    let nid = node_id.to_string();
-                    let msg = e.error.clone();
-                    let _ = tokio::task::spawn_blocking(move || record_overview_error(&nid, &msg)).await;
-                    return Err(e);
-                }
-            }
-        }
-
-        let (target, server_name, quota_gb, billing_mode, bw_mbps, _) = Self::resolve_vps_target(&cfg, node_id)?;
-        match self.ssh.call_target(&target, "overview", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
-            Ok((mut data, rtt_ms)) => {
-                if let Some(obj) = data.as_object_mut() {
-                    obj.insert("rttMs".into(), json!(rtt_ms));
-                    obj.insert("serverName".into(), json!(server_name));
-                    obj.insert("monthlyQuotaGB".into(), json!(quota_gb));
-                    obj.insert("trafficBillingMode".into(), json!(billing_mode));
-                    obj.insert("portBandwidthMbps".into(), json!(bw_mbps));
-                }
-                Ok(self.apply_net_deltas_and_record(&cfg, node_id, data).await)
-            }
-            Err(e) if e.code == "NO_PYTHON3" => {
-                let n = Self::vps_as_nat_view(&cfg, node_id)?;
-                match fetch_alpine_overview(&n, &cfg.key_path).await {
-                    Ok(mut data) => {
-                        if let Some(obj) = data.as_object_mut() {
-                            obj.insert("serverName".into(), json!(server_name));
-                            obj.insert("monthlyQuotaGB".into(), json!(quota_gb));
-                            obj.insert("trafficBillingMode".into(), json!(billing_mode));
-                            obj.insert("portBandwidthMbps".into(), json!(bw_mbps));
-                        }
-                        Ok(self.apply_net_deltas_and_record(&cfg, node_id, data).await)
-                    }
-                    Err(err) => {
-                        let nid = node_id.to_string();
-                        let msg = err.error.clone();
-                        let _ = tokio::task::spawn_blocking(move || record_overview_error(&nid, &msg)).await;
-                        Err(err)
-                    }
-                }
-            }
-            Err(e) => {
-                let nid = node_id.to_string();
-                let msg = e.error.clone();
-                let _ = tokio::task::spawn_blocking(move || record_overview_error(&nid, &msg)).await;
-                Err(e)
-            }
-        }
-    }
-
-    pub async fn load_telemetry_cache(&self) -> TelemetryCacheSnapshot {
-        load_telemetry_cache_async().await
-    }
-
-    pub async fn clear_telemetry_cache(&self, node_id: Option<String>) -> Result<TelemetryCacheSnapshot, CoreError> {
-        clear_telemetry_cache_async(node_id)
-            .await
-            .map_err(|e| CoreError::new("CACHE_ERR", e, None))
-    }
-
-    pub async fn scan_all_nodes_overview(&self) -> Result<Vec<NodeOverviewScanResult>, CoreError> {
-        let cfg = Arc::new(load_config_async().await);
-        let nodes = scan_nodes(&cfg);
-        let mut results: Vec<Option<NodeOverviewScanResult>> = vec![None; nodes.len()];
-        let mut pending = nodes.into_iter().enumerate();
-        let mut tasks: JoinSet<(usize, NodeOverviewScanResult)> = JoinSet::new();
-
-        loop {
-            while tasks.len() < NODE_SCAN_CONCURRENCY {
-                let Some((index, base)) = pending.next() else { break };
-                if base.host.trim().is_empty() {
-                    results[index] = Some(NodeOverviewScanResult {
-                        node_id: base.node_id,
-                        node_name: base.node_name,
-                        node_role: base.node_role,
-                        host: base.host,
-                        is_primary: base.is_primary,
-                        ok: false,
-                        error: Some("节点尚未配置主机地址".into()),
-                        checked_at_ms: now_ms(),
-                        overview: None,
-                        sharing: None,
-                        storage_health: None,
-                    });
-                    continue;
-                }
-                let ssh = self.ssh.clone();
-                let cfg_clone = Arc::clone(&cfg);
-                let is_nat = base.node_id != MAIN_VPS_NODE_ID
-                    && cfg_clone
-                        .nat_nodes
-                        .iter()
-                        .any(|n| n.id == base.node_id && n.node_role != "vps");
-                tasks.spawn(async move {
-                    let fetched: Result<Value, CoreError> = if is_nat {
-                        match Self::find_nat_node(&cfg_clone, &base.node_id) {
-                            Ok(n) => fetch_alpine_overview(n, &cfg_clone.key_path).await.map(|mut data| {
-                                if let Some(obj) = data.as_object_mut() {
-                                    obj.insert("nodeId".into(), json!(base.node_id));
-                                    obj.insert("serverName".into(), json!(n.name));
-                                    obj.insert("monthlyQuotaGB".into(), json!(n.monthly_quota_gb));
-                                    obj.insert("trafficBillingMode".into(), json!(n.traffic_billing_mode));
-                                    obj.insert("portBandwidthMbps".into(), json!(n.port_bandwidth_mbps));
-                                }
-                                data
-                            }),
-                            Err(e) => Err(e),
-                        }
-                    } else {
-                        match Self::resolve_vps_target(&cfg_clone, &base.node_id) {
-                            Ok((target, server_name, quota_gb, billing_mode, bw_mbps, _)) => {
-                                match ssh.call_target(&target, "overview", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
-                                    Ok((mut data, rtt_ms)) => {
-                                        if let Some(obj) = data.as_object_mut() {
-                                            obj.insert("nodeId".into(), json!(base.node_id));
-                                            obj.insert("rttMs".into(), json!(rtt_ms));
-                                            obj.insert("serverName".into(), json!(server_name));
-                                            obj.insert("monthlyQuotaGB".into(), json!(quota_gb));
-                                            obj.insert("trafficBillingMode".into(), json!(billing_mode));
-                                            obj.insert("portBandwidthMbps".into(), json!(bw_mbps));
-                                        }
-                                        Ok(data)
-                                    }
-                                    Err(e) if e.code == "NO_PYTHON3" => {
-                                        match Self::vps_as_nat_view(&cfg_clone, &base.node_id) {
-                                            Ok(n) => fetch_alpine_overview(&n, &cfg_clone.key_path).await.map(|mut data| {
-                                                if let Some(obj) = data.as_object_mut() {
-                                                    obj.insert("nodeId".into(), json!(base.node_id));
-                                                    obj.insert("serverName".into(), json!(server_name));
-                                                    obj.insert("monthlyQuotaGB".into(), json!(quota_gb));
-                                                    obj.insert("trafficBillingMode".into(), json!(billing_mode));
-                                                    obj.insert("portBandwidthMbps".into(), json!(bw_mbps));
-                                                }
-                                                data
-                                            }),
-                                            Err(err) => Err(err),
-                                        }
-                                    }
-                                    Err(e) => Err(e),
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
-                    };
-                    let ts = now_ms();
-                    let row = match fetched {
-                        Ok(mut overview) => {
-                            let sharing = Self::assess_overview_sharing(&cfg_clone, &base.node_id, &overview);
-                            if let (Some(obj), Some(summary)) = (overview.as_object_mut(), sharing.as_ref()) {
-                                obj.insert("sharingSummary".into(), json!(summary));
-                            }
-                            let storage_health = overview.get("storageHealth").cloned();
-                            let nid = base.node_id.clone();
-                            let ov_clone = overview.clone();
-                            let sh_clone = sharing.clone();
-                            let _ = tokio::task::spawn_blocking(move || {
-                                record_overview_snapshot(&nid, &ov_clone, sh_clone);
-                            })
-                            .await;
-                            NodeOverviewScanResult {
-                                node_id: base.node_id,
-                                node_name: base.node_name,
-                                node_role: base.node_role,
-                                host: base.host,
-                                is_primary: base.is_primary,
-                                ok: true,
-                                error: None,
-                                checked_at_ms: ts,
-                                overview: Some(overview),
-                                sharing,
-                                storage_health,
-                            }
-                        }
-                        Err(err) => {
-                            let nid = base.node_id.clone();
-                            let msg = err.error.clone();
-                            let _ = tokio::task::spawn_blocking(move || record_overview_error(&nid, &msg)).await;
-                            NodeOverviewScanResult {
-                                node_id: base.node_id,
-                                node_name: base.node_name,
-                                node_role: base.node_role,
-                                host: base.host,
-                                is_primary: base.is_primary,
-                                ok: false,
-                                error: Some(err.error),
-                                checked_at_ms: ts,
-                                overview: None,
-                                sharing: None,
-                                storage_health: None,
-                            }
-                        }
-                    };
-                    (index, row)
-                });
-            }
-            let Some(joined) = tasks.join_next().await else { break };
-            if let Ok((index, row)) = joined {
-                results[index] = Some(row);
-            }
-        }
-        self.ssh.reap_idle_sessions(MAIN_VPS_NODE_ID).await;
-        Ok(results.into_iter().flatten().collect())
-    }
-
     pub async fn fetch_node_history(&self, node_id: &str, hours: u32) -> Result<NodeHistoryResult, CoreError> {
         let hours = if REMOTE_HISTORY_ALLOWED_HOURS.contains(&hours) {
             hours
@@ -1007,9 +796,9 @@ impl NodeDeckCore {
                     storage_health = remote_sh;
                 }
                 if remote_samples.is_empty() {
-                    ("local".to_string(), downsample_samples(local_samples, TELEMETRY_LOCAL_MAX_SAMPLES))
+                    ("local".to_string(), merge_samples(&[], &local_samples, TELEMETRY_LOCAL_MAX_SAMPLES))
                 } else if local_samples.is_empty() {
-                    ("remote".to_string(), downsample_samples(remote_samples, TELEMETRY_LOCAL_MAX_SAMPLES))
+                    ("remote".to_string(), merge_samples(&[], &remote_samples, TELEMETRY_LOCAL_MAX_SAMPLES))
                 } else {
                     (
                         "merged".to_string(),
@@ -1299,7 +1088,70 @@ impl NodeDeckCore {
         }
     }
 
+    pub async fn get_local_link_latency(
+        &self, node_id: &str, include_tcp: Option<bool>,
+    ) -> Result<LocalLinkLatency, CoreError> {
+        let cfg = load_config_async().await;
+        let node = Self::vps_as_nat_view(&cfg, node_id)?;
+        let ssh = async {
+            let (target, ..) = Self::resolve_vps_target(&cfg, node_id).ok()?;
+            let mut samples = [0_u64; HOP_PROBE_SAMPLE_COUNT as usize];
+            for sample in &mut samples {
+                *sample = self.ssh.ping_active(&target, SSH_DEFAULT_CALL_TIMEOUT_MS).await?;
+            }
+            samples.sort_unstable();
+            Some(samples[samples.len() / 2] as f64)
+        };
+        let tcp = async {
+            if !include_tcp.unwrap_or(cfg.monitoring.tcp_handshake_probe) { return None; }
+            let mut samples = [0.0; HOP_PROBE_SAMPLE_COUNT as usize];
+            for sample in &mut samples {
+                let reply = tcp_ping(&node.public_ip, node.ssh_port).await.ok()?;
+                if reply["reachable"] != true { return None; }
+                *sample = reply["ms"].as_f64()?;
+            }
+            samples.sort_by(f64::total_cmp);
+            Some(samples[samples.len() / 2])
+        };
+        let (ssh_rtt_ms, tcp_handshake_ms) = tokio::join!(ssh, tcp);
+        Ok(LocalLinkLatency {
+            node_id: node_id.into(), ssh_rtt_ms, tcp_handshake_ms, measured_at_sec: Some(now_ms() / 1000),
+        })
+    }
+
+    pub async fn prune_remote_history(&self, node_id: &str, scope: &str) -> Result<PruneRemoteResult, CoreError> {
+        let action = match scope {
+            "metrics" => "prune_metrics",
+            "probes" => "prune_probes",
+            "all" => "purge_history",
+            _ => return Err(CoreError::validation("无效的历史清理范围")),
+        };
+        let result = self.manage_node_ledger(node_id, action, None, None, None).await?;
+        serde_json::from_value(result).map_err(|e| CoreError::new("PRUNE_RESPONSE", e.to_string(), None))
+    }
+
     pub async fn manage_node_ledger(
+        &self,
+        node_id: &str,
+        action: &str,
+        username: Option<&str>,
+        scope: Option<&str>,
+        retention_days: Option<u32>,
+    ) -> Result<Value, CoreError> {
+        let generation = cache_generation();
+        let value = self.send_ledger_action(node_id, action, username, scope, retention_days).await?;
+        if matches!(action, "prune_metrics" | "prune_probes" | "purge_history" | "clear_ip_history" | "set_policy") {
+            self.probe.clear_node_caches(Some(node_id)).await;
+        }
+        if let Some(health) = value.get("storageHealth").cloned() {
+            let id = node_id.to_owned();
+            tokio::task::spawn_blocking(move || update_storage_health(&id, &health, generation)).await
+                .map_err(|e| CoreError::new("CACHE_ERR", e.to_string(), None))?;
+        }
+        Ok(value)
+    }
+
+    async fn send_ledger_action(
         &self,
         node_id: &str,
         action: &str,
@@ -1648,9 +1500,11 @@ impl NodeDeckCore {
         page: String,
         generation: u64,
     ) -> u64 {
-        self.probe
-            .set_telemetry_subscription(node_id, page, generation)
-            .await
+        let applied = self.probe.set_telemetry_subscription(node_id.clone(), page.clone(), generation).await;
+        if applied == generation {
+            self.overview.set_active(node_id, page);
+        }
+        applied
     }
 }
 
@@ -1741,7 +1595,7 @@ mod node_scan_tests {
     }
 
     #[test]
-    fn net_deltas_suppresses_first_sample_and_long_gap_distortion() {
+    fn t2_t3_rate_branches_and_per_node_baselines() {
         let s1 = NetSample {
             iface: "eth0".into(),
             rx_bytes: 1_000,
@@ -1754,7 +1608,9 @@ mod node_scan_tests {
             tx_errs: 0,
             wg_rx_bytes: None,
             wg_tx_bytes: None,
-            timestamp: 100.0,
+            monotonic_sec: Some(100.0),
+            agent_epoch: Some("session".into()),
+            local_instant: Instant::now(),
         };
         let first = compute_net_deltas(None, &s1);
         assert_eq!(first.rx_bps, None);
@@ -1763,7 +1619,7 @@ mod node_scan_tests {
         let mut s2 = s1.clone();
         s2.rx_bytes = 11_000;
         s2.tx_bytes = 7_000;
-        s2.timestamp = 110.0;
+        s2.monotonic_sec = Some(110.0);
         let normal = compute_net_deltas(Some(&s1), &s2);
         assert_eq!(normal.rx_bps, Some(1_000));
         assert_eq!(normal.tx_bps, Some(500));
@@ -1771,9 +1627,35 @@ mod node_scan_tests {
         let mut s_gap = s1.clone();
         s_gap.rx_bytes = 500_000;
         s_gap.tx_bytes = 500_000;
-        s_gap.timestamp = 100.0 + TELEMETRY_MAX_RATE_DELTA_SEC + 60.0;
+        s_gap.monotonic_sec = Some(100.0 + TELEMETRY_MAX_RATE_DELTA_SEC + 60.0);
         let gapped = compute_net_deltas(Some(&s1), &s_gap);
         assert_eq!(gapped.rx_bps, None);
         assert_eq!(gapped.tx_bps, None);
+
+        let mut map = HashMap::new();
+        advance_baseline(&mut map, "a", s1.clone());
+        let mut close = s1.clone();
+        close.rx_bytes += 20 * 1024;
+        close.monotonic_sec = Some(100.005);
+        close.local_instant += Duration::from_secs(1);
+        assert_eq!(advance_baseline(&mut map, "a", close).rx_bps, None);
+        assert_eq!(map["a"].rx_bytes, 1_000);
+        assert_eq!(advance_baseline(&mut map, "b", s2.clone()).tx_bps, None);
+        assert_eq!(advance_baseline(&mut map, "a", s2.clone()).rx_bps, Some(1_000));
+        s_gap.monotonic_sec = Some(710.0);
+        assert_eq!(advance_baseline(&mut map, "a", s_gap.clone()).rx_bps, None);
+        assert_eq!(map["a"].rx_bytes, 500_000);
+        s_gap.monotonic_sec = Some(711.0);
+        s_gap.rx_bytes += 10;
+        assert_eq!(advance_baseline(&mut map, "a", s_gap).rx_bps, Some(10));
+        s2.agent_epoch = Some("reboot".into());
+        assert_eq!(compute_net_deltas(Some(&s1), &s2).rx_bps, None);
+        s2.agent_epoch = s1.agent_epoch.clone();
+        s2.iface = "eth1".into();
+        assert_eq!(compute_net_deltas(Some(&s1), &s2).tx_bps, None);
+        s2.iface = s1.iface.clone();
+        s2.monotonic_sec = None;
+        s2.local_instant += Duration::from_secs(10);
+        assert_eq!(compute_net_deltas(Some(&s1), &s2).rx_bps, Some(1_000));
     }
 }

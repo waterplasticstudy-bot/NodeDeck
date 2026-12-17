@@ -13,7 +13,7 @@ use nodedeck_domain::constants::{
 use nodedeck_domain::model::CoreError;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -310,13 +310,13 @@ impl PersistentSshClient {
     }
 
     /// 回收长时间空闲且无在途请求的 SSH 子进程，避免全节点巡检后长期驻留多余子进程。
-    pub async fn reap_idle_sessions(&self, keep_node_id: &str) {
+    pub async fn reap_idle_sessions(&self, keep_node_ids: &HashSet<String>) {
         let now = monotonic_now_ms();
         let ttl_ms = SSH_IDLE_SESSION_TTL_SECS.saturating_mul(1000);
         let candidates: Vec<(String, SessionSlot)> = {
             let map = self.sessions.lock().await;
             map.iter()
-                .filter(|(k, _)| k.as_str() != keep_node_id)
+                .filter(|(k, _)| !keep_node_ids.contains(k.as_str()))
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
                 .collect()
         };
@@ -588,6 +588,23 @@ impl PersistentSshClient {
         params: Value,
         timeout_ms: u64,
     ) -> Result<(Value, u64), SshError> {
+        self.call_session(target, op, params, timeout_ms, false).await
+    }
+
+    /// Link measurements must never start a session or include a reconnect.
+    pub async fn ping_active(&self, target: &SshTarget, timeout_ms: u64) -> Option<u64> {
+        let (reply, ms) = self.call_session(target, "ping", json!({}), timeout_ms, true).await.ok()?;
+        (reply.get("pong") == Some(&Value::Bool(true))).then_some(ms)
+    }
+
+    async fn call_session(
+        &self,
+        target: &SshTarget,
+        op: &str,
+        params: Value,
+        timeout_ms: u64,
+        active_only: bool,
+    ) -> Result<(Value, u64), SshError> {
         validate_ssh_target(target)?;
         let slot = self.slot_for(&target.node_id).await;
         let is_read = Self::is_idempotent_read_op(op);
@@ -599,6 +616,9 @@ impl PersistentSshClient {
                 let stale = guard
                     .as_ref()
                     .is_some_and(|s| !s.is_alive() || s.target != *target);
+                if active_only && (stale || guard.is_none()) {
+                    return Err(SshError::new("NO_SESSION", "无活跃采集会话", None));
+                }
                 if stale {
                     if let Some(old) = guard.take() {
                         old.kill().await;

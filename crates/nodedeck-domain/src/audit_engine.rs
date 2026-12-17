@@ -1231,17 +1231,17 @@ mod tests {
                 source_ip: "::ffff:198.51.100.22".into(),
                 ..Default::default()
             },
-            // Me: two different /24 inside ONE /16 (198.18.0.0/16) -> mild same_pool, NOT red!
+            // Me: two documentation /64 networks in the same /48 carrier pool.
             AuditConnRow {
                 id: "3".into(),
                 user: "Me".into(),
-                source_ip: "198.18.66.245".into(),
+                source_ip: "2001:db8:abcd:12::99".into(),
                 ..Default::default()
             },
             AuditConnRow {
                 id: "4".into(),
                 user: "Me".into(),
-                source_ip: "198.18.70.233".into(),
+                source_ip: "2001:db8:abcd:99::1".into(),
                 ..Default::default()
             },
             // Bob: 1v4 + 1v6 dual-stack -> dual_stack (good, not roaming!)
@@ -1276,11 +1276,11 @@ mod tests {
                     "lastConcurrentAt": now - 1200,
                     "lastConcurrentIps": ["192.0.2.50", "203.0.113.99"]
                 },
-                // Historical old /24 same-/16 peak on Me must NOT turn Me into recent_shared or high
+                // Historical old /64 same-/48 peak on Me must NOT turn Me into recent_shared or high
                 "Me": {
                     "peakConcurrentSubnets24h": 3,
                     "lastConcurrentAt": now - 300,
-                    "lastConcurrentIps": ["198.18.66.245", "198.18.70.233"]
+                    "lastConcurrentIps": ["2001:db8:abcd:12::99", "2001:db8:abcd:99::1"]
                 }
             }
         });
@@ -1288,8 +1288,8 @@ mod tests {
         assert_eq!(assessed["Alice"].risk_level, "high");
         assert_eq!(assessed["Alice"].active_v4_pools, 2);
         assert_eq!(assessed["Me"].risk_level, "same_pool");
-        assert_eq!(assessed["Me"].active_v4_subnets, 2);
-        assert_eq!(assessed["Me"].active_v4_pools, 1);
+        assert_eq!(assessed["Me"].active_v6_subnets, 2);
+        assert_eq!(assessed["Me"].active_v6_pools, 1);
         assert_eq!(assessed["Bob"].risk_level, "dual_stack");
         assert_eq!(assessed["Carol"].risk_level, "roaming");
         assert_eq!(assessed["Dave"].risk_level, "recent_shared");
@@ -1415,10 +1415,10 @@ mod tests {
     #[test]
     fn cidr_normalization_and_matching_works_for_v4_and_v6() {
         assert_eq!(normalize_cidr("203.0.113.42").unwrap(), "203.0.113.42/32");
-        assert_eq!(normalize_cidr("198.18.66.245/16").unwrap(), "198.18.0.0/16");
+        assert_eq!(normalize_cidr("198.51.100.245/24").unwrap(), "198.51.100.0/24");
         assert!(normalize_cidr("0.0.0.0/0").is_err());
-        assert!(ip_matches_cidr("198.18.70.233", "198.18.0.0/16"));
-        assert!(!ip_matches_cidr("198.19.70.233", "198.18.0.0/16"));
+        assert!(ip_matches_cidr("198.51.100.233", "198.51.100.0/24"));
+        assert!(!ip_matches_cidr("203.0.113.233", "198.51.100.0/24"));
         assert_eq!(
             normalize_cidr("2001:db8:abcd:12::99/48").unwrap(),
             "2001:db8:abcd::/48"

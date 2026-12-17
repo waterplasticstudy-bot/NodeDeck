@@ -1,10 +1,10 @@
 //! 纯 Rust 遥测缝合、时间桶聚合、LTTB 保形抽稀、三网探针统计、评分与内核计数引擎（零 I/O 唯一真源）
 
 use crate::constants::{
-    PROBE_DEFAULT_BASELINE_RTT_MS, PROBE_LOSS_ALARM_PCT, PROBE_LOSS_BREAK_PCT,
+    PROBE_DEFAULT_BASELINE_RTT_MS, PROBE_JITTER_MIN_WINDOW_MS, PROBE_JITTER_MAX_WINDOW_MS, PROBE_LOSS_ALARM_PCT, PROBE_LOSS_BREAK_PCT,
     PROBE_LOSS_ON_LINE_PCT, PROBE_RETRANS_DANGER_PCT, PROBE_RETRANS_WARN_PCT,
     PROBE_SCORE_GRADE_A, PROBE_SCORE_GRADE_B, TELEMETRY_MAX_RATE_DELTA_SEC,
-    TELEMETRY_PLOT_MAX_POINTS, TELEMETRY_PLOT_MIN_POINTS,
+    TELEMETRY_PLOT_MAX_POINTS, TELEMETRY_PLOT_MIN_POINTS, TELEMETRY_REMOTE_FUTURE_MS, TELEMETRY_LOCAL_STITCH_GAP_MS,
 };
 use crate::model::{Carrier, ProbePolicy, ProbeProto, ProbeTarget, Tri};
 use serde::{Deserialize, Serialize};
@@ -329,6 +329,7 @@ pub struct MetricFrame {
     pub source: DataSource,
     pub epoch: String,
     pub seq: u64,
+    pub iface: Option<String>,
     pub coarse: bool,
     pub cpu: Option<f64>,
     pub cpu_min: Option<f64>,
@@ -370,6 +371,7 @@ impl MetricFrame {
             source,
             epoch: "e0".to_string(),
             seq: t_ms,
+            iface: None,
             coarse,
             cpu,
             cpu_min: cpu,
@@ -709,6 +711,77 @@ fn source_priority(source: DataSource, coarse: bool) -> u8 {
     }
 }
 
+/// The 15m view chooses one source for each UTC slot. Local samples only
+/// replace a remote slot when two consecutive samples share its interface.
+fn stitched_slots(input: &[MetricFrame], spec: &BucketSpec) -> Vec<MetricFrame> {
+    if spec.window != WindowId::M15 {
+        return input.to_vec();
+    }
+    let remote_iface = input.iter().rev().find_map(|f| {
+        (f.source == DataSource::Remote)
+            .then_some(f.iface.as_ref())
+            .flatten()
+    });
+    let mut slots: BTreeMap<u64, (Vec<MetricFrame>, Vec<MetricFrame>)> = BTreeMap::new();
+    for frame in input.iter().filter(|f| f.t_ms <= spec.as_of_ms.saturating_add(TELEMETRY_REMOTE_FUTURE_MS)) {
+        if frame.source == DataSource::Local {
+            slots.entry(frame.t_ms / spec.bucket_ms).or_default().0.push(frame.clone());
+            continue;
+        }
+        // Legacy one-minute intervals are split before choosing whole 30s slots.
+        let end = frame.t_ms.saturating_add(frame.width_ms).min(spec.end_ms);
+        let mut start = frame.t_ms.max(spec.start_ms);
+        while start < end {
+            let slot = start / spec.bucket_ms;
+            let next = (slot + 1).saturating_mul(spec.bucket_ms).min(end);
+            let mut part = frame.clone();
+            part.t_ms = start;
+            part.width_ms = next - start;
+            part.covered_ms = frame.covered_ms.saturating_mul(part.width_ms) / frame.width_ms.max(1);
+            slots.entry(slot).or_default().1.push(part);
+            start = next;
+        }
+    }
+    let mut result = Vec::new();
+    for (_, (mut local, remote)) in slots {
+        local.sort_by_key(|f| f.t_ms);
+        local.dedup_by_key(|f| f.t_ms);
+        let expected_iface = remote
+            .iter()
+            .find_map(|f| f.iface.as_ref())
+            .or(remote_iface);
+        let continuous = local.len() >= 2
+            && (remote.is_empty() || expected_iface.is_some())
+            && local.windows(2).all(|p| {
+                p[1].t_ms - p[0].t_ms <= TELEMETRY_LOCAL_STITCH_GAP_MS
+                    && p[0].epoch == p[1].epoch
+                    && p[0].iface == p[1].iface
+            })
+            && local[0].iface.as_ref().is_some_and(|iface| {
+                !iface.is_empty() && expected_iface.is_none_or(|expected| expected == iface)
+            });
+        if continuous {
+            let disagrees = |value: fn(&MetricFrame) -> Option<f64>| {
+                let mean = |frames: &[MetricFrame]| {
+                    let (sum, count) = frames.iter().filter_map(value)
+                        .fold((0.0, 0), |(sum, count), v| (sum + v, count + 1));
+                    (count > 0).then(|| sum / f64::from(count))
+                };
+                matches!((mean(&local), mean(&remote)), (Some(l), Some(r)) if (l - r).abs() > r.abs() * 0.6)
+            };
+            if disagrees(|f| f.rx_bps) || disagrees(|f| f.tx_bps) {
+                for frame in &mut local {
+                    frame.source = DataSource::Merged;
+                }
+            }
+            result.extend(local);
+        } else {
+            result.extend(remote);
+        }
+    }
+    result
+}
+
 /// 将任意来源的系统指标帧缝合、分桶、生成缺口与 LTTB 绘图索引。
 #[allow(clippy::too_many_arguments)]
 pub fn aggregate_telemetry(
@@ -726,6 +799,7 @@ pub fn aggregate_telemetry(
     warnings: Vec<String>,
     storage: Option<StorageV3>,
 ) -> TelemetryFrame {
+    let input = stitched_slots(input, spec);
     let bcount = spec.bucket_count;
     let mut cpu_b: Vec<ColumnAccum> = (0..bcount).map(|_| ColumnAccum::default()).collect();
     let mut mem_b: Vec<ColumnAccum> = (0..bcount).map(|_| ColumnAccum::default()).collect();
@@ -744,7 +818,7 @@ pub fn aggregate_telemetry(
     let mut has_remote = false;
     let mut has_demo = false;
     let mut source_spans: Vec<SourceSpan> = Vec::new();
-    let mut dedup_seen: HashMap<(u8, u64, u64), ()> = HashMap::new();
+    let mut dedup_seen: HashMap<(u8, String, u64, u64), ()> = HashMap::new();
 
     for frame in sorted {
         let src_tag = match frame.source {
@@ -754,7 +828,7 @@ pub fn aggregate_telemetry(
             DataSource::Demo => 4u8,
         };
         // 对同来源近重复（1s 桶内）只采一次，防止多次拉取重复加权
-        let dedup_key = (src_tag, frame.t_ms / 1_000, frame.seq);
+        let dedup_key = (src_tag, frame.epoch.clone(), frame.seq, frame.t_ms / spec.bucket_ms);
         if dedup_seen.insert(dedup_key, ()).is_some() {
             continue;
         }
@@ -1107,6 +1181,8 @@ pub struct ProbeAttempt {
     pub carrier: Carrier,
     pub t_ms: u64,
     pub seq: u64,
+    pub carrier_seq: Option<u64>,
+    pub session_epoch: Option<String>,
     pub outcome: AttemptOutcome,
     pub rtt_us: Option<u64>,
     pub target_version: String,
@@ -1150,6 +1226,8 @@ pub struct CarrierSample {
     pub unreachable: u32,
     pub unknown_attempts: u32,
     pub pair_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_source: Option<String>,
     pub connect_fail_pct: Option<f64>,
     pub state: ProbeState,
     pub target_version: String,
@@ -1314,10 +1392,41 @@ pub fn compute_probe_score(
     (score, grade.to_string())
 }
 
+fn jitter_pair_source(previous: &ProbeAttempt, current: &ProbeAttempt) -> Option<&'static str> {
+    if previous.outcome != AttemptOutcome::Ok
+        || current.outcome != AttemptOutcome::Ok
+        || previous.rtt_us.is_none()
+        || current.rtt_us.is_none()
+        || previous.carrier != current.carrier
+        || previous.target_version != current.target_version
+        || previous.endpoint_epoch != current.endpoint_epoch
+        || previous.session_epoch != current.session_epoch
+        || previous.effective_proto != current.effective_proto
+        || previous.family != current.family
+        || current.t_ms <= previous.t_ms
+    {
+        return None;
+    }
+    match (previous.carrier_seq, current.carrier_seq) {
+        (Some(before), Some(after)) => (previous.session_epoch.is_some()
+            && previous.session_epoch == current.session_epoch
+            && after == before.saturating_add(1))
+        .then_some("carrier_seq"),
+        (None, None) => {
+            let max_gap = current
+                .interval_ms
+                .saturating_mul(2)
+                .clamp(PROBE_JITTER_MIN_WINDOW_MS, PROBE_JITTER_MAX_WINDOW_MS);
+            (current.t_ms - previous.t_ms <= max_gap).then_some("time_fallback")
+        }
+        _ => None,
+    }
+}
+
 /// 将同运营商的一组试次归约为 `CarrierSample`（严格保留分子/分母、有效相邻抖动对、精确实测 P95）。
 pub fn summarize_attempts(
     attempts: &[&ProbeAttempt],
-    prev_ok_for_jitter: Option<(u64, f64, &str, &str, ProbeProto)>,
+    prev_ok_for_jitter: Option<&ProbeAttempt>,
 ) -> Option<CarrierSample> {
     if attempts.is_empty() {
         return None;
@@ -1338,7 +1447,8 @@ pub fn summarize_attempts(
     let mut pair_count = 0u32;
     let mut flags: Vec<String> = Vec::new();
 
-    let mut prev_seq_rtt: Option<(u64, f64, &str, &str, ProbeProto)> = prev_ok_for_jitter;
+    let mut prev_seq_rtt = prev_ok_for_jitter;
+    let mut pair_source = None;
 
     // 5 分钟原生统计小窗追踪丢包峰
     let mut subwin: BTreeMap<u64, (u32, u32)> = BTreeMap::new();
@@ -1358,23 +1468,15 @@ pub fn summarize_attempts(
                     let ms = us as f64 / 1000.0;
                     timed += 1;
                     rtts.push(ms);
-                    if let Some((p_seq, p_ms, p_ver, p_ep, p_proto)) = prev_seq_rtt {
-                        if a.seq == p_seq.saturating_add(1)
-                            && a.target_version == p_ver
-                            && a.endpoint_epoch == p_ep
-                            && a.effective_proto == p_proto
-                        {
+                    if let Some(previous) = prev_seq_rtt {
+                        if let Some(source) = jitter_pair_source(previous, a) {
+                            let p_ms = previous.rtt_us.unwrap_or(0) as f64 / 1000.0;
                             jitter_sum += (ms - p_ms).abs();
                             pair_count += 1;
+                            pair_source = Some(source.to_string());
                         }
                     }
-                    prev_seq_rtt = Some((
-                        a.seq,
-                        ms,
-                        a.target_version.as_str(),
-                        a.endpoint_epoch.as_str(),
-                        a.effective_proto,
-                    ));
+                    prev_seq_rtt = Some(a);
                 } else {
                     prev_seq_rtt = None;
                 }
@@ -1516,6 +1618,7 @@ pub fn summarize_attempts(
         unreachable,
         unknown_attempts,
         pair_count,
+        pair_source,
         connect_fail_pct,
         state,
         target_version: last.target_version.clone(),
@@ -1571,11 +1674,9 @@ pub fn summarize_carrier(
         };
     }
 
-    let cov_ok = coverage_pct.is_none_or(|c| c >= 60.0);
-    if summary.sent >= 3
+    if summary.sent >= 2
         && summary.timed >= 2
         && summary.pair_count >= 1
-        && cov_ok
     {
         if let (Some(rtt), Some(jit), Some(loss)) =
             (summary.rtt_avg, summary.jitter_ms, summary.loss_pct)
@@ -1647,12 +1748,17 @@ pub fn aggregate_probes(
         .collect();
     scheduled.sort_by(|a, b| a.t_ms.cmp(&b.t_ms).then_with(|| a.seq.cmp(&b.seq)));
 
-    // 窗前最近一次成功试次（仅用于窗口起始抖动配对）
+    // Preserve the latest predecessor, including failures, so gaps never bridge errors.
     let mut pre_ok: Tri<Option<&ProbeAttempt>> = Tri::default();
-    for a in attempts.iter().filter(|a| !a.is_trial && a.t_ms < spec.start_ms && a.outcome == AttemptOutcome::Ok && a.rtt_us.is_some()) {
+    for a in attempts.iter().filter(|a| !a.is_trial && a.t_ms < spec.start_ms) {
         let slot = pre_ok.get_mut(a.carrier);
-        if slot.is_none_or(|cur| a.t_ms > cur.t_ms) {
+        if slot.is_none_or(|cur| a.t_ms > cur.t_ms || (a.t_ms == cur.t_ms && a.seq > cur.seq)) {
             *slot = Some(a);
+        }
+    }
+    for carrier in Carrier::ALL {
+        if pre_ok.get(carrier).is_some_and(|a| a.outcome != AttemptOutcome::Ok || a.rtt_us.is_none()) {
+            *pre_ok.get_mut(carrier) = None;
         }
     }
 
@@ -1806,21 +1912,7 @@ pub fn aggregate_probes(
 
     // 逐桶构建 ProbeBucket，并计算同序列相邻桶 `deltaPrevMs`
     let mut prev_bucket_avg: Tri<Option<(f64, String, ProbeProto)>> = Tri::default();
-    type PrevOkSample = (u64, f64, String, String, ProbeProto);
-    let mut prev_ok_for_bucket: Tri<Option<PrevOkSample>> =
-        pre_ok.map(|_, opt| {
-            opt.and_then(|a| {
-                a.rtt_us.map(|us| {
-                    (
-                        a.seq,
-                        us as f64 / 1000.0,
-                        a.target_version.clone(),
-                        a.endpoint_epoch.clone(),
-                        a.effective_proto,
-                    )
-                })
-            })
-        });
+    let mut prev_ok_for_bucket = pre_ok;
 
     let mut buckets = Vec::with_capacity(bcount);
     let mut tcp_bucket_vals: Vec<f64> = Vec::new();
@@ -1839,33 +1931,27 @@ pub fn aggregate_probes(
             }
             // 若同桶跨 targetVersion，主槽取最新版本，旧版本保留在 parts
             let latest_ver = list[list.len() - 1].target_version.clone();
-            let mut latest_items = Vec::new();
-            let mut older_by_ver: BTreeMap<String, Vec<&ProbeAttempt>> = BTreeMap::new();
-            for &a in list {
-                if a.target_version == latest_ver {
-                    latest_items.push(a);
-                } else {
-                    older_by_ver.entry(a.target_version.clone()).or_default().push(a);
-                }
-            }
-            for (_, old_list) in older_by_ver {
-                if let Some(old_sample) = summarize_attempts(&old_list, None) {
-                    let from = old_list.first().map(|a| a.t_ms).unwrap_or(b_t);
-                    let to = old_list.last().map(|a| a.t_ms).unwrap_or(b_t);
+            let latest_start = list.iter().rposition(|a| a.target_version != latest_ver).map_or(0, |i| i + 1);
+            let latest_items = &list[latest_start..];
+            let mut part_start = 0;
+            while part_start < latest_start {
+                let version = &list[part_start].target_version;
+                let part_end = list[part_start..latest_start].iter()
+                    .position(|a| &a.target_version != version).map_or(latest_start, |i| part_start + i);
+                let old_list = &list[part_start..part_end];
+                if let Some(old_sample) = summarize_attempts(old_list, None) {
                     parts.push(ProbeBucketPart {
                         carrier,
-                        from,
-                        to,
+                        from: old_list[0].t_ms,
+                        to: old_list[old_list.len() - 1].t_ms,
                         sample: old_sample,
                     });
                 }
+                part_start = part_end;
             }
-
-            let prev_ctx = prev_ok_for_bucket
-                .get(carrier)
-                .as_ref()
-                .map(|(s, m, v, e, p)| (*s, *m, v.as_str(), e.as_str(), *p));
-            if let Some(mut cs) = summarize_attempts(&latest_items, prev_ctx) {
+            // Earlier target changes in this bucket break continuity with the preceding bucket.
+            let prev_ctx = if latest_start == 0 { *prev_ok_for_bucket.get(carrier) } else { None };
+            if let Some(mut cs) = summarize_attempts(latest_items, prev_ctx) {
                 if let Some(avg) = cs.rtt_avg {
                     if let Some((prev_avg, ref prev_ver, prev_proto)) = prev_bucket_avg.get(carrier) {
                         if *prev_ver == cs.target_version && *prev_proto == cs.effective_proto {
@@ -1877,24 +1963,10 @@ pub fn aggregate_probes(
                 } else {
                     *prev_bucket_avg.get_mut(carrier) = None;
                 }
-                // 更新桶尾成功试次供下一桶起始抖动配对
-                if let Some(last_ok) = latest_items
-                    .iter()
-                    .rev()
-                    .find(|a| a.outcome == AttemptOutcome::Ok && a.rtt_us.is_some())
-                {
-                    if let Some(us) = last_ok.rtt_us {
-                        *prev_ok_for_bucket.get_mut(carrier) = Some((
-                            last_ok.seq,
-                            us as f64 / 1000.0,
-                            last_ok.target_version.clone(),
-                            last_ok.endpoint_epoch.clone(),
-                            last_ok.effective_proto,
-                        ));
-                    }
-                } else {
-                    *prev_ok_for_bucket.get_mut(carrier) = None;
-                }
+                // Only the last attempt can carry continuity into the next bucket.
+                *prev_ok_for_bucket.get_mut(carrier) = list.last().copied().filter(|a| {
+                    a.outcome == AttemptOutcome::Ok && a.rtt_us.is_some()
+                });
                 *samples_tri.get_mut(carrier) = Some(cs);
             }
         }
@@ -2667,6 +2739,8 @@ mod tests {
             carrier: Carrier::Ct,
             t_ms: 1_800_000_000_000 + seq * 60_000,
             seq,
+            carrier_seq: None,
+            session_epoch: None,
             outcome: out,
             rtt_us: rtt_ms.map(|m| m * 1000),
             target_version: "tv-1".into(),
@@ -2714,15 +2788,94 @@ mod tests {
     }
 
     #[test]
+    fn t6_carrier_sequence_and_legacy_time_pairing_reject_discontinuities() {
+        let make = |index: u64| ProbeAttempt {
+            carrier: Carrier::Ct, t_ms: 1_800_000_000_000 + index * 60_000,
+            seq: index * 3 + 1, carrier_seq: None, session_epoch: None,
+            outcome: AttemptOutcome::Ok, rtt_us: Some((10 + index * 5) * 1000),
+            target_version: "target1".into(), endpoint_epoch: "endpoint1".into(),
+            effective_proto: ProbeProto::Tcping, family: "v4".into(), interval_ms: 60_000,
+            precision_ms: Some(0.1), is_trial: false,
+        };
+        let mut rows: Vec<_> = (0..3).map(make).collect();
+        let summarize = |rows: &[ProbeAttempt]| summarize_attempts(&rows.iter().collect::<Vec<_>>(), None).unwrap();
+        let old = summarize(&rows);
+        assert_eq!((old.pair_count, old.jitter_ms, old.pair_source.as_deref()), (2, Some(5.0), Some("time_fallback")));
+        assert!(summarize_carrier(&rows[..2].iter().collect::<Vec<_>>(), 80, 15).score.is_some());
+        for (i, row) in rows.iter_mut().enumerate() {
+            row.carrier_seq = Some(i as u64 + 1);
+            row.session_epoch = Some("session1".into());
+        }
+        assert_eq!(summarize(&rows).pair_source.as_deref(), Some("carrier_seq"));
+        rows[1].outcome = AttemptOutcome::Timeout;
+        rows[1].rtt_us = None;
+        assert_eq!(summarize(&rows).pair_count, 0);
+        rows[1] = make(1);
+        rows[1].carrier_seq = Some(2);
+        rows[1].session_epoch = Some("session2".into());
+        assert_eq!(summarize(&rows).pair_count, 0);
+        rows[1].session_epoch = Some("session1".into());
+        rows[1].target_version = "target2".into();
+        assert_eq!(summarize(&rows).pair_count, 0);
+        let mut far = make(6);
+        far.t_ms += 1;
+        assert_eq!(summarize(&[make(0), far]).pair_count, 0);
+        let spec = bucket_spec(WindowId::M15, 1_800_000_180_000);
+        let mut before = make(0);
+        let mut failure = make(1);
+        let mut current = make(2);
+        before.t_ms = spec.start_ms - 60_000;
+        failure.t_ms = spec.start_ms - 30_000;
+        failure.outcome = AttemptOutcome::Timeout;
+        failure.rtt_us = None;
+        current.t_ms = spec.start_ms + 1_000;
+        let aggregate = |rows: &[ProbeAttempt]| aggregate_probes(rows, &[], &spec, 80, "demo", "binding", "req", "frame", 500,
+            DataSource::Remote, &[], None, false, Vec::new(), None);
+        assert_eq!(aggregate(&[before.clone(), failure.clone(), current.clone()]).buckets[0].ct.as_ref().unwrap().pair_count, 0);
+        before.t_ms = spec.start_ms + 1_000;
+        failure.t_ms = spec.start_ms + 2_000;
+        current.t_ms = spec.start_ms + 31_000;
+        assert_eq!(aggregate(&[before, failure, current]).buckets[1].ct.as_ref().unwrap().pair_count, 0);
+    }
+
+    #[test]
+    fn stitching_requires_two_same_interface_samples_and_keeps_whole_slots() {
+        let spec = bucket_spec(WindowId::M15, 1_800_000_029_000);
+        let t = spec.end_ms - 30_000;
+        let make = |time, source, value| {
+            let mut f = MetricFrame::from_point(time, 10_000, source, false,
+                Some(value), None, None, Some(value), None);
+            f.iface = Some("eth0".into()); f
+        };
+        let remote = make(t, DataSource::Remote, 20.0);
+        let first = make(t + 1_000, DataSource::Local, 40.0);
+        let second = make(t + 11_000, DataSource::Local, 60.0);
+        assert_eq!(stitched_slots(&[remote.clone(), first.clone()], &spec)[0].cpu, Some(20.0));
+        let both = stitched_slots(&[remote.clone(), first.clone(), second.clone()], &spec);
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|f| f.source == DataSource::Merged));
+        let mut mismatch = second;
+        mismatch.iface = Some("eth1".into());
+        assert_eq!(stitched_slots(&[remote, first, mismatch], &spec)[0].cpu, Some(20.0));
+        let mut legacy = make(t - 30_000, DataSource::Remote, 20.0);
+        legacy.width_ms = 60_000;
+        legacy.covered_ms = 60_000;
+        let chosen = stitched_slots(&[legacy, make(t + 1000, DataSource::Local, 40.0), make(t + 11000, DataSource::Local, 60.0)], &spec);
+        assert_eq!(chosen.iter().filter(|f| f.t_ms >= t).count(), 2);
+        assert!(chosen.iter().filter(|f| f.t_ms >= t).all(|f| f.source == DataSource::Merged));
+    }
+
+    #[test]
     fn aggregate_telemetry_preserves_true_peaks_without_synthesizing_fake_timestamps() {
         let spec = bucket_spec(WindowId::M15, 1_800_000_029_000);
         let b_start = spec.end_ms - 30_000;
         // Three equal-weight 10s samples: 0, 900, 0 B/s -> mean 300, max 900 at middle timestamp
-        let frames = vec![
+        let mut frames = vec![
             MetricFrame::from_point(b_start + 1_000, 10_000, DataSource::Local, false, Some(10.0), Some(30.0), None, Some(0.0), Some(100.0)),
             MetricFrame::from_point(b_start + 11_000, 10_000, DataSource::Local, false, Some(50.0), Some(30.0), None, Some(900.0), Some(200.0)),
             MetricFrame::from_point(b_start + 21_000, 10_000, DataSource::Local, false, Some(10.0), Some(30.0), None, Some(0.0), Some(800.0)),
         ];
+        for frame in &mut frames { frame.iface = Some("eth0".into()); }
         let tf = aggregate_telemetry(
             &frames, &spec, "vps_main", "b1", "req1", "f1", 506, &[], None, None, false, vec![], None,
         );

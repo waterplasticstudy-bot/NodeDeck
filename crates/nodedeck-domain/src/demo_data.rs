@@ -335,14 +335,31 @@ pub fn demo_raw_metrics(node_id: &str, spec: &BucketSpec) -> (Vec<MetricFrame>, 
         }
         let phase = (t / 30_000) as f64 * 0.22 + (seed % 19) as f64 * 0.3;
         let cpu_base = if is_main { 14.2 } else if is_nat { 7.4 } else { 11.0 };
-        let mem_base = if is_main { 34.8 } else if is_nat { 31.2 } else { 28.4 };
+        let mem_base = if is_main { 20.4 } else if is_nat { 31.2 } else { 20.4 };
         let rx_base = if is_main { 4_200_000.0 } else if is_nat { 1_350_000.0 } else { 2_600_000.0 };
         let tx_base = if is_main { 3_850_000.0 } else if is_nat { 1_180_000.0 } else { 2_450_000.0 };
 
-        let burst = if seq.is_multiple_of(11) { 1.95 } else if seq.is_multiple_of(7) { 1.35 } else { 1.0 };
-        let cpu = (cpu_base + phase.sin() * 4.5 + (phase * 0.37).cos() * 2.1 + if burst > 1.5 { 8.5 } else { 0.0 })
-            .clamp(1.2, 94.0);
-        let mem = (mem_base + (phase * 0.14).sin() * 1.9).clamp(8.0, 92.0);
+        let is_last = t.saturating_add(step_ms) > spec.as_of_ms;
+        let burst = if is_last {
+            1.0
+        } else if seq.is_multiple_of(11) {
+            1.95
+        } else if seq.is_multiple_of(7) {
+            1.35
+        } else {
+            1.0
+        };
+        let cpu = if is_last {
+            cpu_base
+        } else {
+            (cpu_base + phase.sin() * 4.5 + (phase * 0.37).cos() * 2.1 + if burst > 1.5 { 8.5 } else { 0.0 })
+                .clamp(1.2, 94.0)
+        };
+        let mem = if is_last {
+            mem_base
+        } else {
+            (mem_base + (phase * 0.14).sin() * 1.9).clamp(8.0, 92.0)
+        };
         let rx = (rx_base * (0.48 + 0.42 * (phase * 0.45).sin().abs()) * burst).max(0.0);
         let tx = (tx_base * (0.42 + 0.38 * (phase * 0.39).cos().abs()) * if seq.is_multiple_of(13) { 1.8 } else { 1.0 }).max(0.0);
 
@@ -353,6 +370,7 @@ pub fn demo_raw_metrics(node_id: &str, spec: &BucketSpec) -> (Vec<MetricFrame>, 
             source: DataSource::Demo,
             epoch: "e1".into(),
             seq,
+            iface: Some("eth0".into()),
             coarse: false,
             cpu: Some((cpu * 10.0).round() / 10.0),
             cpu_min: Some(((cpu - 1.4).max(0.5) * 10.0).round() / 10.0),
@@ -433,9 +451,9 @@ pub fn demo_raw_probes(
                 (AttemptOutcome::Timeout, None)
             } else {
                 let peak_bump = if carrier == Carrier::Ct && (0.58..=0.82).contains(&rel) {
-                    24.0
+                    24.0 * (((rel - 0.58) / 0.24) * std::f64::consts::PI).sin().max(0.0)
                 } else if carrier == Carrier::Cm && rel >= 0.70 {
-                    11.0
+                    11.0 * (((rel - 0.70) / 0.30).min(1.0) * std::f64::consts::FRAC_PI_2).sin()
                 } else {
                     0.0
                 };
@@ -448,6 +466,8 @@ pub fn demo_raw_probes(
             };
 
             attempts.push(ProbeAttempt {
+                carrier_seq: None,
+                session_epoch: None,
                 carrier,
                 t_ms: t,
                 seq,
@@ -558,7 +578,7 @@ pub fn demo_overview(node_id: &str) -> Value {
                         "activeConnections": 2,
                         "upload": 6_420_000u64,
                         "download": 48_900_000u64,
-                        "sourceIPs": ["198.18.66.245", "198.18.70.233"],
+                        "sourceIPs": ["2001:db8:abcd:12::99", "2001:db8:abcd:99::1"],
                         "suspiciousHosts": []
                     },
                     "Bob": {
@@ -715,8 +735,8 @@ pub fn demo_audit() -> Value {
         "connections": [
             { "id": "c1", "user": "Alice", "host": "ai.example.com", "sourceIP": "192.0.2.15", "destIP": "198.51.100.44", "port": 443, "network": "tcp", "upload": 8_420_000, "download": 42_180_000, "inboundTag": "vless-reality-in" },
             { "id": "c2", "user": "Alice", "host": "api.example.com", "sourceIP": "198.51.100.77", "destIP": "203.0.113.88", "port": 443, "network": "tcp", "upload": 3_120_000, "download": 18_640_000, "inboundTag": "vless-reality-in" },
-            { "id": "c4", "user": "Me", "host": "cdn.example.com", "sourceIP": "198.18.66.245", "destIP": "203.0.113.12", "port": 443, "network": "tcp", "upload": 4_120_000, "download": 31_400_000, "inboundTag": "vless-reality-in" },
-            { "id": "c5", "user": "Me", "host": "docs.example.com", "sourceIP": "198.18.70.233", "destIP": "203.0.113.14", "port": 443, "network": "tcp", "upload": 2_300_000, "download": 17_500_000, "inboundTag": "vless-reality-in" },
+            { "id": "c4", "user": "Me", "host": "cdn.example.com", "sourceIP": "2001:db8:abcd:12::99", "destIP": "203.0.113.12", "port": 443, "network": "tcp", "upload": 4_120_000, "download": 31_400_000, "inboundTag": "vless-reality-in" },
+            { "id": "c5", "user": "Me", "host": "docs.example.com", "sourceIP": "2001:db8:abcd:99::1", "destIP": "203.0.113.14", "port": 443, "network": "tcp", "upload": 2_300_000, "download": 17_500_000, "inboundTag": "vless-reality-in" },
             { "id": "c3", "user": "Bob", "host": "git.example.com", "sourceIP": "192.0.2.28", "destIP": "203.0.113.99", "port": 443, "network": "tcp", "upload": 1_240_000, "download": 9_510_000, "inboundTag": "vless-reality-in" }
         ],
         "userSummary": {
@@ -724,7 +744,7 @@ pub fn demo_audit() -> Value {
                 "activeConnections": 2,
                 "upload": 6_420_000u64,
                 "download": 48_900_000u64,
-                "sourceIPs": ["198.18.66.245", "198.18.70.233"],
+                "sourceIPs": ["2001:db8:abcd:12::99", "2001:db8:abcd:99::1"],
                 "suspiciousHosts": []
             },
             "Alice": {
@@ -772,10 +792,10 @@ pub fn demo_audit() -> Value {
                     "monthDown": 139_800_000_000u64,
                     "peakConcurrentSubnets24h": 2,
                     "lastConcurrentAt": now.saturating_sub(10),
-                    "lastConcurrentIps": ["198.18.66.245", "198.18.70.233"],
+                    "lastConcurrentIps": ["2001:db8:abcd:12::99", "2001:db8:abcd:99::1"],
                     "recentIps": [
-                        { "ip": "198.18.66.245", "subnet": "198.18.66.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(21600), "lastSeen": now.saturating_sub(10), "hits": 142 },
-                        { "ip": "198.18.70.233", "subnet": "198.18.70.0/24", "isIpv6": false, "firstSeen": now.saturating_sub(7200), "lastSeen": now.saturating_sub(10), "hits": 58 }
+                        { "ip": "2001:db8:abcd:12::99", "subnet": "2001:db8:abcd:12::/64", "isIpv6": true, "firstSeen": now.saturating_sub(21600), "lastSeen": now.saturating_sub(10), "hits": 142 },
+                        { "ip": "2001:db8:abcd:99::1", "subnet": "2001:db8:abcd:99::/64", "isIpv6": true, "firstSeen": now.saturating_sub(7200), "lastSeen": now.saturating_sub(10), "hits": 58 }
                     ]
                 },
                 "Alice": {

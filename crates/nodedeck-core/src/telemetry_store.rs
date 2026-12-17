@@ -3,13 +3,15 @@
 use crate::config_store::resolve_panel_dir;
 use nodedeck_domain::audit_engine::NodeSharingSummary;
 use nodedeck_domain::constants::{
-    TELEMETRY_CACHE_FILE_NAME, TELEMETRY_LOCAL_MAX_BYTES, TELEMETRY_LOCAL_MAX_SAMPLES,
-    TELEMETRY_MERGE_BUCKET_MS,
+    ORPHAN_CACHE_TTL_MS, TELEMETRY_CACHE_FILE_NAME, TELEMETRY_CACHE_VERSION,
+    TELEMETRY_FUTURE_TOLERANCE_MS, TELEMETRY_GAP_BREAK_MS, TELEMETRY_LOCAL_MAX_BYTES,
+    TELEMETRY_LOCAL_MAX_SAMPLES, TELEMETRY_MERGE_BUCKET_MS, TELEMETRY_MIN_LEGACY_RATE_DELTA_MS,
+    TELEMETRY_SLOT_MS,
 };
 use nodedeck_domain::telemetry_agg::{AgentCaps, FleetPill};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,13 +19,21 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn cache_lock() -> &'static Mutex<()> {
     CACHE_LOCK.get_or_init(|| Mutex::new(()))
 }
 
+#[cfg(test)]
+thread_local! { static TEST_CACHE_PATH: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) }; }
+
 pub fn telemetry_cache_path() -> PathBuf {
+    #[cfg(test)]
+    if let Some(path) = TEST_CACHE_PATH.with(|path| path.borrow().clone()) {
+        return path;
+    }
     resolve_panel_dir().join(TELEMETRY_CACHE_FILE_NAME)
 }
 
@@ -48,6 +58,21 @@ pub struct TelemetrySample {
     pub rx: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tx: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bucket_start: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monotonic_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iface: Option<String>,
+    /// Earlier distinct acquisitions contributing to this UTC slot, never nested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_points: Option<Vec<TelemetrySample>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -98,6 +123,8 @@ pub struct TelemetryCacheSnapshot {
     pub version: u32,
     pub updated_at_ms: u64,
     pub cache_bytes: u64,
+    #[serde(default)]
+    pub generation: u64,
     pub nodes: BTreeMap<String, CachedNodeTelemetry>,
 }
 
@@ -147,118 +174,166 @@ pub fn extract_sample_from_overview(overview: &Value, time_ms: u64) -> Telemetry
         disk,
         rx,
         tx,
+        source: Some("local".into()),
+        bucket_start: Some(time_ms / TELEMETRY_SLOT_MS * (TELEMETRY_SLOT_MS / 1_000)),
+        monotonic_sec: net
+            .and_then(|n| n.get("monotonicSec"))
+            .or_else(|| overview.get("monotonicSec"))
+            .and_then(Value::as_f64),
+        agent_epoch: net
+            .and_then(|n| n.get("agentEpoch"))
+            .or_else(|| overview.get("agentEpoch"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        iface: net
+            .and_then(|n| n.get("iface"))
+            .or_else(|| overview.get("iface"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        ..Default::default()
     }
 }
 
-/// 跨长周期保峰降采样至上限点数（保留首尾与每桶最大吞吐/CPU 峰值，不裁掉 7 天曲线前段）。
-pub fn downsample_samples(samples: Vec<TelemetrySample>, limit: usize) -> Vec<TelemetrySample> {
-    if samples.len() <= limit || limit < 3 {
-        return samples;
-    }
-    let inner_buckets = limit - 2;
-    let first = samples[0].clone();
-    let last = samples[samples.len() - 1].clone();
-    let span = last.time.saturating_sub(first.time);
-    if span == 0 {
-        return samples.into_iter().take(limit).collect();
-    }
-    let middle = &samples[1..samples.len() - 1];
-    let mut out = Vec::with_capacity(limit);
-    out.push(first);
-    let chunk_size = (middle.len() as f64 / inner_buckets as f64).max(1.0);
-    for b in 0..inner_buckets {
-        let start = (b as f64 * chunk_size).floor() as usize;
-        let end = (((b + 1) as f64 * chunk_size).floor() as usize).min(middle.len());
-        if start >= end || start >= middle.len() {
-            continue;
-        }
-        let slice = &middle[start..end];
-        let mut rep = slice[slice.len() - 1].clone();
-        for s in slice {
-            rep.cpu = match (rep.cpu, s.cpu) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            rep.mem = match (rep.mem, s.mem) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            rep.disk = match (rep.disk, s.disk) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            rep.rx = match (rep.rx, s.rx) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-            rep.tx = match (rep.tx, s.tx) {
-                (Some(a), Some(b)) => Some(a.max(b)),
-                (a, b) => a.or(b),
-            };
-        }
-        out.push(rep);
-    }
-    out.push(last);
-    out
-}
-
-/// 合并远端历史与本机实时采样，按时间排序并以固定桶锚点去重（防止 5 秒等距采样连续滑动折叠）。
+/// C5: one representative per source and UTC slot. Legacy, unbucketed
+/// callers only deduplicate acquisitions within the short RPC retry window.
 pub fn merge_samples(
     base: &[TelemetrySample],
     incoming: &[TelemetrySample],
     limit: usize,
 ) -> Vec<TelemetrySample> {
-    let mut combined: Vec<TelemetrySample> = base
+    let mut combined: Vec<_> = base
         .iter()
-        .chain(incoming.iter())
+        .chain(incoming)
         .filter(|s| s.time > 0)
         .cloned()
         .collect();
-    combined.sort_by_key(|s| s.time);
+    combined.sort_by_key(|s| (s.time, s.seq));
     let mut merged: Vec<TelemetrySample> = Vec::with_capacity(combined.len());
-    let mut bucket_anchor: u64 = 0;
-    for item in combined {
-        if let Some(last) = merged.last_mut() {
-            if item.time.saturating_sub(bucket_anchor) < TELEMETRY_MERGE_BUCKET_MS {
-                if item.cpu.is_some() {
-                    last.cpu = item.cpu;
+    for mut sample in combined {
+        if let Some(previous) = merged.last_mut() {
+            let retry = previous.time / TELEMETRY_MERGE_BUCKET_MS
+                == sample.time / TELEMETRY_MERGE_BUCKET_MS;
+            let same_bucket = match (previous.bucket_start, sample.bucket_start) {
+                (Some(a), Some(b)) => a == b,
+                _ => retry,
+            };
+            let same_source = previous.source == sample.source
+                && previous.agent_epoch == sample.agent_epoch
+                && previous.iface == sample.iface;
+            if same_bucket && same_source {
+                if sample.seq >= previous.seq {
+                    // Keep original sub-samples for n/gap/peak computation. A
+                    // concurrent retry cannot add a second observation.
+                    let mut points = previous.slot_points.take().unwrap_or_default();
+                    if !retry && sample.seq != previous.seq {
+                        points.push(previous.clone());
+                    }
+                    if !points.is_empty() {
+                        sample.slot_points = Some(points);
+                    }
+                    sample.cpu = sample.cpu.or(previous.cpu);
+                    sample.mem = sample.mem.or(previous.mem);
+                    sample.disk = sample.disk.or(previous.disk);
+                    sample.rx = sample.rx.or(previous.rx);
+                    sample.tx = sample.tx.or(previous.tx);
+                    *previous = sample;
                 }
-                if item.mem.is_some() {
-                    last.mem = item.mem;
-                }
-                if item.disk.is_some() {
-                    last.disk = item.disk;
-                }
-                if item.rx.is_some() {
-                    last.rx = item.rx;
-                }
-                if item.tx.is_some() {
-                    last.tx = item.tx;
-                }
-                last.time = item.time;
                 continue;
             }
         }
-        bucket_anchor = item.time;
-        merged.push(item);
+        merged.push(sample);
     }
-    downsample_samples(merged, limit)
+    if merged.len() > limit {
+        merged.drain(..merged.len() - limit);
+    }
+    debug_assert!(merged.windows(2).all(|pair| pair[0].time <= pair[1].time));
+    merged
+}
+
+fn migrate_samples(samples: &[TelemetrySample], now: u64) -> Vec<TelemetrySample> {
+    let mut ordered = samples.to_vec();
+    ordered.sort_by_key(|sample| sample.time);
+    let mut clean: Vec<TelemetrySample> = Vec::with_capacity(ordered.len());
+    for mut sample in ordered {
+        if sample.time == 0 || sample.time > now.saturating_add(TELEMETRY_FUTURE_TOLERANCE_MS) {
+            continue;
+        }
+        // B3 copies an earlier CPU/network peak into a later timestamp.
+        let copied_peak = sample.cpu.is_some_and(|cpu| cpu >= 99.0)
+            && sample
+                .rx
+                .into_iter()
+                .chain(sample.tx)
+                .any(|rate| rate >= 1024 * 1024)
+            && clean.iter().any(|previous| {
+                sample.time.saturating_sub(previous.time) > TELEMETRY_GAP_BREAK_MS
+                    && previous.cpu == sample.cpu
+                    && previous.rx == sample.rx
+                    && previous.tx == sample.tx
+            });
+        if copied_peak {
+            continue;
+        }
+        if clean.last().is_some_and(|previous| {
+            sample.time.saturating_sub(previous.time) < TELEMETRY_MIN_LEGACY_RATE_DELTA_MS
+        }) {
+            continue;
+        }
+        sample.seq = Some(clean.len() as u64 + 1);
+        sample.source.get_or_insert_with(|| "local".into());
+        sample.bucket_start = Some(sample.time / TELEMETRY_SLOT_MS * (TELEMETRY_SLOT_MS / 1_000));
+        clean.push(sample);
+    }
+    merge_samples(&[], &clean, TELEMETRY_LOCAL_MAX_SAMPLES)
+}
+
+fn empty_snapshot() -> TelemetryCacheSnapshot {
+    TelemetryCacheSnapshot {
+        version: TELEMETRY_CACHE_VERSION,
+        generation: CACHE_GENERATION.load(Ordering::Acquire),
+        ..Default::default()
+    }
 }
 
 fn read_cache_disk(path: &PathBuf) -> TelemetryCacheSnapshot {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return TelemetryCacheSnapshot {
-            version: 1,
-            ..Default::default()
-        };
+    let Ok(raw) = fs::read(path) else {
+        return empty_snapshot();
     };
-    let mut snap = serde_json::from_str::<TelemetryCacheSnapshot>(&raw).unwrap_or_else(|_| {
-        TelemetryCacheSnapshot {
-            version: 1,
-            ..Default::default()
+    let Ok(mut snap) = serde_json::from_slice::<TelemetryCacheSnapshot>(&raw) else {
+        let mut backup = path.with_file_name("telemetry_cache.v1.bak");
+        if backup.exists() {
+            backup = path.with_file_name(format!(
+                "telemetry_cache.v1.{}.bak",
+                uuid::Uuid::new_v4().simple()
+            ));
         }
-    });
+        if let Err(error) = fs::rename(path, &backup) {
+            eprintln!("NodeDeck cache archive failed: {error}");
+            return empty_snapshot();
+        }
+        let mut rebuilt = empty_snapshot();
+        if let Err(error) = write_cache_disk(path, &mut rebuilt) {
+            eprintln!("NodeDeck cache rebuild failed: {error}");
+        }
+        return rebuilt;
+    };
+    CACHE_GENERATION.fetch_max(snap.generation, Ordering::AcqRel);
+    snap.generation = CACHE_GENERATION.load(Ordering::Acquire);
     snap.cache_bytes = raw.len() as u64;
+    if snap.version < TELEMETRY_CACHE_VERSION {
+        let mut dropped = 0;
+        let now = now_ms();
+        for node in snap.nodes.values_mut() {
+            let clean = migrate_samples(&node.samples, now);
+            dropped += node.samples.len().saturating_sub(clean.len());
+            node.samples = clean;
+            node.overview = node.overview.as_ref().map(sanitize_overview_for_cache);
+        }
+        eprintln!("NodeDeck cache v1 -> v2 migration dropped {dropped} samples");
+        if let Err(error) = write_cache_disk(path, &mut snap) {
+            eprintln!("NodeDeck cache migration write failed: {error}");
+        }
+    }
     snap
 }
 
@@ -266,7 +341,7 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {e}"))?;
     }
-    snap.version = 1;
+    snap.version = TELEMETRY_CACHE_VERSION;
     snap.updated_at_ms = now_ms();
 
     // 严格遵守单节点上限与总文件 4 MB 硬上限，超限时逐级裁剪：最旧采样 -> 全部采样 -> 冷节点快照。
@@ -310,7 +385,18 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     if body.len() > TELEMETRY_LOCAL_MAX_BYTES {
         return Err("本机监控缓存超出 4 MiB 硬上限且无可裁剪项".into());
     }
-    snap.cache_bytes = body.len() as u64;
+    loop {
+        snap.cache_bytes = body.len() as u64;
+        let updated = serde_json::to_string(snap).map_err(|e| format!("序列化缓存失败: {e}"))?;
+        if updated.len() == body.len() {
+            body = updated;
+            break;
+        }
+        body = updated;
+    }
+    if body.len() > TELEMETRY_LOCAL_MAX_BYTES {
+        return Err("本机监控缓存超出 4 MiB 硬上限".into());
+    }
 
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
@@ -335,6 +421,14 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     Ok(())
 }
 
+pub fn cache_generation() -> u64 {
+    // Initialize once from the disk header. A poll must not deserialize the
+    // entire four-MiB cache just to take a generation ticket.
+    static INITIALIZED: OnceLock<()> = OnceLock::new();
+    INITIALIZED.get_or_init(|| { load_telemetry_cache(); });
+    CACHE_GENERATION.load(Ordering::Acquire)
+}
+
 pub fn load_telemetry_cache() -> TelemetryCacheSnapshot {
     let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     read_cache_disk(&telemetry_cache_path())
@@ -350,12 +444,16 @@ pub fn record_overview_snapshot(
     node_id: &str,
     overview: &Value,
     sharing: Option<NodeSharingSummary>,
+    generation: u64,
 ) {
     let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = telemetry_cache_path();
     let mut snap = read_cache_disk(&path);
+    if snap.generation != generation {
+        return;
+    }
     let ts = now_ms();
-    let sample = extract_sample_from_overview(overview, ts);
+    let mut sample = extract_sample_from_overview(overview, ts);
     let storage_health = overview.get("storageHealth").cloned();
     let entry = snap
         .nodes
@@ -375,7 +473,23 @@ pub fn record_overview_snapshot(
     if storage_health.is_some() {
         entry.storage_health = storage_health;
     }
-    entry.samples = merge_samples(&entry.samples, &[sample], TELEMETRY_LOCAL_MAX_SAMPLES);
+    // Clock rollback cannot rewrite an earlier observation's timestamp.
+    if entry
+        .samples
+        .last()
+        .is_none_or(|previous| sample.time >= previous.time)
+    {
+        sample.seq = Some(
+            entry
+                .samples
+                .iter()
+                .filter_map(|point| point.seq)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+        );
+        entry.samples = merge_samples(&entry.samples, &[sample], TELEMETRY_LOCAL_MAX_SAMPLES);
+    }
     let _ = write_cache_disk(&path, &mut snap);
 }
 
@@ -384,10 +498,14 @@ pub fn record_probe_summary_snapshot(
     node_id: &str,
     pill: Option<FleetPill>,
     caps: Option<AgentCaps>,
+    generation: u64,
 ) {
     let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = telemetry_cache_path();
     let mut snap = read_cache_disk(&path);
+    if snap.generation != generation {
+        return;
+    }
     let entry = snap
         .nodes
         .entry(node_id.to_string())
@@ -396,6 +514,7 @@ pub fn record_probe_summary_snapshot(
             ..Default::default()
         });
     entry.node_id = node_id.to_string();
+    entry.updated_at_ms = now_ms();
     if pill.is_some() {
         entry.probe_summary = pill;
     }
@@ -405,10 +524,13 @@ pub fn record_probe_summary_snapshot(
     let _ = write_cache_disk(&path, &mut snap);
 }
 
-pub fn record_overview_error(node_id: &str, error_msg: &str) {
+pub fn record_overview_error(node_id: &str, error_msg: &str, generation: u64) {
     let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = telemetry_cache_path();
     let mut snap = read_cache_disk(&path);
+    if snap.generation != generation {
+        return;
+    }
     let ts = now_ms();
     let entry = snap
         .nodes
@@ -418,6 +540,7 @@ pub fn record_overview_error(node_id: &str, error_msg: &str) {
             ..Default::default()
         });
     entry.node_id = node_id.to_string();
+    entry.updated_at_ms = ts;
     entry.last_error = Some(error_msg.to_string());
     entry.last_error_at_ms = Some(ts);
     let _ = write_cache_disk(&path, &mut snap);
@@ -427,10 +550,14 @@ pub fn record_audit_snapshot(
     node_id: &str,
     sharing: NodeSharingSummary,
     storage_health: Option<Value>,
+    generation: u64,
 ) {
     let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = telemetry_cache_path();
     let mut snap = read_cache_disk(&path);
+    if snap.generation != generation {
+        return;
+    }
     let entry = snap
         .nodes
         .entry(node_id.to_string())
@@ -439,7 +566,8 @@ pub fn record_audit_snapshot(
             ..Default::default()
         });
     entry.node_id = node_id.to_string();
-    entry.audit_updated_at_ms = Some(now_ms());
+    entry.updated_at_ms = now_ms();
+    entry.audit_updated_at_ms = Some(entry.updated_at_ms);
     entry.sharing = Some(sharing);
     if storage_health.is_some() {
         entry.storage_health = storage_health;
@@ -451,6 +579,7 @@ pub fn clear_telemetry_cache(node_id: Option<&str>) -> Result<TelemetryCacheSnap
     let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
     let path = telemetry_cache_path();
     let mut snap = read_cache_disk(&path);
+    snap.generation = snap.generation.saturating_add(1);
     match node_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => {
             snap.nodes.remove(id);
@@ -459,8 +588,67 @@ pub fn clear_telemetry_cache(node_id: Option<&str>) -> Result<TelemetryCacheSnap
             snap.nodes.clear();
         }
     }
-    write_cache_disk(&path, &mut snap)?;
+    if snap.nodes.is_empty() {
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("清空本机缓存失败: {e}")),
+        }
+        snap.cache_bytes = 0;
+        snap.updated_at_ms = now_ms();
+    } else {
+        write_cache_disk(&path, &mut snap)?;
+    }
+    CACHE_GENERATION.store(snap.generation, Ordering::Release);
     Ok(snap)
+}
+
+/// Called after configuration loading or by the six-hour maintenance task.
+pub fn prune_orphan_nodes(valid: &HashSet<String>, active: &HashSet<String>) {
+    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = telemetry_cache_path();
+    let mut snap = read_cache_disk(&path);
+    let before = snap.nodes.len();
+    retain_live_nodes(&mut snap, valid, active, now_ms());
+    if snap.nodes.len() != before {
+        let _ = write_cache_disk(&path, &mut snap);
+    }
+}
+
+fn retain_live_nodes(
+    snap: &mut TelemetryCacheSnapshot,
+    valid: &HashSet<String>,
+    active: &HashSet<String>,
+    now: u64,
+) {
+    snap.nodes.retain(|id, node| {
+        valid.contains(id)
+            || active.contains(id)
+            || now.saturating_sub(node.updated_at_ms) <= ORPHAN_CACHE_TTL_MS
+    });
+}
+
+pub fn update_storage_health(node_id: &str, health: &Value, generation: u64) {
+    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = telemetry_cache_path();
+    let mut snap = read_cache_disk(&path);
+    if snap.generation != generation {
+        return;
+    }
+    let entry = snap
+        .nodes
+        .entry(node_id.into())
+        .or_insert_with(|| CachedNodeTelemetry {
+            node_id: node_id.into(),
+            ..Default::default()
+        });
+    entry.updated_at_ms = now_ms();
+    entry.storage_health = Some(health.clone());
+    entry.probe_summary = None;
+    if let Some(overview) = entry.overview.as_mut().and_then(Value::as_object_mut) {
+        overview.insert("storageHealth".into(), health.clone());
+    }
+    let _ = write_cache_disk(&path, &mut snap);
 }
 
 pub async fn clear_telemetry_cache_async(
@@ -477,56 +665,243 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn merge_samples_dedupes_close_timestamps_and_bounds_length() {
-        let a = vec![
-            TelemetrySample {
-                time: 10_000,
-                cpu: Some(5.0),
+    fn t4_fifo_361_720_721_preserves_original_time_and_peak() {
+        let samples: Vec<TelemetrySample> = (0..800u64)
+            .map(|index| TelemetrySample {
+                time: 1_000_000 + index * 10_000,
+                seq: Some(index + 1),
+                cpu: Some(if index == 150 { 100.0 } else { 2.0 }),
+                rx: Some(if index == 150 { 10_000_000 } else { 100 }),
                 ..Default::default()
-            },
-            TelemetrySample {
-                time: 70_000,
-                cpu: Some(8.0),
-                rx: Some(1024),
-                ..Default::default()
-            },
-        ];
-        let b = vec![TelemetrySample {
-            time: 12_000,
-            cpu: Some(6.0),
-            rx: Some(512),
+            })
+            .collect();
+        let mut stored = Vec::new();
+        for sample in &samples {
+            stored = merge_samples(
+                &stored,
+                std::slice::from_ref(sample),
+                TELEMETRY_LOCAL_MAX_SAMPLES,
+            );
+            assert_eq!(stored.last(), Some(sample));
+        }
+        assert_eq!(stored, samples[80..]);
+        assert_eq!(
+            stored.iter().find(|s| s.cpu == Some(100.0)).unwrap().time,
+            samples[150].time
+        );
+        let final_point = TelemetrySample {
+            time: samples[799].time + 10_000,
+            seq: Some(801),
             ..Default::default()
-        }];
-        let merged = merge_samples(&a, &b, 10);
-        assert_eq!(merged.len(), 2);
-        assert_eq!(merged[0].cpu, Some(6.0));
-        assert_eq!(merged[0].rx, Some(512));
-        assert_eq!(merged[1].time, 70_000);
+        };
+        let trimmed = merge_samples(&stored, &[final_point], TELEMETRY_LOCAL_MAX_SAMPLES);
+        assert_eq!(trimmed.len(), 720);
+        assert_eq!(trimmed.first(), Some(&samples[81]));
+        assert_eq!(merge_samples(&samples[..361], &[], 720).len(), 361);
+        assert_eq!(merge_samples(&samples[..720], &[], 720).len(), 720);
+        assert_eq!(
+            merge_samples(&samples[..721], &[], 720).first(),
+            Some(&samples[1])
+        );
+    }
 
-        // 12 consecutive 5-second samples must NOT collapse into 1 point!
-        let five_sec: Vec<TelemetrySample> = (0..12u64)
+    #[test]
+    fn merge_deduplicates_by_sequence_without_none_or_timestamp_rewrites() {
+        let old = TelemetrySample {
+            time: 10_000,
+            seq: Some(2),
+            cpu: Some(5.0),
+            rx: Some(100),
+            ..Default::default()
+        };
+        let new = TelemetrySample {
+            time: 11_000,
+            seq: Some(3),
+            cpu: Some(6.0),
+            ..Default::default()
+        };
+        let merged = merge_samples(std::slice::from_ref(&old), std::slice::from_ref(&new), 10);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].time, new.time);
+        assert_eq!(merged[0].rx, old.rx);
+        let stale = TelemetrySample {
+            time: 11_500,
+            seq: Some(1),
+            cpu: Some(100.0),
+            ..Default::default()
+        };
+        assert_eq!(merge_samples(&merged, &[stale], 10), merged);
+        let points = (0..12)
             .map(|i| TelemetrySample {
-                time: 100_000 + i * 5_000,
-                cpu: Some(10.0 + i as f64),
+                time: 120_000 + i * 5_000,
                 ..Default::default()
             })
-            .collect();
-        let preserved = merge_samples(&five_sec, &[], 360);
-        assert_eq!(preserved.len(), 12);
+            .collect::<Vec<_>>();
+        assert_eq!(merge_samples(&[], &points, 720).len(), 12);
+    }
 
-        // Downsampling preserves start & end timestamps across long range
-        let long_range: Vec<TelemetrySample> = (0..500u64)
-            .map(|i| TelemetrySample {
-                time: 1_000_000 + i * 60_000,
-                rx: Some(if i == 250 { 999_999 } else { 100 }),
+    #[test]
+    fn utc_slot_keeps_latest_seq_and_distinct_original_acquisitions() {
+        let points = [30_000, 40_000, 40_100, 50_000].map(|time| TelemetrySample {
+            time,
+            seq: Some(time),
+            cpu: Some(if time == 30_000 { 95.0 } else { 2.0 }),
+            bucket_start: Some(30),
+            ..Default::default()
+        });
+        let stored = merge_samples(&[], &points, TELEMETRY_LOCAL_MAX_SAMPLES);
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].time, 50_000);
+        let inner = stored[0].slot_points.as_ref().unwrap();
+        assert_eq!(inner, &[points[0].clone(), points[2].clone()]);
+        assert!(inner.iter().all(|point| point.slot_points.is_none()));
+    }
+
+    #[test]
+    fn t5_v1_migration_removes_future_duplicate_and_copied_peak() {
+        let now = 1_000_000;
+        let peak = TelemetrySample {
+            time: 100_000,
+            cpu: Some(100.0),
+            rx: Some(10_000_000),
+            ..Default::default()
+        };
+        let samples = vec![
+            TelemetrySample {
+                time: now + TELEMETRY_FUTURE_TOLERANCE_MS + 1,
                 ..Default::default()
-            })
-            .collect();
-        let ds = downsample_samples(long_range, 60);
-        assert_eq!(ds.len(), 60);
-        assert_eq!(ds.first().unwrap().time, 1_000_000);
-        assert_eq!(ds.last().unwrap().time, 1_000_000 + 499 * 60_000);
-        assert!(ds.iter().any(|s| s.rx == Some(999_999)));
+            },
+            TelemetrySample {
+                time: 200_000,
+                cpu: Some(2.0),
+                rx: Some(100),
+                ..Default::default()
+            },
+            TelemetrySample {
+                time: 200_100,
+                cpu: Some(3.0),
+                rx: Some(50_000_000),
+                ..Default::default()
+            },
+            TelemetrySample {
+                time: 500_000,
+                ..peak.clone()
+            },
+            peak.clone(),
+        ];
+        let clean = migrate_samples(&samples, now);
+        assert_eq!(clean.len(), 2);
+        assert_eq!(clean[0].time, peak.time);
+        assert_eq!(clean[1].time, 200_000);
+        assert_eq!(clean[1].rx, Some(100));
+        assert_eq!(clean[1].seq, Some(2));
+    }
+
+    #[test]
+    fn orphan_pruning_requires_all_three_conditions() {
+        let now = ORPHAN_CACHE_TTL_MS * 3;
+        let mut snap = empty_snapshot();
+        for (id, updated_at_ms) in [
+            ("removed", 0),
+            ("configured", 0),
+            ("active", 0),
+            ("recent", now),
+            ("boundary", now - ORPHAN_CACHE_TTL_MS),
+        ] {
+            snap.nodes.insert(
+                id.into(),
+                CachedNodeTelemetry {
+                    node_id: id.into(),
+                    updated_at_ms,
+                    ..Default::default()
+                },
+            );
+        }
+        retain_live_nodes(
+            &mut snap,
+            &HashSet::from(["configured".into()]),
+            &HashSet::from(["active".into()]),
+            now,
+        );
+        assert!(!snap.nodes.contains_key("removed"));
+        assert_eq!(snap.nodes.len(), 4);
+    }
+
+    #[test]
+    fn t10_clear_generation_discards_in_flight_writes_and_keeps_other_nodes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nodedeck-clear-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join(TELEMETRY_CACHE_FILE_NAME);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(path));
+        let generation = cache_generation();
+        let overview = json!({"cpu":{"percent":2.0},"network":{"iface":"eth0","rxBps":100}});
+        record_overview_snapshot("a", &overview, None, generation);
+        record_overview_snapshot("b", &overview, None, generation);
+        let cleared = clear_telemetry_cache(Some("a")).unwrap();
+        assert!(cleared.generation > generation);
+        record_overview_snapshot("a", &overview, None, generation);
+        record_overview_error("a", "stale", generation);
+        record_probe_summary_snapshot("a", None, None, generation);
+        record_audit_snapshot("a", Default::default(), None, generation);
+        update_storage_health("a", &json!({"guard":"none"}), generation);
+        let after_stale = load_telemetry_cache();
+        assert!(!after_stale.nodes.contains_key("a"));
+        assert!(after_stale.nodes.contains_key("b"));
+        record_overview_snapshot("a", &overview, None, cleared.generation);
+        assert!(load_telemetry_cache().nodes.contains_key("a"));
+        let empty = clear_telemetry_cache(None).unwrap();
+        assert!(empty.nodes.is_empty());
+        assert!(empty.generation > cleared.generation);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn corrupt_cache_is_archived_and_valid_v1_is_migrated_in_place() {
+        let tmp = std::env::temp_dir().join(format!(
+            "nodedeck-migration-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join(TELEMETRY_CACHE_FILE_NAME);
+        fs::write(&path, "invalid json").unwrap();
+        assert!(read_cache_disk(&path).nodes.is_empty());
+        assert_eq!(
+            fs::read_to_string(tmp.join("telemetry_cache.v1.bak")).unwrap(),
+            "invalid json"
+        );
+        assert_eq!(
+            serde_json::from_str::<TelemetryCacheSnapshot>(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .version,
+            TELEMETRY_CACHE_VERSION
+        );
+        fs::write(&path, [0xff, 0xfe]).unwrap();
+        assert!(read_cache_disk(&path).nodes.is_empty());
+        assert_eq!(fs::read(tmp.join("telemetry_cache.v1.bak")).unwrap(), b"invalid json");
+        assert!(fs::read_dir(&tmp).unwrap().flatten().any(|entry| {
+            entry.path().extension().is_some_and(|ext| ext == "bak")
+                && fs::read(entry.path()).unwrap() == [0xff, 0xfe]
+        }));
+        fs::write(
+            &path,
+            json!({"version":1,"nodes":{"a":{"samples":[{"time":now_ms(),"cpu":2.0}]}}})
+                .to_string(),
+        )
+        .unwrap();
+        let snap = read_cache_disk(&path);
+        assert_eq!(snap.nodes["a"].samples.len(), 1);
+        assert_eq!(snap.nodes["a"].samples[0].source.as_deref(), Some("local"));
+        assert_eq!(
+            serde_json::from_str::<TelemetryCacheSnapshot>(&fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .version,
+            TELEMETRY_CACHE_VERSION
+        );
+        fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]

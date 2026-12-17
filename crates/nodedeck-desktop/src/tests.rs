@@ -41,7 +41,7 @@ fn launch_policy_and_legacy_tray_preference() {
     for (demo, isolated) in [(true, false), (true, true), (false, true)] {
         assert!(!single_instance(demo, isolated));
     }
-    assert_eq!(window_title(true), "NodeDeck v2.1 (Demo)");
+    assert_eq!(window_title(true), "NodeDeck v2.2 (Demo)");
     let old: AppConfig = serde_json::from_value(json!({"closeToTray":false})).unwrap();
     assert!(!old.close_to_tray);
     assert_eq!(json!(old)["minimizeToTray"], false);
@@ -127,6 +127,20 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         json!([])
     );
 
+    let monitoring = call(
+        "set_monitoring_config",
+        json!({"monitoring": {"backgroundEnabled":false,"idleIntervalSec":1,"maxMonitoredNodes":99}}),
+    );
+    assert_eq!(monitoring["monitoring"]["backgroundEnabled"], false);
+    assert_eq!(monitoring["monitoring"]["idleIntervalSec"], 15);
+    assert_eq!(monitoring["monitoring"]["maxMonitoredNodes"], 16);
+    let latency = call(
+        "get_local_link_latency",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"includeTcp":true}),
+    );
+    assert!(latency["sshRttMs"].is_number());
+    assert!(latency["tcpHandshakeMs"].is_number());
+    assert!(latency["measuredAtSec"].is_number());
     let constants = call("domain_get_constants", empty.clone());
     assert_eq!(
         constants["antiLocationDomains"].as_array().unwrap().len(),
@@ -280,11 +294,27 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     );
     assert_eq!(sub["generation"], 1);
 
-    call(
-        "clear_telemetry_cache",
-        json!({"nodeId":MAIN_VPS_NODE_ID}),
+    let pruned = call(
+        "prune_remote_history",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"scope":"probes"}),
     );
-    call("fetch_overview", node.clone());
+    assert_eq!(pruned["applied"], true);
+    assert_eq!(pruned["storageHealth"]["v3ProbeBytes"], 0);
+    assert!(invoke(
+        &window,
+        "prune_remote_history",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"scope":"invalid"})
+    )
+    .is_err());
+    let cleared = call("clear_telemetry_cache", json!({"nodeId":MAIN_VPS_NODE_ID}));
+    assert_eq!(cleared["generation"], 1);
+    assert!(cleared["nodes"].get(MAIN_VPS_NODE_ID).is_none());
+    let legacy_overview = call("fetch_overview", node.clone());
+    let light_overview = call("fetch_overview", json!({"nodeId":MAIN_VPS_NODE_ID,"light":true,"force":true}));
+    assert_eq!(legacy_overview["light"], false);
+    assert_eq!(light_overview["light"], true);
+    assert_eq!(light_overview["generation"], cleared["generation"]);
+    assert!(light_overview["rpcMs"].is_number());
     call("run_ipcheck", node.clone());
     call("switch_nat_exit", json!({"nodeId":nat,"code":"us"}));
     assert_eq!(
@@ -325,7 +355,7 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     );
     call(
         "save_member_policy",
-        json!({"nodeId":MAIN_VPS_NODE_ID,"member":"Me","trustMultiExit":false,"trustedCidrs":[{"network":"198.18.64.0/16","note":"home"}]}),
+        json!({"nodeId":MAIN_VPS_NODE_ID,"member":"Me","trustMultiExit":false,"trustedCidrs":[{"network":"198.51.100.0/24","note":"home"}]}),
     );
     call(
         "configure_audit",

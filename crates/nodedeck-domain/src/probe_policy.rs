@@ -565,8 +565,8 @@ mod tests {
             ("probe.example.com".to_string(), "domain")
         );
         assert_eq!(
-            validate_probe_host("1.1.1.1", false).unwrap(),
-            ("1.1.1.1".to_string(), "v4")
+            validate_probe_host("192.0.2.11", true).unwrap(),
+            ("192.0.2.11".to_string(), "v4")
         );
     }
 
@@ -581,18 +581,18 @@ mod tests {
             })
         };
         let tcp_v4 = Tri {
-            ct: make("1.1.1.1", ProbeProto::Tcping),
-            cu: make("8.8.8.8", ProbeProto::Tcping),
-            cm: make("9.9.9.9", ProbeProto::Tcping),
+            ct: make("192.0.2.11", ProbeProto::Tcping),
+            cu: make("198.51.100.12", ProbeProto::Tcping),
+            cm: make("203.0.113.13", ProbeProto::Tcping),
         };
         let est_v4 = estimate_monthly_probe_bytes(&tcp_v4, ProbeCadenceMode::Budget20m);
         assert_eq!(est_v4, 17_141_760);
         assert!(est_v4 < PROBE_MONTHLY_BUDGET_BYTES);
 
         let icmp = Tri {
-            ct: make("1.1.1.1", ProbeProto::Icmp),
-            cu: make("8.8.8.8", ProbeProto::Icmp),
-            cm: make("9.9.9.9", ProbeProto::Icmp),
+            ct: make("192.0.2.11", ProbeProto::Icmp),
+            cu: make("198.51.100.12", ProbeProto::Icmp),
+            cm: make("203.0.113.13", ProbeProto::Icmp),
         };
         assert_eq!(
             estimate_monthly_probe_bytes(&icmp, ProbeCadenceMode::Budget20m),

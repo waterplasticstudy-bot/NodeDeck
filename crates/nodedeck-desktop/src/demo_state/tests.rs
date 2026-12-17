@@ -303,14 +303,26 @@ fn audit_connections_and_ledger_are_mutable() {
         .as_u64()
         .unwrap_or(0);
     state
-        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_member_month", Some("Alice"), None, None)
+        .manage_node_ledger(
+            MAIN_VPS_NODE_ID,
+            "reset_member_month",
+            Some("Alice"),
+            None,
+            None,
+        )
         .unwrap();
     let alice_after_rm = state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"].clone();
     assert_eq!(alice_after_rm["monthUp"], 0);
     assert_eq!(alice_after_rm["monthDown"], 0);
     assert_eq!(alice_after_rm["todayUp"].as_u64().unwrap_or(0), alice_today_before);
     state
-        .manage_node_ledger(MAIN_VPS_NODE_ID, "reset_user", Some("Alice"), Some("month"), None)
+        .manage_node_ledger(
+            MAIN_VPS_NODE_ID,
+            "reset_user",
+            Some("Alice"),
+            Some("month"),
+            None,
+        )
         .unwrap();
     assert_eq!(
         state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"]["users"]["Alice"]["upload"],
@@ -474,4 +486,58 @@ fn wizard_and_probe_helpers_produce_offline_reports() {
             > 0
     );
     assert_eq!(state.check_vps_ip(MAIN_VPS_NODE_ID).unwrap()["demo"], true);
+}
+
+#[test]
+fn v22_cache_generation_and_remote_pruning_are_independent() {
+    let mut state = DemoState::default();
+    let sibling = state.get_config().nat_nodes[0].id.clone();
+    let before = state.get_audit(MAIN_VPS_NODE_ID).unwrap()["ledger"].clone();
+    let snapshot = state
+        .clear_telemetry_cache(Some(MAIN_VPS_NODE_ID.into()))
+        .unwrap();
+    assert_eq!(snapshot.generation, 1);
+    assert!(!snapshot.nodes.contains_key(MAIN_VPS_NODE_ID));
+    assert!(snapshot.nodes.contains_key(&sibling));
+    assert!(state
+        .get_local_link_latency(MAIN_VPS_NODE_ID, Some(false))
+        .unwrap()
+        .tcp_handshake_ms
+        .is_none());
+    let sampled = state
+        .get_overview_with_options(MAIN_VPS_NODE_ID, true, true)
+        .unwrap();
+    assert_eq!(sampled["generation"], 1);
+    assert_eq!(sampled["light"], true);
+    assert!(state
+        .load_telemetry_cache()
+        .nodes
+        .contains_key(MAIN_VPS_NODE_ID));
+    state
+        .prune_remote_history(MAIN_VPS_NODE_ID, "probes")
+        .unwrap();
+    assert_eq!(
+        state.get_overview(MAIN_VPS_NODE_ID).unwrap()["storageHealth"]["v3ProbeBytes"],
+        0
+    );
+    assert!(!state
+        .fetch_node_history(MAIN_VPS_NODE_ID, 1)
+        .unwrap()
+        .samples
+        .is_empty());
+    assert_eq!(state.nodes[MAIN_VPS_NODE_ID].audit["ledger"], before);
+    state.prune_remote_history(MAIN_VPS_NODE_ID, "all").unwrap();
+    assert!(state
+        .fetch_node_history(MAIN_VPS_NODE_ID, 1)
+        .unwrap()
+        .samples
+        .is_empty());
+    let after = &state.nodes[MAIN_VPS_NODE_ID].audit["ledger"];
+    for (name, user) in before["users"].as_object().unwrap() {
+        for key in ["monthUp", "monthDown", "todayUp", "todayDown", "totalUp", "totalDown"] {
+            assert_eq!(after["users"][name][key], user[key]);
+        }
+    }
+    assert!(state.clear_telemetry_cache(Some("missing".into())).is_err());
+    assert_eq!(state.load_telemetry_cache().generation, 1);
 }

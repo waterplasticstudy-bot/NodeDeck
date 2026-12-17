@@ -12,7 +12,7 @@
 .terminal-tab-name { overflow: hidden; text-overflow: ellipsis; }
 .terminal-dot { width: 6px; height: 6px; background: var(--good); border-radius: var(--pill-radius); flex-shrink: 0; }
 .terminal-dot.exited { background: var(--muted); }
-.terminal-workspace { position: relative; display: flex; flex: 1; min-height: 300px; padding: 12px; overflow: hidden; border-radius: var(--radius); background: #12161f; border: 1px solid var(--line); box-shadow: var(--shadow); }
+.terminal-workspace { position: relative; display: flex; flex: 1; min-height: 300px; padding: 12px; overflow: hidden; border-radius: var(--radius); background: var(--terminal-surface); border: 1px solid var(--line); box-shadow: var(--shadow); }
 .terminal-pane { flex: 1; min-width: 0; min-height: 0; width: 100%; display: flex; }
 .terminal-pane[hidden] { display: none; }
 .terminal-host { width: 100%; min-width: 0; flex: 1; }
@@ -20,8 +20,8 @@
 .terminal-host .xterm { height: 100%; }
 .terminal-host .xterm-viewport { border-radius: var(--control-radius); }
 .terminal-empty { flex: 1; display: grid; place-items: center; min-height: 0; min-width: 0; overflow-wrap: anywhere; }
-.terminal-workspace .terminal-empty { color: #e6efff; }
-.terminal-workspace .terminal-empty .muted { color: #aabbd4; }
+.terminal-workspace .terminal-empty { color: var(--terminal-empty); }
+.terminal-workspace .terminal-empty .muted { color: var(--terminal-muted); }
 .terminal-status { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); }
 .terminal-status > span { overflow: hidden; text-overflow: ellipsis; }
 .terminal-snippets { flex-shrink: 0; }

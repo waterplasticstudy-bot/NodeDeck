@@ -19,6 +19,7 @@ import time
 import tempfile
 import urllib.request
 import uuid
+import threading
 
 # ---------- 集中常量定义（铁律 #2） ----------
 SINGBOX_BIN = "/usr/local/bin/sing-box"          # VPS sing-box 默认可执行文件路径
@@ -40,7 +41,7 @@ DISABLED_USERS_PATH = f"{SINGBOX_DIR}/disabled_users.json"  # 已暂停成员归
 BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
-SECURITY_CACHE_TTL_SEC = 60                      # 安全体检（UFW/fail2ban/last）缓存秒数
+SECURITY_CACHE_TTL_SEC = 300                      # 安全体检（UFW/fail2ban/last）缓存秒数
 # TCP/UDP 累计计数来自内核 SNMP，窗口仅比较同一探针进程内连续有效采样；重启或计数回退不推算窗口。
 TCP_SNMP_PATH = "/proc/net/snmp"                 # 只读 TCP/UDP 协议栈计数，不触发网络请求
 TCP_PROC_PATHS = ("/proc/net/tcp", "/proc/net/tcp6")  # 只读 TCP 连接状态表（ESTABLISHED/SYN_RECV/TIME_WAIT）
@@ -54,7 +55,7 @@ VIRTUAL_IFACE_PREFIXES = (
     "veth",
     "br-",
     "virbr",
-    "tailscale",
+    "tailscale", "zt", "utun", "cni", "flannel",
 )                                                # 识别物理主网卡时排除的虚拟/隧道接口前缀
 SSH_CONFIG_PATH = "/etc/ssh/sshd_config"          # sshd -T 不可用时的只读鉴权策略来源
 SSH_CONFIG_DROPIN_GLOB = "/etc/ssh/sshd_config.d/*.conf"  # 兼容发行版拆分的 SSH 配置
@@ -121,7 +122,19 @@ SUSPICIOUS_LOCATION_RE = re.compile(
     re.I,
 )
 
+_CPU_LOCK = threading.Lock()
+_MAINTENANCE_LOCK = threading.Lock()
+AGENT_EPOCH = uuid.uuid4().hex
+CPU_HISTORY_TTL_SEC = 90
+STORAGE_CACHE_TTL_SEC = 30
+CONTROL_TIMEOUT_SEC = 1.2
+V3_MAX_BYTES = 4 * 1024 * 1024
+
 STATE = {
+    "cpu_last_pct": None,
+    "cpu_last_ts": None,
+    "cpu_source": "jiffies",
+    "storage_cache": None,
     "cpu_prev": None,
     "tcp_prev": None,
     "sec_cache": None,
@@ -130,7 +143,7 @@ STATE = {
     "vnstat_data": None,
     "os_name": None,
     "sb_ver": None,
-    "iface": None,
+    "vnstat_iface": None,
 }
 
 
@@ -148,18 +161,51 @@ def read_cpu_stat():
     return parts[3] + parts[4], sum(parts)
 
 
+def _recent_cpu():
+    # B1: v3 compact x[0] is measured in tenths of a percent.
+    try:
+        with open(os.path.join(LEDGER_DIR, "v3", "metrics_history.jsonl"), "rb") as f:
+            f.seek(max(0, os.fstat(f.fileno()).st_size - 8192))
+            lines = f.readlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+            if row.get("v", 3) != 3 or not 0 <= time.time() - row["t"] <= CPU_HISTORY_TTL_SEC:
+                continue
+            value = float(row["x"][0]) / 10 if "x" in row else float(row["cpu"])
+            if 0 <= value <= 100:
+                return value
+        except (KeyError, ValueError, TypeError, IndexError, AttributeError):
+            continue
+    return None
+
+
 def get_cpu_pct():
-    now = read_cpu_stat()
-    prev = STATE["cpu_prev"]
-    STATE["cpu_prev"] = now
-    if prev is None:
-        time.sleep(0.12)
-        now2 = read_cpu_stat()
-        STATE["cpu_prev"] = now2
-        dt = max(1, now2[1] - now[1])
-        return round(100.0 * (1.0 - (now2[0] - now[0]) / dt), 1)
-    dt = max(1, now[1] - prev[1])
-    return round(100.0 * (1.0 - (now[0] - prev[0]) / dt), 1)
+    with _CPU_LOCK:
+        last = STATE["cpu_last_ts"]
+        if last is not None and time.monotonic() - last < 1:
+            return STATE["cpu_last_pct"], STATE["cpu_source"]
+        prev = STATE["cpu_prev"]
+        now = read_cpu_stat()
+        source = "jiffies"
+        if prev is None:
+            initial = _recent_cpu()
+            if initial is not None:
+                STATE["cpu_last_pct"] = initial
+                source = "history"
+            else:
+                prev = now
+                time.sleep(0.20)
+                now = read_cpu_stat()
+        if prev is not None:
+            total = now[1] - prev[1]
+            idle = now[0] - prev[0]
+            if total > 0 and 0 <= idle <= total:
+                STATE["cpu_last_pct"] = round(100.0 * (1 - idle / total), 1)
+        STATE.update(cpu_prev=now, cpu_last_ts=time.monotonic(), cpu_source=source)
+        return STATE["cpu_last_pct"], source
 
 
 def get_os_name():
@@ -298,11 +344,11 @@ def get_conntrack_info():
 
 
 def get_vnstat_monthly(iface):
-    """可选调用 vnstat 采集跨重启本月网卡累计流量（60 秒缓存，未装或无样本时返回 None）。"""
+    """可选调用 vnstat 采集跨重启本月网卡累计流量（120 秒缓存，未装或无样本时返回 None）。"""
     if not iface or not shutil.which("vnstat"):
         return None
     now = time.time()
-    if STATE["vnstat_data"] is not None and (now - STATE["vnstat_ts"]) < 60:
+    if iface == STATE["vnstat_iface"] and (now - STATE["vnstat_ts"]) < 120:
         return STATE["vnstat_data"]
     out, _, rc = run_cmd(["vnstat", "-i", iface, "--json", "m", "1"], timeout=3)
     result = None
@@ -326,6 +372,7 @@ def get_vnstat_monthly(iface):
                     }
         except Exception:
             result = None
+    STATE["vnstat_iface"] = iface
     STATE["vnstat_ts"] = now
     STATE["vnstat_data"] = result
     return result
@@ -335,36 +382,25 @@ def _is_virtual_iface(name):
     return not name or any(name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES)
 
 
-def get_iface():
-    """优先定位表 main 默认路由的物理主网卡，防止 WireGuard 全隧道场景误读隧道口。"""
-    if STATE["iface"]:
-        return STATE["iface"]
-    out, _, rc = run_cmd(["ip", "-4", "route", "show", "table", "main", "default"], timeout=3)
-    if rc == 0 and out:
-        for line in out.splitlines():
-            match = re.search(r"\bdev\s+(\S+)", line)
-            if match and not _is_virtual_iface(match.group(1)):
-                STATE["iface"] = match.group(1)
-                return STATE["iface"]
-    out, _, _ = run_cmd(["ip", "route", "get", "1.1.1.1"], timeout=3)
-    match = re.search(r"\bdev\s+(\S+)", out)
-    if match and not _is_virtual_iface(match.group(1)):
-        STATE["iface"] = match.group(1)
-        return STATE["iface"]
+def get_iface(route_path="/proc/net/route", dev_path="/proc/net/dev"):
+    # C3: prefer a physical default route, then the busiest physical interface.
+    available = {}
+    with open(dev_path, encoding="utf-8") as f:
+        for line in f:
+            name, _, raw = line.partition(":")
+            name = name.strip()
+            cols = raw.split()
+            if not _is_virtual_iface(name) and len(cols) >= 12:
+                available[name] = int(cols[0]) + int(cols[8])
     try:
-        with open("/proc/net/dev", "r", encoding="utf-8") as f:
-            for line in f.readlines()[2:]:
-                if ":" not in line:
-                    continue
-                cand = line.split(":", 1)[0].strip()
-                if not _is_virtual_iface(cand):
-                    STATE["iface"] = cand
-                    return STATE["iface"]
-    except Exception:
+        with open(route_path, encoding="utf-8") as f:
+            for line in f:
+                cols = line.split()
+                if len(cols) >= 2 and cols[1] == "00000000" and cols[0] in available:
+                    return cols[0]
+    except OSError:
         pass
-    if match:
-        STATE["iface"] = match.group(1)
-    return STATE["iface"] or ""
+    return max(available, key=available.get, default="")
 
 
 def _is_antichina_rule(rule):
@@ -716,7 +752,7 @@ def get_security_info(force=False):
     if not force and STATE["sec_cache"] and (now - STATE["sec_ts"] < SECURITY_CACHE_TTL_SEC):
         return STATE["sec_cache"]
 
-    ufw_out, _, _ = run_cmd(["ufw", "status"])
+    ufw_out, _, _ = run_cmd(["ufw", "status"], timeout=3)
     ufw_active = "Status: active" in ufw_out
     ufw_rules = [
         re.sub(r"\s+", " ", line.strip())
@@ -724,7 +760,7 @@ def get_security_info(force=False):
         if ("ALLOW" in line or "LIMIT" in line)
     ]
 
-    f2b_out, _, f2b_rc = run_cmd(["fail2ban-client", "status", "sshd"])
+    f2b_out, _, f2b_rc = run_cmd(["fail2ban-client", "status", "sshd"], timeout=3)
     f2b_curr, f2b_total = 0, 0
     if f2b_rc == 0:
         mc = re.search(r"Currently banned:\s*(\d+)", f2b_out)
@@ -734,7 +770,7 @@ def get_security_info(force=False):
         if mt:
             f2b_total = int(mt.group(1))
 
-    last_out, _, _ = run_cmd(["last", "-n", "6", "-F", "-w"])
+    last_out, _, _ = run_cmd(["last", "-n", "6", "-F", "-w"], timeout=3)
     recent_logins = [
         line.strip()
         for line in last_out.splitlines()
@@ -747,7 +783,7 @@ def get_security_info(force=False):
             "-c",
             "journalctl -u ssh -u sshd --since '24 hours ago' --no-pager 2>/dev/null "
             "| grep -Ec 'Failed password|Invalid user|authentication failure' || true",
-        ]
+        ], timeout=3
     )
     failed_24h = int(fail_out) if fail_out.isdigit() else 0
 
@@ -768,7 +804,8 @@ def get_security_info(force=False):
 
 
 def handle_overview(params):
-    cpu_pct = get_cpu_pct()
+    light = bool(params.get("light"))
+    cpu_pct, cpu_source = get_cpu_pct()
     mem = {}
     with open("/proc/meminfo", "r", encoding="utf-8") as f:
         for line in f:
@@ -795,8 +832,6 @@ def handle_overview(params):
                 continue
             name, rest = line.split(":", 1)
             name = name.strip()
-            if not iface and name != "lo":
-                iface = name
             if name == iface:
                 cols = rest.split()
                 if len(cols) >= 12:
@@ -810,6 +845,7 @@ def handle_overview(params):
                     tx_drops = int(cols[11])
                 break
 
+    sampled_at, monotonic = time.time(), time.monotonic()
     sb_show, _, _ = run_cmd(
         [
             "systemctl",
@@ -860,7 +896,7 @@ def handle_overview(params):
         cfg_summary["error"] = str(exc)
 
     member_live = None
-    if cfg_summary["clashApiEnabled"]:
+    if not light and cfg_summary["clashApiEnabled"]:
         try:
             audit = handle_audit({})
             member_live = {
@@ -872,9 +908,15 @@ def handle_overview(params):
         except Exception:
             member_live = None
 
-    wg_tunnel = get_wg_tunnel_info()
+    wg_tunnel = None if light else get_wg_tunnel_info()
     config_exists = os.path.isfile(CONFIG_PATH)
     return {
+        "light": light,
+        "cpuSource": cpu_source,
+        "agentEpoch": AGENT_EPOCH,
+        "serverTimeSec": sampled_at,
+        "monotonicSec": monotonic,
+        "iface": iface,
         "hostname": socket.gethostname(),
         "os": get_os_name(),
         "kernel": os.uname().release,
@@ -901,7 +943,10 @@ def handle_overview(params):
             "iface": iface,
             "rxBytes": rx_bytes,
             "txBytes": tx_bytes,
-            "timestamp": time.time(),
+            "timestamp": sampled_at,
+            "monotonicSec": monotonic,
+            "serverTimeSec": sampled_at,
+            "agentEpoch": AGENT_EPOCH,
             "tcpRetrans": get_tcp_retrans(),
             "nicDrops": {
                 "rxPackets": rx_packets,
@@ -912,15 +957,15 @@ def handle_overview(params):
                 "txErrs": tx_errs,
             },
             "udpStats": get_udp_stats(),
-            "tcpStates": get_tcp_states(),
+            "tcpStates": None if light else get_tcp_states(),
             "conntrack": get_conntrack_info(),
-            "monthlyBilled": get_vnstat_monthly(iface),
+            "monthlyBilled": None if light else get_vnstat_monthly(iface),
         },
         "singbox": {
             "installed": config_exists,
             "active": sb_active == "active",
             "status": sb_active if config_exists else "not_installed",
-            "version": get_sb_ver() if config_exists else "none",
+            "version": (STATE["sb_ver"] if light else get_sb_ver()) if config_exists else "none",
             "pid": sb_meta.get("MainPID", ""),
             "memoryBytes": int(sb_meta["MemoryCurrent"])
             if sb_meta.get("MemoryCurrent", "").isdigit()
@@ -930,8 +975,8 @@ def handle_overview(params):
         },
         "wgTunnel": wg_tunnel,
         "memberLive": member_live,
-        "storageHealth": _read_vps_storage_health(),
-        "security": get_security_info(force=bool(params.get("forceSecurity"))),
+        "storageHealth": _overview_storage_health(light),
+        "security": None if light else get_security_info(force=bool(params.get("forceSecurity"))),
     }
 
 
@@ -1185,6 +1230,15 @@ def _read_vps_ledger_status():
                 data = json.load(lf)
         except Exception:
             data = {}
+    # IP history lives inside the protected ledger. A cutoff removes it from
+    # reads immediately; only the ledger writer expires those rows on disk.
+    cutoff = _read_json_object(os.path.join(LEDGER_DIR, "ip_cutoff.json")).get("through", 0)
+    if cutoff:
+        for user in (data.get("users") or {}).values():
+            user["recentIps"] = [ip for ip in user.get("recentIps", []) if ip.get("lastSeen", 0) > cutoff]
+            if user.get("lastConcurrentAt", 0) <= cutoff:
+                user.update(peakConcurrentSubnets24h=0, lastConcurrentAt=0, lastConcurrentIps=[])
+        data["concurrentEvents"] = [e for e in data.get("concurrentEvents", []) if e.get("ts", 0) > cutoff]
     return {
         "version": int(data.get("version", 1) or 1),
         "installed": installed,
@@ -1197,7 +1251,51 @@ def _read_vps_ledger_status():
     }
 
 
-_METRICS_STAT_CACHE = {"key": None, "sample_count": 0, "oldest_ts": 0, "newest_ts": 0}
+_METRICS_STAT_CACHE = {}
+
+
+def _read_json_object(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f)
+            return value if isinstance(value, dict) else {}
+    except (ValueError, OSError):
+        return {}
+
+
+def _history_stats(path):
+    try:
+        stat = os.stat(path)
+        key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+        cached = _METRICS_STAT_CACHE.get(path)
+        if cached and cached[0] == key:
+            return cached[1]
+        def boundary(lines):
+            for line in lines:
+                try:
+                    return int(json.loads(line)["t"])
+                except (ValueError, KeyError, TypeError, OverflowError):
+                    continue
+            return 0
+
+        # Only decode the two boundaries, tolerating an incomplete final append.
+        with open(path, "rb") as f:
+            rows = f.read().splitlines()
+        first, last = boundary(rows), boundary(reversed(rows))
+        result = (stat.st_size, len(rows), first, last, int(stat.st_mtime) if last else 0)
+        _METRICS_STAT_CACHE[path] = (key, result)
+        return result
+    except (OSError, KeyError, ValueError, TypeError):
+        return (0, 0, 0, 0, 0)
+
+
+def _overview_storage_health(light):
+    cached = STATE["storage_cache"]
+    if light and cached and time.monotonic() - cached[0] < STORAGE_CACHE_TTL_SEC:
+        return cached[1]
+    health = _read_vps_storage_health()
+    STATE["storage_cache"] = (time.monotonic(), health)
+    return health
 
 
 def _read_vps_storage_health(ledger_status=None):
@@ -1213,45 +1311,32 @@ def _read_vps_storage_health(ledger_status=None):
     ledger_bytes = os.path.getsize(LEDGER_JSON_PATH) if os.path.isfile(LEDGER_JSON_PATH) else (
         os.path.getsize(LEDGER_FALLBACK_JSON_PATH) if os.path.isfile(LEDGER_FALLBACK_JSON_PATH) else 0
     )
-    metrics_bytes = os.path.getsize(METRICS_HISTORY_PATH) if os.path.isfile(METRICS_HISTORY_PATH) else 0
-    policy_bytes = os.path.getsize(STORAGE_POLICY_PATH) if os.path.isfile(STORAGE_POLICY_PATH) else 0
-    used_bytes = ledger_bytes + metrics_bytes + policy_bytes
-
-    sample_count = 0
-    oldest_ts = 0
-    newest_ts = 0
-    if os.path.isfile(METRICS_HISTORY_PATH):
-        try:
-            mst = os.stat(METRICS_HISTORY_PATH)
-            cache_key = (mst.st_mtime_ns, mst.st_size)
-            if _METRICS_STAT_CACHE["key"] == cache_key:
-                sample_count = _METRICS_STAT_CACHE["sample_count"]
-                oldest_ts = _METRICS_STAT_CACHE["oldest_ts"]
-                newest_ts = _METRICS_STAT_CACHE["newest_ts"]
-            else:
-                with open(METRICS_HISTORY_PATH, "r", encoding="utf-8", errors="ignore") as mf:
-                    first_line = ""
-                    last_line = ""
-                    for line in mf:
-                        s = line.strip()
-                        if not s:
-                            continue
-                        sample_count += 1
-                        if not first_line:
-                            first_line = s
-                        last_line = s
-                if first_line:
-                    oldest_ts = int(json.loads(first_line).get("t", 0) or 0)
-                if last_line:
-                    newest_ts = int(json.loads(last_line).get("t", 0) or 0)
-                _METRICS_STAT_CACHE["key"] = cache_key
-                _METRICS_STAT_CACHE["sample_count"] = sample_count
-                _METRICS_STAT_CACHE["oldest_ts"] = oldest_ts
-                _METRICS_STAT_CACHE["newest_ts"] = newest_ts
-        except Exception:
-            pass
+    # B6/C8: distinguish a live process from a fresh, non-empty stream.
+    root = os.path.join(LEDGER_DIR, "v3")
+    manifest = _read_json_object(os.path.join(root, "manifest.json"))
+    v2 = _history_stats(METRICS_HISTORY_PATH)
+    metrics = _history_stats(os.path.join(root, "metrics_history.jsonl"))
+    probes = _history_stats(os.path.join(root, "probe_history.jsonl"))
+    out, _, rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=3)
+    v3_active = rc == 0 and out.strip() == "active"
+    last_write = max(metrics[4], probes[4])
+    age = max(0, now_sec - last_write) if last_write else None
+    interval = manifest.get("intervalSec")
+    interval = interval if isinstance(interval, int) and interval > 0 else 60
+    if v3_active:
+        guard = "v3_healthy" if age is not None and age <= 3 * interval else "v3_zombie"
     else:
-        _METRICS_STAT_CACHE["key"] = None
+        guard = "v2_only" if installed and active and stale_sec <= LEDGER_STALE_SEC else "none"
+    metrics_bytes = v2[0] + metrics[0]
+    sample_count = v2[1] + metrics[1]
+    oldest_ts = min((t for t in (v2[2], metrics[2]) if t), default=0)
+    newest_ts = max(v2[3], metrics[3])
+    used_bytes = ledger_bytes + metrics_bytes + probes[0]
+    for path in (STORAGE_POLICY_PATH, os.path.join(root, "manifest.json")):
+        try:
+            used_bytes += os.path.getsize(path)
+        except OSError:
+            pass
 
     disk_free = 0
     disk_total = 0
@@ -1264,12 +1349,14 @@ def _read_vps_storage_health(ledger_status=None):
     except Exception:
         pass
 
-    max_bytes = int(policy["maxBytes"])
+    max_bytes = V3_MAX_BYTES if v3_active or metrics[0] or probes[0] else int(policy["maxBytes"])
     low_disk = (disk_total > 0 and (disk_free < LOW_DISK_FREE_BYTES or disk_pct >= HIGH_DISK_USED_PCT)) or bool(policy.get("lowDiskGuard"))
     near_limit = max_bytes > 0 and (used_bytes * 100 >= max_bytes * 85)
 
     problems = []
-    if not installed or not active:
+    if guard == "v3_zombie":
+        problems.append({"code": "v3_zombie", "severity": "warn", "message": "v3 守护 · 写入异常"})
+    elif not v3_active and (not installed or not active):
         problems.append({"code": "inactive", "severity": "warn", "message": "远端持久化采集守护未运行"})
     if installed and schema_ver < LEDGER_SCHEMA_VERSION:
         problems.append({"code": "legacy_v1", "severity": "warn", "message": "当前为旧版 v1 守护，建议一键升级 v2"})
@@ -1280,7 +1367,10 @@ def _read_vps_storage_health(ledger_status=None):
     if near_limit:
         problems.append({"code": "near_limit", "severity": "warn", "message": "历史文件接近配额上限，将自动滚动清理"})
 
-    if not installed or not active:
+    if v3_active:
+        guard_status = "ok" if guard == "v3_healthy" else "stale"
+        guard_msg = "v3 守护 · 历史正常" if guard == "v3_healthy" else "v3 守护 · 写入异常"
+    elif not installed or not active:
         guard_status = "inactive"
         guard_msg = "远端持久化采集守护未运行，关闭软件后无法记录历史曲线与离线共用"
     elif schema_ver < LEDGER_SCHEMA_VERSION:
@@ -1300,6 +1390,20 @@ def _read_vps_storage_health(ledger_status=None):
         guard_msg = "VPS 硬盘时序与防共用守护运行正常"
 
     return {
+        "guard": guard,
+        "totalBytes": used_bytes,
+        "v3Active": v3_active,
+        "v3MetricsBytes": metrics[0],
+        "v3ProbeBytes": probes[0],
+        "v3ProbeCount": probes[1],
+        "budgetUsedBytes": manifest.get("budgetUsedBytes", 0),
+        "v3ProbeLastWriteSec": probes[4] or None,
+        "v2LedgerInstalled": installed,
+        "v2LedgerBytes": ledger_bytes,
+        "v2MetricsBytes": v2[0],
+        "dbBytes": ledger_bytes,
+        "lastWriteAgeSec": age,
+        "daemonAck": _read_json_object(os.path.join(root, "ack.json")).get("applied"),
         "schemaVersion": schema_ver,
         "ledgerInstalled": installed,
         "ledgerActive": active,
@@ -2599,6 +2703,13 @@ def prune_ledger_ips(data, retention_days):
     now_sec = int(time.time())
     cutoff = now_sec - max(1, int(retention_days)) * 86400
     day_cutoff = now_sec - 86400
+    try:
+        with open(os.path.join(LEDGER_DIR, "ip_cutoff.json"), encoding="utf-8") as f:
+            through = int(json.load(f)["through"]) + 1
+        cutoff = max(cutoff, through)
+        day_cutoff = max(day_cutoff, through)
+    except (OSError, TypeError, KeyError, ValueError):
+        pass
     changed = False
     for st in data.get("users", {}).values():
         if not isinstance(st, dict):
@@ -2731,8 +2842,8 @@ def append_metric_sample(sys_state, active_conns, online_members, policy):
         sys_state["cpu"] = cpu_now
         cpu_pct = 0.0
         if cpu_prev is not None:
-            dt = max(1, cpu_now[1] - cpu_prev[1])
-            cpu_pct = round(100.0 * (1.0 - (cpu_now[0] - cpu_prev[0]) / dt), 1)
+            dt = cpu_now[1] - cpu_prev[1]
+            cpu_pct = round(100.0 * (1.0 - (cpu_now[0] - cpu_prev[0]) / dt), 1) if dt > 0 else None
 
         mem = {}
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
@@ -2995,6 +3106,152 @@ def handle_clash_info(_params):
     }
 
 
+def _put_control(path, body):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(body, f)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+@contextlib.contextmanager
+def directory_guard(path, timeout=0):
+    """Atomic mkdir also coordinates with the BusyBox writer (no flock required)."""
+    pid_file = os.path.join(path, "pid")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.mkdir(path, 0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise BlockingIOError("history operation in progress")
+            time.sleep(0.025)
+    try:
+        with open(pid_file, "x", encoding="ascii") as owner:
+            owner.write(str(os.getpid()) + "\n")
+        yield
+    finally:
+        try:
+            os.unlink(pid_file)
+        finally:
+            os.rmdir(path)
+
+
+def _rotate_v3(action):
+    # C7: the writer owns rename/reopen. Never signal old agents without
+    # SIGUSR1 support (the default disposition would terminate the daemon).
+    root = os.path.join(LEDGER_DIR, "v3")
+    if not os.path.isdir(root):
+        return True
+    if os.path.islink(root):
+        raise ValueError("不支持符号链接历史目录")
+    names = {"rotate_metrics": ("metrics",), "rotate_probes": ("probe",),
+             "rotate_all": ("metrics", "probe"), "reload_policy": ()}[action]
+    paths = [os.path.join(root, name + "_history.jsonl") for name in names]
+    if any(os.path.islink(path) for path in paths):
+        raise ValueError("不支持符号链接历史文件")
+    control = os.path.join(root, "control.json")
+    ack = os.path.join(root, "ack.json")
+    req = uuid.uuid4().hex
+    deadline = time.monotonic() + CONTROL_TIMEOUT_SEC
+    _put_control(control, {"reqId": req, "action": action, "expiresAt": time.time() + CONTROL_TIMEOUT_SEC})
+    try:
+        manifest = _read_json_object(os.path.join(root, "manifest.json"))
+        if manifest.get("controlVersion") == 1 or action == "reload_policy":
+            signal_name = "USR1" if manifest.get("controlVersion") == 1 else "HUP"
+            run_cmd(["systemctl", "kill", "--kill-who=main", "-s", signal_name, "nodedeck-telemetry"],
+                    timeout=CONTROL_TIMEOUT_SEC)
+        while True:
+            reply = _read_json_object(ack)
+            if reply.get("reqId") == req and reply.get("applied") is True:
+                for path in paths:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path + ".bak")
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.025, remaining))
+    finally:
+        if _read_json_object(control).get("reqId") == req:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(control)
+    try:
+        with directory_guard(os.path.join(root, ".history.guard")):
+            lock_path = os.path.join(root, ".history.lock")
+            if os.path.islink(lock_path):
+                raise ValueError("不支持符号链接历史锁")
+            with open(lock_path, "a+b") as lock:
+                if os.name == "posix":
+                    import fcntl
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if _read_json_object(ack).get("reqId") != req:
+                    _truncate_history(paths)
+    except BlockingIOError:
+        pass
+    return False
+
+
+def _truncate_history(paths):
+    for path in paths:
+        with contextlib.suppress(FileNotFoundError):
+            with open(path, "r+b", opener=lambda p, flags: os.open(p, flags | getattr(os, "O_NOFOLLOW", 0))) as f:
+                if os.fstat(f.fileno()).st_nlink != 1:
+                    raise ValueError("不支持硬链接历史文件")
+                f.truncate(0)
+
+
+def _maintain_history(action, params):
+    root = os.path.join(LEDGER_DIR, "v3")
+    if not os.path.isdir(root):
+        return _maintain_history_locked(action, params)
+    if os.path.islink(root):
+        raise ValueError("不支持符号链接历史目录")
+    with directory_guard(os.path.join(root, "control.lock")):
+        return _maintain_history_locked(action, params)
+
+
+def _maintain_history_locked(action, params):
+    policy = _load_storage_policy()
+    if action == "set_policy":
+        days = int(params.get("retentionDays") or HISTORY_DEFAULT_RETENTION_DAYS)
+        if days not in HISTORY_ALLOWED_RETENTION_DAYS:
+            raise ValueError(f"保留天数仅支持 {list(HISTORY_ALLOWED_RETENTION_DAYS)}")
+        policy["retentionDays"] = days
+    before = _read_vps_storage_health()
+    stop_ledger = before["ledgerActive"] and action != "prune_probes"
+    if stop_ledger and run_cmd(["systemctl", "stop", "nodedeck-ledger"], timeout=8)[2]:
+        raise RuntimeError("无法暂停 v2 账本守护")
+    try:
+        os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
+        if action in ("prune_metrics", "purge_history", "set_policy"):
+            keep = None if action == "set_policy" else 0
+            _prune_vps_metrics_file(policy["retentionDays"], policy["maxBytes"], keep_hours=keep)
+        if action in ("clear_ip_history", "purge_history"):
+            _put_control(os.path.join(LEDGER_DIR, "ip_cutoff.json"), {"through": int(time.time())})
+        if action != "prune_probes":
+            policy["lastPruneAt"] = int(time.time())
+            _save_storage_policy(policy)
+        control = {"prune_metrics": "rotate_metrics", "prune_probes": "rotate_probes",
+                   "purge_history": "rotate_all", "set_policy": "reload_policy"}.get(action)
+        applied = _rotate_v3(control) if control else True
+    finally:
+        STATE["storage_cache"] = None
+        if stop_ledger and run_cmd(["systemctl", "start", "nodedeck-ledger"], timeout=8)[2]:
+            raise RuntimeError("无法恢复 v2 账本守护")
+    health = _read_vps_storage_health()
+    health["daemonAck"] = applied
+    released = sum(before[key] - health[key] for key in ("metricsBytes", "v3ProbeBytes"))
+    return {"ok": True, "applied": applied, "bytesFreed": max(0, released),
+            "reason": None if applied else "daemon_no_ack",
+            "message": "已完成存储维护" if applied else "已下发待确认",
+            "storageHealth": health}
+
+
 def handle_ledger_manage(params):
     action = params.get("action", "")
     if action == "install":
@@ -3042,63 +3299,9 @@ def handle_ledger_manage(params):
             "storageHealth": _read_vps_storage_health(),
         }
 
-    if action in ("prune_metrics", "clear_ip_history", "purge_history", "set_policy"):
-        act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-ledger"], timeout=3)
-        was_active = act_rc == 0 and act_out.strip() == "active"
-        policy = _load_storage_policy()
-        if action == "set_policy":
-            days = int(params.get("retentionDays") or HISTORY_DEFAULT_RETENTION_DAYS)
-            if days not in HISTORY_ALLOWED_RETENTION_DAYS:
-                raise ValueError(f"保留天数仅支持 {list(HISTORY_ALLOWED_RETENTION_DAYS)}")
-            policy["retentionDays"] = days
-        if was_active and action in ("prune_metrics", "clear_ip_history", "purge_history"):
-            run_cmd(["systemctl", "stop", "nodedeck-ledger"], timeout=8)
-        try:
-            msg = "已完成存储维护"
-            if action in ("prune_metrics", "purge_history"):
-                _prune_vps_metrics_file(policy["retentionDays"], policy["maxBytes"], keep_hours=0)
-                policy["lastPruneAt"] = int(time.time())
-                policy["lowDiskGuard"] = False
-                _save_storage_policy(policy)
-                msg = "已清空 VPS 历史资源曲线（成员流量账本已保留）"
-            if action in ("clear_ip_history", "purge_history"):
-                if os.path.exists(LEDGER_JSON_PATH):
-                    try:
-                        with open(LEDGER_JSON_PATH, "r", encoding="utf-8") as f:
-                            loaded = json.load(f)
-                        if isinstance(loaded, dict):
-                            for st in (loaded.get("users") or {}).values():
-                                if isinstance(st, dict):
-                                    st["recentIps"] = []
-                                    st["peakConcurrentSubnets24h"] = 0
-                                    st["lastConcurrentAt"] = 0
-                                    st["lastConcurrentIps"] = []
-                            loaded["concurrentEvents"] = []
-                            loaded["updatedAt"] = int(time.time())
-                            tmp = LEDGER_JSON_PATH + ".tmp"
-                            with open(tmp, "w", encoding="utf-8") as wf:
-                                json.dump(loaded, wf, ensure_ascii=False, separators=(",", ":"))
-                                wf.write("\n")
-                            os.chmod(tmp, 0o600)
-                            os.replace(tmp, LEDGER_JSON_PATH)
-                    except Exception:
-                        pass
-                policy["lastPruneAt"] = int(time.time())
-                _save_storage_policy(policy)
-                msg = (
-                    "已清空 VPS 历史曲线与成员 IP 轨迹（累计流量账本已保留）"
-                    if action == "purge_history"
-                    else "已清空成员来源 IP 与并发共用历史（累计流量账本已保留）"
-                )
-            if action == "set_policy":
-                _prune_vps_metrics_file(policy["retentionDays"], policy["maxBytes"])
-                policy["lastPruneAt"] = int(time.time())
-                _save_storage_policy(policy)
-                msg = f"已更新历史保留策略为 {policy['retentionDays']} 天并完成即时滚动清理"
-        finally:
-            if was_active and action in ("prune_metrics", "clear_ip_history", "purge_history"):
-                run_cmd(["systemctl", "start", "nodedeck-ledger"], timeout=8)
-        return {"ok": True, "message": msg, "storageHealth": _read_vps_storage_health()}
+    if action in ("prune_metrics", "prune_probes", "clear_ip_history", "purge_history", "set_policy"):
+        with _MAINTENANCE_LOCK:
+            return _maintain_history(action, params)
 
     if action == "restart":
         _, stderr, rc = run_cmd(["systemctl", "restart", "nodedeck-ledger"], timeout=10)
@@ -3296,6 +3499,9 @@ def handle_telemetry_page(params):
         raise ValueError("不支持的时序流类型")
     from_sec = int(params.get("fromSec") or 0)
     to_sec = int(params.get("toSec") or int(time.time()) + 60)
+    if params.get("lookbackSec") is not None:
+        now = int(time.time())
+        from_sec, to_sec = now - max(0, int(params["lookbackSec"])), now + 5
     cursor_offset = max(0, int(params.get("cursor") or 0))
     max_rows = max(1, min(512, int(params.get("maxRows") or 512)))
     max_bytes = max(4096, min(131072, int(params.get("maxBytes") or 131072)))
@@ -3331,7 +3537,10 @@ def handle_telemetry_page(params):
                         rec = json.loads(s)
                     except Exception:
                         continue
-                    ts = int(rec.get("t", 0) or 0)
+                    try:
+                        ts = int(rec.get("t", 0) or 0)
+                    except (TypeError, ValueError, AttributeError):
+                        continue
                     if ts < from_sec or ts > to_sec:
                         continue
                     if fmt == "v2":
@@ -3352,7 +3561,7 @@ def handle_telemetry_page(params):
         "rows": rows,
         "nextCursor": next_cursor,
         "complete": complete,
-        "storageHealth": _read_vps_storage_health(),
+        "storageHealth": _overview_storage_health(True),
     }
 
 
@@ -3654,7 +3863,6 @@ HANDLERS = {
 }
 
 import concurrent.futures
-import threading
 
 _STDOUT_LOCK = threading.Lock()
 _POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)

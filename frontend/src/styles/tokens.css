@@ -1,5 +1,15 @@
 /* 主题及语义色（克制清透的 iOS 26 / 鸿蒙 NEXT 晶透玻璃体系）。尺寸、时序和断点由 uiConfig 注入。 */
 :root {
+  --fixed-white: #fff;
+  --fixed-black: #000;
+  --window-close-hover: #d5354e;
+  --terminal-surface: #12161f;
+  --terminal-empty: #e6efff;
+  --terminal-muted: #aabbd4;
+  --terminal-background: #00000000;
+  --terminal-foreground: #e5efff;
+  --terminal-cursor: #99c3ff;
+  --terminal-selection: #638ecb70;
   color-scheme: light;
   --font: "Segoe UI Variable Display", "Segoe UI Variable Text", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
@@ -19,6 +29,11 @@
   --aqua: #0d9488;
   --series-2: #64748b;
   /* 三网运营商身份色与图表结构 Tokens（与告警语义色严格隔离） */
+  --chart-mem: #475569;
+  --chart-sparkline: var(--accent);
+  --chart-stale-opacity: 0.6;
+  --probe-local-link: var(--ink);
+  --storage-bar-bg: rgba(15, 23, 42, 0.06);
   --chart-ct: #4f5bd5;
   --chart-cu: #0e9384;
   --chart-cm: #b23bb8;
@@ -89,6 +104,8 @@
   --danger-ink: #f87171;
   --aqua: #2dd4bf;
   --series-2: #94a3b8;
+  --chart-mem: #94a3b8;
+  --storage-bar-bg: rgba(255, 255, 255, 0.08);
   --chart-ct: #8f97ff;
   --chart-cu: #2dd4bf;
   --chart-cm: #e58cf2;

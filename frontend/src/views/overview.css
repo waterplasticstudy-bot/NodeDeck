@@ -153,13 +153,13 @@
   font-size: var(--fs-caption);
   white-space: nowrap;
 }
-.probe-score-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 11px; }
+.probe-score-bars { display: inline-flex; align-items: flex-end; gap: 2px; height: 8px; }
 .probe-score-seg {
   display: block;
   width: 3px;
-  height: 11px;
-  border-radius: 2px;
-  background: var(--track);
+  height: 8px;
+  border-radius: 1.5px;
+  background: var(--line);
   overflow: hidden;
 }
 .probe-score-seg > i {
@@ -167,10 +167,10 @@
   width: 100%;
   height: 100%;
   background: var(--tone);
-  transform-origin: bottom;
+  transform-origin: left center;
   transition: transform var(--normal) var(--spring);
 }
-.probe-score-text { font-weight: 600; letter-spacing: -.01em; }
+.probe-score-text { font-variant-numeric: tabular-nums; font-size: 12px; color: var(--ink); font-weight: 600; letter-spacing: -.01em; }
 
 /* 三网探针大屏（GlassProbeChart） */
 .probe-tab { gap: var(--gap); }
@@ -247,6 +247,7 @@
   touch-action: pan-y;
   outline: none;
   border-radius: var(--control-radius);
+  padding-bottom: 8px;
 }
 .probe-strip-label { font-size: 9.5px; fill: var(--muted); }
 .probe-tooltip { min-width: 224px; max-width: 248px; }
@@ -324,11 +325,59 @@
 .fleet-row {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(145px, 1.12fr) minmax(118px, .84fr) minmax(252px, 1.82fr) minmax(142px, 1.02fr) minmax(108px, .78fr) auto;
+  grid-template-columns: minmax(120px, 1.15fr) minmax(112px, .85fr) minmax(210px, 1.7fr) minmax(104px, 1fr) minmax(126px, .9fr) 132px auto;
   align-items: center;
-  gap: 11px;
-  padding: 15px 16px 15px 18px;
+  gap: 8px;
+  padding: 13px 12px 13px 14px;
   transition: background-color var(--fast), transform var(--fast) var(--spring);
+}
+.fleet-summary .glass-pill, .fleet-row .glass-pill { white-space: nowrap; }
+.fleet-row .glass-pill { font-size: var(--fs-caption); padding-inline: 6px; }
+.fleet-primary-hit, .fleet-col-probe > .truncate, .fleet-col-traffic > .truncate { max-width: 100%; }
+.fleet-over-quota { color: var(--warn-ink); }
+.fleet-row .fleet-col-probe > .truncate, .fleet-row .fleet-age { font-size: var(--fs-caption); white-space: nowrap; }
+.monitor-switch, .fleet-storage, .fleet-cache-meta { min-height: 28px; border-radius: var(--pill-radius); }
+.monitor-switch .glass-pill { transition: color var(--fast), background-color var(--fast); }
+.fleet-live .glass-sparkline { --tone: var(--chart-sparkline); }
+.monitor-switch .pill-dot { background: var(--muted); }
+.local-link.glass-pill {
+  font-size: 12px; color: var(--probe-local-link); background: var(--card-tint);
+  border: 1px solid var(--line); font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.local-link b[data-warn="true"] { color: var(--warn-ink); }
+.local-link small { font-size: 10px; color: var(--muted); }
+.fleet-live {
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  position: relative; gap: 3px; width: 132px; min-height: 28px; font-variant-numeric: tabular-nums;
+}
+.fleet-rates { display: flex; justify-content: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+.fleet-rates > span::first-letter { color: var(--chart-net-down); }
+.fleet-rates > span + span::first-letter { color: var(--chart-net-up); }
+.fleet-peak {
+  position: absolute; z-index: 3; inset: auto 0 100% auto; pointer-events: none;
+  padding: 7px 10px; border-radius: var(--control-radius); background: var(--chart-tooltip-bg);
+  font-size: var(--fs-caption); white-space: nowrap; border: 1px solid var(--line);
+  visibility: hidden; transition: visibility 0s;
+}
+.fleet-live:is(:hover, :focus-visible) .fleet-peak { visibility: visible; transition-delay: var(--spark-hover); }
+.fleet-list { min-width: 0; }
+.fleet-col-members { align-items: flex-start; }
+.fleet-storage .glass-pill { font-size: 11px; }
+.fleet-col-actions .glass-btn { padding-inline: 8px; }
+.waiting-chart { display: grid; place-items: center; height: var(--chart-height); position: relative; }
+.waiting-chart::before {
+  content: ""; position: absolute; inset: 24px 16px 28px 36px;
+  border-left: 1px solid var(--line); border-bottom: 1px solid var(--line);
+  background: repeating-linear-gradient(to bottom, var(--chart-grid) 0 1px, transparent 1px 25%);
+}
+.waiting-chart span { z-index: 1; color: var(--muted); font-size: var(--fs-caption); }
+.stale-chart { opacity: var(--chart-stale-opacity); }
+.coverage-gaps { position: relative; font-size: var(--fs-caption); }
+.coverage-gaps summary { cursor: pointer; list-style: none; }
+.coverage-gaps ul {
+  position: absolute; z-index: 3; top: 100%; left: 0; min-width: 216px; padding: 12px;
+  max-height: var(--chart-height); overflow-y: auto; list-style: none; background: var(--panel);
+  border: 1px solid var(--line); border-radius: var(--control-radius);
 }
 .fleet-row:hover { background: var(--hover); }
 .fleet-row[data-risk="high"]::after {
@@ -358,6 +407,27 @@
 .hop-result { padding: 12px 14px; gap: 10px; }
 .hop-samples { display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sm); }
 .hop-samples > span { padding: 4px 8px; border-radius: var(--control-radius); background: var(--accent-soft); }
+@media (max-width: 1179px) {
+  .fleet-live .glass-sparkline { display: none; }
+}
+@media (max-width: 979px) {
+  .fleet-live { display: none; }
+}
+@media (min-width: 1040px) and (max-width: 1360px) {
+  .fleet-row { grid-template-columns: minmax(110px, 1fr) 108px minmax(190px, 1.6fr) minmax(90px, 1fr) 124px 132px auto; }
+  .fleet-col-actions .member-chevron { display: none; }
+}
+@media (max-width: 1179px) {
+  .fleet-list { overflow-x: auto; }
+  .fleet-row { min-width: 906px; }
+}
+@media (max-width: 1039px) {
+  .fleet-row { min-width: 0; }
+  .fleet-pills, .overview-mode-bar > .glass-segmented, .history-toolbar > .row {
+    max-width: 100%; flex-wrap: nowrap; overflow-x: auto; padding-block: 3px;
+  }
+  .fleet-pills > *, .history-toolbar > .row > * { flex-shrink: 0; }
+}
 :root[data-layout="compact"] .fleet-row,
 :root[data-layout="mobile"] .fleet-row {
   grid-template-columns: 1fr;
@@ -386,6 +456,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .ring-arc,
+  .monitor-switch .glass-pill, .monitor-switch .pulse, .fleet-peak { animation: none; transition: none; }
   .probe-score-seg > i,
   .tri-carrier-pill,
   .probe-carrier-card,

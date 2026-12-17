@@ -396,7 +396,26 @@ pub const SSH_IDLE_SESSION_TTL_SECS: u64 = 120;
 /// 本机监控快照与历史曲线持久化缓存（与 config.json 物理隔离，重启与断网仍可查看上次记录）
 pub const TELEMETRY_CACHE_FILE_NAME: &str = "telemetry_cache.json";
 /// 本机缓存单节点最多保留的采样点数，控制内存与文件体积上限。
-pub const TELEMETRY_LOCAL_MAX_SAMPLES: usize = 360;
+pub const TELEMETRY_LOCAL_MAX_SAMPLES: usize = 720;
+/// v2 本机缓存保留原始 FIFO 样本及单调序号。
+pub const TELEMETRY_CACHE_VERSION: u32 = 2;
+/// v1 迁移容忍最多五分钟的快钟，剔除不足半秒的重复派生速率。
+pub const TELEMETRY_FUTURE_TOLERANCE_MS: u64 = 300_000;
+pub const TELEMETRY_MIN_LEGACY_RATE_DELTA_MS: u64 = 500;
+/// v3 UTC 时间槽（毫秒）。
+pub const TELEMETRY_SLOT_MS: u64 = TELEMETRY_V3_SAMPLE_INTERVAL_SECS * 1_000;
+/// 仅清理 24 小时未写入且已脱离配置、内存帧的节点，每 6 小时复查。
+pub const ORPHAN_CACHE_TTL_MS: u64 = 24 * 60 * 60 * 1_000;
+pub const ORPHAN_RECHECK_SECS: u64 = 6 * 60 * 60;
+/// 防止并发采样过近造成虚高的网速（秒）。
+pub const TELEMETRY_MIN_RATE_DELTA_SEC: f64 = 0.8;
+/// 桌面轻采最大并发、默认节点数、上限及间隔范围（秒）。
+pub const MONITOR_CONCURRENCY: usize = 4;
+pub const MONITOR_DEFAULT_NODES: usize = 8;
+pub const MONITOR_MAX_NODES: usize = 16;
+pub const MONITOR_IDLE_DEFAULT_SEC: u64 = 30;
+pub const MONITOR_IDLE_MIN_SEC: u64 = 15;
+pub const MONITOR_IDLE_MAX_SEC: u64 = 120;
 /// 本机缓存单文件体积硬上限（4 MB），超限时自动按时间裁剪最旧采样点。
 pub const TELEMETRY_LOCAL_MAX_BYTES: usize = 4 * 1024 * 1024;
 /// 网卡相邻计数推算速率的最大有效时间差（秒）；跨长断档不推算失真平均速率。
@@ -489,3 +508,15 @@ pub const PROBE_SCORE_GRADE_B: u8 = 70;
 pub const AGENT_DEPLOY_EVENT: &str = "nodedeck-agent-deploy";
 pub const PROBE_TRIAL_EVENT: &str = "nodedeck-probe-trial";
 pub const TELEMETRY_READY_EVENT: &str = "nodedeck-telemetry-ready";
+
+/// v2.2 remote page cache bounds cover the complete seven-day 30-second stream.
+pub const TELEMETRY_REMOTE_MAX_PAGES: usize = 128;
+pub const TELEMETRY_REMOTE_METRIC_CAP: usize = 24_000;
+pub const TELEMETRY_REMOTE_PROBE_CAP: usize = 32_000;
+pub const TELEMETRY_FRAME_CACHE_CAP: usize = 80;
+/// UTC slot stitching accepts a small server-clock lead and consecutive local samples.
+pub const TELEMETRY_REMOTE_FUTURE_MS: u64 = 5_000;
+pub const TELEMETRY_LOCAL_STITCH_GAP_MS: u64 = 12_000;
+/// Legacy probe continuity is bounded independently of global sequence numbers.
+pub const PROBE_JITTER_MIN_WINDOW_MS: u64 = 120_000;
+pub const PROBE_JITTER_MAX_WINDOW_MS: u64 = 300_000;

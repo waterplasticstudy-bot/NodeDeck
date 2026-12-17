@@ -18,6 +18,7 @@ fn remote_agent_python_regressions() {
             continue;
         }
         let output = Command::new(interpreter)
+            .arg("-B")
             .arg(&script)
             .output()
             .expect("start Python regression suite");

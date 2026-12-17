@@ -4,7 +4,8 @@ use crate::constants::{
     DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY, DEFAULT_HOST, DEFAULT_KEY_PATH,
     DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB, DEFAULT_NAT_SINGBOX_CONFIG,
     DEFAULT_POLL_INTERVAL_SEC, DEFAULT_SERVER_NAME, DEFAULT_SSH_PORT, DEFAULT_SSH_USER,
-    PROBE_DEFAULT_BASELINE_RTT_MS,
+    MONITOR_DEFAULT_NODES, MONITOR_IDLE_DEFAULT_SEC, MONITOR_IDLE_MIN_SEC, MONITOR_IDLE_MAX_SEC,
+    MONITOR_MAX_NODES, PROBE_DEFAULT_BASELINE_RTT_MS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -301,7 +302,7 @@ impl Default for ProbePolicy {
     }
 }
 
-/// 多节点后台遥测与物理绑定代际配置（默认关闭后台轻采，零隐蔽网络行为）
+/// 多节点后台遥测与物理绑定代际配置（v2.2 默认开启，尊重 v1 显式关闭）
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MonitoringConfig {
@@ -310,6 +311,11 @@ pub struct MonitoringConfig {
     pub background_enabled: bool,
     pub background_node_ids: Vec<String>,
     pub binding_ids: BTreeMap<String, String>,
+    pub active_interval_sec: u64,
+    pub idle_interval_sec: u64,
+    pub max_monitored_nodes: usize,
+    pub fleet_sparkline_enabled: bool,
+    pub tcp_handshake_probe: bool,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
 }
@@ -317,14 +323,37 @@ pub struct MonitoringConfig {
 impl Default for MonitoringConfig {
     fn default() -> Self {
         Self {
-            version: 1,
+            version: 2,
             live_window: "15m".to_string(),
-            background_enabled: false,
+            background_enabled: true,
+            active_interval_sec: 0,
+            idle_interval_sec: MONITOR_IDLE_DEFAULT_SEC,
+            max_monitored_nodes: MONITOR_DEFAULT_NODES,
+            fleet_sparkline_enabled: true,
+            tcp_handshake_probe: false,
             background_node_ids: Vec::new(),
             binding_ids: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
     }
+}
+
+impl MonitoringConfig {
+    pub fn normalize(&mut self) {
+        self.idle_interval_sec = self.idle_interval_sec.clamp(MONITOR_IDLE_MIN_SEC, MONITOR_IDLE_MAX_SEC);
+        self.max_monitored_nodes = self.max_monitored_nodes.clamp(1, MONITOR_MAX_NODES);
+    }
+}
+
+#[test]
+fn monitoring_v1_preserves_explicit_opt_out_and_unknown_fields() {
+    let cfg: AppConfig = serde_json::from_str(r#"{"monitoring":{"version":1,"backgroundEnabled":false,"future":42}}"#).unwrap();
+    assert!(!cfg.monitoring.background_enabled);
+    assert_eq!(cfg.monitoring.extra["future"], 42);
+    assert_eq!(cfg.monitoring.idle_interval_sec, MONITOR_IDLE_DEFAULT_SEC);
+    let defaults: AppConfig = serde_json::from_str("{}").unwrap();
+    assert!(defaults.monitoring.background_enabled);
+    assert_eq!(defaults.monitoring.version, 2);
 }
 
 /// 流量快照（订阅头同步 / 剪贴板识别 / 宿主机计费）

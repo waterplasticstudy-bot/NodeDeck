@@ -7,7 +7,7 @@ use crate::alpine::{
 use crate::config_store::{load_config_async, try_update_config_async};
 use crate::ssh_client::{PersistentSshClient, SshTarget};
 use crate::telemetry_store::{
-    load_telemetry_cache_async, now_ms, record_probe_summary_snapshot, TelemetrySample,
+    cache_generation, load_telemetry_cache_async, now_ms, record_probe_summary_snapshot, TelemetrySample,
 };
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
@@ -16,6 +16,8 @@ use nodedeck_domain::constants::{
     PROBE_MONTHLY_BUDGET_BYTES, PROBE_TRIAL_DEADLINE_MS, PROBE_TRIAL_ROUNDS,
     REMOTE_TELEMETRY_SCHEMA_VERSION, REMOTE_V3_MAX_BYTES, SSH_DEFAULT_CALL_TIMEOUT_MS,
     SSH_MUTATE_CALL_TIMEOUT_MS, TELEMETRY_READ_MAX_CONCURRENCY,
+    TELEMETRY_REMOTE_MAX_PAGES, TELEMETRY_REMOTE_METRIC_CAP, TELEMETRY_REMOTE_PROBE_CAP,
+    ORPHAN_CACHE_TTL_MS, TELEMETRY_FRAME_CACHE_CAP, TELEMETRY_REMOTE_FUTURE_MS, TELEMETRY_SLOT_MS,
 };
 use nodedeck_domain::model::{
     AppConfig, Carrier, CoreError, NatNodeConfig, ProbeProto, ProbeTarget, Tri,
@@ -85,13 +87,25 @@ struct SubscriptionState {
     generation: u64,
 }
 
+#[derive(Clone)]
+struct RemoteHistory<T> {
+    binding_id: String,
+    rows: Vec<T>,
+    synced_at_ms: u64,
+    storage: Option<StorageV3>,
+}
+
 pub struct ProbeService {
     ssh: Arc<PersistentSshClient>,
     read_sem: Arc<Semaphore>,
     write_sem: Arc<Semaphore>,
     telemetry_frames: Mutex<HashMap<String, TelemetryFrame>>,
     probe_frames: Mutex<HashMap<String, ProbeFrame>>,
-    remote_metrics_cache: Mutex<HashMap<String, Vec<MetricFrame>>>,
+    remote_metrics_cache: Mutex<HashMap<String, RemoteHistory<MetricFrame>>>,
+    remote_probes_cache: Mutex<HashMap<String, RemoteHistory<ProbeAttempt>>>,
+    remote_kernels_cache: Mutex<HashMap<String, RemoteHistory<KernelInterval>>>,
+    cache_gate: Mutex<()>,
+    cache_epoch: AtomicU64,
     deploy_plans: Mutex<HashMap<String, CachedDeployPlan>>,
     deploy_jobs: Arc<Mutex<HashMap<String, StoredDeployJob>>>,
     active_trials: Mutex<HashMap<String, Arc<AtomicBool>>>,
@@ -108,6 +122,10 @@ impl ProbeService {
             telemetry_frames: Mutex::new(HashMap::new()),
             probe_frames: Mutex::new(HashMap::new()),
             remote_metrics_cache: Mutex::new(HashMap::new()),
+            remote_probes_cache: Mutex::new(HashMap::new()),
+            remote_kernels_cache: Mutex::new(HashMap::new()),
+            cache_gate: Mutex::new(()),
+            cache_epoch: AtomicU64::new(0),
             deploy_plans: Mutex::new(HashMap::new()),
             deploy_jobs: Arc::new(Mutex::new(HashMap::new())),
             active_trials: Mutex::new(HashMap::new()),
@@ -274,7 +292,8 @@ impl ProbeService {
         let mut cursor = 0u64;
         let mut server_now_ms = None;
         let mut storage_health = None;
-        let max_pages = 8usize;
+        let max_pages = TELEMETRY_REMOTE_MAX_PAGES;
+        let mut finished = false;
 
         for _ in 0..max_pages {
             let page_val = if Self::is_alpine_only(cfg, node_id) {
@@ -290,6 +309,7 @@ impl ProbeService {
                         json!({
                             "stream": stream,
                             "fromSec": from_sec,
+                            "lookbackSec": to_sec.saturating_sub(from_sec),
                             "toSec": to_sec,
                             "cursor": cursor,
                             "maxRows": 512,
@@ -333,12 +353,20 @@ impl ProbeService {
                 .get("nextCursor")
                 .and_then(Value::as_str)
                 .and_then(|s| s.parse::<u64>().ok());
-            if complete || next_cur.is_none() || all_rows.len() >= 4096 {
+            if complete {
+                finished = true;
                 break;
             }
-            cursor = next_cur.unwrap_or(0);
+            let next = next_cur.ok_or_else(|| CoreError::new("INVALID_CURSOR", "远端分页缺少下一页游标", None))?;
+            if next <= cursor {
+                return Err(CoreError::new("INVALID_CURSOR", "远端分页游标未前进", None));
+            }
+            cursor = next;
         }
 
+        if !finished {
+            return Err(CoreError::new("HISTORY_LIMIT", "远端历史超过单次读取上限", None));
+        }
         Ok((all_rows, server_now_ms, storage_health))
     }
 
@@ -357,6 +385,7 @@ impl ProbeService {
             let version = row.get("v").and_then(Value::as_u64).unwrap_or(2);
 
             if version >= 3 {
+                let adj_ms = ((adj_ms.saturating_add(TELEMETRY_SLOT_MS / 2)) / TELEMETRY_SLOT_MS) * TELEMETRY_SLOT_MS;
                 let width_ms = row
                     .get("w")
                     .and_then(Value::as_u64)
@@ -364,7 +393,8 @@ impl ProbeService {
                     .saturating_mul(1000);
                 let dt_ms = row.get("d").and_then(Value::as_u64).unwrap_or(width_ms).max(1);
                 let seq = row.get("q").and_then(Value::as_u64).unwrap_or(idx as u64);
-                let epoch = format!("e{}", row.get("e").and_then(Value::as_u64).unwrap_or(1));
+                let epoch = row.get("agentEpoch").and_then(Value::as_str).map(str::to_owned)
+                    .unwrap_or_else(|| format!("e{}", row.get("e").and_then(Value::as_u64).unwrap_or(1)));
                 let x = row.get("x").and_then(Value::as_array);
                 let cpu = x
                     .and_then(|a| a.first())
@@ -397,6 +427,7 @@ impl ProbeService {
                     rx_bps,
                     tx_bps,
                 );
+                mf.iface = row.get("iface").and_then(Value::as_str).map(str::to_owned);
                 mf.covered_ms = dt_ms.min(width_ms);
                 mf.epoch = epoch;
                 mf.seq = seq;
@@ -438,6 +469,7 @@ impl ProbeService {
                     tx,
                 );
                 mf.seq = t_sec;
+                mf.iface = row.get("iface").and_then(Value::as_str).map(str::to_owned);
                 metrics.push(mf);
             }
         }
@@ -489,10 +521,13 @@ impl ProbeService {
                     _ => AttemptOutcome::LocalError,
                 };
                 let target = effective.get(carrier);
-                let t_ver = target
-                    .as_ref()
-                    .map(compute_target_version)
-                    .unwrap_or_else(|| rev.clone());
+                // The stored revision identifies the target used at collection time.
+                // A current configuration cannot relabel historical attempts.
+                let t_ver = if rev == "rev-0" {
+                    target.as_ref().map(compute_target_version).unwrap_or_else(|| rev.clone())
+                } else {
+                    rev.clone()
+                };
                 let proto = target.as_ref().map(|t| t.proto).unwrap_or(ProbeProto::Tcping);
                 let fam = target
                     .as_ref()
@@ -507,6 +542,11 @@ impl ProbeService {
                     carrier,
                     t_ms: adj_ms,
                     seq,
+                    carrier_seq: row.get("carrierSeq").or_else(|| row.get("carrier_seq"))
+                        .and_then(|v| v.get(carrier.as_str()).or_else(|| v.get(c_idx)))
+                        .and_then(Value::as_u64),
+                    session_epoch: row.get("sessionEpoch").or_else(|| row.get("session_epoch"))
+                        .and_then(Value::as_str).map(str::to_owned),
                     outcome,
                     rtt_us,
                     target_version: t_ver,
@@ -524,23 +564,17 @@ impl ProbeService {
 
     fn local_samples_to_frames(samples: &[TelemetrySample], poll_sec: u64) -> Vec<MetricFrame> {
         let width_ms = poll_sec.clamp(5, 30).saturating_mul(1000);
-        samples
-            .iter()
+        samples.iter()
+            .flat_map(|slot| slot.slot_points.iter().flatten().chain(std::iter::once(slot)))
             .filter(|s| s.time > 0)
             .map(|s| {
-                MetricFrame::from_point(
-                    s.time,
-                    width_ms,
-                    DataSource::Local,
-                    false,
-                    s.cpu,
-                    s.mem,
-                    s.disk,
-                    s.rx.map(|v| v as f64),
-                    s.tx.map(|v| v as f64),
-                )
-            })
-            .collect()
+            let mut frame = MetricFrame::from_point(s.time, width_ms, DataSource::Local, false,
+                s.cpu, s.mem, s.disk, s.rx.map(|v| v as f64), s.tx.map(|v| v as f64));
+            frame.iface = s.iface.clone();
+            frame.epoch = s.agent_epoch.clone().unwrap_or_else(|| "local-v1".into());
+            frame.seq = s.seq.unwrap_or(s.time);
+            frame
+        }).collect()
     }
 
     fn parse_caps_value(
@@ -671,14 +705,14 @@ impl ProbeService {
                 .unwrap_or(REMOTE_V3_MAX_BYTES),
             ledger_bytes: v.get("ledgerBytes").and_then(Value::as_u64).unwrap_or(0),
             metrics_bytes: v.get("metricsBytes").and_then(Value::as_u64).unwrap_or(0),
-            probe_bytes: v.get("probeBytes").and_then(Value::as_u64).unwrap_or(0),
+            probe_bytes: v.get("v3ProbeBytes").or_else(|| v.get("probeBytes")).and_then(Value::as_u64).unwrap_or(0),
             reserved_bytes: 262_144,
             other_bytes: 0,
             allocated_bytes: v.get("usedBytes").and_then(Value::as_u64).unwrap_or(0),
             disk_free_bytes: v.get("diskFreeBytes").and_then(Value::as_u64).unwrap_or(0),
             disk_used_pct: v.get("diskUsedPct").and_then(Value::as_f64),
             guard: v
-                .get("guardStatus")
+                .get("guard").or_else(|| v.get("guardStatus"))
                 .and_then(Value::as_str)
                 .unwrap_or("ok")
                 .to_string(),
@@ -694,104 +728,210 @@ impl ProbeService {
         })
     }
 
-    /// 1. 缝合本机实时与远端分页历史（15m 默认拉近 1h 原始页彻底消灭空档，支持 reproject 零 SSH 重绘）
+    fn cache_token(&self) -> (u64, u64) {
+        (cache_generation(), self.cache_epoch.load(Ordering::Acquire))
+    }
+
+    fn ensure_cache_token(&self, token: (u64, u64)) -> Result<(), CoreError> {
+        if self.cache_token() != token {
+            return Err(CoreError::new(
+                "CACHE_CLEARED",
+                "缓存已清空，请等待下一次采集",
+                None,
+            ));
+        }
+        Ok(())
+    }
+
+    pub async fn clear_node_caches(&self, node_id: Option<&str>) {
+        let _gate = self.cache_gate.lock().await;
+        self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+        self.telemetry_frames
+            .lock()
+            .await
+            .retain(|_, f| node_id.is_some_and(|id| f.meta.node_id != id));
+        self.probe_frames
+            .lock()
+            .await
+            .retain(|_, f| node_id.is_some_and(|id| f.meta.node_id != id));
+        self.remote_metrics_cache
+            .lock()
+            .await
+            .retain(|id, _| node_id.is_some_and(|keep| keep != id));
+        self.remote_probes_cache
+            .lock()
+            .await
+            .retain(|id, _| node_id.is_some_and(|keep| keep != id));
+        self.remote_kernels_cache
+            .lock()
+            .await
+            .retain(|id, _| node_id.is_some_and(|keep| keep != id));
+    }
+
+    pub async fn cached_node_ids(&self) -> HashSet<String> {
+        // C6: a page that has not been used in 24h must not keep an
+        // unbound node alive forever. Expire all associated frame types.
+        let _gate = self.cache_gate.lock().await;
+        let cutoff = now_ms().saturating_sub(ORPHAN_CACHE_TTL_MS);
+        let mut ids = HashSet::new();
+        self.telemetry_frames.lock().await.retain(|_, frame| {
+            if frame.meta.as_of_ms <= cutoff { return false; }
+            ids.insert(frame.meta.node_id.clone());
+            true
+        });
+        self.probe_frames.lock().await.retain(|_, frame| {
+            if frame.meta.as_of_ms <= cutoff { return false; }
+            ids.insert(frame.meta.node_id.clone());
+            true
+        });
+        fn prune_pages<T>(pages: &mut HashMap<String, RemoteHistory<T>>, cutoff: u64, ids: &mut HashSet<String>) {
+            pages.retain(|node, page| {
+                if page.synced_at_ms <= cutoff && !ids.contains(node) { return false; }
+                ids.insert(node.clone());
+                true
+            });
+        }
+        prune_pages(&mut *self.remote_metrics_cache.lock().await, cutoff, &mut ids);
+        prune_pages(&mut *self.remote_probes_cache.lock().await, cutoff, &mut ids);
+        prune_pages(&mut *self.remote_kernels_cache.lock().await, cutoff, &mut ids);
+        ids
+    }
+
+    fn clock_offset(server_now: Option<u64>, started: u64) -> (i64, u64) {
+        let uncertainty = now_ms().saturating_sub(started) / 2;
+        (
+            server_now.map_or(0, |server| {
+                server as i64 - started.saturating_add(uncertainty) as i64
+            }),
+            uncertainty,
+        )
+    }
+
+    fn merge_metric_rows(existing: &[MetricFrame], incoming: Vec<MetricFrame>) -> Vec<MetricFrame> {
+        let mut rows = BTreeMap::new();
+        for frame in existing.iter().cloned().chain(incoming) {
+            // Source, epoch and sequence are stable across RTT clock corrections.
+            rows.insert((frame.epoch.clone(), frame.seq), frame);
+        }
+        let mut rows: Vec<_> = rows.into_values().collect();
+        rows.sort_by_key(|f| f.t_ms);
+        let excess = rows.len().saturating_sub(TELEMETRY_REMOTE_METRIC_CAP);
+        rows.drain(..excess);
+        rows
+    }
+
+    /// Local snapshots and cached remote pages are available without SSH.
     pub async fn fetch_stitched_history(
         &self,
         query: TelemetryQuery,
     ) -> Result<TelemetryFrame, CoreError> {
         Self::validate_query(&query)?;
+        let token = self.cache_token();
         let cfg = load_config_async().await;
         let binding_id = Self::binding_id_for(&cfg, &query.node_id);
-
         if query.mode == QueryMode::Reproject {
-            if let Some(ref fid) = query.frame_id {
-                let mut cache = self.telemetry_frames.lock().await;
-                if let Some(existing) = cache.get_mut(fid) {
-                    if existing.meta.binding_id == binding_id && existing.meta.window == query.window {
-                        for s in &mut existing.series {
-                            s.draw_indices =
-                                select_render_indices(&s.points, &existing.meta.gaps, query.plot_width_px);
-                        }
-                        existing.meta.request_id = query.request_id;
-                        return Ok(existing.clone());
+            let _gate = self.cache_gate.lock().await;
+            self.ensure_cache_token(token)?;
+            let mut cache = self.telemetry_frames.lock().await;
+            if let Some(existing) = query.frame_id.as_ref().and_then(|id| cache.get_mut(id)) {
+                if existing.meta.node_id == query.node_id
+                    && existing.meta.binding_id == binding_id
+                    && existing.meta.window == query.window
+                {
+                    for series in &mut existing.series {
+                        series.draw_indices = select_render_indices(
+                            &series.points,
+                            &existing.meta.gaps,
+                            query.plot_width_px,
+                        );
                     }
+                    existing.meta.request_id = query.request_id;
+                    return Ok(existing.clone());
                 }
             }
-            return Err(CoreError::new("FRAME_EXPIRED", "图表投影缓存已过期，请重新读取缓存", None));
+            return Err(CoreError::new(
+                "FRAME_EXPIRED",
+                "图表投影缓存已过期，请重新读取缓存",
+                None,
+            ));
         }
-
-        let as_of_ms = now_ms();
-        let spec = bucket_spec(query.window, as_of_ms);
+        let as_of = now_ms();
+        let spec = bucket_spec(query.window, as_of);
         let cache = load_telemetry_cache_async().await;
         let cached_node = cache.nodes.get(&query.node_id);
         let mut frames = cached_node
             .map(|n| Self::local_samples_to_frames(&n.samples, cfg.poll_interval_sec))
             .unwrap_or_default();
-
         let mut warnings = Vec::new();
         let mut stale = false;
-        let mut last_sync_at_ms = cached_node.map(|n| n.updated_at_ms);
-        let mut clock_uncertainty_ms = None;
-        let mut storage = Self::storage_v3_from_health(
-            cached_node.and_then(|n| n.storage_health.as_ref()),
-        );
-
+        let mut uncertainty = None;
         if query.mode == QueryMode::Sync {
-            // 15m 窗口同步拉取最近 1h 原始点 + 前驱，彻底缝合桌面离开期间的空档
-            let fetch_hours = u64::from(query.window.fetch_hours());
-            let from_sec = as_of_ms.saturating_sub(fetch_hours * 3_600_000 + 120_000) / 1000;
-            let to_sec = (as_of_ms / 1000).saturating_add(60);
-            let t_req = now_ms();
+            let lookback = u64::from(query.window.fetch_hours()) * 3600 + 120;
+            let started = now_ms();
             match self
-                .fetch_remote_pages(&cfg, &query.node_id, "metrics", from_sec, to_sec)
+                .fetch_remote_pages(
+                    &cfg,
+                    &query.node_id,
+                    "metrics",
+                    as_of / 1000 - lookback,
+                    as_of / 1000,
+                )
                 .await
             {
-                Ok((rows, server_now, sh)) => {
-                    let rtt = now_ms().saturating_sub(t_req);
-                    let offset_ms = if let Some(sn) = server_now {
-                        let mid = t_req + rtt / 2;
-                        clock_uncertainty_ms = Some((rtt / 2).max(1));
-                        let diff = sn as i64 - mid as i64;
-                        if diff.abs() <= 3_600_000 { diff } else { 0 }
-                    } else {
-                        0
-                    };
-                    let (remote_frames, _) = Self::decode_remote_metrics_rows(&rows, offset_ms);
-                    {
-                        let mut rcache = self.remote_metrics_cache.lock().await;
-                        let entry = rcache.entry(binding_id.clone()).or_default();
-                        entry.extend(remote_frames.iter().cloned());
-                        entry.sort_by_key(|f| f.t_ms);
-                        entry.dedup_by(|a, b| a.t_ms == b.t_ms && a.source == b.source);
-                        if entry.len() > 2048 {
-                            let drop_n = entry.len() - 2048;
-                            entry.drain(..drop_n);
-                        }
-                    }
-                    frames.extend(remote_frames);
-                    last_sync_at_ms = Some(now_ms());
-                    if let Some(sv3) = Self::storage_v3_from_health(sh.as_ref()) {
-                        storage = Some(sv3);
-                    }
+                Ok((rows, server, health)) => {
+                    let (offset, error) = Self::clock_offset(server, started);
+                    uncertainty = Some(error);
+                    let rows = Self::filter_future_rows(rows, server);
+                    let (incoming, _) = Self::decode_remote_metrics_rows(&rows, offset);
+                    let _gate = self.cache_gate.lock().await;
+                    self.ensure_cache_token(token)?;
+                    let mut remote = self.remote_metrics_cache.lock().await;
+                    let previous = remote
+                        .get(&query.node_id)
+                        .filter(|c| c.binding_id == binding_id);
+                    let merged = Self::merge_metric_rows(
+                        previous.map_or(&[], |c| c.rows.as_slice()),
+                        incoming,
+                    );
+                    remote.insert(
+                        query.node_id.clone(),
+                        RemoteHistory {
+                            binding_id: binding_id.clone(),
+                            rows: merged,
+                            synced_at_ms: now_ms(),
+                            storage: Self::storage_v3_from_health(health.as_ref()),
+                        },
+                    );
                 }
                 Err(_) => {
                     stale = true;
                     warnings.push("REMOTE_UNAVAILABLE".into());
-                    let rcache = self.remote_metrics_cache.lock().await;
-                    if let Some(cached_remote) = rcache.get(&binding_id) {
-                        frames.extend(cached_remote.iter().cloned());
-                    }
                 }
             }
-        } else {
-            let rcache = self.remote_metrics_cache.lock().await;
-            if let Some(cached_remote) = rcache.get(&binding_id) {
-                frames.extend(cached_remote.iter().cloned());
-            }
         }
-
+        let remote = self
+            .remote_metrics_cache
+            .lock()
+            .await
+            .get(&query.node_id)
+            .filter(|c| c.binding_id == binding_id)
+            .cloned();
+        let mut last_sync = cached_node.map(|n| n.updated_at_ms);
+        let mut storage =
+            Self::storage_v3_from_health(cached_node.and_then(|n| n.storage_health.as_ref()));
+        if let Some(remote) = remote {
+            frames.extend(remote.rows);
+            last_sync = Some(remote.synced_at_ms);
+            storage = remote.storage.or(storage);
+        }
+        if frames
+            .iter()
+            .any(|f| f.source == DataSource::Local && f.iface.is_none())
+        {
+            warnings.push("iface_mismatch".into());
+        }
         let frame_id = self.next_frame_id("tf");
-        let tf = aggregate_telemetry(
+        let frame = aggregate_telemetry(
             &frames,
             &spec,
             &query.node_id,
@@ -800,109 +940,198 @@ impl ProbeService {
             &frame_id,
             query.plot_width_px,
             &[],
-            last_sync_at_ms,
-            clock_uncertainty_ms,
+            last_sync,
+            uncertainty,
             stale,
             warnings,
             storage,
         );
-
+        let _gate = self.cache_gate.lock().await;
+        self.ensure_cache_token(token)?;
         let mut store = self.telemetry_frames.lock().await;
-        if store.len() >= 16 {
-            store.clear();
+        store.retain(|_, f| f.meta.node_id != query.node_id || f.meta.window != query.window);
+        if store.len() >= TELEMETRY_FRAME_CACHE_CAP {
+            if let Some(oldest) = store
+                .iter()
+                .min_by_key(|(_, f)| f.meta.as_of_ms)
+                .map(|(id, _)| id.clone())
+            {
+                store.remove(&oldest);
+            }
         }
-        store.insert(frame_id, tf.clone());
-        Ok(tf)
+        store.insert(frame_id, frame.clone());
+        Ok(frame)
     }
 
-    /// 2. 读取三网探针 + 内核 TCP 重传 / NIC 丢弃历史并聚合为 `ProbeFrame`
+    fn filter_future_rows(rows: Vec<Value>, server: Option<u64>) -> Vec<Value> {
+        let upper = server
+            .unwrap_or_else(now_ms)
+            .saturating_add(TELEMETRY_REMOTE_FUTURE_MS)
+            / 1000;
+        rows.into_iter()
+            .filter(|r| {
+                r.get("t")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|t| t <= upper)
+            })
+            .collect()
+    }
+
+    /// CacheOnly reuses both probe attempts and kernel intervals from prior syncs.
     pub async fn fetch_probe_history(
         &self,
         query: TelemetryQuery,
     ) -> Result<ProbeFrame, CoreError> {
-        Self::validate_query(&query)?;
         let cfg = load_config_async().await;
-        let binding_id = Self::binding_id_for(&cfg, &query.node_id);
+        self.fetch_probe_history_with_config(query, &cfg).await
+    }
 
+    async fn fetch_probe_history_with_config(
+        &self,
+        query: TelemetryQuery,
+        cfg: &AppConfig,
+    ) -> Result<ProbeFrame, CoreError> {
+        Self::validate_query(&query)?;
+        let token = self.cache_token();
+        let binding_id = Self::binding_id_for(cfg, &query.node_id);
         if query.mode == QueryMode::Reproject {
-            if let Some(ref fid) = query.frame_id {
-                let mut cache = self.probe_frames.lock().await;
-                if let Some(existing) = cache.get_mut(fid) {
-                    if existing.meta.binding_id == binding_id && existing.meta.window == query.window {
-                        existing.meta.request_id = query.request_id;
-                        return Ok(existing.clone());
-                    }
+            let _gate = self.cache_gate.lock().await;
+            self.ensure_cache_token(token)?;
+            let mut cache = self.probe_frames.lock().await;
+            if let Some(existing) = query.frame_id.as_ref().and_then(|id| cache.get_mut(id)) {
+                if existing.meta.node_id == query.node_id
+                    && existing.meta.binding_id == binding_id
+                    && existing.meta.window == query.window
+                {
+                    existing.meta.request_id = query.request_id;
+                    return Ok(existing.clone());
                 }
             }
             return Err(CoreError::new("FRAME_EXPIRED", "探针投影缓存已过期", None));
         }
-
-        let as_of_ms = now_ms();
-        let spec = bucket_spec(query.window, as_of_ms);
+        let as_of = now_ms();
+        let spec = bucket_spec(query.window, as_of);
         let effective = resolve_effective_targets(&cfg.probe_policy, &query.node_id);
-        let mut attempts = Vec::new();
-        let mut kernels = Vec::new();
         let mut warnings = Vec::new();
         let mut stale = false;
-        let mut last_sync = None;
-        let mut storage = None;
-
         if query.mode == QueryMode::Sync {
-            let from_sec = spec.start_ms.saturating_sub(300_000) / 1000;
-            let to_sec = (as_of_ms / 1000).saturating_add(120);
-            let t_req = now_ms();
-            let mut offset_ms = 0i64;
+            let from = spec.start_ms.saturating_sub(300_000) / 1000;
+            let started = now_ms();
             match self
-                .fetch_remote_pages(&cfg, &query.node_id, "probe", from_sec, to_sec)
+                .fetch_remote_pages(cfg, &query.node_id, "probe", from, as_of / 1000)
                 .await
             {
-                Ok((p_rows, server_now, sh)) => {
-                    let rtt = now_ms().saturating_sub(t_req);
-                    if let Some(sn) = server_now {
-                        let mid = t_req + rtt / 2;
-                        let diff = sn as i64 - mid as i64;
-                        if diff.abs() <= 3_600_000 {
-                            offset_ms = diff;
-                        }
-                    }
-                    attempts = Self::decode_probe_rows(
-                        &p_rows,
+                Ok((rows, server, health)) => {
+                    let offset = Self::clock_offset(server, started).0;
+                    let incoming = Self::decode_probe_rows(
+                        &Self::filter_future_rows(rows, server),
                         &effective,
                         cfg.probe_policy.cadence_mode,
-                        offset_ms,
+                        offset,
                     );
-                    last_sync = Some(now_ms());
-                    storage = Self::storage_v3_from_health(sh.as_ref());
+                    let _gate = self.cache_gate.lock().await;
+                    self.ensure_cache_token(token)?;
+                    let mut cache = self.remote_probes_cache.lock().await;
+                    let mut merged = BTreeMap::new();
+                    if let Some(old) = cache
+                        .get(&query.node_id)
+                        .filter(|c| c.binding_id == binding_id)
+                    {
+                        for a in &old.rows {
+                            merged.insert(Self::probe_key(a), a.clone());
+                        }
+                    }
+                    for a in incoming {
+                        merged.insert(Self::probe_key(&a), a);
+                    }
+                    let mut rows: Vec<_> = merged.into_values().collect();
+                    rows.sort_by_key(|a| a.t_ms);
+                    let excess = rows.len().saturating_sub(TELEMETRY_REMOTE_PROBE_CAP);
+                    rows.drain(..excess);
+                    cache.insert(
+                        query.node_id.clone(),
+                        RemoteHistory {
+                            binding_id: binding_id.clone(),
+                            rows,
+                            synced_at_ms: now_ms(),
+                            storage: Self::storage_v3_from_health(health.as_ref()),
+                        },
+                    );
                 }
                 Err(_) => {
                     stale = true;
                     warnings.push("REMOTE_UNAVAILABLE".into());
                 }
             }
-            let t_mreq = now_ms();
-            if let Ok((m_rows, server_now_m, sh_m)) = self
-                .fetch_remote_pages(&cfg, &query.node_id, "metrics", from_sec, to_sec)
+            let started = now_ms();
+            if let Ok((rows, server, health)) = self
+                .fetch_remote_pages(cfg, &query.node_id, "metrics", from, as_of / 1000)
                 .await
             {
-                let m_offset = if let Some(sn) = server_now_m {
-                    let mid = t_mreq + now_ms().saturating_sub(t_mreq) / 2;
-                    let diff = sn as i64 - mid as i64;
-                    if diff.abs() <= 3_600_000 { diff } else { offset_ms }
-                } else {
-                    offset_ms
-                };
-                let (_, k) = Self::decode_remote_metrics_rows(&m_rows, m_offset);
-                kernels = k;
-                if storage.is_none() {
-                    storage = Self::storage_v3_from_health(sh_m.as_ref());
-                }
+                let offset = Self::clock_offset(server, started).0;
+                let (metrics, incoming) = Self::decode_remote_metrics_rows(
+                    &Self::filter_future_rows(rows, server),
+                    offset,
+                );
+                let _gate = self.cache_gate.lock().await;
+                self.ensure_cache_token(token)?;
+                let storage = Self::storage_v3_from_health(health.as_ref());
+                let mut cache = self.remote_kernels_cache.lock().await;
+                // Replace the complete queried interval while retaining older-window data.
+                let mut rows = cache
+                    .get(&query.node_id)
+                    .filter(|c| c.binding_id == binding_id)
+                    .map(|c| c.rows.clone())
+                    .unwrap_or_default();
+                rows.retain(|k| k.t_ms < from * 1000);
+                rows.extend(incoming);
+                rows.sort_by_key(|k| k.t_ms);
+                let excess = rows.len().saturating_sub(TELEMETRY_REMOTE_METRIC_CAP);
+                rows.drain(..excess);
+                cache.insert(
+                    query.node_id.clone(),
+                    RemoteHistory {
+                        binding_id: binding_id.clone(),
+                        rows,
+                        synced_at_ms: now_ms(),
+                        storage: storage.clone(),
+                    },
+                );
+                let mut cache = self.remote_metrics_cache.lock().await;
+                let previous = cache
+                    .get(&query.node_id)
+                    .filter(|c| c.binding_id == binding_id);
+                let rows =
+                    Self::merge_metric_rows(previous.map_or(&[], |c| c.rows.as_slice()), metrics);
+                cache.insert(
+                    query.node_id.clone(),
+                    RemoteHistory {
+                        binding_id: binding_id.clone(),
+                        rows,
+                        synced_at_ms: now_ms(),
+                        storage,
+                    },
+                );
             }
         }
-
+        let probes = self
+            .remote_probes_cache
+            .lock()
+            .await
+            .get(&query.node_id)
+            .filter(|c| c.binding_id == binding_id)
+            .cloned();
+        let kernels = self
+            .remote_kernels_cache
+            .lock()
+            .await
+            .get(&query.node_id)
+            .filter(|c| c.binding_id == binding_id)
+            .cloned();
         let frame_id = self.next_frame_id("pf");
-        let pf = aggregate_probes(
-            &attempts,
-            &kernels,
+        let frame = aggregate_probes(
+            probes.as_ref().map_or(&[], |c| c.rows.as_slice()),
+            kernels.as_ref().map_or(&[], |c| c.rows.as_slice()),
             &spec,
             cfg.probe_policy.baseline_rtt_ms,
             &query.node_id,
@@ -912,18 +1141,39 @@ impl ProbeService {
             query.plot_width_px,
             DataSource::Remote,
             &[],
-            last_sync,
+            probes.as_ref().map(|c| c.synced_at_ms),
             stale,
             warnings,
-            storage,
+            probes
+                .as_ref()
+                .and_then(|c| c.storage.clone())
+                .or_else(|| kernels.as_ref().and_then(|c| c.storage.clone())),
         );
-
+        let _gate = self.cache_gate.lock().await;
+        self.ensure_cache_token(token)?;
         let mut store = self.probe_frames.lock().await;
-        if store.len() >= 16 {
-            store.clear();
+        store.retain(|_, f| f.meta.node_id != query.node_id || f.meta.window != query.window);
+        if store.len() >= TELEMETRY_FRAME_CACHE_CAP {
+            if let Some(oldest) = store
+                .iter()
+                .min_by_key(|(_, f)| f.meta.as_of_ms)
+                .map(|(id, _)| id.clone())
+            {
+                store.remove(&oldest);
+            }
         }
-        store.insert(frame_id, pf.clone());
-        Ok(pf)
+        store.insert(frame_id, frame.clone());
+        Ok(frame)
+    }
+
+    fn probe_key(a: &ProbeAttempt) -> (String, String, u64) {
+        (
+            a.carrier.as_str().to_string(),
+            a.session_epoch
+                .clone()
+                .unwrap_or_else(|| a.endpoint_epoch.clone()),
+            a.carrier_seq.unwrap_or(a.seq),
+        )
     }
 
     async fn fetch_node_caps_inner(&self, cfg: &AppConfig, node_id: &str) -> Result<AgentCaps, CoreError> {
@@ -963,6 +1213,8 @@ impl ProbeService {
         node_ids: Vec<String>,
         mode: &str,
     ) -> Result<Vec<FleetPill>, CoreError> {
+        let token = self.cache_token();
+        let generation = token.0;
         let cfg = Arc::new(load_config_async().await);
         let pool = normalize_node_pool(&cfg);
         let valid_ids: HashSet<String> = pool.into_iter().map(|n| n.id).collect();
@@ -1018,7 +1270,7 @@ impl ProbeService {
 
         // 全节点真正并发读取能力与 15m 三网摘要（受 read_sem=8 限流，消除队头阻塞）
         let mut results: Vec<Option<FleetPill>> = vec![None; dedup_ids.len()];
-        let mut join_set: JoinSet<(usize, FleetPill)> = JoinSet::new();
+        let mut join_set: JoinSet<(usize, FleetPill, Vec<ProbeAttempt>, Vec<KernelInterval>)> = JoinSet::new();
         for (idx, nid) in dedup_ids.into_iter().enumerate() {
             let ssh = self.ssh.clone();
             let read_sem = self.read_sem.clone();
@@ -1063,12 +1315,10 @@ impl ProbeService {
                         if let Some(sn) = server_now {
                             let mid = t_req + now_ms().saturating_sub(t_req) / 2;
                             let diff = sn as i64 - mid as i64;
-                            if diff.abs() <= 3_600_000 {
-                                offset_ms = diff;
-                            }
+                            offset_ms = diff;
                         }
                         attempts = Self::decode_probe_rows(
-                            &p_rows,
+                            &Self::filter_future_rows(p_rows, server_now),
                             &effective,
                             cfg_c.probe_policy.cadence_mode,
                             offset_ms,
@@ -1077,12 +1327,12 @@ impl ProbeService {
                     } else {
                         stale = true;
                     }
-                    if let Ok((m_rows, _, _)) = Self::fetch_remote_pages_with(
+                    if let Ok((m_rows, m_server, _)) = Self::fetch_remote_pages_with(
                         &ssh, &read_sem, &cfg_c, &nid, "metrics", from_sec, to_sec,
                     )
                     .await
                     {
-                        let (_, k) = Self::decode_remote_metrics_rows(&m_rows, offset_ms);
+                        let (_, k) = Self::decode_remote_metrics_rows(&Self::filter_future_rows(m_rows, m_server), offset_ms);
                         kernels = k;
                     }
                 }
@@ -1108,17 +1358,40 @@ impl ProbeService {
                 let p_clone = pill.clone();
                 let nid_clone = nid.clone();
                 let _ = tokio::task::spawn_blocking(move || {
-                    record_probe_summary_snapshot(&nid_clone, Some(p_clone), Some(caps));
+                    record_probe_summary_snapshot(&nid_clone, Some(p_clone), Some(caps), generation);
                 })
                 .await;
-                (idx, pill)
+                (idx, pill, attempts, kernels)
             });
         }
         while let Some(res) = join_set.join_next().await {
-            if let Ok((idx, pill)) = res {
+            if let Ok((idx, pill, attempts, kernels)) = res {
+                let _gate = self.cache_gate.lock().await;
+                self.ensure_cache_token(token)?;
+                let id = pill.node_id.clone();
+                let binding_id = pill.binding_id.clone();
+                if !attempts.is_empty() {
+                    let mut cache = self.remote_probes_cache.lock().await;
+                    let mut rows = BTreeMap::new();
+                    if let Some(old) = cache.get(&id).filter(|c| c.binding_id == binding_id) {
+                        for a in &old.rows { rows.insert(Self::probe_key(a), a.clone()); }
+                    }
+                    for a in attempts { rows.insert(Self::probe_key(&a), a); }
+                    let mut rows: Vec<_> = rows.into_values().collect();
+                    rows.sort_by_key(|a| a.t_ms);
+                    let excess = rows.len().saturating_sub(TELEMETRY_REMOTE_PROBE_CAP);
+                    rows.drain(..excess);
+                    cache.insert(id.clone(), RemoteHistory { binding_id: binding_id.clone(), rows,
+                        synced_at_ms: pill.as_of_ms, storage: None });
+                }
+                if !kernels.is_empty() {
+                    self.remote_kernels_cache.lock().await.insert(id, RemoteHistory {
+                        binding_id, rows: kernels, synced_at_ms: pill.as_of_ms, storage: None });
+                }
                 results[idx] = Some(pill);
             }
         }
+        self.ensure_cache_token(token)?;
         Ok(results.into_iter().flatten().collect())
     }
 
@@ -1128,6 +1401,7 @@ impl ProbeService {
         node_id: &str,
         refresh: bool,
     ) -> Result<TargetSnapshot, CoreError> {
+        let generation = cache_generation();
         let cfg = load_config_async().await;
         let binding_id = Self::binding_id_for(&cfg, node_id);
         let effective = resolve_effective_targets(&cfg.probe_policy, node_id);
@@ -1146,7 +1420,7 @@ impl ProbeService {
                     caps = fresh_caps.clone();
                     let nid = node_id.to_string();
                     let _ = tokio::task::spawn_blocking(move || {
-                        record_probe_summary_snapshot(&nid, None, Some(fresh_caps));
+                        record_probe_summary_snapshot(&nid, None, Some(fresh_caps), generation);
                     })
                     .await;
                     if !Self::is_alpine_only(&cfg, node_id) && caps.status == "ready" {
@@ -1437,6 +1711,8 @@ impl ProbeService {
                             .to_string(),
                         interval_ms: 300,
                         precision_ms: Some(0.1),
+                        carrier_seq: None,
+                        session_epoch: None,
                         is_trial: true,
                     });
                 }
@@ -1455,6 +1731,8 @@ impl ProbeService {
                     family: "unknown".into(),
                     interval_ms: 300,
                     precision_ms: None,
+                    carrier_seq: None,
+                    session_epoch: None,
                     is_trial: true,
                 };
                 summarize_attempts(&[&dummy], None).expect("non-empty")
@@ -1784,6 +2062,7 @@ impl ProbeService {
         cancel_flag: Arc<AtomicBool>,
         on_progress: Option<DeployProgressCallback>,
     ) {
+        let generation = cache_generation();
         let ssh = Arc::clone(&self.ssh);
         let write_sem = Arc::clone(&self.write_sem);
         let jobs = Arc::clone(&self.deploy_jobs);
@@ -1824,7 +2103,7 @@ impl ProbeService {
                         Ok(caps) => {
                             let nid_k = nid.clone();
                             let _ = tokio::task::spawn_blocking(move || {
-                                record_probe_summary_snapshot(&nid_k, None, Some(caps));
+                                record_probe_summary_snapshot(&nid_k, None, Some(caps), generation);
                             })
                             .await;
                             let done_ts = now_ms();
@@ -1999,5 +2278,97 @@ impl ProbeService {
         m.insert("py", embedded_v3_py_b64_and_sha256().1.clone());
         m.insert("sh", embedded_v3_sh_b64_and_sha256().1.clone());
         m
+    }
+}
+
+#[cfg(test)]
+mod v22_tests {
+    use super::*;
+
+    #[test]
+    fn decoding_preserves_new_and_legacy_probe_sequences() {
+        let rows = vec![
+            json!({"v":3,"t":1800000000,"q":1,"e":2,"x":[[0,10000],null,null],"carrierSeq":{"ct":1},"sessionEpoch":"s1"}),
+            json!({"v":3,"t":1800000060,"q":4,"e":2,"x":[[0,20000],null,null],"carrierSeq":[2,null,null],"sessionEpoch":"s1"}),
+        ];
+        let probes = ProbeService::decode_probe_rows(&rows, &Tri::default(), Default::default(), 0);
+        let refs = probes.iter().collect::<Vec<_>>();
+        let summary = summarize_attempts(&refs, None).unwrap();
+        assert_eq!(summary.jitter_ms, Some(10.0));
+        assert_eq!(summary.pair_source.as_deref(), Some("carrier_seq"));
+        assert_eq!(probes[1].carrier_seq, Some(2));
+    }
+
+    #[test]
+    fn repeated_remote_pages_deduplicate_across_clock_correction() {
+        let rows = vec![
+            json!({"v":3,"t":1800000000,"q":9,"e":2,"w":30,"d":30000,"x":[100,200,300,3000,6000],"iface":"eth0","agentEpoch":"epoch"}),
+        ];
+        let old = ProbeService::decode_remote_metrics_rows(&rows, 20).0;
+        let incoming = ProbeService::decode_remote_metrics_rows(&rows, -20).0;
+        let merged = ProbeService::merge_metric_rows(&old, incoming);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].t_ms % 30_000, 0);
+        assert_eq!(merged[0].iface.as_deref(), Some("eth0"));
+        assert_eq!(merged[0].rx_bps, Some(100.0));
+    }
+
+    #[tokio::test]
+    async fn expired_remote_pages_do_not_pin_orphan_nodes() {
+        let service = ProbeService::new(Arc::new(PersistentSshClient::new()));
+        service.remote_metrics_cache.lock().await.insert("removed".into(), RemoteHistory {
+            binding_id: "expired".into(), rows: Vec::new(), synced_at_ms: 1, storage: None,
+        });
+        assert!(service.cached_node_ids().await.is_empty());
+        assert!(service.remote_metrics_cache.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn cache_only_reuses_probes_and_clear_rejects_inflight_tokens() {
+        let service = ProbeService::new(Arc::new(PersistentSshClient::new()));
+        let cfg = AppConfig::default();
+        let node = MAIN_VPS_NODE_ID;
+        let binding = ProbeService::binding_id_for(&cfg, node);
+        let time = now_ms() / 30_000 * 30_000 - 60_000;
+        let rows = vec![
+            json!({"v":3,"t":time/1000,"q":1,"e":2,"x":[[0,10000],null,null]}),
+            json!({"v":3,"t":time/1000+30,"q":4,"e":2,"x":[[0,20000],null,null]}),
+        ];
+        let probes = ProbeService::decode_probe_rows(&rows, &Tri::default(), Default::default(), 0);
+        service.remote_probes_cache.lock().await.insert(
+            node.into(),
+            RemoteHistory {
+                binding_id: binding,
+                rows: probes,
+                synced_at_ms: now_ms(),
+                storage: None,
+            },
+        );
+        let query = TelemetryQuery {
+            node_id: node.into(),
+            window: WindowId::M15,
+            plot_width_px: 500,
+            mode: QueryMode::CacheOnly,
+            request_id: "cache-test".into(),
+            frame_id: None,
+        };
+        let frame = service
+            .fetch_probe_history_with_config(query.clone(), &cfg)
+            .await
+            .unwrap();
+        assert_eq!(
+            frame.carriers.ct.sample.as_ref().unwrap().jitter_ms,
+            Some(10.0)
+        );
+        assert!(frame.carriers.ct.score.is_some());
+        let token = service.cache_token();
+        service.clear_node_caches(Some(node)).await;
+        assert!(service.ensure_cache_token(token).is_err());
+        assert!(service.cached_node_ids().await.is_empty());
+        let empty = service
+            .fetch_probe_history_with_config(query, &cfg)
+            .await
+            .unwrap();
+        assert!(empty.carriers.ct.sample.is_none());
     }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   Activity,
   ArrowRight,
@@ -24,7 +24,6 @@ import {
   ShieldCheck,
   Signal,
   SlidersHorizontal,
-  Trash2,
   Users,
   Waypoints,
   WandSparkles,
@@ -33,6 +32,7 @@ import {
 import {
   GlassButton,
   GlassCard,
+  GlassDrawer,
   GlassEmptyState,
   GlassModal,
   GlassNoticeBanner,
@@ -43,18 +43,20 @@ import {
   GlassSegmented,
   GlassTelemetryChart,
   GlassTriCarrierPill,
+  gapReasonLabel,
   type Tone,
 } from "../components/glass"
+import { LocalCachePanel } from "../components/LocalCachePanel"
+import { FleetLive, LinkPill, StorageBadge } from "../components/MonitorStatus"
 import { MemberRow } from "../components/members"
 import { AgentDeployModal, FloatingDeployPill, GlassProbeTargetDrawer } from "../components/ProbeOverlays"
 import { uiConfig } from "../config/uiConfig"
-import { useAction, useApp, useResource } from "../context/AppContext"
-import { RefreshContext } from "../context/resources"
+import { useAction, useApp, useOverview, useResource } from "../context/AppContext"
+import { useNodeFrame, useTelemetryCache } from "../context/nodeFrameStore"
 import { api } from "../services/api"
 import type {
   Carrier,
   DeployJob,
-  FleetPill,
   HopLatency,
   IpCheckResult,
   JsonValue,
@@ -62,11 +64,10 @@ import type {
   NatExits,
   NatLatencyResult,
   Overview,
-  ProbeFrame,
-  TelemetryFrame,
   WindowId,
 } from "../types/ipc"
 import {
+  clampPct,
   formatBytes,
   formatRate,
   formatRelativeAge,
@@ -115,6 +116,7 @@ function totalTraffic(data: Overview, node: ManagedNode, exits?: NatExits) {
 
 function health(value?: number, traffic = false): { status: string; tone: Tone } {
   if (value == null) return { status: "暂无数据", tone: "neutral" }
+  if (value > 100 && traffic) return { status: "已超额", tone: "warn" }
   if (value >= 100) return { status: "已达上限", tone: "danger" }
   const threshold = traffic ? uiConfig.thresholds.trafficWarnPct : uiConfig.thresholds.resourceWarnPct
   if (value >= threshold) return { status: traffic ? "接近配额" : "偏高", tone: "warn" }
@@ -313,148 +315,184 @@ function HopProbeModal({ onClose }: { onClose: () => void }) {
   )
 }
 
+const FleetRow = memo(function FleetRow({ item, busy }: { item: ManagedNode; busy: boolean }) {
+  const { frameStore, selectNode, openAudit, setOverviewMode, automatic, monitoring } = useApp()
+  const frame = useNodeFrame(frameStore, item.id)
+  const { cached } = frame
+  const ov = cached?.overview
+  const active = ov?.singbox?.active ?? ov?.service?.status === "active"
+  const rtt = ov?.rpcMs ?? ov?.sshLatencyMs ?? ov?.rttMs
+  const m = ov ? metrics(ov) : undefined
+  const traffic = ov ? totalTraffic(ov, item) : undefined
+  const risk = summarizeNodeRisk(cached?.sharing ?? ov?.sharingSummary)
+  const pill = frame.pill ?? cached?.probeSummary ?? null
+  const [checking, setChecking] = useState(false)
+  async function scanOne() {
+    setChecking(true)
+    try {
+      await frameStore.poll(item.id, false, true)
+    } finally {
+      setChecking(false)
+    }
+  }
+  const hasErr = Boolean(cached?.lastError)
+  const statusTone: Tone = hasErr ? "danger" : !ov ? "neutral" : active ? "good" : "warn"
+  const statusText = hasErr
+    ? frame.failures >= uiConfig.monitoring.retrySec.length ? "重连中" : "连接失败"
+    : !ov
+      ? "尚未检测"
+      : active
+        ? "sing-box 运行中"
+        : "sing-box 未运行"
+  return (
+    <GlassCard
+      key={item.id}
+      className="fleet-row row-hit"
+      data-risk={risk.tone === "danger" ? "high" : undefined}
+    >
+      <div className="fleet-col-main">
+        <button
+          type="button"
+          className="row row-hit-btn fleet-primary-hit"
+          onClick={() => {
+            selectNode(item.id)
+            setOverviewMode("detail")
+          }}
+        >
+          <Server size={16} />
+          <strong className="truncate" title={item.name}>
+            {item.name}
+          </strong>
+          <GlassPill>{item.isPrimary ? "主 VPS" : item.nodeRole.toUpperCase()}</GlassPill>
+        </button>
+        <p className="muted truncate">
+          {item.host || "未配置主机"}
+          {item.providerName ? ` · ${item.providerName}` : ""}
+        </p>
+        {cached?.lastError && (
+          <p className="fleet-err truncate" title={cached.lastError}>
+            上次错误：{cached.lastError}
+          </p>
+        )}
+      </div>
+
+      <div className="fleet-col-metric">
+        <GlassPill tone={statusTone} pulse={!hasErr && Boolean(active)} dot={hasErr || !active}>
+          {statusText}
+        </GlassPill>
+        <span className="muted row fleet-age">
+          <Clock3 size={12} />
+          {cached?.updatedAtMs
+            ? `${formatRelativeAge(cached.updatedAtMs)} (${formatTime(cached.updatedAtMs)})`
+            : "暂无快照"}
+        </span>
+      </div>
+
+      <div className="fleet-col-probe row-hit-top">
+        <GlassTriCarrierPill
+          pill={pill}
+          compact
+          onClick={() => {
+            selectNode(item.id)
+            setOverviewMode("probe")
+          }}
+        />
+        <span className="muted truncate">
+          {m
+            ? `CPU ${m.cpu != null ? percentText(m.cpu) : "—"} · 内存 ${m.mem != null ? percentText(m.mem) : "—"} · 采集 ${formatRtt(rtt)}`
+            : "等待指标"}
+        </span>
+      </div>
+
+      <div className="fleet-col-traffic">
+        <div className="row between">
+          <span className="muted">{traffic?.title ?? "流量配额"}</span>
+          <b className={(traffic?.percent ?? 0) > 100 ? "fleet-over-quota" : undefined}>
+            {traffic?.percent != null
+              ? traffic.percent > 100
+                ? `已超额 · ${percentText(traffic.percent)}`
+                : percentText(traffic.percent)
+              : "—"}
+          </b>
+        </div>
+        <GlassProgressBar
+          size="hair"
+          value={clampPct(traffic?.percent ?? 0)}
+          tone={(traffic?.percent ?? 0) >= uiConfig.thresholds.trafficWarnPct ? "warn" : "accent"}
+        />
+        <span className="muted truncate">{traffic?.caption ?? "未检测"}</span>
+      </div>
+
+      <div className="fleet-col-members">
+        <button
+          type="button"
+          className="fleet-risk-btn row-hit-top"
+          onClick={() =>
+            openAudit(
+              risk.firstUser
+                ? { inspect: risk.firstUser, section: "members", tab: "ips" }
+                : { section: "members" },
+              item.id,
+            )
+          }
+        >
+          <GlassPill tone={risk.tone} pulse={risk.pulse} dot={!risk.pulse}>
+            {risk.tone === "danger" && <ShieldAlert size={12} />}
+            {risk.label}
+          </GlassPill>
+        </button>
+        <StorageBadge health={frame.storageHealth} manage={() => openAudit({ section: "maintenance" }, item.id)} />
+      </div>
+
+      <FleetLive samples={cached?.samples ?? []} overview={ov} paused={!automatic || hasErr}
+        sparkline={monitoring.fleetSparklineEnabled} />
+
+      <div className="fleet-col-actions row row-hit-top">
+        <GlassButton
+          variant="ghost"
+          loading={checking}
+          disabled={!item.host || !!busy || checking}
+          onClick={() => void scanOne()}
+        >
+          <RefreshCw size={14} />
+          检测
+        </GlassButton>
+        <span className="member-chevron" aria-hidden="true">
+          <ChevronRight size={16} />
+        </span>
+      </div>
+    </GlassCard>
+  )
+})
+
 function FleetOverview({
-  fleetPills,
-  onSelectDetail,
-  onSelectProbe,
   onOpenDeploy,
   onRefreshFleetProbes,
 }: {
-  fleetPills: Map<string, FleetPill>
-  onSelectDetail: (nodeId: string) => void
-  onSelectProbe: (nodeId: string) => void
   onOpenDeploy: (nodeIds?: string[]) => void
   onRefreshFleetProbes: () => Promise<void>
 }) {
-  const {
-    nodes,
-    telemetryCache,
-    applyOverviewScan,
-    clearTelemetryCache,
-    confirm,
-    navigate,
-    openAudit,
-    selectNode,
-  } = useApp()
+  const { nodes, frameStore, navigate, monitoring, setMonitoring, automatic, idleInterval, activeInterval } = useApp()
+  const [cacheOpen, setCacheOpen] = useState(false)
+  const running = automatic && monitoring.backgroundEnabled
+  const monitored = nodes.filter((item) => item.host).length
+  const telemetryCache = useTelemetryCache(frameStore)
   const { busy, run } = useAction()
-  const readers = useContext(RefreshContext)
-  const [probingNodeId, setProbingNodeId] = useState<string | null>(null)
   const [showHopModal, setShowHopModal] = useState(false)
-  const fleetSyncingRef = useRef(false)
-
-  const syncAllSilently = useCallback(async () => {
-    if (fleetSyncingRef.current || !nodes.some((n) => Boolean(n.host))) return
-    fleetSyncingRef.current = true
-    try {
-      const [rows] = await Promise.all([api.scanAllNodesOverview(), onRefreshFleetProbes().catch(() => undefined)])
-      applyOverviewScan(rows)
-    } catch {
-      // 保持已有缓存，避免静默同步打断视图
-    } finally {
-      fleetSyncingRef.current = false
-    }
-  }, [nodes, applyOverviewScan, onRefreshFleetProbes])
-
-  // 接入全局顶栏「刷新」按钮和定时轮询：在舰队页时多台 VPS 全并发同步刷新
-  useEffect(() => {
-    if (!readers) return
-    const reader = async () => {
-      await syncAllSilently()
-    }
-    readers.add(reader)
-    return () => {
-      readers.delete(reader)
-    }
-  }, [readers, syncAllSilently])
-
-  // 进入舰队页时若存在未检测或超过 15 秒未更新的节点，自动并发拉齐三台 VPS 最新状态
-  useEffect(() => {
-    const now = Date.now()
-    const needsSync = nodes.some((n) => {
-      if (!n.host) return false
-      const c = telemetryCache.nodes[n.id]
-      return !c?.updatedAtMs || now - c.updatedAtMs > 15_000
-    })
-    if (needsSync) void syncAllSilently()
-  }, [syncAllSilently])
-
   async function scanAll() {
-    await run(
-      "scan-all",
-      async () => {
-        const [rows] = await Promise.all([api.scanAllNodesOverview(), onRefreshFleetProbes().catch(() => undefined)])
-        applyOverviewScan(rows)
-        const okCount = rows.filter((r) => r.ok).length
-        return { ok: true, message: `已完成全节点检测（${okCount}/${rows.length} 在线）` }
-      },
-      "全部节点检测与三网摘要已更新",
-    )
-  }
-
-  async function scanOne(target: ManagedNode) {
-    setProbingNodeId(target.id)
-    try {
-      const ov = await api.fetchOverview({ nodeId: target.id })
-      applyOverviewScan([
-        {
-          nodeId: target.id,
-          nodeName: target.name,
-          nodeRole: target.nodeRole,
-          host: target.host,
-          isPrimary: target.isPrimary,
-          ok: true,
-          error: null,
-          checkedAtMs: Date.now(),
-          overview: ov,
-          sharing: ov.sharingSummary ?? null,
-          storageHealth: ov.storageHealth ?? null,
-        },
-      ])
-    } catch (reason) {
-      applyOverviewScan([
-        {
-          nodeId: target.id,
-          nodeName: target.name,
-          nodeRole: target.nodeRole,
-          host: target.host,
-          isPrimary: target.isPrimary,
-          ok: false,
-          error: reason instanceof Error ? reason.message : String(reason),
-          checkedAtMs: Date.now(),
-          overview: null,
-          sharing: null,
-          storageHealth: null,
-        },
-      ])
-    } finally {
-      setProbingNodeId(null)
-    }
-  }
-
-  async function handleClearCache() {
-    const ok = await confirm({
-      title: "清空全部本机缓存快照？",
-      message: "仅清空本机保存的上次检测快照与本地历史缓存，不影响 VPS 硬盘历史或 config.json 配置。",
-      confirmLabel: "清空本机缓存",
-      danger: true,
-    })
-    if (!ok) return
-    await run("clear-cache", () => clearTelemetryCache(null), "本机监控缓存已清空")
+    await run("scan-all", async () => {
+      await Promise.all([frameStore.scan(nodes.map((item) => item.id)), onRefreshFleetProbes()])
+      await frameStore.reload()
+    }, "全部节点检测与三网摘要已更新")
   }
 
   const rows = nodes.map((item) => {
     const cached = telemetryCache.nodes[item.id]
-    const ov = cached?.overview ?? undefined
-    const active = ov?.singbox?.active ?? ov?.service?.status === "active"
-    const rtt = ov?.sshLatencyMs ?? ov?.rttMs
-    const m = ov ? metrics(ov) : undefined
-    const traffic = ov ? totalTraffic(ov, item) : undefined
-    const sharing = cached?.sharing ?? ov?.sharingSummary
-    const risk = summarizeNodeRisk(sharing)
-    const pill = fleetPills.get(item.id) ?? cached?.probeSummary ?? null
-    return { item, cached, ov, active, rtt, m, traffic, sharing, risk, pill }
+    const ov = cached?.overview
+    const risk = summarizeNodeRisk(cached?.sharing ?? ov?.sharingSummary)
+    const pill = frameStore.get(item.id).pill ?? cached?.probeSummary
+    return { item, cached, ov, risk, pill }
   })
-
   const onlineNodes = rows.filter((r) => r.ov && !r.cached?.lastError).length
   const riskNodes = rows.filter((r) => r.risk.tone === "danger").length
   const storageAlertNodes = rows.filter(
@@ -467,7 +505,7 @@ function FleetOverview({
     .map((r) => r.item.id)
 
   return (
-    <div className="stack fleet-view">
+    <div className="stack fleet-view" style={{ "--spark-hover": uiConfig.monitoring.sparklineHoverMs + "ms" } as React.CSSProperties}>
       <GlassCard className="toolbar between fleet-summary">
         <div className="row fleet-pills">
           <GlassPill tone="accent">共 {nodes.length} 台托管节点</GlassPill>
@@ -485,10 +523,20 @@ function FleetOverview({
               {storageAlertNodes} 台存储需关注
             </GlassPill>
           )}
-          <span className="muted fleet-cache-meta">
-            <Database size={13} />
-            本机缓存 {formatBytes(telemetryCache.cacheBytes)}
-          </span>
+          <button type="button" className="fleet-cache-meta" onClick={() => {
+            setCacheOpen(true)
+            void frameStore.reload().catch(() => undefined)
+          }}>
+            <GlassPill><Database size={13} /> 本机缓存 {formatBytes(telemetryCache.cacheBytes)}</GlassPill>
+          </button>
+          <button type="button" className="monitor-switch" role="switch" aria-checked={monitoring.backgroundEnabled}
+            disabled={busy !== null}
+            title={automatic ? "当前节点每 " + activeInterval + " 秒完整采集，其他节点每 " + idleInterval + " 秒轻量采集。关闭后仅在全部节点页轻采。" : "手动模式或窗口隐藏时暂停轮询"}
+            onClick={() => void run("monitor", () => setMonitoring({ backgroundEnabled: !monitoring.backgroundEnabled }))}>
+            <GlassPill tone={running ? "good" : "neutral"} pulse={running} dot={!running}>
+              {running ? "多节点监测中 · 每 " + idleInterval + " 秒 · " + monitored + " 台" : "多节点监测已暂停"}
+            </GlassPill>
+          </button>
         </div>
         <div className="row fleet-actions">
           {nodes.some((n) => Boolean(n.host)) && (
@@ -507,10 +555,6 @@ function FleetOverview({
               链路探测
             </GlassButton>
           )}
-          <GlassButton variant="ghost" disabled={!!busy} onClick={() => void handleClearCache()}>
-            <Trash2 size={14} />
-            清空缓存
-          </GlassButton>
           <GlassButton variant="primary" loading={busy === "scan-all"} disabled={!!busy} onClick={() => void scanAll()}>
             <RefreshCw size={15} />
             立刻全部检测
@@ -520,135 +564,7 @@ function FleetOverview({
 
       {rows.length ? (
         <div className="stack fleet-list">
-          {rows.map(({ item, cached, ov, active, rtt, m, traffic, risk, pill }) => {
-            const hasErr = Boolean(cached?.lastError)
-            const statusTone: Tone = hasErr ? "danger" : !ov ? "neutral" : active ? "good" : "warn"
-            const statusText = hasErr
-              ? "连接失败"
-              : !ov
-                ? "尚未检测"
-                : active
-                  ? "sing-box 运行中"
-                  : "sing-box 未运行"
-            return (
-              <GlassCard
-                key={item.id}
-                className="fleet-row row-hit"
-                data-risk={risk.tone === "danger" ? "high" : undefined}
-              >
-                <div className="fleet-col-main">
-                  <button
-                    type="button"
-                    className="row row-hit-btn fleet-primary-hit"
-                    onClick={() => {
-                      selectNode(item.id)
-                      onSelectDetail(item.id)
-                    }}
-                  >
-                    <Server size={16} />
-                    <strong className="truncate" title={item.name}>
-                      {item.name}
-                    </strong>
-                    <GlassPill>{item.isPrimary ? "主 VPS" : item.nodeRole.toUpperCase()}</GlassPill>
-                  </button>
-                  <p className="muted truncate">
-                    {item.host || "未配置主机"}
-                    {item.providerName ? ` · ${item.providerName}` : ""}
-                  </p>
-                  {cached?.lastError && (
-                    <p className="fleet-err truncate" title={cached.lastError}>
-                      上次错误：{cached.lastError}
-                    </p>
-                  )}
-                </div>
-
-                <div className="fleet-col-metric">
-                  <GlassPill tone={statusTone} pulse={!hasErr && Boolean(active)} dot={hasErr || !active}>
-                    {statusText}
-                  </GlassPill>
-                  <span className="muted row fleet-age">
-                    <Clock3 size={12} />
-                    {cached?.updatedAtMs
-                      ? `${formatRelativeAge(cached.updatedAtMs)} (${formatTime(cached.updatedAtMs)})`
-                      : "暂无快照"}
-                  </span>
-                </div>
-
-                <div className="fleet-col-probe row-hit-top">
-                  <GlassTriCarrierPill
-                    pill={pill}
-                    compact
-                    onClick={() => {
-                      selectNode(item.id)
-                      onSelectProbe(item.id)
-                    }}
-                  />
-                  <span className="muted truncate">
-                    {m
-                      ? `CPU ${m.cpu != null ? percentText(m.cpu) : "—"} · 内存 ${m.mem != null ? percentText(m.mem) : "—"} · SSH ${formatRtt(rtt)}`
-                      : "等待指标"}
-                  </span>
-                </div>
-
-                <div className="fleet-col-traffic">
-                  <div className="row between">
-                    <span className="muted">{traffic?.title ?? "流量配额"}</span>
-                    <b>{traffic?.percent != null ? percentText(traffic.percent) : "—"}</b>
-                  </div>
-                  <GlassProgressBar
-                    size="hair"
-                    value={traffic?.percent ?? 0}
-                    tone={(traffic?.percent ?? 0) >= uiConfig.thresholds.trafficWarnPct ? "warn" : "accent"}
-                  />
-                  <span className="muted truncate">{traffic?.caption ?? "未检测"}</span>
-                </div>
-
-                <div className="fleet-col-members">
-                  <button
-                    type="button"
-                    className="fleet-risk-btn row-hit-top"
-                    onClick={() =>
-                      openAudit(
-                        risk.firstUser
-                          ? { inspect: risk.firstUser, section: "members", tab: "ips" }
-                          : { section: "members" },
-                        item.id,
-                      )
-                    }
-                  >
-                    <GlassPill tone={risk.tone} pulse={risk.pulse} dot={!risk.pulse}>
-                      {risk.tone === "danger" && <ShieldAlert size={12} />}
-                      {risk.label}
-                    </GlassPill>
-                  </button>
-                  {cached?.storageHealth && cached.storageHealth.guardStatus !== "ok" && (
-                    <span className="muted truncate" title={cached.storageHealth.guardMessage}>
-                      {cached.storageHealth.guardStatus === "legacy_v1"
-                        ? "账本可升级 v2"
-                        : cached.storageHealth.guardStatus === "inactive"
-                          ? "离线历史未开"
-                          : "存储需关注"}
-                    </span>
-                  )}
-                </div>
-
-                <div className="fleet-col-actions row row-hit-top">
-                  <GlassButton
-                    variant="ghost"
-                    loading={probingNodeId === item.id}
-                    disabled={!item.host || !!busy || probingNodeId === item.id}
-                    onClick={() => void scanOne(item)}
-                  >
-                    <RefreshCw size={14} />
-                    检测
-                  </GlassButton>
-                  <span className="member-chevron" aria-hidden="true">
-                    <ChevronRight size={16} />
-                  </span>
-                </div>
-              </GlassCard>
-            )
-          })}
+          {nodes.map((item) => <FleetRow key={item.id} item={item} busy={Boolean(busy)} />)}
         </div>
       ) : (
         <GlassEmptyState
@@ -661,6 +577,9 @@ function FleetOverview({
           </GlassButton>
         </GlassEmptyState>
       )}
+      <GlassDrawer open={cacheOpen} title="本机缓存" mode="modal" onClose={() => setCacheOpen(false)}>
+        <LocalCachePanel />
+      </GlassDrawer>
       {showHopModal && <HopProbeModal onClose={() => setShowHopModal(false)} />}
     </div>
   )
@@ -830,6 +749,14 @@ function Telemetry({ data }: { data: Overview }) {
   )
 }
 
+function WaitingChart({ automatic }: { automatic: boolean }) {
+  return (
+    <GlassCard className="waiting-chart">
+      <span role="status">{automatic ? "本机缓存已清空 · 等待下一采集周期（≤10 秒）" : "本机缓存已清空 · 等待手动刷新"}</span>
+    </GlassCard>
+  )
+}
+
 function IpReport({ result }: { result: IpCheckResult }) {
   const fields = [
     ["托管网络", result.hosting],
@@ -865,29 +792,45 @@ function IpReport({ result }: { result: IpCheckResult }) {
 
 export default function OverviewView() {
   const {
-    overview,
     node,
     nodes,
-    telemetryTick,
-    telemetryCache,
-    applyOverviewScan,
+    frameStore,
+    overviewMode: mode,
+    setOverviewMode: setMode,
+    automatic,
+    windowVisible,
+    monitoredIds,
+    activeInterval,
     reloadTelemetryCache,
     navigate,
     openAudit,
     constants,
     openEditor,
   } = useApp()
-  const { data, error, loading, reload } = overview
+  const { data, error, loading, reload } = useOverview()
+  const frame = useNodeFrame(frameStore, node?.id)
+  const { telemetryTick } = frame
+  const [clock, setClock] = useState(Date.now)
+  useEffect(() => {
+    if (!automatic || mode === "fleet") return
+    const timer = window.setInterval(() => setClock(Date.now()), activeInterval * 1000)
+    return () => window.clearInterval(timer)
+  }, [automatic, activeInterval, mode])
+  const staleAgeSec = Math.max(0, Math.floor((clock - (frame.cached?.updatedAtMs || clock)) / 1000))
+  const interrupted = automatic && staleAgeSec > activeInterval * uiConfig.monitoring.interruptedPeriods
+  const staleBadge = automatic && staleAgeSec > activeInterval * uiConfig.monitoring.stalePeriods && (
+    <GlassPill tone="warn" role="status">
+      {interrupted ? "同步中断 · 重试中" : "数据滞后 " + staleAgeSec + " 秒"}
+    </GlassPill>
+  )
   const { busy, run } = useAction()
-  const [mode, setMode] = useState<OverviewMode>("detail")
   const [windowId, setWindowId] = useState<WindowId>("15m")
-  const [ip, setIp] = useState<IpCheckResult>()
-  const [stitchedFrame, setStitchedFrame] = useState<TelemetryFrame>()
-  const [syncingHistory, setSyncingHistory] = useState(false)
-  const [probeFrame, setProbeFrame] = useState<ProbeFrame>()
-  const [syncingProbe, setSyncingProbe] = useState(false)
+  const [ip, setIp] = useState<{ nodeId: string; result: IpCheckResult }>()
+  const stitchedFrame = frame.telemetry[windowId]?.frame
+  const probeFrame = frame.probe[windowId]?.frame
+  const syncingHistory = frame.syncing?.includes("telemetry" + windowId)
+  const syncingProbe = frame.syncing?.includes("probe" + windowId)
   const [probeFocus, setProbeFocus] = useState<Carrier | null>(null)
-  const [fleetPills, setFleetPills] = useState<Map<string, FleetPill>>(() => new Map())
 
   const [targetDrawerOpen, setTargetDrawerOpen] = useState(false)
   const [deployOpen, setDeployOpen] = useState(false)
@@ -897,9 +840,6 @@ export default function OverviewView() {
 
   const plotWidthRef = useRef<number>(480)
   const probePlotWidthRef = useRef<number>(720)
-  const subGenRef = useRef<number>(0)
-  const reqSeqRef = useRef<number>(0)
-  const lastProbeSyncAtRef = useRef<number>(0)
   const probeFollowupTimersRef = useRef<number[]>([])
 
   const showExits = node?.nodeRole === "nat" && node.exitAdapter?.adapterType !== "none"
@@ -921,137 +861,73 @@ export default function OverviewView() {
     return () => observer.disconnect()
   }, [])
 
-  // 上报前端视图订阅状态，让后端按当前活跃页调度采集
   useEffect(() => {
-    const gen = ++subGenRef.current
-    void api
-      .setTelemetrySubscription({ nodeId: node?.id ?? null, page: mode, generation: gen })
-      .catch(() => undefined)
-    return () => {
-      const nextGen = ++subGenRef.current
-      void api
-        .setTelemetrySubscription({ nodeId: null, page: "other", generation: nextGen })
-        .catch(() => undefined)
+    setIp(undefined)
+    setProbeFocus(null)
+    setTargetDrawerOpen(false)
+    probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
+  }, [node?.id])
+
+  const probeIds = [node?.host ? node.id : "", ...monitoredIds].filter(Boolean)
+  const probeIdsKey = JSON.stringify(probeIds)
+  const refreshFleetProbes = useCallback(async (syncNow = true) => {
+    if (windowVisible) await frameStore.fleet(probeIds, syncNow ? "sync" : "cacheOnly")
+  }, [frameStore, probeIdsKey, windowVisible])
+
+  useEffect(() => {
+    if (!windowVisible) return
+    const timer = window.setTimeout(() => {
+      void refreshFleetProbes(automatic && mode === "fleet")
+    }, uiConfig.monitoring.switchDebounceMs)
+    const interval = automatic && mode === "fleet" ? window.setInterval(() => {
+      void refreshFleetProbes(true)
+    }, uiConfig.monitoring.probeSyncMs) : undefined
+    return () => { window.clearTimeout(timer); window.clearInterval(interval) }
+  }, [refreshFleetProbes, automatic, mode, windowVisible])
+
+  const syncStitchedHistory = useCallback((id: string, win: WindowId, request: "cacheOnly" | "sync") =>
+    frameStore.history(id, win, "telemetry", request, plotWidthRef.current), [frameStore])
+  const syncProbeHistory = useCallback((id: string, win: WindowId, request: "cacheOnly" | "sync") =>
+    frameStore.history(id, win, "probe", request, probePlotWidthRef.current), [frameStore])
+
+  useEffect(() => {
+    if (!node?.host || !windowVisible || mode === "fleet" || frame.awaitingFirstSample) return
+    const id = node.id
+    const kind = mode === "probe" ? "probe" : "telemetry"
+    const refresh = mode === "probe" ? syncProbeHistory : syncStitchedHistory
+    const warm = frameStore.get(id)[kind][windowId]
+    if (!warm) void refresh(id, windowId, "cacheOnly")
+    const timer = window.setTimeout(() => {
+      const latest = frameStore.get(id)[kind][windowId]
+      const interval = kind === "probe" ? uiConfig.monitoring.probeSyncMs : uiConfig.monitoring.remoteSyncMs
+      const justSynced = latest && latest.syncedAt > (warm?.syncedAt ?? 0)
+      const recent = kind === "probe" && latest && Date.now() - latest.syncedAt < interval
+      if (!justSynced && (automatic || !warm)) void refresh(id, windowId, recent ? "cacheOnly" : "sync")
+    }, uiConfig.monitoring.switchDebounceMs)
+    return () => window.clearTimeout(timer)
+  }, [node?.id, node?.host, mode, windowId, frame.awaitingFirstSample, automatic, windowVisible, frameStore,
+      syncStitchedHistory, syncProbeHistory])
+
+  useEffect(() => {
+    if (!node?.host || mode === "fleet" || !windowVisible || frame.awaitingFirstSample) return
+    const id = node.id
+    if (!telemetryTick && !frame.localLinkLatency) return
+    const timer = window.setTimeout(() => void frameStore.link(id), uiConfig.monitoring.switchDebounceMs)
+    const interval = automatic ? window.setInterval(() => void frameStore.link(id), uiConfig.monitoring.remoteSyncMs) : undefined
+    return () => { window.clearTimeout(timer); window.clearInterval(interval) }
+  }, [node?.id, node?.host, mode, frameStore, automatic, windowVisible, frame.awaitingFirstSample, Boolean(telemetryTick)])
+
+  useEffect(() => {
+    if (!telemetryTick || !node?.host || !windowVisible || mode === "fleet" || frame.awaitingFirstSample) return
+    const id = node.id
+    const current = frameStore.get(id)
+    if (mode === "detail") {
+      const age = Date.now() - (current.telemetry[windowId]?.syncedAt ?? 0)
+      if (!current.syncing?.includes("telemetry" + windowId)) void syncStitchedHistory(id, windowId, automatic && age >= uiConfig.monitoring.remoteSyncMs ? "sync" : "cacheOnly")
+    } else if (automatic && !current.syncing?.includes("probe" + windowId) && Date.now() - (current.probe[windowId]?.syncedAt ?? 0) >= uiConfig.monitoring.probeSyncMs) {
+      void syncProbeHistory(id, windowId, "sync")
     }
-  }, [mode, node?.id])
-
-  // 刷新全节点三网摘要胶囊（先零阻塞读缓存，再后台同步）
-  const configuredNodeIds = useMemo(
-    () => nodes.filter((n) => Boolean(n.host)).map((n) => n.id),
-    [nodes],
-  )
-  const configuredIdsKey = configuredNodeIds.join(",")
-
-  const refreshFleetProbes = useCallback(
-    async (syncNow = true) => {
-      if (!configuredNodeIds.length) {
-        setFleetPills(new Map())
-        return
-      }
-      try {
-        const cached = await api.fetchFleetProbeSummary({ nodeIds: configuredNodeIds, mode: "cacheOnly" })
-        setFleetPills(new Map(cached.map((p) => [p.nodeId, p])))
-      } catch {
-        // 忽略首次缓存读取异常
-      }
-      if (!syncNow) return
-      try {
-        const fresh = await api.fetchFleetProbeSummary({ nodeIds: configuredNodeIds, mode: "sync" })
-        setFleetPills(new Map(fresh.map((p) => [p.nodeId, p])))
-      } catch {
-        // 保持缓存结果
-      }
-    },
-    [configuredIdsKey],
-  )
-
-  useEffect(() => {
-    void refreshFleetProbes(true)
-    if (configuredNodeIds.length > 1) {
-      // 启动后台并发预热全部 VPS 概览，切机零等待且全节点状态同步
-      void api
-        .scanAllNodesOverview()
-        .then(applyOverviewScan)
-        .catch(() => undefined)
-    }
-  }, [refreshFleetProbes, configuredIdsKey, applyOverviewScan])
-
-  // 单节点详情：先秒出 cacheOnly，再 sync 缝合 VPS 历史（15m 默认无缝零断档）
-  const syncStitchedHistory = useCallback(
-    async (targetNodeId: string, win: WindowId, modeArg: "cacheOnly" | "sync") => {
-      const requestId = `th-${++reqSeqRef.current}`
-      if (modeArg === "sync") setSyncingHistory(true)
-      try {
-        const frame = await api.fetchStitchedHistory({
-          query: {
-            nodeId: targetNodeId,
-            window: win,
-            plotWidthPx: Math.max(48, plotWidthRef.current),
-            mode: modeArg,
-            requestId,
-          },
-        })
-        setStitchedFrame((prev) => {
-          // 防止旧并发响应覆盖新窗口/新节点
-          if (prev && prev.nodeId === frame.nodeId && prev.window === frame.window && prev.asOfMs > frame.asOfMs && modeArg === "cacheOnly") {
-            return prev
-          }
-          return frame
-        })
-      } catch {
-        // 保持上一帧避免闪烁
-      } finally {
-        if (modeArg === "sync") setSyncingHistory(false)
-      }
-    },
-    [],
-  )
-
-  useEffect(() => {
-    if (!node?.id || !node.host || mode !== "detail") return
-    let active = true
-    void (async () => {
-      await syncStitchedHistory(node.id, windowId, "cacheOnly")
-      if (active) await syncStitchedHistory(node.id, windowId, "sync")
-    })()
-    return () => {
-      active = false
-    }
-  }, [node?.id, node?.host, windowId, mode, syncStitchedHistory])
-
-  // 实时轮询心跳：零 SSH 仅从本机缓存 + 内存远端页增量重算当前帧，实现 10s 丝滑滚动
-  useEffect(() => {
-    if (!telemetryTick || !node?.id || !node.host || mode !== "detail") return
-    void syncStitchedHistory(node.id, windowId, "cacheOnly")
-  }, [telemetryTick, node?.id, node?.host, windowId, mode, syncStitchedHistory])
-
-  // 三网探针标签页：先 cacheOnly 秒出，再 sync 拉取完整三网 + 内核重传历史
-  const syncProbeHistory = useCallback(
-    async (targetNodeId: string, win: WindowId, modeArg: "cacheOnly" | "sync") => {
-      const requestId = `pr-${++reqSeqRef.current}`
-      if (modeArg === "sync") {
-        setSyncingProbe(true)
-        lastProbeSyncAtRef.current = Date.now()
-      }
-      try {
-        const frame = await api.fetchProbeHistory({
-          query: {
-            nodeId: targetNodeId,
-            window: win,
-            plotWidthPx: Math.max(48, probePlotWidthRef.current),
-            mode: modeArg,
-            requestId,
-          },
-        })
-        setProbeFrame(frame)
-      } catch {
-        // 保持上一帧
-      } finally {
-        if (modeArg === "sync") setSyncingProbe(false)
-      }
-    },
-    [],
-  )
+  }, [telemetryTick, node?.id, windowId, mode, windowVisible, automatic, frameStore, syncProbeHistory, syncStitchedHistory])
 
   const scheduleProbeFollowup = useCallback(
     (targetNodeId: string, win: WindowId) => {
@@ -1073,70 +949,16 @@ export default function OverviewView() {
     [],
   )
 
-  useEffect(() => {
-    if (!node?.id || !node.host || mode !== "probe") return
-    setProbeFocus(null)
-    let active = true
-    void (async () => {
-      await syncProbeHistory(node.id, windowId, "cacheOnly")
-      if (active) await syncProbeHistory(node.id, windowId, "sync")
-    })()
-    return () => {
-      active = false
-    }
-  }, [node?.id, node?.host, windowId, mode, syncProbeHistory])
-
-  // 三网探针页随轮询节拍每 ~20s 自动拉取最新一轮三网与 TCP 重传，无需反复手点刷新
-  useEffect(() => {
-    if (!telemetryTick || !node?.id || !node.host || mode !== "probe") return
-    if (Date.now() - lastProbeSyncAtRef.current < 18_000) return
-    void syncProbeHistory(node.id, windowId, "sync")
-  }, [telemetryTick, node?.id, node?.host, windowId, mode, syncProbeHistory])
-
-  // 窗口尺寸变化时走零 SSH `reproject` 重投影 LTTB 抽稀索引
-  const handleTelemetryPlotWidth = useCallback(
-    (nextW: number) => {
-      const delta = Math.abs(nextW - plotWidthRef.current)
-      plotWidthRef.current = nextW
-      if (delta < 24 || !stitchedFrame?.frameId || !node?.id) return
-      void api
-        .fetchStitchedHistory({
-          query: {
-            nodeId: node.id,
-            window: stitchedFrame.window,
-            plotWidthPx: Math.max(48, nextW),
-            mode: "reproject",
-            requestId: `reproj-${++reqSeqRef.current}`,
-            frameId: stitchedFrame.frameId,
-          },
-        })
-        .then(setStitchedFrame)
-        .catch(() => undefined)
-    },
-    [stitchedFrame?.frameId, stitchedFrame?.window, node?.id],
-  )
-
-  const handleProbePlotWidth = useCallback(
-    (nextW: number) => {
-      const delta = Math.abs(nextW - probePlotWidthRef.current)
-      probePlotWidthRef.current = nextW
-      if (delta < 24 || !probeFrame?.frameId || !node?.id) return
-      void api
-        .fetchProbeHistory({
-          query: {
-            nodeId: node.id,
-            window: probeFrame.window,
-            plotWidthPx: Math.max(48, nextW),
-            mode: "reproject",
-            requestId: `preproj-${++reqSeqRef.current}`,
-            frameId: probeFrame.frameId,
-          },
-        })
-        .then(setProbeFrame)
-        .catch(() => undefined)
-    },
-    [probeFrame?.frameId, probeFrame?.window, node?.id],
-  )
+  const handleTelemetryPlotWidth = useCallback((width: number) => {
+    const changed = Math.abs(width - plotWidthRef.current) >= 24
+    plotWidthRef.current = width
+    if (changed && node) void frameStore.history(node.id, windowId, "telemetry", "reproject", width)
+  }, [node?.id, windowId, frameStore])
+  const handleProbePlotWidth = useCallback((width: number) => {
+    const changed = Math.abs(width - probePlotWidthRef.current) >= 24
+    probePlotWidthRef.current = width
+    if (changed && node) void frameStore.history(node.id, windowId, "probe", "reproject", width)
+  }, [node?.id, windowId, frameStore])
 
   const openDeployModal = useCallback((ids?: string[]) => {
     setDeployInitialIds(ids)
@@ -1155,38 +977,58 @@ export default function OverviewView() {
     [constants.telemetryWindows],
   )
 
-  const nodePill = node ? (fleetPills.get(node.id) ?? telemetryCache.nodes[node.id]?.probeSummary ?? null) : null
-  const nodeCaps = nodePill?.caps ?? (node ? telemetryCache.nodes[node.id]?.agentCaps : null) ?? null
+  const nodePill = frame.pill ?? frame.cached?.probeSummary ?? null
+  const nodeCaps = nodePill?.caps ?? frame.cached?.agentCaps ?? null
   const nodeNeedsV3 = Boolean(node?.host) && nodeCaps != null && nodeCaps.status !== "ready"
 
+  const liveMetrics = useMemo(() => (data ? metrics(data) : null), [data])
+
   const resourceSeries = useMemo(
-    () => (stitchedFrame?.series ?? []).filter((s) => s.id === "cpu" || s.id === "mem"),
-    [stitchedFrame],
+    () =>
+      (stitchedFrame?.series ?? [])
+        .filter((s) => s.id === "cpu" || s.id === "mem")
+        .map((s) => {
+          if (windowId !== "15m" || !liveMetrics) return s
+          const latest = s.id === "cpu" ? liveMetrics.cpu : liveMetrics.mem
+          return latest != null ? { ...s, current: latest } : s
+        }),
+    [stitchedFrame, windowId, liveMetrics],
   )
   const networkSeries = useMemo(
-    () => (stitchedFrame?.series ?? []).filter((s) => s.id === "rx" || s.id === "tx"),
-    [stitchedFrame],
+    () =>
+      (stitchedFrame?.series ?? [])
+        .filter((s) => s.id === "rx" || s.id === "tx")
+        .map((s) => {
+          if (windowId !== "15m" || !liveMetrics) return s
+          const latest = s.id === "rx" ? liveMetrics.rx : liveMetrics.tx
+          return latest != null ? { ...s, current: latest } : s
+        }),
+    [stitchedFrame, windowId, liveMetrics],
   )
 
   const chartSourceBadge = useMemo(() => {
-    if (syncingHistory) return <GlassPill tone="neutral">同步 VPS 历史…</GlassPill>
+    if (!stitchedFrame && syncingHistory) return <GlassPill tone="neutral">同步 VPS 历史…</GlassPill>
     if (!stitchedFrame) return null
-    const cov = stitchedFrame.coveragePct != null ? ` · 覆盖 ${Math.round(stitchedFrame.coveragePct)}%` : ""
-    if (stitchedFrame.source === "demo") {
-      return <GlassPill tone="good">v3 演示连续采集{cov}</GlassPill>
-    }
-    if (stitchedFrame.source === "merged" || stitchedFrame.source === "remote") {
-      return (
-        <GlassPill tone={stitchedFrame.stale ? "warn" : "good"}>
-          {stitchedFrame.stale ? "远端未更新 · 展示缓存" : `VPS 硬盘无缝缝合${cov}`}
-        </GlassPill>
-      )
-    }
-    return <GlassPill tone="warn">仅本机缓存 · 升级 v3 开启 24/7 连续采集</GlassPill>
+    const { source, stale, coveragePct, gaps, windowMs, bucketMs } = stitchedFrame
+    const label = source === "demo" ? "v3 演示连续采集"
+      : source === "local" ? "仅本机缓存" : stale ? "远端未更新 · 展示缓存" : "VPS 硬盘无缝缝合"
+    const missing = coveragePct == null ? 0 : Math.round((1 - coveragePct / 100) * windowMs / bucketMs)
+    const badge = <GlassPill tone={stale || source === "local" ? "warn" : "good"}>
+      {label}{coveragePct != null && " · 覆盖 " + Math.round(coveragePct) + "%"}{missing > 0 && " · 缺 " + missing + " 槽"}
+    </GlassPill>
+    if (!gaps.length) return badge
+    return (
+      <details className="coverage-gaps">
+        <summary>{badge}</summary>
+        <ul>{gaps.map((gap, index) => (
+          <li key={index}>{formatTime(gap.from)} – {formatTime(gap.to)} · {gapReasonLabel(gap.reason)}</li>
+        ))}</ul>
+      </details>
+    )
   }, [syncingHistory, stitchedFrame])
 
   const storageHealth =
-    data?.storageHealth ?? (node ? telemetryCache.nodes[node.id]?.storageHealth : undefined)
+    frame.storageHealth ?? data?.storageHealth
 
   // 三网探针状态判定（就绪 / 全部不可达 / 预热中 / 未部署）
   const probeHasSamples = useMemo(() => {
@@ -1278,6 +1120,7 @@ export default function OverviewView() {
 
         {mode === "detail" && node && (
           <div className="toolbar quick-actions">
+            <LinkPill link={frame.localLinkLatency} name={node.name} />
             <GlassButton
               variant="primary"
               loading={busy === "ip"}
@@ -1285,7 +1128,7 @@ export default function OverviewView() {
                 void run(
                   "ip",
                   async () => {
-                    setIp(await api.runIpcheck({ nodeId: node.id }))
+                    setIp({ nodeId: node.id, result: await api.runIpcheck({ nodeId: node.id }) })
                   },
                   "已更新出口 IP 体检结果",
                 )
@@ -1332,14 +1175,11 @@ export default function OverviewView() {
 
       {mode === "fleet" ? (
         <FleetOverview
-          fleetPills={fleetPills}
-          onSelectDetail={() => setMode("detail")}
-          onSelectProbe={() => setMode("probe")}
           onOpenDeploy={openDeployModal}
           onRefreshFleetProbes={() => refreshFleetProbes(true)}
         />
       ) : mode === "probe" && node ? (
-        <div className="stack probe-tab">
+        <div className={interrupted ? "stack probe-tab stale-chart" : "stack probe-tab"}>
           <div className="toolbar between history-toolbar">
             <div className="row">
               <GlassSegmented<WindowId>
@@ -1348,7 +1188,8 @@ export default function OverviewView() {
                 onChange={setWindowId}
                 options={windowOptions}
               />
-              {syncingProbe ? (
+              {staleBadge}
+              {syncingProbe && !probeFrame ? (
                 <GlassPill tone="neutral">读取三网历史…</GlassPill>
               ) : probeFrame ? (
                 <GlassPill tone={probeFrame.stale ? "warn" : "good"}>
@@ -1360,6 +1201,7 @@ export default function OverviewView() {
                 </GlassPill>
               ) : null}
             </div>
+            <LinkPill link={frame.localLinkLatency} name={node.name} />
             {nodeCaps && (
               <span className="muted probe-caps-meta">
                 守护状态：{nodeCaps.status === "ready" ? "v3 运行中" : nodeCaps.status === "legacy" ? "v2 兼容（待升 v3）" : "未安装 v3"}
@@ -1368,6 +1210,21 @@ export default function OverviewView() {
             )}
           </div>
 
+          {storageHealth && (
+            <GlassCard className="toolbar between probe-storage-strip">
+              <span className="row probe-storage-items">
+                <Database size={14} /> v3 探针存储 {formatBytes(storageHealth.v3ProbeBytes)}
+                <span>保留 {storageHealth.retentionDays} 天</span>
+                <span>最近写入 {storageHealth.v3ProbeLastWriteSec
+                  ? formatRelativeAge(storageHealth.v3ProbeLastWriteSec * 1000)
+                  : storageHealth.lastWriteAgeSec != null ? storageHealth.lastWriteAgeSec + " 秒前" : "—"}</span>
+                {probeFrame?.storage && <span>本月探针流量 {formatBytes(probeFrame.storage.budget.usedBytes)} / {formatBytes(probeFrame.storage.budget.limitBytes)}</span>}
+              </span>
+              <GlassButton variant="ghost" onClick={() => openAudit({ section: "maintenance" }, node.id)}>
+                管理 <ArrowRight size={14} />
+              </GlassButton>
+            </GlassCard>
+          )}
           {probeAllUnreachable && (
             <GlassNoticeBanner
               tone="warn"
@@ -1377,7 +1234,7 @@ export default function OverviewView() {
             />
           )}
 
-          {!probeHasSamples && nodeNeedsV3 ? (
+          {frame.awaitingFirstSample ? <WaitingChart automatic={automatic} /> : !probeHasSamples && nodeNeedsV3 ? (
             <GlassCard>
               <GlassEmptyState
                 icon={Radar}
@@ -1404,32 +1261,6 @@ export default function OverviewView() {
                 onFocusChange={setProbeFocus}
                 onPlotWidthChange={handleProbePlotWidth}
               />
-              {probeFrame.storage && (
-                <GlassCard className="toolbar between probe-storage-strip">
-                  <div className="row probe-storage-items">
-                    <span className="row muted">
-                      <Database size={14} />
-                      VPS 遥测配额：
-                      <b>
-                        {formatBytes(probeFrame.storage.usedBytes)} / {formatBytes(probeFrame.storage.maxBytes)}
-                      </b>
-                    </span>
-                    <span className="muted">
-                      月度探针流量：
-                      <b>
-                        {formatBytes(probeFrame.storage.budget.usedBytes)} /{" "}
-                        {formatBytes(probeFrame.storage.budget.limitBytes)}
-                      </b>
-                    </span>
-                    <span className="muted">
-                      保留策略：近 {probeFrame.storage.requestedDays} 天（自动滚动防爆盘）
-                    </span>
-                  </div>
-                  <GlassPill tone={probeFrame.storage.guard === "ok" ? "good" : "warn"}>
-                    {probeFrame.storage.guard === "ok" ? "磁盘守护正常" : `保护状态 · ${probeFrame.storage.guard}`}
-                  </GlassPill>
-                </GlassCard>
-              )}
             </>
           ) : (
             <GlassCard>
@@ -1467,8 +1298,13 @@ export default function OverviewView() {
                 onRetry={() => openAudit({ section: "maintenance" })}
               />
             )}
-            {ip && <IpReport result={ip} />}
-            {data ? (
+            {ip?.nodeId === node.id && <IpReport result={ip.result} />}
+            {frame.awaitingFirstSample ? (
+              <div className="overview-pair">
+                <WaitingChart automatic={automatic} />
+                <WaitingChart automatic={automatic} />
+              </div>
+            ) : data ? (
               <>
                 <Indicators data={data} node={node} exits={exits.data} />
                 <div className="toolbar between history-toolbar">
@@ -1480,6 +1316,7 @@ export default function OverviewView() {
                       options={windowOptions}
                     />
                     {chartSourceBadge}
+                    {staleBadge}
                   </div>
                   <div className="row history-toolbar-right">
                     <GlassTriCarrierPill pill={nodePill} compact onClick={() => setMode("probe")} />
@@ -1499,7 +1336,7 @@ export default function OverviewView() {
                     </GlassButton>
                   </div>
                 </div>
-                <div className="overview-pair">
+                <div className={interrupted ? "overview-pair stale-chart" : "overview-pair"}>
                   <GlassTelemetryChart
                     title="系统资源"
                     icon={Activity}
@@ -1509,6 +1346,7 @@ export default function OverviewView() {
                     endMs={stitchedFrame?.endMs ?? Date.now()}
                     bucketMs={stitchedFrame?.bucketMs ?? 30_000}
                     gaps={stitchedFrame?.gaps ?? []}
+                    sources={stitchedFrame?.sources}
                     maximum={100}
                     valueFormat={percentText}
                     ariaLabel="系统资源趋势图：CPU 与内存占用百分比"
@@ -1524,6 +1362,7 @@ export default function OverviewView() {
                     endMs={stitchedFrame?.endMs ?? Date.now()}
                     bucketMs={stitchedFrame?.bucketMs ?? 30_000}
                     gaps={stitchedFrame?.gaps ?? []}
+                    sources={stitchedFrame?.sources}
                     summary={stitchedFrame?.summary}
                     valueFormat={formatRate}
                     ariaLabel="网络吞吐双向镜面趋势图：下行向上，上行向下"
@@ -1533,9 +1372,9 @@ export default function OverviewView() {
                 <MembersPreview data={data} node={node} />
               </>
             ) : (
-              loading && (
-                <GlassCard>
-                  <GlassEmptyState icon={Activity} title="正在读取节点指标…" />
+              (loading || !error) && (
+                <GlassCard className="waiting-chart">
+                  <span role="status">正在读取节点指标…</span>
                 </GlassCard>
               )
             )}

@@ -1,3 +1,4 @@
+import { useNodeFrame } from "../context/nodeFrameStore"
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
@@ -6,7 +7,6 @@ import {
   ChevronDown,
   ChevronUp,
   CircleUserRound,
-  Database,
   HardDrive,
   LayoutGrid,
   List,
@@ -39,12 +39,13 @@ import {
   MemberRow,
   type InspectorTab,
 } from "../components/members"
+import { LocalCachePanel } from "../components/LocalCachePanel"
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp, useResource } from "../context/AppContext"
 import { useRateHistory } from "../hooks/useRateHistory"
 import { api } from "../services/api"
-import type { FlaggedConnection, OperationResult, StorageHealth } from "../types/ipc"
-import { formatBytes, formatDateTime, formatRate, formatRelativeAge, formatTime } from "../utils/format"
+import type { FlaggedConnection, OperationResult, PruneRemoteResult, StorageHealth } from "../types/ipc"
+import { errorMessage, formatBytes, formatDateTime, formatRate, formatRelativeAge, formatTime } from "../utils/format"
 import { buildMemberModels, formatCalmRate, type MemberViewModel } from "../utils/members"
 import "./audit.css"
 
@@ -53,14 +54,20 @@ type MemberViewMode = "list" | "cards"
 type ConnectionFilter = "all" | "active" | "risk"
 type ConnectionSort = "recent" | "traffic" | "member"
 
-function storageTone(status?: StorageHealth["guardStatus"]): Tone {
+function storageTone(health?: StorageHealth | null): Tone {
+  if (health?.guard === "v3_healthy") return "good"
+  if (health?.guard === "v3_zombie") return "warn"
+  const status = health?.guardStatus
   if (status === "ok") return "good"
   if (status === "low_disk_guard" || status === "stale") return "danger"
   if (status === "near_limit" || status === "legacy_v1") return "warn"
   return "neutral"
 }
 
-function storageLabel(status?: StorageHealth["guardStatus"]): string {
+function storageLabel(health?: StorageHealth | null): string {
+  const labels = { v3_healthy: "v3 守护 · 历史正常", v3_zombie: "v3 守护 · 写入异常", v2_only: "v2 历史 · 可升级 v3", none: "未开历史" }
+  if (health?.guard) return labels[health.guard]
+  const status = health?.guardStatus
   switch (status) {
     case "ok":
       return "守护正常"
@@ -90,10 +97,13 @@ export default function AuditView() {
     clearAuditIntent,
     updatePreferences,
     confirm,
-    telemetryCache,
-    clearTelemetryCache,
+    frameStore,
+    toast,
   } = useApp()
   const nodeId = node?.id ?? ""
+  const nodeFrame = useNodeFrame(frameStore, nodeId)
+  const [maintenanceHealth, setMaintenanceHealth] = useState<{ nodeId: string; health: StorageHealth }>()
+  const [storageResult, setStorageResult] = useState<{ nodeId: string; tone: Tone; message: string }>()
 
   const [section, setSection] = useState<AuditSection>("members")
   const [memberView, setMemberView] = useState<MemberViewMode>(
@@ -118,6 +128,7 @@ export default function AuditView() {
     enabled: Boolean(nodeId),
   })
   const rateHistory = useRateHistory(nodeId, data, config.pollIntervalSec)
+  useEffect(() => { setMaintenanceHealth(undefined) }, [data?.storageHealth])
 
   // 响应外部深链意图（来自 Overview 成员行 / 舰队风险胶囊 / 存储告警横幅）
   useEffect(() => {
@@ -248,7 +259,7 @@ export default function AuditView() {
   const highRiskUsers = data?.sharingSummary?.flaggedUsers ?? members.filter((m) => m.risk.isRedAnchor).map((m) => m.name)
   const highRiskCount = highRiskUsers.length
   const ledgerActive = data?.ledger?.active ?? data?.ledger?.enabled ?? false
-  const storageHealth = data?.storageHealth
+  const storageHealth = maintenanceHealth?.nodeId === nodeId ? maintenanceHealth.health : data?.storageHealth ?? nodeFrame.storageHealth
   const storageProblems = storageHealth?.problems ?? []
   const needsUpgrade =
     ledgerActive &&
@@ -351,65 +362,49 @@ export default function AuditView() {
     )
   }
 
+  async function performStorage(key: string, task: () => Promise<OperationResult | PruneRemoteResult>) {
+    const target = nodeId
+    setStorageResult({ nodeId: target, tone: "neutral", message: "请求中…" })
+    await run(key, async () => {
+      try {
+        const result = await task()
+        if ("ok" in result && result.ok === false) throw new Error(result.message || "存储维护失败")
+        const applied = result.applied === true
+        const health = result.storageHealth as StorageHealth | null | undefined
+        frameStore.invalidate(target, health)
+        if (health) setMaintenanceHealth({ nodeId: target, health })
+        const bytes = typeof result.bytesFreed === "number" ? result.bytesFreed : undefined
+        const reason = typeof result.reason === "string" ? result.reason : undefined
+        const message = applied
+          ? `守护已确认${bytes != null ? ` · 释放 ${formatBytes(bytes)}` : ""}`
+          : `已下发待确认${reason ? ` · ${reason}` : ""}`
+        setStorageResult({ nodeId: target, tone: applied ? "good" : "warn", message })
+        toast(message, applied ? "good" : "warn")
+        await reload()
+      } catch (reason) {
+        const message = errorMessage(reason)
+        setStorageResult({ nodeId: target, tone: "danger", message })
+        throw reason
+      }
+    })
+  }
+
   async function updateRetention(days: number) {
-    await run(
-      "policy",
-      async () => {
-        const result = await api.manageLedger({ nodeId, action: "set_policy", retentionDays: days })
-        requireSuccess(result)
-        await reload()
-        return result
-      },
-      `已更新保留上限为 ${days} 天并完成滚动清理`,
-    )
+    await performStorage("policy", () => api.manageLedger({ nodeId, action: "set_policy", retentionDays: days }))
   }
 
-  async function runStorageCleanup(action: "prune_metrics" | "clear_ip_history" | "purge_history") {
-    const meta =
-      action === "prune_metrics"
-        ? {
-            title: "清理 VPS 历史资源曲线？",
-            message: "将清空该节点硬盘中的 CPU/内存/吞吐历史曲线（成员月度流量账本会完整保留）。",
-            confirmLabel: "清理曲线",
-            done: "已清空 VPS 历史资源曲线",
-          }
-        : action === "clear_ip_history"
-          ? {
-              title: "清理成员来源 IP 与共用轨迹？",
-              message: "将清空该节点已记录的 24h 来源 IP 历史与并发共用事件（成员流量账本与资源曲线均保留）。",
-              confirmLabel: "清理 IP 轨迹",
-              done: "已清空成员来源 IP 轨迹",
-            }
-          : {
-              title: "一键清空远端历史与 IP 轨迹？",
-              message: "将同时清空 VPS 硬盘历史曲线与成员来源 IP 轨迹（累计流量账本保留，不影响 sing-box 运行）。",
-              confirmLabel: "确认清空",
-              done: "已清空全部远端历史与 IP 轨迹",
-            }
-    if (!(await confirm({ ...meta, danger: true }))) return
-    await run(
-      action,
-      async () => {
-        const result = await api.manageLedger({ nodeId, action })
-        requireSuccess(result)
-        await reload()
-        return result
-      },
-      meta.done,
-    )
-  }
-
-  async function clearLocalNodeCache() {
-    if (
-      !(await confirm({
-        title: "清空当前节点的本机缓存？",
-        message: "仅清空本机磁盘保存的上次快照与本地曲线缓存，不影响 VPS 硬盘数据与配置。",
-        confirmLabel: "清空本机缓存",
-        danger: true,
-      }))
-    )
-      return
-    await run("clear-local", () => clearTelemetryCache(nodeId), "已清空当前节点本机缓存")
+  async function runStorageCleanup(scope: "metrics" | "probes" | "all" | "ips") {
+    const choices = {
+      metrics: ["清理曲线历史", "清空该节点 v3 与 v2 的 CPU、内存和吞吐历史。"],
+      probes: ["清理探针历史", "清空该节点三网探针历史，系统资源曲线保留。"],
+      all: ["清理全部远端历史", "清空该节点资源曲线、三网探针和成员 IP 轨迹。"],
+      ips: ["清理成员 IP 轨迹", "清空已记录的成员来源 IP 与并发共用历史。"],
+    } as const
+    const [title, effect] = choices[scope]
+    if (!(await confirm({ title: `${title}？`, message: `${effect}累计流量账本与节点配置受保护。`, confirmLabel: title, danger: true }))) return
+    await performStorage(scope, () => scope === "ips"
+      ? api.manageLedger({ nodeId, action: "clear_ip_history" })
+      : api.pruneRemoteHistory({ nodeId, scope }))
   }
 
   async function disconnect(connection: FlaggedConnection) {
@@ -442,7 +437,7 @@ export default function AuditView() {
 
   const usedPct =
     storageHealth && storageHealth.maxBytes > 0
-      ? Math.min(100, (storageHealth.usedBytes / storageHealth.maxBytes) * 100)
+      ? Math.min(100, ((storageHealth.totalBytes ?? storageHealth.usedBytes) / storageHealth.maxBytes) * 100)
       : 0
 
   return (
@@ -538,11 +533,11 @@ export default function AuditView() {
           </div>
           <div className="audit-strip-val-row">
             <GlassPill
-              tone={storageTone(storageHealth?.guardStatus)}
+              tone={storageTone(storageHealth)}
               pulse={storageHealth?.guardStatus === "ok"}
               dot={storageHealth?.guardStatus !== "ok"}
             >
-              {storageLabel(storageHealth?.guardStatus)}
+              {storageLabel(storageHealth)}
             </GlassPill>
           </div>
           <span className="audit-strip-foot truncate">
@@ -925,163 +920,111 @@ export default function AuditView() {
           )}
 
           {section === "maintenance" && (
-            <div className="stack">
-              {storageProblems.length > 0 ? (
-                <div className="stack" style={{ gap: 8 }}>
-                  {storageProblems.map((prob) => (
-                    <GlassNoticeBanner
-                      key={prob.code}
-                      tone={prob.severity === "danger" ? "danger" : "warn"}
-                      message={prob.message}
-                      actionLabel={
-                        prob.code === "stale"
-                          ? "重启守护"
-                          : prob.code === "legacy_v1"
-                            ? "升级 v2"
-                            : prob.code === "inactive"
-                              ? "安装 / 开启"
-                              : undefined
-                      }
-                      onRetry={
-                        prob.code === "stale"
-                          ? () => void restartLedger()
-                          : prob.code === "legacy_v1" || prob.code === "inactive"
-                            ? () => void toggleLedger(true)
-                            : undefined
-                      }
-                    />
-                  ))}
-                </div>
-              ) : (
-                storageHealth && (
-                  <GlassNoticeBanner tone="good" message={storageHealth.guardMessage} />
-                )
+            <div className="stack storage-maintenance">
+              <div className="toolbar between">
+                <h3>{node.name} · 存储维护中心</h3>
+                <GlassPill tone={storageTone(storageHealth)} aria-label={storageLabel(storageHealth)} dot>
+                  {storageLabel(storageHealth)}
+                </GlassPill>
+              </div>
+              {storageResult?.nodeId === nodeId && (
+                <GlassNoticeBanner tone={storageResult.tone} message={storageResult.message}
+                  actionLabel={storageResult.tone === "good" ? undefined : "刷新状态"}
+                  onRetry={() => void reload()} />
               )}
-
+              {storageProblems.map((problem) => (
+                <GlassNoticeBanner key={problem.code} tone={problem.severity === "danger" ? "danger" : "warn"} message={problem.message} />
+              ))}
               <div className="audit-storage-grid">
-                <div className="subcard stack audit-storage-box">
-                  <div className="row between">
-                    <span className="muted">VPS 历史目录占用</span>
-                    <strong>
-                      {storageHealth
-                        ? `${formatBytes(storageHealth.usedBytes)} / ${formatBytes(storageHealth.maxBytes)}`
-                        : "—"}
-                    </strong>
-                  </div>
-                  <GlassProgressBar
-                    value={usedPct}
-                    tone={usedPct >= 85 ? "danger" : usedPct >= 65 ? "warn" : "accent"}
-                  />
-                  <span className="muted audit-storage-sub">
-                    曲线 {storageHealth ? formatBytes(storageHealth.metricsBytes) : "—"} · 账本{" "}
-                    {storageHealth ? formatBytes(storageHealth.ledgerBytes) : "—"} ·{" "}
-                    {storageHealth ? `${storageHealth.sampleCount.toLocaleString()} 点` : "—"}
-                  </span>
-                </div>
-
-                <div className="subcard stack audit-storage-box">
-                  <div className="row between">
-                    <span className="muted">VPS 根分区磁盘监测</span>
-                    <strong>
-                      {storageHealth?.diskTotalBytes
-                        ? `剩余 ${formatBytes(storageHealth.diskFreeBytes)} (${storageHealth.diskUsedPct}%)`
-                        : "—"}
-                    </strong>
-                  </div>
-                  <GlassProgressBar
-                    value={storageHealth?.diskUsedPct ?? 0}
-                    tone={
-                      (storageHealth?.diskUsedPct ?? 0) >= 90
-                        ? "danger"
-                        : (storageHealth?.diskUsedPct ?? 0) >= 80
-                          ? "warn"
-                          : "accent"
-                    }
-                  />
-                  <span className="muted audit-storage-sub">
-                    低于 512 MB 或占用 ≥ 92% 自动触发低盘裁剪，恢复至 768 MB / ≤ 88% 后自动解除
-                  </span>
-                </div>
-
-                <div className="subcard stack audit-storage-box">
-                  <div className="row between">
-                    <span className="muted">守护心跳与本机缓存</span>
-                    <strong>
-                      {storageHealth?.updatedAt ? formatRelativeAge(storageHealth.updatedAt * 1000) : "未记录"}
-                    </strong>
-                  </div>
-                  <span className="muted audit-storage-sub">
-                    跨度：
-                    {storageHealth?.oldestTs && storageHealth?.newestTs
-                      ? `${formatDateTime(storageHealth.oldestTs * 1000)} → ${formatDateTime(storageHealth.newestTs * 1000)}`
-                      : "尚无持久化曲线"}
-                  </span>
-                  <span className="muted audit-storage-sub">
-                    上次清理：{storageHealth?.lastPruneAt ? formatDateTime(storageHealth.lastPruneAt * 1000) : "—"} ·
-                    本机缓存 {formatBytes(telemetryCache.cacheBytes)}
-                  </span>
-                </div>
+                <section className="subcard stack audit-storage-box">
+                  {(() => {
+                    const v3Metrics = storageHealth?.v3MetricsBytes ?? 0
+                    const v3Probes = storageHealth?.v3ProbeBytes ?? 0
+                    const v2Metrics =
+                      storageHealth?.v2MetricsBytes != null
+                        ? storageHealth.v2MetricsBytes
+                        : storageHealth?.v3Active
+                          ? 0
+                          : (storageHealth?.metricsBytes ?? 0)
+                    const v2Ledger = storageHealth?.v2LedgerBytes ?? storageHealth?.ledgerBytes ?? 0
+                    const showV3 = Boolean(storageHealth?.v3Active || v3Metrics > 0 || v3Probes > 0)
+                    const rows = storageHealth
+                      ? [
+                          ...(showV3
+                            ? [
+                                { label: "v3 资源曲线", bytes: v3Metrics },
+                                { label: "v3 三网探针", bytes: v3Probes },
+                              ]
+                            : []),
+                          ...(v2Metrics > 0 || !showV3
+                            ? [{ label: "v2 资源曲线", bytes: v2Metrics }]
+                            : []),
+                          { label: "累计流量账本", bytes: v2Ledger },
+                        ]
+                      : []
+                    const displayedTotal = storageHealth
+                      ? rows.reduce((sum, item) => sum + item.bytes, 0)
+                      : undefined
+                    const barPct =
+                      displayedTotal != null && storageHealth?.maxBytes
+                        ? Math.min(100, (displayedTotal / storageHealth.maxBytes) * 100)
+                        : usedPct
+                    return (
+                      <>
+                        <div className="row between">
+                          <strong>远端历史目录</strong>
+                          <span className="mono">
+                            {storageHealth && displayedTotal != null
+                              ? `${formatBytes(displayedTotal)} / ${formatBytes(storageHealth.maxBytes)}`
+                              : "—"}
+                          </span>
+                        </div>
+                        <GlassProgressBar value={barPct} tone={barPct >= uiConfig.thresholds.resourceWarnPct ? "warn" : "accent"} />
+                        <dl className="storage-file-list">
+                          {rows.length > 0 ? (
+                            rows.map((item) => (
+                              <div key={item.label}>
+                                <dt>{item.label}</dt>
+                                <dd>{formatBytes(item.bytes)}</dd>
+                              </div>
+                            ))
+                          ) : (
+                            <div><dt>历史明细</dt><dd>—</dd></div>
+                          )}
+                        </dl>
+                      </>
+                    )
+                  })()}
+                  <span className="muted audit-storage-sub">{storageHealth?.sampleCount.toLocaleString() ?? "—"} 个资源采样点</span>
+                </section>
+                <section className="subcard stack audit-storage-box">
+                  <strong>写入与磁盘</strong>
+                  <span>最近写入 {storageHealth?.lastWriteAgeSec != null ? `${storageHealth.lastWriteAgeSec} 秒前` : storageHealth?.updatedAt ? formatRelativeAge(storageHealth.updatedAt * 1000) : "—"}</span>
+                  <span className="muted audit-storage-sub">{storageHealth?.oldestTs && storageHealth.newestTs
+                    ? `${formatDateTime(storageHealth.oldestTs * 1000)} → ${formatDateTime(storageHealth.newestTs * 1000)}` : "尚无资源曲线"}</span>
+                  <GlassProgressBar value={storageHealth?.diskUsedPct ?? 0} tone={(storageHealth?.diskUsedPct ?? 0) >= uiConfig.thresholds.resourceWarnPct ? "warn" : "accent"} />
+                  <span className="muted audit-storage-sub">{storageHealth?.diskTotalBytes
+                    ? `根分区已用 ${storageHealth.diskUsedPct}% · 剩余 ${formatBytes(storageHealth.diskFreeBytes)}` : "等待磁盘信息"}</span>
+                  <span className="muted audit-storage-sub">上次清理 {storageHealth?.lastPruneAt ? formatDateTime(storageHealth.lastPruneAt * 1000) : "—"}</span>
+                </section>
               </div>
-
-              <div className="subcard stack" style={{ gap: 12 }}>
+              <section className="subcard stack audit-storage-box">
                 <div className="toolbar between">
-                  <div className="stack" style={{ gap: 3 }}>
-                    <strong style={{ fontSize: "var(--fs-body)" }}>自动滚动保留上限</strong>
-                    <span className="muted audit-storage-sub">
-                      用于 VPS 守护滚动裁剪上限（受 2 MB 硬上限共同约束）；总览曲线图当前最远支持 7 天查询。
-                    </span>
-                  </div>
-                  <GlassSegmented<number>
-                    aria-label="VPS 历史保留天数"
-                    value={storageHealth?.retentionDays ?? 7}
-                    options={retentionOptions}
-                    onChange={(days) => void updateRetention(days)}
-                  />
+                  <strong>自动滚动保留上限</strong>
+                  <GlassSegmented<number> aria-label="VPS 历史保留天数" value={storageHealth?.retentionDays ?? 7}
+                    options={retentionOptions} onChange={(days) => { if (!busy) void updateRetention(days) }} />
                 </div>
-
-                <div className="toolbar audit-controls" style={{ paddingTop: 6, borderTop: "1px solid var(--line)" }}>
-                  <GlassButton
-                    variant="ghost"
-                    loading={busy === "prune_metrics"}
-                    disabled={Boolean(busy) || !data}
-                    onClick={() => void runStorageCleanup("prune_metrics")}
-                  >
-                    <Trash2 size={14} />
-                    清理历史曲线
-                  </GlassButton>
-                  <GlassButton
-                    variant="ghost"
-                    loading={busy === "clear_ip_history"}
-                    disabled={Boolean(busy) || !data}
-                    onClick={() => void runStorageCleanup("clear_ip_history")}
-                  >
-                    <Trash2 size={14} />
-                    清理 IP 轨迹
-                  </GlassButton>
-                  <GlassButton
-                    variant="ghost"
-                    loading={busy === "clear-local"}
-                    disabled={Boolean(busy)}
-                    onClick={() => void clearLocalNodeCache()}
-                  >
-                    <Database size={14} />
-                    清空本机缓存
-                  </GlassButton>
-                  <GlassButton
-                    variant="danger"
-                    loading={busy === "purge_history"}
-                    disabled={Boolean(busy) || !data}
-                    onClick={() => void runStorageCleanup("purge_history")}
-                  >
-                    <Trash2 size={14} />
-                    一键清空远端历史
-                  </GlassButton>
-                  <GlassButton variant="ghost" loading={loading} onClick={() => void reload()}>
-                    <RefreshCw size={14} />
-                    刷新状态
-                  </GlassButton>
+                <p className="muted audit-storage-sub">保留天数与目录配额共同限制历史范围，守护收到策略后即时裁剪。</p>
+                <div className="toolbar audit-controls">
+                  <GlassButton variant="ghost" loading={busy === "metrics"} disabled={Boolean(busy) || !storageHealth} onClick={() => void runStorageCleanup("metrics")}><Trash2 size={14} />清理曲线历史</GlassButton>
+                  <GlassButton variant="ghost" loading={busy === "probes"} disabled={Boolean(busy) || !storageHealth} onClick={() => void runStorageCleanup("probes")}><Trash2 size={14} />清理探针历史</GlassButton>
+                  <GlassButton variant="ghost" loading={busy === "ips"} disabled={Boolean(busy) || !storageHealth} onClick={() => void runStorageCleanup("ips")}><Trash2 size={14} />清理 IP 轨迹</GlassButton>
+                  <GlassButton variant="danger" loading={busy === "all"} disabled={Boolean(busy) || !storageHealth} onClick={() => void runStorageCleanup("all")}><Trash2 size={14} />清理全部远端历史</GlassButton>
+                  <GlassButton variant="ghost" loading={loading} disabled={Boolean(busy)} onClick={() => void reload()}><RefreshCw size={14} />刷新状态</GlassButton>
                 </div>
-              </div>
+                <p className="storage-protected"><ShieldCheck size={14} />累计流量账本 traffic_ledger.json 与节点配置 config.json 受保护</p>
+              </section>
+              <LocalCachePanel />
             </div>
           )}
         </GlassCard>

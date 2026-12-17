@@ -56,6 +56,7 @@ action_type!(LedgerAction {
     ResetUser => "reset_user",
     ResetMemberMonth => "reset_member_month",
     PruneMetrics => "prune_metrics",
+    PruneProbes => "prune_probes",
     ClearIpHistory => "clear_ip_history",
     PurgeHistory => "purge_history",
     SetPolicy => "set_policy"

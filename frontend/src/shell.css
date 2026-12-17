@@ -56,7 +56,7 @@ tbody tr:hover { background-color: var(--surface); }
 .window-controls { gap: 0; padding: 2px; box-shadow: var(--soft-shadow); }
 .window-controls button { display: grid; place-items: center; width: 36px; height: 24px; color: var(--muted); border-radius: var(--pill-radius); }
 .window-controls button:hover { background: var(--hover); color: var(--ink); }
-.window-controls button:last-child:hover { background: #d5354e; color: white; }
+.window-controls button:last-child:hover { background: var(--window-close-hover); color: white; }
 .sidebar {
   display: flex; flex-direction: column; gap: 14px; width: var(--sidebar-width); flex-shrink: 0;
   margin: var(--inset) 0 var(--inset) var(--inset); padding: 19px 14px 14px;
@@ -100,7 +100,7 @@ tbody tr:hover { background-color: var(--surface); }
   background: var(--capsule-tint), var(--panel); pointer-events: none;
 }
 .swatches { padding-inline: 3px; }
-.swatches button { background: var(--solid); color: #fff; display: grid; place-items: center; width: 29px; height: 29px; border-radius: var(--pill-radius); box-shadow: var(--soft-shadow); }
+.swatches button { background: var(--solid); color: var(--fixed-white); display: grid; place-items: center; width: 29px; height: 29px; border-radius: var(--pill-radius); box-shadow: var(--soft-shadow); }
 .swatches [aria-pressed="true"] { outline: 2px solid var(--solid); outline-offset: 2px; }
 .compact-choice { font-size: 13px; }
 .more-menu { width: min(380px, var(--modal-max-width)); }

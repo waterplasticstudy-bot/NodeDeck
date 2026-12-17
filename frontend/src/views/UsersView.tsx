@@ -1,3 +1,4 @@
+import { useTelemetryCache } from "../context/nodeFrameStore"
 import { useEffect, useState } from "react"
 import {
   Activity,
@@ -61,13 +62,14 @@ function cachedMemberLive(
 export default function UsersView() {
   const {
     nodes,
-    telemetryCache,
+    frameStore,
     usersSearchPrefill,
     clearUsersSearchPrefill,
     confirm,
     openShare,
     openAudit,
   } = useApp()
+  const telemetryCache = useTelemetryCache(frameStore)
   const { busy, run } = useAction()
   const { data, error, loading, reload, setData } = useResource(() => api.scanAllNodesUsers(), [], {
     paused: !!busy,

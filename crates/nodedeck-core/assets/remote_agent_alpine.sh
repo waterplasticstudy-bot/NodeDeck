@@ -5,6 +5,142 @@ SB_CFG="${2:-/usr/local/etc/sing-box/config.json}"
 EXTRA="${3:-}"
 API_OVERRIDE="${4:-}"
 HOST_EXIT_API="${API_OVERRIDE:-http://10.10.0.1:19090/v1}"
+ROOT_DIR="${NODEDECK_DATA_DIR:-/var/lib/nodedeck}"
+V3_DIR="${ROOT_DIR}/v3"
+
+# v2.2 health is computed without invoking sing-box or a heavy journal query.
+storage_health() {
+  NOW=$(date +%s)
+  V3_ACTIVE=false
+  if [ -f "${V3_DIR}/daemon.pid" ] && kill -0 "$(cat "${V3_DIR}/daemon.pid")" 2>/dev/null; then
+    V3_ACTIVE=true
+  elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-telemetry 2>/dev/null; then
+    V3_ACTIVE=true
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-telemetry status >/dev/null 2>&1; then
+    V3_ACTIVE=true
+  fi
+  V2_ACTIVE=false
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
+    V2_ACTIVE=true
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
+    V2_ACTIVE=true
+  fi
+  V3_METRICS=0; V3_PROBES=0; V2_LEDGER=0; V2_METRICS=0; LAST_WRITE=0
+  for FILE in "${V3_DIR}/metrics_history.jsonl" "${V3_DIR}/probe_history.jsonl"; do
+    [ -f "$FILE" ] || continue
+    BYTES=$(wc -c < "$FILE" | tr -d ' ')
+    [ "$FILE" = "${V3_DIR}/metrics_history.jsonl" ] && V3_METRICS="$BYTES" || V3_PROBES="$BYTES"
+    [ "$BYTES" -gt 0 ] || continue
+    MTIME=$(stat -c %Y "$FILE" 2>/dev/null || echo 0)
+    [ "$MTIME" -le "$LAST_WRITE" ] || LAST_WRITE="$MTIME"
+  done
+  for FILE in "${ROOT_DIR}/traffic_ledger.json" "${SB_DIR}/traffic_ledger.json"; do
+    [ -f "$FILE" ] || continue
+    V2_LEDGER=$(wc -c < "$FILE" | tr -d ' ')
+    break
+  done
+  for FILE in "${ROOT_DIR}/metrics_history.jsonl" "${SB_DIR}/metrics_history.jsonl"; do
+    [ -f "$FILE" ] || continue
+    V2_METRICS=$(wc -c < "$FILE" | tr -d ' ')
+    break
+  done
+  AGE=null; GUARD=none; STATUS=inactive; MESSAGE='未开历史'
+  [ "$LAST_WRITE" -le 0 ] || AGE=$((NOW - LAST_WRITE))
+  INTERVAL=$(sed -n 's/.*"intervalSec"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "$V3_DIR/manifest.json" 2>/dev/null)
+  [ "$INTERVAL" -gt 0 ] 2>/dev/null || INTERVAL=60
+  if [ "$V3_ACTIVE" = true ]; then
+    GUARD=v3_zombie; STATUS=stale; MESSAGE='v3 守护 · 写入异常'
+    if [ "$AGE" != null ] && [ "$AGE" -le $((3 * INTERVAL)) ]; then
+      GUARD=v3_healthy; STATUS=ok; MESSAGE='v3 守护 · 历史正常'
+    fi
+  elif [ "$V2_ACTIVE" = true ]; then
+    GUARD=v2_only; STATUS=ok; MESSAGE='v2 历史 · 可升级 v3'
+  fi
+  RETENTION=30
+  [ ! -f "${ROOT_DIR}/storage_policy.json" ] || RETENTION=$(sed -n 's/.*"retentionDays"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p' "${ROOT_DIR}/storage_policy.json")
+  [ -n "$RETENTION" ] || RETENTION=30
+  DAEMON_ACK=null
+  if [ -f "$V3_DIR/ack.json" ]; then
+    DAEMON_ACK=$(sed -n 's/.*"applied"[[:space:]]*:[[:space:]]*\(true\|false\).*/\1/p' "$V3_DIR/ack.json")
+    [ -n "$DAEMON_ACK" ] || DAEMON_ACK=null
+  fi
+  TOTAL=$((V3_METRICS + V3_PROBES + V2_LEDGER + V2_METRICS))
+  printf '{"guard":"%s","guardStatus":"%s","guardMessage":"%s","totalBytes":%s,"usedBytes":%s,"maxBytes":4194304,"v3MetricsBytes":%s,"v3ProbeBytes":%s,"v2LedgerBytes":%s,"metricsBytes":%s,"ledgerBytes":%s,"lastWriteAgeSec":%s,"retentionDays":%s,"v3Active":%s,"ledgerActive":%s,"v2LedgerInstalled":%s,"daemonAck":%s,"dbBytes":%s,"v2MetricsBytes":%s}' \
+    "$GUARD" "$STATUS" "$MESSAGE" "$TOTAL" "$TOTAL" "$V3_METRICS" "$V3_PROBES" "$V2_LEDGER" "$((V2_METRICS + V3_METRICS))" "$V2_LEDGER" "$AGE" "$RETENTION" "$V3_ACTIVE" "$V2_ACTIVE" "$V2_ACTIVE" "$DAEMON_ACK" "$V2_LEDGER" "$V2_METRICS"
+}
+
+# Shared by both daemon implementations and the RPC fallback.
+history_lock() {
+  mkdir "${V3_DIR}/.history.guard" 2>/dev/null || return 1
+  printf '%s\n' "$$" > "${V3_DIR}/.history.guard/pid"
+}
+history_unlock() {
+  rm -f "${V3_DIR}/.history.guard/pid"
+  rmdir "${V3_DIR}/.history.guard"
+}
+
+rotate_v3_history() {
+  OP="$1"
+  if [ ! -f "$V3_DIR/manifest.json" ] && [ ! -f "$V3_DIR/daemon.pid" ] &&
+      [ ! -f "$V3_DIR/metrics_history.jsonl" ] && [ ! -f "$V3_DIR/probe_history.jsonl" ]; then
+    return 0
+  fi
+  REQUEST_ID="$(date +%s)-$$"
+  # Use sub-second time where supported by the remote date implementation.
+  NOW_FLOAT=$(date +%s.%N)
+  case "$NOW_FLOAT" in *N*) NOW_FLOAT=$(date +%s) ;; esac
+  EXPIRES=$(awk -v now="$NOW_FLOAT" 'BEGIN {printf "%.3f",now+1.2}')
+  printf '{"reqId":"%s","action":"%s","expiresAt":%s}\n' "$REQUEST_ID" "$OP" "$EXPIRES" > "${V3_DIR}/control.json.tmp" && mv -f "${V3_DIR}/control.json.tmp" "${V3_DIR}/control.json"
+  # Legacy Python processes have no SIGUSR1 handler. Polling is sufficient
+  # until a manifest explicitly advertises the shared control protocol.
+  if grep -q '"controlVersion"[[:space:]]*:[[:space:]]*1' "${V3_DIR}/manifest.json" 2>/dev/null; then
+    if [ -f "${V3_DIR}/daemon.pid" ]; then
+      kill -USR1 "$(cat "${V3_DIR}/daemon.pid")" 2>/dev/null || true
+    elif command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl kill --kill-who=main -s USR1 nodedeck-telemetry 2>/dev/null || true
+    fi
+  fi
+  APPLIED=false; TRY=0; FREED=0
+  while [ "$TRY" -lt 12 ]; do
+    ACK_ID=$(sed -n 's/.*"reqId"[[:space:]]*:[[:space:]]*"\([a-zA-Z0-9_-]*\)".*/\1/p' "${V3_DIR}/ack.json" 2>/dev/null)
+    if [ "$ACK_ID" = "$REQUEST_ID" ] && grep -q '"applied"[[:space:]]*:[[:space:]]*true' "${V3_DIR}/ack.json"; then
+      APPLIED=true
+      break
+    fi
+    sleep 0.1
+    TRY=$((TRY + 1))
+  done
+  # Lock before withdrawing a request or touching a history inode. A busy
+  # writer remains pending; the expiry prevents later reapplication.
+  LOCKED=false; LOCK_TRY=0
+  while [ "$LOCK_TRY" -lt 12 ]; do
+    if history_lock; then LOCKED=true; break; fi
+    sleep 0.025
+    LOCK_TRY=$((LOCK_TRY + 1))
+  done
+  if [ "$LOCKED" = true ]; then
+    rm -f "${V3_DIR}/control.json"
+    ACK_ID=$(sed -n 's/.*"reqId"[[:space:]]*:[[:space:]]*"\([a-zA-Z0-9_-]*\)".*/\1/p' "${V3_DIR}/ack.json" 2>/dev/null)
+    if [ "$ACK_ID" = "$REQUEST_ID" ] && grep -q '"applied"[[:space:]]*:[[:space:]]*true' "$V3_DIR/ack.json"; then APPLIED=true; fi
+    for FILE in "${V3_DIR}/metrics_history.jsonl" "${V3_DIR}/probe_history.jsonl"; do
+      [ "$OP" = rotate_metrics ] && [ "$FILE" = "${V3_DIR}/probe_history.jsonl" ] && continue
+      [ "$OP" = rotate_probes ] && [ "$FILE" = "${V3_DIR}/metrics_history.jsonl" ] && continue
+      [ "$OP" = reload_policy ] && continue
+      [ ! -L "$FILE" ] && [ ! -L "${FILE}.bak" ] || { history_unlock; return 1; }
+      if [ "$APPLIED" = true ]; then
+        if [ -f "${FILE}.bak" ]; then
+          FREED=$((FREED + $(wc -c < "${FILE}.bak" | tr -d ' ')))
+          rm -f "${FILE}.bak"
+        fi
+      elif [ -f "$FILE" ] && [ "$(stat -c %h "$FILE")" = 1 ]; then
+        : > "$FILE"
+      fi
+    done
+    history_unlock
+  else
+    APPLIED=false
+  fi
+}
 
 find_sb_bin() {
   for p in /usr/local/bin/sing-box /usr/bin/sing-box /root/sing-box; do
@@ -65,15 +201,33 @@ if [ "$ACTION" = "overview" ]; then
   UPTIME_SEC=$(awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0)
   LOAD=$(awk '{print $1" "$2" "$3}' /proc/loadavg 2>/dev/null || echo "0 0 0")
 
-  CPU1=$(awk '/^cpu / {print $5, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat)
-  sleep 0.15
-  CPU2=$(awk '/^cpu / {print $5, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat)
-  CPU_PCT=$(awk -v c1="$CPU1" -v c2="$CPU2" 'BEGIN {
-    split(c1,a," "); split(c2,b," ");
-    dt = b[2] - a[2]; if (dt <= 0) dt = 1;
-    di = b[1] - a[1];
-    printf "%.1f", 100.0 * (1.0 - di / dt);
-  }')
+  CPU_SOURCE=jiffies
+  if [ -f "${V3_DIR}/metrics_history.jsonl" ]; then
+    HISTORY_CPU=$(tail -n 1 "${V3_DIR}/metrics_history.jsonl" | awk -v now="$(date +%s)" '
+      match($0,/"t":[0-9]+/) {
+        timestamp=substr($0,RSTART+4,RLENGTH-4)+0
+        if (timestamp < now-90 || timestamp > now+5) exit
+        if (match($0,/"x":\[[0-9]+/)) {
+          value=substr($0,RSTART+5,RLENGTH-5)/10
+          if (value >= 0 && value <= 100) printf "%.1f", value
+        }
+      }')
+    if [ -n "$HISTORY_CPU" ]; then CPU_PCT="$HISTORY_CPU"; CPU_SOURCE=history; fi
+  fi
+  if [ "$CPU_SOURCE" != history ]; then
+    CPU1=$(awk '/^cpu / {print $5+$6, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat)
+    sleep 0.20
+    CPU2=$(awk '/^cpu / {print $5+$6, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat)
+    CPU_PCT=$(awk -v c1="$CPU1" -v c2="$CPU2" 'BEGIN {
+      split(c1,a," "); split(c2,b," ");
+      dt = b[2] - a[2]; if (dt <= 0) { print "null"; exit }
+      di = b[1] - a[1];
+      value=100.0 * (1.0 - di / dt)
+      if (value < 0) value=0
+      if (value > 100) value=100
+      printf "%.1f", value
+    }')
+  fi
 
   MEM_LINE=$(awk '
     /^MemTotal:/ {t=$2}
@@ -89,7 +243,16 @@ if [ "$ACTION" = "overview" ]; then
   DISK_USED=$(echo "$DISK_LINE" | awk '{print $2}')
   DISK_FREE=$(echo "$DISK_LINE" | awk '{print $3}')
 
-  NET_LINE=$(awk 'NR>2 && $1 !~ /^lo:/ {gsub(/:/,"",$1); printf "%s %s %s", $1, $2, $10; exit}' /proc/net/dev)
+  DEFAULT_IFACE=$(awk 'NR>1 && $2=="00000000" {print $1; exit}' /proc/net/route)
+  NET_LINE=$(awk -v default_iface="$DEFAULT_IFACE" 'NR>2 {
+    gsub(/:/,"",$1)
+    if ($1 ~ /^(lo|wg|tun|tap|docker|veth|br-|virbr|tailscale|zt|utun|cni|flannel)/) next
+    total=$2+$10
+    if ($1 == default_iface || (!found_default && total >= best)) {
+      result=sprintf("%s %s %s",$1,$2,$10); best=total
+      if ($1 == default_iface) found_default=1
+    }
+  } END {print result}' /proc/net/dev)
   IFACE=$(echo "$NET_LINE" | awk '{print $1}')
   RX_BYTES=$(echo "$NET_LINE" | awk '{print $2}')
   TX_BYTES=$(echo "$NET_LINE" | awk '{print $3}')
@@ -128,6 +291,12 @@ if [ "$ACTION" = "overview" ]; then
   echo "SB_VER=$SB_VER"
   echo "CFG_EXISTS=$CFG_EXISTS"
   echo "CFG_PATH=$SB_CFG"
+  echo "MONOTONIC_SEC=$(awk '{print $1}' /proc/uptime)"
+  echo "SERVER_TIME_SEC=$(date +%s)"
+  echo "AGENT_EPOCH=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null || echo unknown)"
+  echo "CPU_SOURCE=$CPU_SOURCE"
+  echo "LIGHT=${EXTRA:-false}"
+  printf 'STORAGE_HEALTH=%s\n' "$(storage_health)"
   exit 0
 fi
 
@@ -287,6 +456,7 @@ if [ "$ACTION" = "audit_bundle" ]; then
   echo "DISK_TOTAL=${DISK_T:-0}"
   echo "DISK_USED=${DISK_U:-0}"
   echo "DISK_FREE=${DISK_F:-0}"
+  printf 'STORAGE_HEALTH=%s\n' "$(storage_health)"
   exit 0
 fi
 
@@ -498,10 +668,10 @@ append_metric() {
     return
   fi
 
-  C_NOW=$(awk '/^cpu / {print $5, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat 2>/dev/null)
+  C_NOW=$(awk '/^cpu / {print $5+$6, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat 2>/dev/null)
   CPU_PCT="0.0"
   if [ -n "$PREV_CPU" ] && [ -n "$C_NOW" ]; then
-    CPU_PCT=$(awk -v c1="$PREV_CPU" -v c2="$C_NOW" 'BEGIN{split(c1,a," ");split(c2,b," ");dt=b[2]-a[2];if(dt<=0)dt=1;printf "%.1f",100.0*(1.0-(b[1]-a[1])/dt)}')
+    CPU_PCT=$(awk -v c1="$PREV_CPU" -v c2="$C_NOW" 'BEGIN{split(c1,a," ");split(c2,b," ");dt=b[2]-a[2];if(dt<=0){print "null";exit};printf "%.1f",100.0*(1.0-(b[1]-a[1])/dt)}')
   fi
   PREV_CPU="$C_NOW"
 
@@ -544,7 +714,7 @@ if [ -f "$META" ]; then
   fi
 fi
 : > "$PREV"
-PREV_CPU=$(awk '/^cpu / {print $5, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat 2>/dev/null)
+PREV_CPU=$(awk '/^cpu / {print $5+$6, $2+$3+$4+$5+$6+$7+$8+$9}' /proc/stat 2>/dev/null)
 PREV_NET=$(awk 'NR>2 && $1 !~ /^(lo|wg|tun|tap|docker|veth|br-|virbr):/ {gsub(/:/,"",$1); printf "%s %s %s", $1, $2, $10; exit}' /proc/net/dev 2>/dev/null)
 PREV_NET_TS=$(date +%s)
 prune_storage
@@ -1009,7 +1179,7 @@ if [ "$ACTION" = "ledger_reset" ]; then
   exit 0
 fi
 
-if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_clear_ip" ] || [ "$ACTION" = "ledger_purge_history" ] || [ "$ACTION" = "ledger_set_policy" ]; then
+if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_prune_probes" ] || [ "$ACTION" = "ledger_clear_ip" ] || [ "$ACTION" = "ledger_purge_history" ] || [ "$ACTION" = "ledger_set_policy" ]; then
   METRICS="${SB_DIR}/metrics_history.jsonl"
   IP_TSV="${SB_DIR}/.nodedeck_ip_history.tsv"
   CONC_TSV="${SB_DIR}/.nodedeck_concurrent.tsv"
@@ -1026,9 +1196,54 @@ if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_clear_ip" ] |
       *) echo "ERROR: 保留天数仅支持 1/3/7/14/30" >&2; exit 1 ;;
     esac
   fi
+  # Serialize the complete maintenance transaction, including the v2 stop/restart.
+  [ ! -L "$V3_DIR" ] && mkdir -p "$V3_DIR" || exit 1
+  mkdir "$V3_DIR/control.lock" 2>/dev/null || { echo 'ERROR: 历史清理正在执行' >&2; exit 1; }
+  release_control() {
+    if [ "$(cat "$V3_DIR/.history.guard/pid" 2>/dev/null)" = "$$" ]; then history_unlock; fi
+    rm -f "$V3_DIR/control.lock/pid"
+    rmdir "$V3_DIR/control.lock"
+  }
+  trap 'release_control' EXIT
+  trap 'exit 1' INT TERM
+  printf '%s\n' "$$" > "$V3_DIR/control.lock/pid" || exit 1
+  for HISTORY_PATH in "$METRICS" "$ROOT_DIR/metrics_history.jsonl" "$IP_TSV" "$CONC_TSV"; do
+    [ ! -L "$HISTORY_PATH" ] || exit 1
+    [ ! -e "$HISTORY_PATH" ] || [ "$(stat -c %h "$HISTORY_PATH")" = 1 ] || exit 1
+  done
+  V2_MANAGER=""
+  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
+    systemctl stop nodedeck-ledger || exit 1
+    systemctl is-active --quiet nodedeck-ledger 2>/dev/null && { echo 'ERROR: v2 守护未停止' >&2; exit 1; }
+    V2_MANAGER=systemd
+  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
+    rc-service nodedeck-ledger stop || exit 1
+    rc-service nodedeck-ledger status >/dev/null 2>&1 && { echo 'ERROR: v2 守护未停止' >&2; exit 1; }
+    V2_MANAGER=openrc
+  fi
+  restore_v2() {
+    if [ "$V2_MANAGER" = systemd ]; then systemctl start nodedeck-ledger
+    elif [ "$V2_MANAGER" = openrc ]; then rc-service nodedeck-ledger start
+    fi
+  }
+  trap 'restore_v2; release_control' EXIT
+  APPLIED=true; FREED=0
+  case "$ACTION" in
+    ledger_prune_metrics) rotate_v3_history rotate_metrics || exit 1 ;;
+    ledger_prune_probes) rotate_v3_history rotate_probes || exit 1 ;;
+    ledger_purge_history) rotate_v3_history rotate_all || exit 1 ;;
+    ledger_set_policy)
+      mkdir -p "$ROOT_DIR" || exit 1
+      printf '{"retentionDays":%s}\n' "$RET_D" > "${ROOT_DIR}/storage_policy.json.tmp" && mv -f "${ROOT_DIR}/storage_policy.json.tmp" "${ROOT_DIR}/storage_policy.json" || exit 1
+      rotate_v3_history reload_policy || exit 1
+      ;;
+  esac
   if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_purge_history" ]; then
     : > "$METRICS" 2>/dev/null || true
     chmod 600 "$METRICS" 2>/dev/null || true
+    if [ "$METRICS" != "${ROOT_DIR}/metrics_history.jsonl" ] && [ -f "${ROOT_DIR}/metrics_history.jsonl" ]; then
+      : > "${ROOT_DIR}/metrics_history.jsonl"
+    fi
   fi
   if [ "$ACTION" = "ledger_clear_ip" ] || [ "$ACTION" = "ledger_purge_history" ]; then
     : > "$IP_TSV" 2>/dev/null || true
@@ -1039,17 +1254,13 @@ if [ "$ACTION" = "ledger_prune_metrics" ] || [ "$ACTION" = "ledger_clear_ip" ] |
     awk -v cut="$CUTOFF" '/"t":/{if(match($0,/"t":[0-9]+/)){if(substr($0,RSTART+4,RLENGTH-4)+0>=cut)print $0}}' "$METRICS" > "${METRICS}.tmp" 2>/dev/null && mv -f "${METRICS}.tmp" "$METRICS"
   fi
   printf 'RETENTION_DAYS=%s\nLAST_PRUNE_AT=%s\nLOW_DISK_GUARD=0\n' "$RET_D" "$NOW_TS" > "${POLICY_F}.tmp" && chmod 600 "${POLICY_F}.tmp" 2>/dev/null && mv -f "${POLICY_F}.tmp" "$POLICY_F"
-  if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ] && systemctl is-active --quiet nodedeck-ledger 2>/dev/null; then
-    systemctl restart nodedeck-ledger >/dev/null 2>&1 || true
-  elif command -v rc-service >/dev/null 2>&1 && rc-service nodedeck-ledger status >/dev/null 2>&1; then
-    rc-service nodedeck-ledger restart >/dev/null 2>&1 || true
+  restore_v2 || { echo 'ERROR: v2 守护恢复失败' >&2; exit 1; }
+  trap 'release_control' EXIT
+  REASON=null; MESSAGE='守护已确认，历史维护已完成'
+  if [ "$APPLIED" != true ]; then
+    REASON='"daemon_no_ack"'; MESSAGE='已下发待确认'
   fi
-  case "$ACTION" in
-    ledger_prune_metrics) echo "已清空节点历史资源曲线（成员流量账本已保留）" ;;
-    ledger_clear_ip) echo "已清空成员来源 IP 与并发共用历史（成员流量账本已保留）" ;;
-    ledger_purge_history) echo "已清空节点历史曲线与成员 IP 轨迹（累计流量账本已保留）" ;;
-    ledger_set_policy) echo "已更新历史保留策略为 ${RET_D} 天并完成即时滚动清理" ;;
-  esac
+  printf '{"ok":true,"applied":%s,"bytesFreed":%s,"reason":%s,"message":"%s","storageHealth":%s}\n' "$APPLIED" "$FREED" "$REASON" "$MESSAGE" "$(storage_health)"
   exit 0
 fi
 
@@ -1416,8 +1627,14 @@ if [ "$ACTION" = "telemetry_page" ]; then
   FROM_S=$(printf '%s' "$EXTRA" | cut -d'|' -f2)
   TO_S=$(printf '%s' "$EXTRA" | cut -d'|' -f3)
   CUR=$(printf '%s' "$EXTRA" | cut -d'|' -f4)
+  LOOKBACK=$(printf '%s' "$EXTRA" | cut -d'|' -f5)
+  case "$LOOKBACK" in ''|*[!0-9]*) LOOKBACK=0 ;; esac
+  if [ "$LOOKBACK" -gt 0 ]; then
+    FROM_S=$(($(date +%s) - LOOKBACK))
+    TO_S=$(($(date +%s) + 5))
+  fi
   if [ -x /usr/local/bin/nodedeck-telemetry.sh ]; then
-    /usr/local/bin/nodedeck-telemetry.sh --page "${STREAM:-metrics}" "${FROM_S:-0}" "${TO_S:-9999999999}" "${CUR:-0}" 512
+    /usr/local/bin/nodedeck-telemetry.sh --page "${STREAM:-metrics}" "${FROM_S:-0}" "${TO_S:-9999999999}" "${CUR:-0}" 512 "$LOOKBACK"
     exit $?
   fi
   METRICS_F="${SB_DIR}/metrics_history.jsonl"
@@ -1430,16 +1647,22 @@ if [ "$ACTION" = "telemetry_page" ]; then
         if (match($0, /"t":[0-9]+/)) {
           ts = substr($0, RSTART+4, RLENGTH-4) + 0
           if (ts >= from && ts <= to) {
-            if (cnt >= 512) exit
+            if (cnt >= 512) { more=1; exit }
             if (cnt > 0) printf ","
             printf "%s", $0
             cnt++
+            last=NR
           }
         }
       }
+      END {
+        if (more) printf "],\"nextCursor\":%d,\"complete\":false}\n", last
+        else printf "],\"nextCursor\":null,\"complete\":true}\n"
+      }
     ' "$METRICS_F"
+  else
+    printf '],"nextCursor":null,"complete":true}\n'
   fi
-  printf '],"nextCursor":null,"complete":true}\n'
   exit 0
 fi
 

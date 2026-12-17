@@ -18,6 +18,7 @@ import type {
   GapReason,
   GapSpan,
   ProbeFrame,
+  SourceSpan,
   TelemetryPoint,
   TelemetrySeries,
 } from "../../types/ipc"
@@ -150,9 +151,9 @@ export function monotonePath(pts: XYPoint[]): string {
   return d
 }
 
-function niceUpperBound(rawMax: number, kind: "pct" | "Bps" | "ms"): number {
+export function niceUpperBound(rawMax: number, kind: "pct" | "Bps" | "ms"): number {
   if (!Number.isFinite(rawMax) || rawMax <= 0) {
-    return kind === "pct" ? 100 : kind === "ms" ? 50 : 1024
+    return kind === "pct" ? 100 : kind === "ms" ? 50 : 4 * 1024
   }
   if (kind === "pct") return 100
   if (kind === "ms") {
@@ -162,12 +163,28 @@ function niceUpperBound(rawMax: number, kind: "pct" | "Bps" | "ms"): number {
     }
     return Math.ceil((rawMax * 1.15) / 100) * 100
   }
-  // 人类可读速率档位（1024 基，细腻档位避免波形压扁）
-  const base = Math.pow(1024, Math.floor(Math.log(Math.max(1024, rawMax)) / Math.log(1024)))
-  const norm = (rawMax * 1.15) / base
-  const steps = [1, 1.5, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 25, 32, 48, 64, 80, 100]
-  const nice = steps.find((s) => norm <= s) ?? Math.ceil(norm / 10) * 10
-  return nice * base
+  const required = rawMax * 1.15
+  const steps = uiConfig.monitoring.rateScaleKiB.map((value) => value * 1024)
+  return steps.find((value) => value >= required) ?? Math.ceil(required / steps.at(-1)!) * steps.at(-1)!
+
+}
+
+function seriesColor(series: TelemetrySeries) {
+  return `var(${series.id === "mem" ? "--chart-mem" : series.colorVar})`
+}
+
+function RateAxisLabel({ value }: { value: number }) {
+  const divisor = value >= 1024 ** 2 ? 1024 ** 2 : 1024
+  const unit = value >= 1024 ** 2 ? "MiB/s" : "KiB/s"
+  return <><tspan className="chart-axis-value">{Number((value / divisor).toFixed(1))}</tspan><tspan className="chart-axis-unit"> {unit}</tspan></>
+}
+
+function burstPoint(series: TelemetrySeries): TelemetryPoint | undefined {
+  if (series.unit !== "Bps" || series.points.length < 3) return undefined
+  const values = series.points.map((point) => point.vMax ?? point.v).sort((a, b) => a - b)
+  const median = values[Math.floor(values.length / 2)]!
+  const bursts = series.points.filter((point) => (point.vMax ?? point.v) > median * uiConfig.monitoring.burstRatio)
+  return bursts.length === 1 ? bursts[0] : undefined
 }
 
 function splitByGaps<T extends { t: number }>(
@@ -197,7 +214,7 @@ function splitByGaps<T extends { t: number }>(
   return segs
 }
 
-function gapReasonLabel(reason?: GapReason): string {
+export function gapReasonLabel(reason?: GapReason): string {
   switch (reason) {
     case "daemonOffline":
       return "守护离线"
@@ -317,6 +334,7 @@ export interface GlassTelemetryChartProps {
   endMs: number
   bucketMs: number
   gaps?: GapSpan[]
+  sources?: SourceSpan[]
   height?: number
   defaultShowPeak?: boolean
   maximum?: number
@@ -337,6 +355,7 @@ export function GlassTelemetryChart({
   endMs,
   bucketMs,
   gaps = [],
+  sources = [],
   height,
   defaultShowPeak = false,
   maximum,
@@ -405,13 +424,15 @@ export function GlassTelemetryChart({
     if (maximum != null) return maximum
     let mx = 0
     for (const s of series) {
+      mx = Math.max(mx, s.current ?? 0, s.p95 ?? 0)
       for (const p of s.points) {
-        mx = Math.max(mx, p.v, showPeak ? (p.vMax ?? p.v) : p.v)
+        mx = Math.max(mx, p.v, p.vMax ?? p.v)
       }
     }
     return niceUpperBound(mx, series[0]?.unit === "pct" ? "pct" : "Bps")
-  }, [maximum, series, showPeak])
+  }, [maximum, series])
 
+  const axisLabel = (value: number) => mode === "mirror" ? <RateAxisLabel value={value} /> : valueFormat(value)
   const xAt = (t: number) => padL + ((t - startMs) / span) * plotW
   const yArea = (v: number) => padT + plotH - (Math.max(0, Math.min(top, v)) / top) * plotH
   const yMirror = (v: number, dir: "up" | "down") => {
@@ -500,7 +521,7 @@ export function GlassTelemetryChart({
           <div className="row chart-legend">
             {series.map((s) => (
               <span key={s.id}>
-                <i style={{ background: `var(${s.colorVar})` }} />
+                <i style={{ background: seriesColor(s) }} />
                 {s.label} <b>{s.current == null ? "—" : valueFormat(s.current)}</b>
               </span>
             ))}
@@ -564,9 +585,9 @@ export function GlassTelemetryChart({
                     x2="0"
                     y2={isUpMirror ? "0" : "1"}
                   >
-                    <stop offset="0%" stopColor={`var(${s.colorVar})`} stopOpacity={effectiveMirror ? 0.15 : 0.18} />
-                    <stop offset="55%" stopColor={`var(${s.colorVar})`} stopOpacity={0.04} />
-                    <stop offset="100%" stopColor={`var(${s.colorVar})`} stopOpacity={0} />
+                    <stop offset="0%" stopColor={seriesColor(s)} stopOpacity={effectiveMirror ? 0.15 : 0.18} />
+                    <stop offset="55%" stopColor={seriesColor(s)} stopOpacity={0.04} />
+                    <stop offset="100%" stopColor={seriesColor(s)} stopOpacity={0} />
                   </linearGradient>
                 )
               })}
@@ -578,9 +599,11 @@ export function GlassTelemetryChart({
                 <line x1={padL} x2={padL + plotW} y1={yMirror(top * 0.5, "up")} y2={yMirror(top * 0.5, "up")} stroke="var(--chart-grid)" strokeWidth={1} />
                 <line x1={padL} x2={padL + plotW} y1={yMirror(top * 0.5, "down")} y2={yMirror(top * 0.5, "down")} stroke="var(--chart-grid)" strokeWidth={1} />
                 <line x1={padL} x2={padL + plotW} y1={baselineY} y2={baselineY} stroke="var(--line)" strokeWidth={1} />
-                <text x={padL - 6} y={padT + 4} textAnchor="end">{valueFormat(top)}</text>
+                <text x={padL - 6} y={padT + 4} textAnchor="end">{axisLabel(top)}</text>
+                <text x={padL - 6} y={yMirror(top * 0.5, "up") + 3.5} textAnchor="end">{axisLabel(top * 0.5)}</text>
                 <text x={padL - 6} y={baselineY + 3.5} textAnchor="end">0</text>
-                <text x={padL - 6} y={padT + plotH - 2} textAnchor="end">{valueFormat(top)}</text>
+                <text x={padL - 6} y={yMirror(top * 0.5, "down") + 3.5} textAnchor="end">{axisLabel(top * 0.5)}</text>
+                <text x={padL - 6} y={padT + plotH - 2} textAnchor="end">{axisLabel(top)}</text>
                 <text x={padL + 6} y={padT + 10} className="chart-corner-tag">↓ 下行</text>
                 <text x={padL + 6} y={padT + plotH - 6} className="chart-corner-tag">↑ 上行</text>
               </>
@@ -589,9 +612,9 @@ export function GlassTelemetryChart({
                 <line x1={padL} x2={padL + plotW} y1={yArea(top * 0.5)} y2={yArea(top * 0.5)} stroke="var(--chart-grid)" strokeWidth={1} />
                 <line x1={padL} x2={padL + plotW} y1={yArea(top)} y2={yArea(top)} stroke="var(--chart-grid)" strokeWidth={1} />
                 <line x1={padL} x2={padL + plotW} y1={baselineY} y2={baselineY} stroke="var(--line)" strokeWidth={1} />
-                <text x={padL - 6} y={yArea(top) + 3.5} textAnchor="end">{valueFormat(top)}</text>
-                <text x={padL - 6} y={yArea(top * 0.5) + 3.5} textAnchor="end">{valueFormat(top * 0.5)}</text>
-                <text x={padL - 6} y={baselineY + 3.5} textAnchor="end">{valueFormat(0)}</text>
+                <text x={padL - 6} y={yArea(top) + 3.5} textAnchor="end">{axisLabel(top)}</text>
+                <text x={padL - 6} y={yArea(top * 0.5) + 3.5} textAnchor="end">{axisLabel(top * 0.5)}</text>
+                <text x={padL - 6} y={baselineY + 3.5} textAnchor="end">{axisLabel(0)}</text>
               </>
             )}
 
@@ -613,7 +636,7 @@ export function GlassTelemetryChart({
               if (!drawnPts.length) return null
               const isMirrorDown = effectiveMirror && sIdx === 0
               const isMirrorUp = effectiveMirror && sIdx === 1
-              const isPrimaryFill = effectiveMirror ? true : s.role !== "secondary" && sIdx === 0
+              const isPrimaryFill = s.id !== "mem" && (effectiveMirror || (s.role !== "secondary" && sIdx === 0))
               const isNarrowSecondary = mode === "mirror" && !effectiveMirror && sIdx === 1
               const yFn = (val: number) =>
                 isMirrorDown ? yMirror(val, "up") : isMirrorUp ? yMirror(val, "down") : yArea(val)
@@ -628,7 +651,8 @@ export function GlassTelemetryChart({
                     s.id,
                   )
                 : []
-              const color = `var(${s.colorVar})`
+              const color = seriesColor(s)
+              const burst = burstPoint(s)
 
               return (
                 <g key={s.id}>
@@ -669,6 +693,17 @@ export function GlassTelemetryChart({
                     ) : null,
                   )}
 
+                  {burst && (
+                    <path
+                      d={`M${xAt(burst.t)},${yFn(burst.vMax ?? burst.v) - 4} l4,4 l-4,4 l-4,-4 Z`}
+                      fill={color}
+                      stroke="var(--panel)"
+                      strokeWidth={1}
+                    >
+                      <title>瞬时突发 · {valueFormat(burst.vMax ?? burst.v)}</title>
+                    </path>
+                  )}
+
                   {/* 主曲线 + 克制单填充 */}
                   {segs.map((seg, idx) => {
                     if (seg.length === 1) {
@@ -689,9 +724,9 @@ export function GlassTelemetryChart({
                           d={d}
                           fill="none"
                           stroke={color}
-                          strokeWidth={isPrimaryFill ? 1.6 : 1.25}
+                          strokeWidth={s.id === "mem" ? 1.35 : isPrimaryFill ? 1.6 : 1.25}
                           strokeDasharray={isNarrowSecondary ? "4 3" : undefined}
-                          opacity={isPrimaryFill ? 1 : 0.6}
+                          opacity={isPrimaryFill ? 1 : s.id === "mem" ? 0.85 : 0.6}
                           strokeLinecap="round"
                           strokeLinejoin="round"
                           vectorEffect="non-scaling-stroke"
@@ -745,7 +780,7 @@ export function GlassTelemetryChart({
                       cx={xAt(activeTime)}
                       cy={yPos}
                       r={3.5}
-                      fill={`var(${s.colorVar})`}
+                      fill={seriesColor(s)}
                       stroke="var(--panel)"
                       strokeWidth={1.5}
                     />
@@ -774,11 +809,12 @@ export function GlassTelemetryChart({
               return (
                 <div className="row between chart-tooltip-row" key={s.id}>
                   <span className="row">
-                    <i style={{ background: `var(${s.colorVar})` }} />
+                    <i style={{ background: seriesColor(s) }} />
                     {s.label}
                   </span>
                   <b>
                     {pt ? valueFormat(pt.v) : "—"}
+                    {pt && burstPoint(s)?.t === pt.t && <small className="muted"> 瞬时突发</small>}
                     {showPeak && pt?.vMax != null && pt.vMax > pt.v * 1.15 && (
                       <small className="muted"> 峰 {valueFormat(pt.vMax)}</small>
                     )}
@@ -786,6 +822,10 @@ export function GlassTelemetryChart({
                 </div>
               )
             })}
+            <div className="muted chart-tooltip-sub">
+              来源 {Array.from(new Set(sources.filter((source) => activeTime >= source.from && activeTime < source.to)
+                .map((source) => ({ local: "本机采样", remote: "VPS 历史", merged: "混合口径", demo: "演示数据" })[source.source]))).join(" / ") || "采样记录"}
+            </div>
           </div>
         )}
 
@@ -836,13 +876,13 @@ export function GlassProbeScore({
 }) {
   const tone: Tone = score == null ? "neutral" : score >= 85 ? "good" : score >= 70 ? "warn" : "danger"
   return (
-    <span className="probe-score" data-tone={tone} title={provisional ? "样本量较小，评分仅供参考" : undefined}>
+    <span className="probe-score" data-tone={tone} title={score == null ? "需要至少 2 次连续成功探测" : provisional ? "样本量较小，评分仅供参考" : undefined}>
       <span className="probe-score-bars" aria-hidden="true">
         {[0, 1, 2, 3, 4].map((i) => {
           const fill = score == null ? 0 : Math.max(0, Math.min(1, score / 20 - i))
           return (
             <span key={i} className="probe-score-seg">
-              <i style={{ transform: `scaleY(${fill})` }} />
+              <i style={{ transform: `scaleX(${fill})` }} />
             </span>
           )
         })}
@@ -979,7 +1019,7 @@ export function GlassProbeChart({
   const lossBlockH = lossRowH * 3 + lossGap * 2
   const retransTop = lossTop + lossBlockH + 18
   const retransH = 36
-  const totalSvgH = retransTop + retransH + 22
+  const totalSvgH = retransTop + retransH + 28
   const plotW = Math.max(1, width - padL - padR)
 
   const rttMax = useMemo(() => {
@@ -1092,7 +1132,11 @@ export function GlassProbeChart({
                   {s ? `有效 ${s.recv}/${s.sent}` : "待配置目标"}
                   {s?.rttP95 != null ? ` · P95 ${Math.round(s.rttP95)}ms` : ""}
                 </span>
-                {s?.lowN && <span>小样本</span>}
+                <span>
+                  {s?.lastSuccessAtMs != null
+                    ? `最近成功 ${Math.max(0, Math.floor((frame.asOfMs - s.lastSuccessAtMs) / 1000))} 秒前`
+                    : "尚无成功探测"}
+                </span>
               </div>
             </button>
           )
@@ -1181,7 +1225,13 @@ export function GlassProbeChart({
                   validPts.push({ x: xAt(b.t), y: yRtt(s.rttAvg), t: b.t, v: s.rttAvg, sample: s })
                 }
               }
-              const segs = splitByGaps(validPts, frame.gaps, frame.bucketMs, c.id)
+              const lossGaps: GapSpan[] = buckets.flatMap((bucket) => {
+                const sample = bucket[c.id]
+                return sample && (sample.lossPct ?? 0) >= frame.thresholds.lossBreak
+                  ? [{ from: bucket.t, to: bucket.t + frame.bucketMs, tracks: [c.id], evidence: "confirmed" as const }]
+                  : []
+              })
+              const segs = splitByGaps(validPts, [...frame.gaps, ...lossGaps], frame.bucketMs, c.id)
 
               return (
                 <g key={c.id} opacity={opacity}>
@@ -1358,7 +1408,7 @@ export function GlassProbeChart({
               <text
                 key={i}
                 x={xAt(ts)}
-                y={totalSvgH - 4}
+                y={totalSvgH - 9}
                 textAnchor={i === 0 ? "start" : i === xTicks.length - 1 ? "end" : "middle"}
               >
                 {fmtAxisTime(ts)}
@@ -1497,6 +1547,37 @@ export function GlassProbeChart({
 // 紧凑 Sparkline（供审计成员抽屉等复用）
 // ============================================================================
 
+// Largest-Triangle-Three-Buckets keeps endpoints and salient changes while
+// bounding fleet SVG complexity independently of the retained history.
+export function sampleSparkline(points: XYPoint[], threshold: number): XYPoint[] {
+  if (points.length <= threshold || threshold < 3) return points
+  const sampled = [points[0]!]
+  const bucketSize = (points.length - 2) / (threshold - 2)
+  let selected = 0
+  for (let bucket = 0; bucket < threshold - 2; bucket++) {
+    const nextStart = Math.floor((bucket + 1) * bucketSize) + 1
+    const nextEnd = Math.min(Math.floor((bucket + 2) * bucketSize) + 1, points.length)
+    const following = points.slice(nextStart, nextEnd)
+    const avgX = following.reduce((sum, point) => sum + point.x, 0) / following.length
+    const avgY = following.reduce((sum, point) => sum + point.y, 0) / following.length
+    const rangeStart = Math.floor(bucket * bucketSize) + 1
+    const rangeEnd = Math.min(Math.floor((bucket + 1) * bucketSize) + 1, points.length - 1)
+    const anchor = points[selected]!
+    let bestArea = -1
+    for (let i = rangeStart; i < rangeEnd; i++) {
+      const point = points[i]!
+      const area = Math.abs((anchor.x - avgX) * (point.y - anchor.y) - (anchor.x - point.x) * (avgY - anchor.y))
+      if (area > bestArea) {
+        bestArea = area
+        selected = i
+      }
+    }
+    sampled.push(points[selected]!)
+  }
+  sampled.push(points.at(-1)!)
+  return sampled
+}
+
 interface SparklineProps {
   points: number[]
   width?: number
@@ -1504,18 +1585,22 @@ interface SparklineProps {
   tone?: Tone
   label: string
   idle?: boolean
+  fleet?: boolean
 }
 
 export function GlassSparkline({
   points,
-  width = 84,
-  height = 24,
+  width,
+  height,
   tone = "accent",
   label,
   idle = false,
+  fleet = false,
 }: SparklineProps) {
+  width ??= fleet ? 104 : 84
+  height ??= fleet ? 22 : 24
   const gradId = useId()
-  const clean = points.filter((v) => Number.isFinite(v) && v >= 0)
+  const clean = points.filter((v) => Number.isFinite(v) && v >= 0).slice(-uiConfig.timing.sparklinePoints)
   const padY = 3
   const baseline = height - padY
   const maxVal = clean.length ? Math.max(...clean) : 0
@@ -1528,30 +1613,31 @@ export function GlassSparkline({
           v,
         }))
       : []
-  const d = plotted.length >= 2 ? monotonePath(plotted) : ""
-  const last = plotted.at(-1)
+  const reduced = fleet ? sampleSparkline(plotted, uiConfig.monitoring.sparklineMaxPoints) : plotted
+  const d = reduced.length >= 2 ? monotonePath(reduced) : ""
+  const last = reduced.at(-1)
   return (
-    <span className="glass-sparkline" data-tone={idle ? "neutral" : tone}>
+    <span className="glass-sparkline" data-tone={tone} data-fleet={fleet || undefined}>
       <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={label}>
         {d ? (
           <>
             <defs>
               <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
-                <stop stopColor="var(--tone)" stopOpacity=".22" />
+                <stop stopColor="var(--tone)" stopOpacity={fleet ? 0.08 : 0.22} />
                 <stop offset="1" stopColor="var(--tone)" stopOpacity=".01" />
               </linearGradient>
             </defs>
-            <path d={`${d} V${height} H0 Z`} fill={`url(#${gradId})`} />
+            <path d={`${d} V${height} H0 Z`} fill={`url(#${gradId})`} opacity={idle ? 0.45 : 1} />
             <path
               d={d}
               fill="none"
               stroke="var(--tone)"
-              strokeWidth="1.6"
+              strokeWidth={fleet ? 1.25 : 1.6}
               strokeLinecap="round"
               strokeLinejoin="round"
               opacity={idle ? 0.45 : 0.95}
             />
-            {last && !idle && <circle cx={last.x} cy={last.y} r="2.2" fill="var(--tone)" />}
+            {last && !idle && !fleet && <circle cx={last.x} cy={last.y} r="2.2" fill="var(--tone)" />}
           </>
         ) : (
           <line
@@ -1561,7 +1647,7 @@ export function GlassSparkline({
             y2={baseline}
             stroke="var(--line)"
             strokeWidth="1.2"
-            strokeDasharray="3 3"
+            strokeDasharray={fleet ? undefined : "3 3"}
           />
         )}
       </svg>

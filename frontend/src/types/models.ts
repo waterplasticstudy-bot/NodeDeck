@@ -156,6 +156,7 @@ export interface MemberPolicy {
 }
 
 export interface AppConfig {
+  monitoring: MonitoringConfig;
   name: string;
   providerName: string;
   groupName: string;
@@ -565,7 +566,30 @@ export interface NodeUsersResult {
   inbounds: SingboxInbound[];
 }
 
+export interface LocalLinkLatency {
+  nodeId: string;
+  sshRttMs: number | null;
+  tcpHandshakeMs: number | null;
+  measuredAtSec: number | null;
+}
+
+export interface PruneRemoteResult {
+  applied: boolean;
+  bytesFreed?: number | null;
+  reason?: string | null;
+  storageHealth?: StorageHealth | null;
+}
+
 export interface Overview {
+  iface?: string;
+  agentEpoch?: string;
+  monotonicSec?: number;
+  serverTimeSec?: number;
+  cpuSource?: string;
+  rpcMs?: number;
+  requestEpoch?: number;
+  generation?: number;
+  light?: boolean;
   hostname?: string;
   serverName?: string;
   monthlyQuotaGB?: number;
@@ -589,6 +613,9 @@ export interface Overview {
     rxBps?: number;
     txBps?: number;
     timestamp?: number;
+    monotonicSec?: number;
+    serverTimeSec?: number;
+    agentEpoch?: string;
     rxDropDelta?: number;
     txDropDelta?: number;
     rxDropPct?: number;
@@ -788,6 +815,17 @@ export interface StorageHealthProblem {
 }
 
 export interface StorageHealth {
+  guard?: 'v3_healthy' | 'v3_zombie' | 'v2_only' | 'none';
+  totalBytes?: number;
+  v3Active?: boolean;
+  v3MetricsBytes?: number;
+  v3ProbeBytes?: number;
+  v3ProbeCount?: number;
+  v3ProbeLastWriteSec?: number | null;
+  v2LedgerBytes?: number;
+  v2MetricsBytes?: number;
+  lastWriteAgeSec?: number | null;
+  daemonAck?: boolean | null;
   schemaVersion: number;
   ledgerInstalled: boolean;
   ledgerActive: boolean;
@@ -820,6 +858,13 @@ export interface MemberDisconnectResult {
 }
 
 export interface TelemetrySample {
+  slotPoints?: TelemetrySample[];
+  seq?: number;
+  source?: string;
+  bucketStart?: number;
+  monotonicSec?: number;
+  agentEpoch?: string;
+  iface?: string;
   time: number;
   cpu?: number;
   mem?: number;
@@ -843,6 +888,7 @@ export interface CachedNodeTelemetry {
 }
 
 export interface TelemetryCacheSnapshot {
+  generation: number;
   version: number;
   updatedAtMs: number;
   cacheBytes: number;
@@ -1213,6 +1259,7 @@ export interface CarrierSample {
   unreachable: number;
   unknownAttempts: number;
   pairCount: number;
+  pairSource?: "carrier_seq" | "time_fallback" | null;
   connectFailPct: number | null;
   state: ProbeState;
   targetVersion: string;
@@ -1349,6 +1396,11 @@ export interface MonitoringConfig {
   backgroundEnabled: boolean;
   backgroundNodeIds: string[];
   bindingIds: Record<string, string>;
+  activeIntervalSec: number;
+  idleIntervalSec: number;
+  maxMonitoredNodes: number;
+  fleetSparklineEnabled: boolean;
+  tcpHandshakeProbe: boolean;
 }
 
 export interface Failure {

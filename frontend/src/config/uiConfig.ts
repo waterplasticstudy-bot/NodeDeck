@@ -15,6 +15,29 @@ export const uiConfig = {
     unfocusedThrottleGraceMs: 30_000, // 窗口失焦超过此时长后将轮询周期降频至 30 秒，降低后台 SSH 开销
     unfocusedPollSec: 30, // 窗口失焦超时后的后台节流轮询间隔（秒）
   },
+  monitoring: {
+    frameCapacity: 16, // 重型图表按节点 LRU 驻留，保留当前节点
+    sampleCapacity: 720,
+    sampleBucketMs: 4_000,
+    utcSlotSec: 30,
+    switchDebounceMs: 120,
+    maxConcurrency: 4,
+    defaultNodeLimit: 8,
+    defaultIdleSec: 30,
+    minIdleSec: 15,
+    maxIdleSec: 60,
+    retrySec: [30, 60, 120],
+    remoteSyncMs: 30_000,
+    probeSyncMs: 60_000,
+    refillMs: 9_000,
+    stalePeriods: 3,
+    interruptedPeriods: 10,
+    linkWarningMs: 300,
+    burstRatio: 12,
+    sparklineMaxPoints: 48,
+    sparklineHoverMs: 120,
+    rateScaleKiB: [4, 10, 25, 50, 100, 250, 500, 1024, 2560, 5120, 10240, 25600, 51200, 102400],
+  },
   terminal: {
     defaultFontSize: 13.5, // 配置缺失时的终端字号（像素），对齐领域层默认值
     minFontSize: 10, // 字号下限，防止文字过小

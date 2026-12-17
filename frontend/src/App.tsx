@@ -28,7 +28,7 @@ import {
   type LucideIcon,
 } from "lucide-react"
 import { isDesktop, windowControls } from "./services/api"
-import { AppProvider, useApp, type Page } from "./context/AppContext"
+import { AppProvider, useApp, useOverview, type Page } from "./context/AppContext"
 import { GlassButton, GlassModal, GlassPill, GlassSegmented } from "./components/glass"
 import { Appearance, DemoSwitch, intervals } from "./components/Appearance"
 import { uiConfig } from "./config/uiConfig"
@@ -94,7 +94,8 @@ function NodeSelect() {
 }
 
 function Navigation({ onMenu }: { onMenu: () => void }) {
-  const { node, page, meta, navigate, config, updatePreferences, overview } = useApp()
+  const { node, page, meta, navigate, config, updatePreferences } = useApp()
+  const overview = useOverview()
   const [tip, setTip] = useState<{ title: string; top: number }>()
   const active = overview.data?.singbox?.active ?? overview.data?.service?.status === "active"
   function entry(id: Page, dock = false) {
@@ -305,10 +306,11 @@ function TitleBar() {
 }
 
 function Header() {
-  const { page, node, overview, config, updatePreferences, refresh, refreshing } = useApp()
+  const { page, node, config, updatePreferences, refresh, refreshing } = useApp()
+  const overview = useOverview()
   const data = overview.data
   const active = data?.singbox?.active ?? data?.service?.status === "active"
-  const rtt = data?.sshLatencyMs ?? data?.rttMs
+  const rtt = data?.rpcMs ?? data?.sshLatencyMs ?? data?.rttMs
   return (
     <header className="page-head">
       <div className="heading-row toolbar between">
@@ -354,7 +356,7 @@ function Header() {
         </GlassPill>
         <span className="row status-rtt" data-tone={rttTone(rtt)}>
           <Signal size={15} />
-          {formatRtt(rtt)}
+          采集 {formatRtt(rtt)}
         </span>
         <span className="row uptime">
           <Timer size={15} />
@@ -378,7 +380,7 @@ function Shell() {
     if (page === "terminal") setTerminalOpened(true)
   }, [page])
   const View = page === "terminal" ? null : views[page]
-  const scoped = page === "overview" || page === "logs" || page === "audit" || page === "singbox"
+  const scoped = page === "logs" || page === "audit" || page === "singbox"
   const routeKey = scoped ? JSON.stringify([page, node?.id, node?.host]) : page
   return (
     <div className="app-shell">

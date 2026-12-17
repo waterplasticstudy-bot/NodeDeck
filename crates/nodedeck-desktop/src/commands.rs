@@ -8,7 +8,10 @@ use nodedeck_core::{
     alpine::InboundMutateInput,
     dns_check::DnsVerifyReport,
     provision::{InstallReport, InstallSingboxRequest, PreflightReport},
-    service::{NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult},
+    service::{
+        LocalLinkLatency, NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult,
+        PruneRemoteResult,
+    },
     ssh_client::SshTarget,
     telemetry_store::{record_audit_snapshot, TelemetryCacheSnapshot},
     terminal::{PtyEvent, PtySessionInfo},
@@ -25,7 +28,7 @@ use nodedeck_domain::{
         build_standard_node_link, describe_singbox_rule, get_expiry_meta, parse_traffic_text,
         NodeLinkInput,
     },
-    model::{AppConfig, CoreError, TrafficSnapshot, TrustedCidrEntry},
+    model::{AppConfig, CoreError, MonitoringConfig, TrafficSnapshot, TrustedCidrEntry},
     node_pool::{cost_for_pool, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
     qr::encode_qr,
     telemetry_agg::{
@@ -234,11 +237,10 @@ async fn save_member_quota(
 ) -> IpcResult<AppConfig> {
     let session = state.session.read().await;
     match &session.backend {
-        Backend::Demo(demo) => {
-            demo.lock()
-                .await
-                .save_member_quota_setting(&node_id, &member, quota_gb, unlimited)
-        }
+        Backend::Demo(demo) => demo
+            .lock()
+            .await
+            .save_member_quota_setting(&node_id, &member, quota_gb, unlimited),
         Backend::Live(core) => {
             core.save_member_quota_setting(&node_id, &member, quota_gb, unlimited)
                 .await
@@ -256,12 +258,11 @@ async fn save_member_policy(
 ) -> IpcResult<AppConfig> {
     let session = state.session.read().await;
     match &session.backend {
-        Backend::Demo(demo) => demo.lock().await.save_member_policy(
-            &node_id,
-            &member,
-            trust_multi_exit,
-            trusted_cidrs,
-        ),
+        Backend::Demo(demo) => {
+            demo.lock()
+                .await
+                .save_member_policy(&node_id, &member, trust_multi_exit, trusted_cidrs)
+        }
         Backend::Live(core) => {
             core.save_member_policy(&node_id, &member, trust_multi_exit, trusted_cidrs)
                 .await
@@ -314,6 +315,7 @@ async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView
     let session = state.session.read().await;
     let is_demo = session.is_demo();
     let cfg = session.config().await;
+    let generation = (!is_demo).then(nodedeck_core::telemetry_store::cache_generation);
     let raw = match &session.backend {
         Backend::Demo(demo) => demo.lock().await.get_audit(&node_id)?,
         Backend::Live(core) => core.get_audit(&node_id).await?,
@@ -326,12 +328,12 @@ async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView
         let mut tracker = session.audit.lock().await;
         AuditView::sample(&mut tracker, &node_id, raw, now, &cfg, is_demo)?
     };
-    if !is_demo {
+    if let Some(generation) = generation {
         let nid = node_id.clone();
         let summary = view.sharing_summary.clone();
         let sh = view.details.get("storageHealth").cloned();
         let _ = tokio::task::spawn_blocking(move || {
-            record_audit_snapshot(&nid, summary, sh);
+            record_audit_snapshot(&nid, summary, sh, generation);
         })
         .await;
     }
@@ -357,8 +359,42 @@ async fn fetch_subscription_snapshot(
 }
 
 #[tauri::command]
-async fn fetch_overview(state: Desktop<'_>, node_id: String) -> IpcResult<Overview> {
-    decode(dispatch!(state, get_overview(&node_id))?)
+async fn fetch_overview(
+    state: Desktop<'_>,
+    node_id: String,
+    light: Option<bool>,
+    force: Option<bool>,
+) -> IpcResult<Overview> {
+    decode(dispatch!(
+        state,
+        get_overview_with_options(&node_id, light.unwrap_or(false), force.unwrap_or(false))
+    )?)
+}
+
+#[tauri::command]
+async fn set_monitoring_config(
+    state: Desktop<'_>,
+    monitoring: MonitoringConfig,
+) -> IpcResult<AppConfig> {
+    dispatch!(state, set_monitoring_config(monitoring))
+}
+
+#[tauri::command]
+async fn get_local_link_latency(
+    state: Desktop<'_>,
+    node_id: String,
+    include_tcp: Option<bool>,
+) -> IpcResult<LocalLinkLatency> {
+    dispatch!(state, get_local_link_latency(&node_id, include_tcp))
+}
+
+#[tauri::command]
+async fn prune_remote_history(
+    state: Desktop<'_>,
+    node_id: String,
+    scope: String,
+) -> IpcResult<PruneRemoteResult> {
+    dispatch!(state, prune_remote_history(&node_id, &scope))
 }
 
 #[tauri::command]
@@ -817,10 +853,7 @@ async fn fetch_stitched_history(
 }
 
 #[tauri::command]
-async fn fetch_probe_history(
-    state: Desktop<'_>,
-    query: TelemetryQuery,
-) -> IpcResult<ProbeFrame> {
+async fn fetch_probe_history(state: Desktop<'_>, query: TelemetryQuery) -> IpcResult<ProbeFrame> {
     dispatch!(state, fetch_probe_history(query))
 }
 
@@ -859,10 +892,7 @@ async fn run_probe_now(state: Desktop<'_>, request: TrialInput) -> IpcResult<Tri
 }
 
 #[tauri::command]
-async fn cancel_probe_trial(
-    state: Desktop<'_>,
-    client_request_id: String,
-) -> IpcResult<CancelAck> {
+async fn cancel_probe_trial(state: Desktop<'_>, client_request_id: String) -> IpcResult<CancelAck> {
     let accepted = match &state.session.read().await.backend {
         Backend::Demo(demo) => demo.lock().await.cancel_probe_trial(&client_request_id),
         Backend::Live(core) => core.cancel_probe_trial(&client_request_id).await,
@@ -1006,6 +1036,9 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         mihomo_set_mode,
         fetch_subscription_snapshot,
         fetch_overview,
+        set_monitoring_config,
+        get_local_link_latency,
+        prune_remote_history,
         load_telemetry_cache,
         clear_telemetry_cache,
         scan_all_nodes_overview,

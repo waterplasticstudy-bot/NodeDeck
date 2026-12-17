@@ -15,7 +15,7 @@ import type {
   AppMeta,
   DomainConstants,
   ManagedNode,
-  NodeOverviewScanResult,
+  MonitoringConfig,
   NodePool,
   TelemetryCacheSnapshot,
 } from "../types/ipc"
@@ -35,7 +35,8 @@ import SetupWizardModal from "../components/SetupWizardModal"
 import RemotePanelModal from "../components/RemotePanelModal"
 import { accents, uiConfig } from "../config/uiConfig"
 import { errorMessage } from "../utils/format"
-import { RefreshContext, useResource } from "./resources"
+import { RefreshContext } from "./resources"
+import { NodeFrameStore, useNodeFrame } from "./nodeFrameStore"
 export { useResource } from "./resources"
 
 export type Page =
@@ -71,7 +72,7 @@ async function loadSession(preferences?: Preferences): Promise<Session> {
     api.getAppMeta(),
     api.domainGetConstants(),
     api.loadConfig(),
-    api.loadTelemetryCache().catch(() => ({ version: 1, updatedAtMs: 0, cacheBytes: 0, nodes: {} })),
+    api.loadTelemetryCache().catch(() => ({ generation: 0, version: 2, updatedAtMs: 0, cacheBytes: 0, nodes: {} })),
   ])
   const pool = await api.domainNormalizePool({ config: saved })
   const config = { ...saved, ...preferences }
@@ -218,76 +219,106 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
       setSwitching(false)
     }
   }
-  const [telemetryCache, setTelemetryCache] = useState<TelemetryCacheSnapshot>(session.telemetryCache)
+  const [frameStore] = useState(() => new NodeFrameStore(session.telemetryCache))
+  const [overviewMode, setOverviewMode] = useState<"detail" | "fleet" | "probe">("detail")
+  const monitoring = config.monitoring ?? constants.defaultConfig.monitoring
+  const fleet = page === "overview" && overviewMode === "fleet"
+  const limits = uiConfig.monitoring
+  const activeSec = config.pollIntervalSec ? monitoring.activeIntervalSec || config.pollIntervalSec : 0
+  const activeInterval = activeSec && unfocusedThrottled ? Math.max(activeSec, uiConfig.timing.unfocusedPollSec) : activeSec
+  const idleInterval = Math.min(limits.maxIdleSec, Math.max(limits.minIdleSec,
+    monitoring.idleIntervalSec || limits.defaultIdleSec, unfocusedThrottled ? uiConfig.timing.unfocusedPollSec : 0))
+  const automatic = !switching && windowVisible && activeInterval > 0
+  const eligible = nodes.filter((item) => item.host && (fleet || item.id === nodeId ||
+    !monitoring.backgroundNodeIds.length || monitoring.backgroundNodeIds.includes(item.id)))
+  const maxNodes = Math.max(1, Math.min(limits.frameCapacity, monitoring.maxMonitoredNodes || limits.defaultNodeLimit))
+  const idleIds = eligible.filter((item) => item.id !== nodeId).map((item) => item.id)
+  const monitoredIds = fleet ? idleIds : monitoring.backgroundEnabled ? idleIds.slice(0, maxNodes - (node?.host ? 1 : 0)) : []
+  const idleKey = JSON.stringify(monitoredIds)
   const nodeKey = JSON.stringify([nodeId, node?.host, node?.sshPort, node?.sshUser, node?.sshKeyPath])
-  const cachedOverview = nodeId ? telemetryCache.nodes[nodeId]?.overview ?? undefined : undefined
-  const overview = useResource(() => api.fetchOverview({ nodeId: node!.id }), [nodeKey], {
-    enabled: !!node?.host,
-    initialData: cachedOverview,
-  })
-  const [telemetryTick, setTelemetryTick] = useState(0)
+  const setMonitoring = useCallback((patch: Partial<MonitoringConfig>) =>
+    enqueue(async () => {
+      const latest = await api.loadConfig()
+      return commitSnapshot(await api.setMonitoringConfig({ monitoring: { ...latest.monitoring, ...patch } }))
+    }), [enqueue, commitSnapshot])
+  const reloadTelemetryCache = useCallback(() => frameStore.reload(), [frameStore])
+  const [cleared, setCleared] = useState<{ target: string | null; at: number }>()
+  const clearTelemetryCache = useCallback(async (target: string | null = null) => {
+    const result = await frameStore.clear(target, nodes.map((item) => item.id))
+    setCleared({ target, at: Date.now() })
+    return result
+  }, [frameStore, nodes])
+
+  const subscription = useRef(0)
   useEffect(() => {
-    const data = overview.data
-    if (!data || !nodeId || (data.nodeId && data.nodeId !== nodeId)) return
-    // 跳过初始直接回显的旧缓存快照，避免在未发新请求时重复推进时序水位。
-    if (data === cachedOverview) return
-    const time = Date.now()
-    setTelemetryTick((n) => n + 1)
-    setTelemetryCache((prev) => {
-      const existing = prev.nodes[nodeId]
-      return {
-        ...prev,
-        updatedAtMs: time,
-        nodes: {
-          ...prev.nodes,
-          [nodeId]: {
-            nodeId,
-            updatedAtMs: time,
-            lastError: null,
-            lastErrorAtMs: null,
-            overview: data,
-            sharing: data.sharingSummary ?? existing?.sharing ?? null,
-            storageHealth: data.storageHealth ?? existing?.storageHealth ?? null,
-            probeSummary: existing?.probeSummary ?? null,
-            agentCaps: existing?.agentCaps ?? null,
-            samples: existing?.samples ?? [],
-          },
-        },
+    const generation = ++subscription.current
+    const target = page === "overview" ? overviewMode : "other"
+    void api.setTelemetrySubscription({ nodeId: nodeId ?? null, page: target, generation }).catch(() => undefined)
+  }, [page, overviewMode, nodeId])
+
+  // Active polling is independent of idle work. Manual refresh bypasses C1.
+  useLayoutEffect(() => {
+    if (!node?.host || !nodeId || switching || !windowVisible) return
+    frameStore.focus(nodeId)
+    const read = (force: boolean) => frameStore.poll(nodeId, false, force)
+    const manual = async (force: boolean) => {
+      if (force) await read(true)
+    }
+    readers.add(manual)
+    const first = window.setTimeout(() => void read(false), limits.switchDebounceMs)
+    const interval = activeInterval ? window.setInterval(() => void read(false), activeInterval * 1000) : undefined
+    return () => {
+      readers.delete(manual)
+      window.clearTimeout(first)
+      window.clearInterval(interval)
+    }
+  }, [nodeKey, frameStore, readers, switching, windowVisible, activeInterval])
+
+  const pollBatch = useCallback(async (pending: string[], cancelled: () => boolean) => {
+    async function worker() {
+      while (!cancelled() && pending.length) {
+        const id = pending.shift()!
+        await frameStore.poll(id, id !== nodeId)
       }
-    })
-  }, [overview.data])
-  const reloadTelemetryCache = useCallback(async () => {
-    const fresh = await api.loadTelemetryCache()
-    setTelemetryCache(fresh)
-    return fresh
-  }, [])
-  const clearTelemetryCache = useCallback(async (targetNodeId?: string | null) => {
-    const fresh = await api.clearTelemetryCache({ nodeId: targetNodeId ?? null })
-    setTelemetryCache(fresh)
-    setTelemetryTick((n) => n + 1)
-    return fresh
-  }, [])
-  const applyOverviewScan = useCallback((rows: NodeOverviewScanResult[]) => {
-    setTelemetryCache((prev) => {
-      const nextNodes = { ...prev.nodes }
-      for (const row of rows) {
-        const existing = nextNodes[row.nodeId]
-        nextNodes[row.nodeId] = {
-          nodeId: row.nodeId,
-          updatedAtMs: row.ok ? row.checkedAtMs : (existing?.updatedAtMs ?? row.checkedAtMs),
-          lastError: row.ok ? null : row.error,
-          lastErrorAtMs: row.ok ? null : row.checkedAtMs,
-          overview: row.overview ?? existing?.overview ?? null,
-          sharing: row.sharing ?? existing?.sharing ?? null,
-          storageHealth: row.storageHealth ?? existing?.storageHealth ?? null,
-          probeSummary: existing?.probeSummary ?? null,
-          agentCaps: existing?.agentCaps ?? null,
-          samples: existing?.samples ?? [],
-        }
+    }
+    await Promise.all(Array.from({ length: Math.min(pending.length, limits.maxConcurrency) }, worker))
+  }, [frameStore, nodeId])
+
+  useEffect(() => {
+    if (!automatic || !monitoredIds.length) return
+    let stopped = false
+    let timer: number
+    async function round() {
+      const pending = monitoredIds.filter((id) => {
+        const row = frameStore.get(id)
+        const due = row.failures ? row.retryAt : (row.cached?.updatedAtMs ?? 0) + idleInterval * 1000
+        return Date.now() >= due
+      })
+      await pollBatch(pending, () => stopped)
+      if (!stopped) {
+        const next = Math.min(...monitoredIds.map((id) => {
+          const row = frameStore.get(id)
+          return row.failures ? row.retryAt : (row.cached?.updatedAtMs ?? 0) + idleInterval * 1000
+        }))
+        timer = window.setTimeout(round, Math.max(uiConfig.timing.clockMs, next - Date.now()))
       }
-      return { ...prev, updatedAtMs: Date.now(), nodes: nextNodes }
-    })
-  }, [])
+    }
+    timer = window.setTimeout(round, limits.switchDebounceMs)
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [automatic, idleInterval, idleKey, frameStore, pollBatch])
+
+  useEffect(() => {
+    if (!automatic || !cleared) return
+    let stopped = false
+    const timer = window.setTimeout(() => {
+      const ids = [...(node?.host ? [node.id] : []), ...monitoredIds]
+      const pending = ids.filter((id) => (!cleared.target || cleared.target === id) &&
+        frameStore.get(id).awaitingFirstSample)
+      void pollBatch(pending, () => stopped)
+    }, Math.max(0, cleared.at + limits.refillMs - Date.now()))
+    return () => { stopped = true; window.clearTimeout(timer) }
+  }, [cleared, nodeKey, idleKey, automatic, frameStore, pollBatch])
+
   const refresh = useCallback(async () => {
     if (switching || refreshing) return
     setRefreshing(true)
@@ -444,12 +475,18 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     updatePreferences,
     toggleDemo,
     switching,
-    overview,
-    telemetryTick,
-    telemetryCache,
+    frameStore,
+    overviewMode,
+    setOverviewMode,
+    monitoring,
+    setMonitoring,
+    monitoredIds,
+    activeInterval,
+    idleInterval,
+    automatic,
+    windowVisible,
     reloadTelemetryCache,
     clearTelemetryCache,
-    applyOverviewScan,
     refreshing,
     refresh,
     toast,
@@ -473,6 +510,17 @@ export function useApp() {
   const app = useContext(AppContext)
   if (!app) throw new Error("缺少 NodeDeck 应用上下文")
   return app
+}
+
+export function useOverview() {
+  const { frameStore, node } = useApp()
+  const frame = useNodeFrame(frameStore, node?.id)
+  return {
+    data: frame.cached?.overview ?? undefined,
+    error: frame.cached?.lastError ?? "",
+    loading: frame.loading ?? false,
+    reload: async () => { if (node?.host) await frameStore.poll(node.id, false, true) },
+  }
 }
 
 export function useAction() {

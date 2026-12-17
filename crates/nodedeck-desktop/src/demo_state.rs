@@ -5,7 +5,10 @@ use nodedeck_core::config_store::{clear_primary_binding, promote_primary_binding
 use nodedeck_core::dns_check::{DnsVerifyReport, PortResult};
 use nodedeck_core::probe_service::{embedded_v3_py_b64_and_sha256, embedded_v3_sh_b64_and_sha256};
 use nodedeck_core::provision::{InstallReport, InstallSingboxRequest, PreflightReport};
-use nodedeck_core::service::{NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult};
+use nodedeck_core::service::{
+    LocalLinkLatency, NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult,
+    PruneRemoteResult,
+};
 use nodedeck_core::ssh_client::SshTarget;
 use nodedeck_core::telemetry_store::{
     now_ms, CachedNodeTelemetry, TelemetryCacheSnapshot, TelemetrySample,
@@ -32,8 +35,8 @@ use nodedeck_domain::demo_data::{
     demo_storage_health, demo_storage_v3,
 };
 use nodedeck_domain::model::{
-    AppConfig, Carrier, CoreError, ManagedNode, MemberPolicy, TrafficSnapshot, Tri,
-    TrustedCidrEntry,
+    AppConfig, Carrier, CoreError, ManagedNode, MemberPolicy, MonitoringConfig, TrafficSnapshot,
+    Tri, TrustedCidrEntry,
 };
 use nodedeck_domain::node_pool::normalize_node_pool;
 use nodedeck_domain::probe_policy::{
@@ -67,6 +70,7 @@ struct DemoNode {
     logs: Vec<String>,
     retention_days: u32,
     metrics_cleared: bool,
+    probes_cleared: bool,
     cache_cleared: bool,
 }
 
@@ -87,6 +91,7 @@ impl DemoNode {
             logs,
             retention_days: REMOTE_HISTORY_DEFAULT_RETENTION_DAYS,
             metrics_cleared: false,
+            probes_cleared: false,
             cache_cleared: false,
         }
     }
@@ -114,6 +119,8 @@ pub struct DemoState {
     deploy_plans: HashMap<String, DeployPlan>,
     deploy_jobs: HashMap<String, DeployJob>,
     sub_generation: u64,
+    cache_generation: u64,
+    overview_epochs: HashMap<String, u64>,
 }
 
 impl Default for DemoState {
@@ -137,6 +144,8 @@ impl Default for DemoState {
             deploy_plans: HashMap::new(),
             deploy_jobs: HashMap::new(),
             sub_generation: 0,
+            cache_generation: 0,
+            overview_epochs: HashMap::new(),
         }
     }
 }
@@ -294,10 +303,115 @@ impl DemoState {
         Ok(self.config.clone())
     }
 
+    pub fn set_monitoring_config(
+        &mut self,
+        mut monitoring: MonitoringConfig,
+    ) -> Result<AppConfig, CoreError> {
+        monitoring.normalize();
+        self.config.monitoring = monitoring;
+        Ok(self.config.clone())
+    }
+
+    pub fn get_local_link_latency(
+        &self,
+        node_id: &str,
+        include_tcp: Option<bool>,
+    ) -> Result<LocalLinkLatency, CoreError> {
+        self.node_info(node_id)?;
+        Ok(LocalLinkLatency {
+            node_id: node_id.into(),
+            ssh_rtt_ms: Some(DEMO_LATENCY_MS as f64),
+            tcp_handshake_ms: include_tcp
+                .unwrap_or(self.config.monitoring.tcp_handshake_probe)
+                .then_some(DEMO_LATENCY_MS as f64 + 2.0),
+            measured_at_sec: Some(now_ms() / 1000),
+        })
+    }
+
+    pub fn get_overview_with_options(
+        &mut self,
+        node_id: &str,
+        light: bool,
+        force: bool,
+    ) -> Result<Value, CoreError> {
+        self.node_mut(node_id)?.cache_cleared = false;
+        let epoch = self.overview_epochs.entry(node_id.into()).or_default();
+        *epoch += 1;
+        let epoch = *epoch;
+        let mut overview = self.get_overview(node_id)?;
+        overview["requestEpoch"] = json!(epoch);
+        overview["generation"] = json!(self.cache_generation);
+        overview["light"] = json!(light);
+        overview["forced"] = json!(force);
+        overview["rpcMs"] = json!(DEMO_LATENCY_MS);
+        // Repeatable movement for the Fleet sparkline and rate readouts.
+        for (field, phase) in [("rxBps", 3), ("txBps", 7)] {
+            if let Some(base) = overview["network"][field].as_u64() {
+                let percent = 90 + (epoch * phase) % 21;
+                overview["network"][field] = json!(base * percent / 100);
+            }
+        }
+        if light {
+            overview["security"] = Value::Null;
+        }
+        Ok(overview)
+    }
+
+    fn storage_health(&self, node_id: &str) -> Result<Value, CoreError> {
+        let node = self.node(node_id)?;
+        let mut health = node.audit["storageHealth"].clone();
+        let caps = demo_agent_caps(
+            node_id,
+            self.v3_upgraded.contains(node_id),
+            &self.config.probe_policy.revision,
+            now_ms(),
+        );
+        let v3 = caps.status == "ready";
+        let v2 = health["ledgerActive"] == true;
+        let metrics = if node.metrics_cleared {
+            0
+        } else {
+            health["metricsBytes"].as_u64().unwrap_or(0)
+        };
+        let probes = if v3 && !node.probes_cleared {
+            32_768
+        } else {
+            0
+        };
+        let ledger = health["ledgerBytes"].as_u64().unwrap_or(0);
+        health["guard"] = json!(if v3 {
+            "v3_healthy"
+        } else if v2 {
+            "v2_only"
+        } else {
+            "none"
+        });
+        health["v3Active"] = json!(v3);
+        health["v3MetricsBytes"] = json!(if v3 { metrics } else { 0 });
+        health["v2MetricsBytes"] = json!(if v3 { 0 } else { metrics });
+        health["v3ProbeBytes"] = json!(probes);
+        health["v2LedgerBytes"] = json!(ledger);
+        health["metricsBytes"] = json!(metrics);
+        health["usedBytes"] = json!(ledger + metrics + probes);
+        health["totalBytes"] = json!(ledger + metrics + probes);
+        health["lastWriteAgeSec"] = if v3 { json!(12) } else { Value::Null };
+        health["daemonAck"] = json!(true);
+        health["retentionDays"] = json!(node.retention_days);
+        Ok(health)
+    }
+
     pub fn get_overview(&self, node_id: &str) -> Result<Value, CoreError> {
         let node = self.node(node_id)?;
         let mut overview = node.overview.clone();
         overview["serverName"] = json!(self.node_info(node_id)?.name);
+        overview["storageHealth"] = self.storage_health(node_id)?;
+        overview["generation"] = json!(self.cache_generation);
+        overview["iface"] = json!("eth0");
+        overview["network"]["iface"] = json!("eth0");
+        overview["agentEpoch"] = json!(format!("demo-{node_id}"));
+        overview["monotonicSec"] = json!(now_ms() as f64 / 1000.0);
+        overview["serverTimeSec"] = json!(now_ms() as f64 / 1000.0);
+        overview["cpuSource"] = json!("jiffies");
         if let Some(members) = overview.get("memberLive").and_then(|ml| ml.get("members")) {
             let relays = extract_relay_ips(&self.config, node_id);
             let assessed = assess_all_members_sharing_with_context(
@@ -326,7 +440,7 @@ impl DemoState {
             if demo_node.cache_cleared {
                 continue;
             }
-            let mut ov = demo_node.overview.clone();
+            let mut ov = self.get_overview(&info.id).expect("known demo node");
             ov["serverName"] = json!(info.name);
             let relays = extract_relay_ips(&self.config, &info.id);
             let sharing = ov
@@ -373,20 +487,37 @@ impl DemoState {
                 },
             );
         }
-        let approx_bytes = (nodes_map.len() as u64) * 4_200;
-        TelemetryCacheSnapshot {
-            version: 1,
+        let mut snapshot = TelemetryCacheSnapshot {
+            version: 2,
+            generation: self.cache_generation,
             updated_at_ms: now,
-            cache_bytes: approx_bytes,
+            cache_bytes: 0,
             nodes: nodes_map,
-        }
+        };
+        snapshot.cache_bytes = if snapshot.nodes.is_empty() {
+            0
+        } else {
+            serde_json::to_vec(&snapshot)
+                .map(|buf| buf.len() as u64)
+                .unwrap_or(0)
+        };
+        snapshot
     }
 
     pub fn clear_telemetry_cache(
         &mut self,
         node_id: Option<String>,
     ) -> Result<TelemetryCacheSnapshot, CoreError> {
-        match node_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let target = node_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(id) = target {
+            self.node_info(id)?;
+        }
+        self.cache_generation += 1;
+        self.telemetry_frames
+            .retain(|_, frame| target.is_some_and(|id| frame.meta.node_id != id));
+        self.probe_frames
+            .retain(|_, frame| target.is_some_and(|id| frame.meta.node_id != id));
+        match target {
             Some(id) => {
                 if let Some(n) = self.nodes.get_mut(id) {
                     n.cache_cleared = true;
@@ -409,7 +540,7 @@ impl DemoState {
             if let Some(n) = self.nodes.get_mut(&info.id) {
                 n.cache_cleared = false;
             }
-            let ov = self.get_overview(&info.id)?;
+            let ov = self.get_overview_with_options(&info.id, true, false)?;
             let sharing = ov
                 .get("sharingSummary")
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -431,7 +562,11 @@ impl DemoState {
         Ok(rows)
     }
 
-    pub fn fetch_node_history(&self, node_id: &str, hours: u32) -> Result<NodeHistoryResult, CoreError> {
+    pub fn fetch_node_history(
+        &self,
+        node_id: &str,
+        hours: u32,
+    ) -> Result<NodeHistoryResult, CoreError> {
         let node = self.node(node_id)?;
         let hours = hours.clamp(1, 168);
         let samples: Vec<TelemetrySample> = if node.metrics_cleared {
@@ -445,7 +580,7 @@ impl DemoState {
             source: if node.metrics_cleared { "local".into() } else { "remote".into() },
             samples,
             storage_health: node.audit.get("storageHealth").cloned().or_else(|| node.overview.get("storageHealth").cloned()),
-            local_cache_bytes: 12_600,
+            local_cache_bytes: self.load_telemetry_cache().cache_bytes,
         })
     }
 
@@ -513,7 +648,9 @@ impl DemoState {
     }
 
     pub fn get_audit(&mut self, node_id: &str) -> Result<Value, CoreError> {
+        let health = self.storage_health(node_id)?;
         let node = self.node_mut(node_id)?;
+        node.audit["storageHealth"] = health;
         if node.audit["enabled"] == false {
             let mut disabled = node.audit.clone();
             disabled["connections"] = json!([]);
@@ -627,16 +764,27 @@ impl DemoState {
                 if let Some(sh) = node.audit.get_mut("storageHealth").and_then(Value::as_object_mut) {
                     sh.insert("ledgerActive".into(), json!(false));
                     sh.insert("guardStatus".into(), json!("inactive"));
-                    sh.insert("guardMessage".into(), json!("远端持久化采集守护已停用（历史文件已保留）"));
+                    sh.insert(
+                        "guardMessage".into(),
+                        json!("远端持久化采集守护已停用（历史文件已保留）"),
+                    );
                     sh.insert("problems".into(), json!([{"code": "inactive", "severity": "warn", "message": "远端持久化采集守护未运行"}]));
                 }
+            }
+            "prune_probes" => {
+                node.probes_cleared = true;
+                node.audit["storageHealth"]["v3ProbeBytes"] = json!(0);
+                node.audit["storageHealth"]["v3ProbeCount"] = json!(0);
             }
             "prune_metrics" => {
                 node.metrics_cleared = true;
                 if let Some(sh) = node.audit.get_mut("storageHealth").and_then(Value::as_object_mut) {
                     sh.insert("sampleCount".into(), json!(0));
                     sh.insert("metricsBytes".into(), json!(0));
-                    sh.insert("usedBytes".into(), sh.get("ledgerBytes").cloned().unwrap_or(json!(0)));
+                    sh.insert(
+                        "usedBytes".into(),
+                        sh.get("ledgerBytes").cloned().unwrap_or(json!(0)),
+                    );
                     sh.insert("lastPruneAt".into(), json!(now_ms() / 1000));
                 }
             }
@@ -654,10 +802,19 @@ impl DemoState {
             }
             "purge_history" => {
                 node.metrics_cleared = true;
-                if let Some(sh) = node.audit.get_mut("storageHealth").and_then(Value::as_object_mut) {
+                node.probes_cleared = true;
+                node.audit["storageHealth"]["v3ProbeBytes"] = json!(0);
+                if let Some(sh) = node
+                    .audit
+                    .get_mut("storageHealth")
+                    .and_then(Value::as_object_mut)
+                {
                     sh.insert("sampleCount".into(), json!(0));
                     sh.insert("metricsBytes".into(), json!(0));
-                    sh.insert("usedBytes".into(), sh.get("ledgerBytes").cloned().unwrap_or(json!(0)));
+                    sh.insert(
+                        "usedBytes".into(),
+                        sh.get("ledgerBytes").cloned().unwrap_or(json!(0)),
+                    );
                     sh.insert("lastPruneAt".into(), json!(now_ms() / 1000));
                 }
                 if let Some(users) = node.audit["ledger"]["users"].as_object_mut() {
@@ -733,11 +890,50 @@ impl DemoState {
             }
             _ => return Err(CoreError::validation("不支持的账本操作")),
         }
+        let ledger = node.audit["ledger"].clone();
+        let health = self.storage_health(node_id)?;
+        let node = self.node_mut(node_id)?;
+        node.audit["storageHealth"] = health.clone();
+        node.overview["storageHealth"] = health.clone();
         Ok(json!({
             "ok": true,
-            "ledger": node.audit["ledger"],
-            "storageHealth": node.audit.get("storageHealth").cloned().unwrap_or(Value::Null)
+            "applied": true,
+            "ledger": ledger,
+            "storageHealth": health
         }))
+    }
+
+    pub fn prune_remote_history(
+        &mut self,
+        node_id: &str,
+        scope: &str,
+    ) -> Result<PruneRemoteResult, CoreError> {
+        let action = match scope {
+            "metrics" => "prune_metrics",
+            "probes" => "prune_probes",
+            "all" => "purge_history",
+            _ => {
+                return Err(CoreError::validation(
+                    "清理范围必须是 metrics、probes 或 all",
+                ))
+            }
+        };
+        let before = self.storage_health(node_id)?["usedBytes"]
+            .as_u64()
+            .unwrap_or(0);
+        self.manage_node_ledger(node_id, action, None, None, None)?;
+        self.telemetry_frames
+            .retain(|_, frame| frame.meta.node_id != node_id);
+        self.probe_frames
+            .retain(|_, frame| frame.meta.node_id != node_id);
+        let health = self.storage_health(node_id)?;
+        let after = health["usedBytes"].as_u64().unwrap_or(0);
+        Ok(PruneRemoteResult {
+            applied: true,
+            bytes_freed: Some(before.saturating_sub(after)),
+            reason: None,
+            storage_health: Some(health),
+        })
     }
 
     pub fn get_logs(&self, node_id: &str, lines: u64) -> Result<Value, CoreError> {
@@ -797,8 +993,11 @@ impl DemoState {
                 if let Some(existing) = self.telemetry_frames.get_mut(fid) {
                     if existing.meta.binding_id == binding_id && existing.meta.window == query.window {
                         for s in &mut existing.series {
-                            s.draw_indices =
-                                select_render_indices(&s.points, &existing.meta.gaps, query.plot_width_px);
+                            s.draw_indices = select_render_indices(
+                                &s.points,
+                                &existing.meta.gaps,
+                                query.plot_width_px,
+                            );
                         }
                         existing.meta.request_id = query.request_id;
                         return Ok(existing.clone());
@@ -814,10 +1013,9 @@ impl DemoState {
             .get(&query.node_id)
             .map(|n| n.retention_days)
             .unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
-        let cleared = self
-            .nodes
-            .get(&query.node_id)
-            .is_some_and(|n| n.metrics_cleared);
+        let cleared = self.nodes.get(&query.node_id).is_some_and(|n| {
+            n.metrics_cleared || (query.mode == QueryMode::CacheOnly && n.cache_cleared)
+        });
         let (frames, gaps) = if cleared {
             (Vec::new(), Vec::new())
         } else {
@@ -843,10 +1041,7 @@ impl DemoState {
         Ok(tf)
     }
 
-    pub fn fetch_probe_history(
-        &mut self,
-        query: TelemetryQuery,
-    ) -> Result<ProbeFrame, CoreError> {
+    pub fn fetch_probe_history(&mut self, query: TelemetryQuery) -> Result<ProbeFrame, CoreError> {
         self.node_info(&query.node_id)?;
         let binding_id = format!("bind-{}", query.node_id);
         if query.mode == QueryMode::Reproject {
@@ -858,7 +1053,11 @@ impl DemoState {
                     }
                 }
             }
-            return Err(CoreError::new("FRAME_EXPIRED", "演示探针投影缓存已过期", None));
+            return Err(CoreError::new(
+                "FRAME_EXPIRED",
+                "演示探针投影缓存已过期",
+                None,
+            ));
         }
         let as_of = now_ms();
         let spec = bucket_spec(query.window, as_of);
@@ -868,8 +1067,13 @@ impl DemoState {
             .get(&query.node_id)
             .map(|n| n.retention_days)
             .unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
-        let (attempts, kernels) =
-            demo_raw_probes(&query.node_id, &spec, &self.config.probe_policy, upgraded);
+        let (attempts, kernels) = if self.node(&query.node_id)?.probes_cleared
+            || (query.mode == QueryMode::CacheOnly && self.node(&query.node_id)?.cache_cleared)
+        {
+            (Vec::new(), Vec::new())
+        } else {
+            demo_raw_probes(&query.node_id, &spec, &self.config.probe_policy, upgraded)
+        };
         let frame_id = format!("demo-pf-{}", &Uuid::new_v4().simple().to_string()[..8]);
         let pf = aggregate_probes(
             &attempts,
@@ -911,8 +1115,13 @@ impl DemoState {
             let binding_id = format!("bind-{nid}");
             let upgraded = self.v3_upgraded.contains(&nid);
             let caps = demo_agent_caps(&nid, upgraded, &self.config.probe_policy.revision, as_of);
-            let (attempts, kernels) =
-                demo_raw_probes(&nid, &spec, &self.config.probe_policy, upgraded);
+            let (attempts, kernels) = if self.node(&nid)?.probes_cleared
+                || (_mode == "cacheOnly" && self.node(&nid)?.cache_cleared)
+            {
+                (Vec::new(), Vec::new())
+            } else {
+                demo_raw_probes(&nid, &spec, &self.config.probe_policy, upgraded)
+            };
             let pf = aggregate_probes(
                 &attempts,
                 &kernels,
@@ -935,7 +1144,11 @@ impl DemoState {
         Ok(pills)
     }
 
-    pub fn get_probe_targets(&self, node_id: &str, _refresh: bool) -> Result<TargetSnapshot, CoreError> {
+    pub fn get_probe_targets(
+        &self,
+        node_id: &str,
+        _refresh: bool,
+    ) -> Result<TargetSnapshot, CoreError> {
         self.node_info(node_id)?;
         let as_of = now_ms();
         let upgraded = self.v3_upgraded.contains(node_id);
@@ -964,7 +1177,11 @@ impl DemoState {
         if !req.expected_revision.is_empty()
             && self.config.probe_policy.revision != req.expected_revision
         {
-            return Err(CoreError::new("REVISION_CONFLICT", "演示探针策略版本冲突，请刷新后重试", None));
+            return Err(CoreError::new(
+                "REVISION_CONFLICT",
+                "演示探针策略版本冲突，请刷新后重试",
+                None,
+            ));
         }
         let valid_ids: Vec<String> = normalize_node_pool(&self.config)
             .into_iter()
@@ -1008,8 +1225,12 @@ impl DemoState {
         let started = now_ms();
         let baseline_spec = bucket_spec(WindowId::D1, started);
         let upgraded = self.v3_upgraded.contains(&req.node_id);
-        let (base_att, base_k) =
-            demo_raw_probes(&req.node_id, &baseline_spec, &self.config.probe_policy, upgraded);
+        let (base_att, base_k) = demo_raw_probes(
+            &req.node_id,
+            &baseline_spec,
+            &self.config.probe_policy,
+            upgraded,
+        );
         let base_frame = aggregate_probes(
             &base_att,
             &base_k,
@@ -1031,14 +1252,27 @@ impl DemoState {
 
         let mut rows = Vec::new();
         for (carrier, sim_rtts) in [
-            (Carrier::Ct, [117_000u64, 119_500, 118_200, 120_100, 117_800]),
-            (Carrier::Cu, [136_000u64, 138_200, 137_400, 139_100, 137_000]),
-            (Carrier::Cm, [152_000u64, 155_400, 153_200, 154_800, 151_900]),
+            (
+                Carrier::Ct,
+                [117_000u64, 119_500, 118_200, 120_100, 117_800],
+            ),
+            (
+                Carrier::Cu,
+                [136_000u64, 138_200, 137_400, 139_100, 137_000],
+            ),
+            (
+                Carrier::Cm,
+                [152_000u64, 155_400, 153_200, 154_800, 151_900],
+            ),
         ] {
             let Some(raw_cand) = req.candidates.get(carrier) else {
                 continue;
             };
-            let cand = validate_probe_target(raw_cand, &self.config.probe_policy.approved_endpoints, true)?;
+            let cand = validate_probe_target(
+                raw_cand,
+                &self.config.probe_policy.approved_endpoints,
+                true,
+            )?;
             let ver = compute_target_version(&cand);
             let atts: Vec<ProbeAttempt> = sim_rtts
                 .iter()
@@ -1047,6 +1281,8 @@ impl DemoState {
                     carrier,
                     t_ms: started + (i as u64) * 300,
                     seq: (i + 1) as u64,
+                    carrier_seq: Some((i + 1) as u64),
+                    session_epoch: Some("demo-trial".into()),
                     outcome: AttemptOutcome::Ok,
                     rtt_us: Some(us),
                     target_version: ver.clone(),
@@ -1136,7 +1372,9 @@ impl DemoState {
         let (_, sh_sha) = embedded_v3_sh_b64_and_sha256();
         let asset_sha = format!("py:{}|sh:{}", &py_sha[..16], &sh_sha[..16]);
         let plan_id = format!("demo-plan-{}", &Uuid::new_v4().simple().to_string()[..8]);
-        let plan_hash = sha256_hex(format!("{plan_id}|{}|{telemetry_only}|{asset_sha}", ids.join(",")).as_bytes());
+        let plan_hash = sha256_hex(
+            format!("{plan_id}|{}|{telemetry_only}|{asset_sha}", ids.join(",")).as_bytes(),
+        );
         let plan = DeployPlan {
             plan_id: plan_id.clone(),
             plan_hash,

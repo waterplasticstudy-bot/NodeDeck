@@ -70,18 +70,19 @@ function TerminalPane({
   handlers.current = { onInput, onPaste, onError, rightClickPaste }
   useLayoutEffect(() => {
     const element = host.current!
+    const styles = getComputedStyle(element)
     const terminal = new Terminal({
-      fontFamily: getComputedStyle(document.documentElement).getPropertyValue("--mono"),
+      fontFamily: styles.getPropertyValue("--mono"),
       fontSize,
       scrollback,
       cursorBlink: true,
       allowTransparency: true,
       convertEol: false,
       theme: {
-        background: "#00000000",
-        foreground: "#e5efff",
-        cursor: "#99c3ff",
-        selectionBackground: "#638ecb70",
+        background: styles.getPropertyValue("--terminal-background").trim(),
+        foreground: styles.getPropertyValue("--terminal-foreground").trim(),
+        cursor: styles.getPropertyValue("--terminal-cursor").trim(),
+        selectionBackground: styles.getPropertyValue("--terminal-selection").trim(),
       },
     })
     const fit = new FitAddon()

@@ -74,6 +74,7 @@ export type LedgerAction =
   | "reset_user"
   | "reset_member_month"
   | "prune_metrics"
+  | "prune_probes"
   | "clear_ip_history"
   | "purge_history"
   | "set_policy"
@@ -110,7 +111,10 @@ export interface IpcCommands {
   fetch_audit: Command<{ nodeId: string }, M.AuditSnapshot>
   mihomo_set_mode: Command<{ mode: MihomoMode }, M.OperationResult>
   fetch_subscription_snapshot: Command<{ subUrl: string; useProxy: boolean }, Subscription>
-  fetch_overview: Command<{ nodeId: string }, M.Overview>
+  fetch_overview: Command<{ nodeId: string; light?: boolean; force?: boolean }, M.Overview>
+  set_monitoring_config: Command<{ monitoring: M.MonitoringConfig }, M.AppConfig>
+  get_local_link_latency: Command<{ nodeId: string; includeTcp?: boolean }, M.LocalLinkLatency>
+  prune_remote_history: Command<{ nodeId: string; scope: "metrics" | "probes" | "all" }, M.PruneRemoteResult>
   load_telemetry_cache: Command<void, M.TelemetryCacheSnapshot>
   clear_telemetry_cache: Command<{ nodeId?: string | null }, M.TelemetryCacheSnapshot>
   scan_all_nodes_overview: Command<void, M.NodeOverviewScanResult[]>

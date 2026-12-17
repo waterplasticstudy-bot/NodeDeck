@@ -230,7 +230,7 @@ pub async fn fetch_alpine_audit(
     } else {
         ("ok", "节点硬盘时序与防共用守护运行正常".to_string())
     };
-    let storage_health = json!({
+    let mut storage_health = json!({
         "schemaVersion": ledger_version,
         "ledgerInstalled": ledger_installed,
         "ledgerActive": ledger_active,
@@ -252,6 +252,18 @@ pub async fn fetch_alpine_audit(
         "problems": problems,
         "lastPruneAt": parse_u64("LAST_PRUNE_AT")
     });
+    if let Some(extra) = storage_kv
+        .get("STORAGE_HEALTH")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|value| value.as_object().cloned())
+    {
+        if let Some(health) = storage_health.as_object_mut() {
+            health.extend(extra);
+            if health.get("guard").and_then(Value::as_str) == Some("v3_healthy") {
+                health.insert("problems".to_string(), json!([]));
+            }
+        }
+    }
 
     let sc: Value = serde_json::from_str(raw_cfg)
         .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
@@ -510,6 +522,24 @@ pub async fn manage_alpine_ledger(
     scope: Option<&str>,
     retention_days: Option<u32>,
 ) -> Result<Value, SshError> {
+    if matches!(action, "prune_metrics" | "prune_probes" | "purge_history" | "clear_ip_history" | "set_policy") {
+        let command = match action {
+            "prune_metrics" => "ledger_prune_metrics",
+            "prune_probes" => "ledger_prune_probes",
+            "purge_history" => "ledger_purge_history",
+            "clear_ip_history" => "ledger_clear_ip",
+            _ => "ledger_set_policy",
+        };
+        let days = retention_days.unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
+        if action == "set_policy" && !REMOTE_HISTORY_ALLOWED_RETENTION_DAYS.contains(&days) {
+            return Err(SshError::new("VALIDATION_ERROR", "保留天数仅支持 1/3/7/14/30 天", None));
+        }
+        let argument = (action == "set_policy").then(|| days.to_string());
+        let (out, _) = exec_alpine_script(node, fallback_key_path, command, argument.as_deref()).await?;
+        return serde_json::from_str(out.trim()).map_err(|error| {
+            SshError::new("RESPONSE_FORMAT", format!("解析 Alpine 历史维护结果失败: {error}"), None)
+        });
+    }
     match action {
         "install" => {
             let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_install", None).await?;
@@ -523,39 +553,6 @@ pub async fn manage_alpine_ledger(
             Ok(json!({
                 "ok": true,
                 "message": if out.is_empty() { format!("已停用 {} 持久化守护（历史数据保留）", node.name) } else { out }
-            }))
-        }
-        "prune_metrics" => {
-            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_prune_metrics", None).await?;
-            Ok(json!({
-                "ok": true,
-                "message": if out.is_empty() { format!("已清空 {} 的历史资源曲线", node.name) } else { out }
-            }))
-        }
-        "clear_ip_history" => {
-            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_clear_ip", None).await?;
-            Ok(json!({
-                "ok": true,
-                "message": if out.is_empty() { format!("已清空 {} 的成员来源 IP 轨迹", node.name) } else { out }
-            }))
-        }
-        "purge_history" => {
-            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_purge_history", None).await?;
-            Ok(json!({
-                "ok": true,
-                "message": if out.is_empty() { format!("已清空 {} 的历史曲线与 IP 轨迹", node.name) } else { out }
-            }))
-        }
-        "set_policy" => {
-            let days = retention_days.unwrap_or(REMOTE_HISTORY_DEFAULT_RETENTION_DAYS);
-            if !REMOTE_HISTORY_ALLOWED_RETENTION_DAYS.contains(&days) {
-                return Err(SshError::new("VALIDATION_ERROR", "保留天数仅支持 1/3/7/14/30 天", None));
-            }
-            let arg = days.to_string();
-            let (out, _) = exec_alpine_script(node, fallback_key_path, "ledger_set_policy", Some(&arg)).await?;
-            Ok(json!({
-                "ok": true,
-                "message": if out.is_empty() { format!("已更新 {} 历史保留策略为 {days} 天", node.name) } else { out }
             }))
         }
         "restart" => {
@@ -732,7 +729,8 @@ pub async fn fetch_alpine_telemetry_page(
     if !matches!(stream, "metrics" | "probe") {
         return Err(SshError::new("VALIDATION_ERROR", "不支持的时序流类型", None));
     }
-    let extra = format!("{stream}|{from_sec}|{to_sec}|{cursor}");
+    let lookback_sec = to_sec.saturating_sub(from_sec);
+    let extra = format!("{stream}|{from_sec}|{to_sec}|{cursor}|{lookback_sec}");
     let (stdout, _) =
         exec_alpine_script(node, fallback_key_path, "telemetry_page", Some(&extra)).await?;
     serde_json::from_str::<Value>(stdout.trim())

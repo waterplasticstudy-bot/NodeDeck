@@ -2,6 +2,7 @@
 # NODEDECK_TELEMETRY_SCHEMA=3
 """NodeDeck v3 Independent Telemetry & Tri-Carrier Probe Daemon (Python 3 stdlib only)."""
 import concurrent.futures
+from contextlib import contextmanager
 import errno
 import hashlib
 import ipaddress
@@ -17,12 +18,19 @@ import sys
 import time
 import uuid
 
+try:
+    import fcntl
+except ImportError:  # Windows offline regression harness; deployed daemons use POSIX flock.
+    fcntl = None
+
 SCHEMA_VERSION = 3
 ROOT_DIR = os.environ.get("NODEDECK_DATA_DIR", "/var/lib/nodedeck")
 V3_DIR = os.path.join(ROOT_DIR, "v3")
 METRICS_V3_PATH = os.path.join(V3_DIR, "metrics_history.jsonl")
 PROBE_V3_PATH = os.path.join(V3_DIR, "probe_history.jsonl")
 MANIFEST_PATH = os.path.join(V3_DIR, "manifest.json")
+CONTROL_PATH = os.path.join(V3_DIR, "control.json")
+ACK_PATH = os.path.join(V3_DIR, "ack.json")
 TARGETS_PATH = os.path.join(ROOT_DIR, "probe_targets.json")
 POLICY_PATH = os.path.join(ROOT_DIR, "storage_policy.json")
 LEGACY_METRICS_PATH = os.path.join(ROOT_DIR, "metrics_history.jsonl")
@@ -49,7 +57,7 @@ ICMP_EST_BYTES = 128
 MAX_PAGE_ROWS = 512
 MAX_PAGE_BYTES = 128 * 1024
 VIRTUAL_IFACE_PREFIXES = (
-    "lo", "wg", "usvpswg", "tun", "tap", "docker", "veth", "br-", "virbr", "tailscale", "cni", "flannel",
+    "lo", "wg", "usvpswg", "tun", "tap", "docker", "veth", "br-", "virbr", "tailscale", "zt", "utun", "cni", "flannel",
 )
 
 CODE_OK = 0
@@ -67,6 +75,7 @@ CODE_LOCAL_ERROR = 11
 
 RUNNING = True
 RELOAD_DUE = False
+CONTROL_DUE = False
 
 
 def _stop_handler(_signum, _frame):
@@ -77,6 +86,11 @@ def _stop_handler(_signum, _frame):
 def _reload_handler(_signum, _frame):
     global RELOAD_DUE
     RELOAD_DUE = True
+
+
+def _control_handler(_signum, _frame):
+    global CONTROL_DUE
+    CONTROL_DUE = True
 
 
 def atomic_write_json(path, obj, mode=0o600):
@@ -312,7 +326,8 @@ def read_default_iface(route_path="/proc/net/route"):
                 if idx == 0:
                     continue
                 cols = line.strip().split()
-                if len(cols) >= 3 and cols[1] == "00000000":
+                if (len(cols) >= 3 and cols[1] == "00000000"
+                        and not cols[0].startswith(VIRTUAL_IFACE_PREFIXES)):
                     return cols[0]
     except OSError:
         pass
@@ -350,19 +365,18 @@ def read_net_dev(dev_path="/proc/net/dev", preferred_iface=None):
             "txErrs": nums[10],
             "txDrops": nums[11],
         }
-    if preferred_iface and preferred_iface in parsed:
+    if (preferred_iface and preferred_iface in parsed
+            and not preferred_iface.startswith(VIRTUAL_IFACE_PREFIXES)):
         chosen = parsed[preferred_iface]
     else:
         def_if = read_default_iface()
-        if def_if and def_if in parsed and not def_if.startswith("lo"):
+        if def_if and def_if in parsed and not def_if.startswith(VIRTUAL_IFACE_PREFIXES):
             chosen = parsed[def_if]
         else:
             candidates = [
                 v for k, v in parsed.items()
                 if not any(k.startswith(p) for p in VIRTUAL_IFACE_PREFIXES)
             ]
-            if not candidates:
-                candidates = [v for k, v in parsed.items() if k != "lo"]
             if not candidates:
                 return None
             candidates.sort(key=lambda x: x["rxBytes"] + x["txBytes"], reverse=True)
@@ -560,7 +574,56 @@ def prune_jsonl_file(path, cutoff_sec, max_bytes_for_file):
     os.replace(tmp, path)
 
 
+@contextmanager
+def directory_guard(path, timeout=0):
+    """Atomic mkdir also coordinates with the BusyBox writer (no flock required)."""
+    pid_file = os.path.join(path, "pid")
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            os.mkdir(path, 0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                raise BlockingIOError("history operation in progress")
+            time.sleep(0.025)
+    try:
+        with open(pid_file, "x", encoding="ascii") as owner:
+            owner.write(str(os.getpid()) + "\n")
+        yield
+    finally:
+        try:
+            os.unlink(pid_file)
+        finally:
+            os.rmdir(path)
+
+
+@contextmanager
+def history_lock(blocking=True):
+    # Shared with remote_agent.py's fallback so truncation cannot split an appended JSON row.
+    lock_path = os.path.join(V3_DIR, ".history.lock")
+    if os.path.islink(lock_path):
+        raise OSError("history lock must be a regular file")
+    with directory_guard(os.path.join(V3_DIR, ".history.guard"), 1.2 if blocking else 0), \
+            open(lock_path, "a+b") as lock_file:
+        if fcntl is not None:
+            operation = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
+            fcntl.flock(lock_file.fileno(), operation)
+        yield
+
+
+def append_history(path, record):
+    with history_lock():
+        with open(path, "a", encoding="utf-8") as history:
+            history.write(json.dumps(record, separators=(",", ":")) + "\n")
+
+
 def enforce_quota_and_retention(policy):
+    with history_lock():
+        _enforce_quota_and_retention(policy)
+
+
+def _enforce_quota_and_retention(policy):
     now_sec = int(time.time())
     cutoff = now_sec - max(1, int(policy["retentionDays"])) * 86400
     ledger_bytes = os.path.getsize(LEDGER_JSON_PATH) if os.path.isfile(LEDGER_JSON_PATH) else 0
@@ -570,6 +633,83 @@ def enforce_quota_and_retention(policy):
     probe_budget = max(64 * 1024, avail - metrics_budget)
     prune_jsonl_file(METRICS_V3_PATH, cutoff, metrics_budget)
     prune_jsonl_file(PROBE_V3_PATH, cutoff, probe_budget)
+
+
+def process_control(manifest):
+    """C7: serialize rotation against the RPC caller's no-ack fallback."""
+    if not os.path.isfile(CONTROL_PATH) or os.path.islink(CONTROL_PATH):
+        return False
+    try:
+        with history_lock(blocking=False):
+            return _apply_control(manifest)
+    except OSError:
+        return False
+
+
+def _apply_control(manifest):
+    """Only called by the daemon's single writer while the history lock is held."""
+    try:
+        if os.path.getsize(CONTROL_PATH) > 4096:
+            return False
+        with open(CONTROL_PATH, "r", encoding="utf-8") as control_file:
+            request = json.load(control_file)
+        req_id = request.get("reqId")
+        action = request.get("action")
+        expires_at = request.get("expiresAt")
+        if (not isinstance(req_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", req_id)
+                or action not in ("rotate_metrics", "rotate_probes", "rotate_all", "reload_policy")
+                or not isinstance(expires_at, (int, float)) or isinstance(expires_at, bool)):
+            return False
+        # Never consume a request after the caller's no-ack fallback has started.
+        if not time.time() < expires_at:
+            return False
+        if manifest.get("lastControlReqId") == req_id:
+            return True
+        paths = {
+            "rotate_metrics": (METRICS_V3_PATH,),
+            "rotate_probes": (PROBE_V3_PATH,),
+            "rotate_all": (METRICS_V3_PATH, PROBE_V3_PATH),
+            "reload_policy": (),
+        }[action]
+        if any(os.path.islink(path) or os.path.islink(path + ".bak") for path in paths):
+            raise OSError("history path must be a regular file")
+        for path in paths:
+            if os.path.isfile(path):
+                os.replace(path, path + ".bak")
+            # No persistent handle survives this block; later appends open the new inode.
+            with open(path, "w", encoding="utf-8") as history:
+                history.flush()
+                os.fsync(history.fileno())
+            os.chmod(path, 0o600)
+        if action == "reload_policy":
+            _enforce_quota_and_retention(load_policy())
+        manifest["lastControlReqId"] = req_id
+        atomic_write_json(MANIFEST_PATH, manifest)
+        atomic_write_json(ACK_PATH, {"reqId": req_id, "ts": time.time(), "applied": True})
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+
+
+def next_sample_slot(now_sec):
+    """B10: use wall-clock UTC boundaries instead of accumulating monotonic drift."""
+    return (int(now_sec // SAMPLE_INTERVAL_SEC) + 1) * SAMPLE_INTERVAL_SEC
+
+
+def wait_for_sample_slot(manifest, slot_sec):
+    global RELOAD_DUE, CONTROL_DUE
+    reloaded = False
+    while RUNNING and time.time() < slot_sec:
+        if RELOAD_DUE:
+            RELOAD_DUE = False
+            reloaded = True
+            enforce_quota_and_retention(load_policy())
+        # Also poll the control file so control remains usable without a supervisor signal.
+        if CONTROL_DUE or os.path.isfile(CONTROL_PATH):
+            process_control(manifest)
+        CONTROL_DUE = False
+        time.sleep(min(0.1, max(0.001, slot_sec - time.time())))
+    return reloaded
 
 
 def read_paged_stream(stream, from_sec, to_sec, cursor_offset=0, max_rows=MAX_PAGE_ROWS):
@@ -701,7 +841,7 @@ def build_caps_snapshot():
         "transport": "pythonRpc",
         "supervisor": sup,
         "methods": methods,
-        "features": ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB"],
+        "features": ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB", "controlRotate", "carrierSeq"],
         "lastHeartbeatAtMs": int(manifest.get("heartbeatAt", 0) or 0) * 1000,
         "appliedRevision": manifest.get("appliedRevision"),
         "effectiveIntervalMs": manifest.get("effectiveIntervalMs", {"ct": None, "cu": None, "cm": None}),
@@ -716,15 +856,43 @@ def build_caps_snapshot():
     }
 
 
+def recover_abandoned_guards():
+    # Only the starting single writer may recover a guard left by SIGKILL.
+    if os.name != "posix":
+        return
+    for name in (".history.guard", "control.lock"):
+        path = os.path.join(V3_DIR, name)
+        pid_path = os.path.join(path, "pid")
+        if os.path.islink(path) or not os.path.isdir(path):
+            continue
+        try:
+            with open(pid_path, encoding="ascii") as owner:
+                pid = int(owner.read())
+            if pid > 0:
+                os.kill(pid, 0)
+        except ProcessLookupError:
+            os.unlink(pid_path)
+            os.rmdir(path)
+        except (OSError, ValueError):
+            continue
+
+
 def daemon_loop():
     global RELOAD_DUE
     signal.signal(signal.SIGTERM, _stop_handler)
     signal.signal(signal.SIGINT, _stop_handler)
     if hasattr(signal, "SIGHUP"):
         signal.signal(signal.SIGHUP, _reload_handler)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, _control_handler)
     os.makedirs(V3_DIR, mode=0o700, exist_ok=True)
+    recover_abandoned_guards()
     manifest = load_or_init_manifest()
     manifest["epoch"] = int(manifest.get("epoch", 0) or 0) + 1
+    manifest["controlVersion"] = 1
+    manifest["intervalSec"] = SAMPLE_INTERVAL_SEC
+    manifest["sessionEpoch"] = uuid.uuid4().hex
+    manifest["carrierSeq"] = {"ct": 0, "cu": 0, "cm": 0}
     atomic_write_json(MANIFEST_PATH, manifest)
 
     prev_cpu = read_cpu_jiffies()
@@ -734,17 +902,16 @@ def daemon_loop():
     last_prune = time.monotonic()
     next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
 
-    # 启动短预热 2 秒，确保首个采集点即含有效 CPU/吞吐/内核 TCP 重传增量
-    warm_end = time.monotonic() + 2.0
-    while RUNNING and not RELOAD_DUE and time.monotonic() < warm_end:
-        time.sleep(0.2)
-
+    slot_sec = next_sample_slot(time.time())
     while RUNNING:
-        if RELOAD_DUE:
-            RELOAD_DUE = False
+        if wait_for_sample_slot(manifest, slot_sec):
             next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
+        if not RUNNING:
+            break
+        process_control(manifest)
         tick_start = time.monotonic()
-        now_sec = int(time.time())
+        server_time_sec = time.time()
+        now_sec = int(server_time_sec // SAMPLE_INTERVAL_SEC) * SAMPLE_INTERVAL_SEC
         policy = load_policy()
         disk = read_disk_stats()
 
@@ -764,10 +931,10 @@ def daemon_loop():
         manifest["lowDiskGuard"] = low_disk
 
         cur_cpu = read_cpu_jiffies()
-        cur_net = read_net_dev(prev_net["iface"] if prev_net else None)
+        cur_net = read_net_dev()
         cur_snmp = read_snmp_tcp()
         dt_ms = int(round((tick_start - prev_mono) * 1000.0))
-        valid_dt = 0 < dt_ms <= 120_000
+        valid_dt = 800 <= dt_ms <= 120_000
 
         cpu_10 = None
         if valid_dt and prev_cpu and cur_cpu:
@@ -813,10 +980,14 @@ def daemon_loop():
                 "d": max(1, dt_ms),
                 "x": [cpu_10, mem_10, disk_10, rx_d, tx_d],
                 "k": k_arr,
+                "iface": cur_net["iface"] if cur_net else None,
+                "agentEpoch": manifest["sessionEpoch"],
+                "monotonicSec": tick_start,
+                "serverTimeSec": server_time_sec,
+                "cpuSource": "jiffies",
             }
             try:
-                with open(METRICS_V3_PATH, "a", encoding="utf-8") as mf:
-                    mf.write(json.dumps(rec, separators=(",", ":")) + "\n")
+                append_history(METRICS_V3_PATH, rec)
             except OSError:
                 pass
 
@@ -876,6 +1047,11 @@ def daemon_loop():
                             row_x[c_idx] = [code, rtt_us]
 
                 if ran_any:
+                    carrier_seq = {}
+                    for c_idx, carrier in enumerate(("ct", "cu", "cm")):
+                        if row_x[c_idx] is not None:
+                            manifest["carrierSeq"][carrier] += 1
+                            carrier_seq[carrier] = manifest["carrierSeq"][carrier]
                     manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
                     p_rec = {
                         "v": SCHEMA_VERSION,
@@ -884,10 +1060,11 @@ def daemon_loop():
                         "q": manifest["probeSeq"],
                         "r": rev,
                         "x": row_x,
+                        "carrierSeq": carrier_seq,
+                        "sessionEpoch": manifest["sessionEpoch"],
                     }
                     try:
-                        with open(PROBE_V3_PATH, "a", encoding="utf-8") as pf:
-                            pf.write(json.dumps(p_rec, separators=(",", ":")) + "\n")
+                        append_history(PROBE_V3_PATH, p_rec)
                     except OSError:
                         pass
 
@@ -901,10 +1078,7 @@ def daemon_loop():
         except OSError:
             pass
 
-        # 按单调时钟睡至下一 30s 槽位（收到 SIGHUP 立刻唤醒首测）
-        next_tick = tick_start + SAMPLE_INTERVAL_SEC
-        while RUNNING and not RELOAD_DUE and time.monotonic() < next_tick:
-            time.sleep(min(0.5, max(0.05, next_tick - time.monotonic())))
+        slot_sec = next_sample_slot(time.time())
 
 
 def main():

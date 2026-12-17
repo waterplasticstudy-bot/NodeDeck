@@ -29,7 +29,7 @@ body::before {
 .glass::before {
   position: absolute; inset: 0; padding: 1px; border-radius: inherit; content: "";
   background: linear-gradient(155deg, var(--edge-hi), var(--edge-mid) 36%, var(--edge-lo));
-  mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  mask: linear-gradient(var(--fixed-black) 0 0) content-box, linear-gradient(var(--fixed-black) 0 0);
   mask-composite: exclude; pointer-events: none;
 }
 .glass-card {

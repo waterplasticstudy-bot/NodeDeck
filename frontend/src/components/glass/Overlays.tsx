@@ -266,9 +266,10 @@ export function QrCodeCanvas({ matrix }: { matrix: QrMatrix }) {
     const scale = Math.max(1, Math.floor(1024 / (width + padding * 2)))
     element.width = element.height = (width + padding * 2) * scale
     const ctx = element.getContext("2d")!
-    ctx.fillStyle = "#fff"
+    const styles = getComputedStyle(element)
+    ctx.fillStyle = styles.getPropertyValue("--fixed-white").trim()
     ctx.fillRect(0, 0, element.width, element.height)
-    ctx.fillStyle = "#000"
+    ctx.fillStyle = styles.getPropertyValue("--fixed-black").trim()
     modules.forEach((on, index) => {
       if (on)
         ctx.fillRect(
