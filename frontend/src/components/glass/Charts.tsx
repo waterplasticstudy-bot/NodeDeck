@@ -10,6 +10,7 @@ import {
 } from "react"
 import type { LucideIcon } from "lucide-react"
 import { AlertTriangle, SlidersHorizontal } from "lucide-react"
+import { probeLossSpans } from "../../utils/probePresentation"
 import { uiConfig } from "../../config/uiConfig"
 import type {
   Carrier,
@@ -1048,7 +1049,9 @@ export function GlassProbeChart({
   const yRetrans = (pct: number) =>
     retransTop + retransH - (Math.max(0, Math.min(retransMax, pct)) / retransMax) * (retransH - 4)
 
-  const bucketPixelW = Math.max(2, plotW / Math.max(1, buckets.length) - 1)
+  const lossTracks = useMemo(() => CARRIER_META.map((carrier) => ({
+    carrier, bars: probeLossSpans(frame, carrier.id),
+  })), [frame])
 
   function handlePointer(clientX: number) {
     const el = frameRef.current
@@ -1303,58 +1306,30 @@ export function GlassProbeChart({
 
             {/* Layer 2: 三行丢包柱轨道（CT / CU / CM 完整事件保真，永不被 LTTB 抽掉） */}
             <g className="probe-loss-strip">
-              {CARRIER_META.map((c, rowIdx) => {
+              {lossTracks.map(({ carrier: c, bars }, rowIdx) => {
                 const y = lossTop + rowIdx * (lossRowH + lossGap)
                 const dimmed = focus != null && focus !== c.id
                 return (
-                  <g key={c.id} opacity={dimmed ? 0.22 : 1}>
+                  <g key={c.id} data-carrier={c.id} opacity={dimmed ? 0.22 : 1}>
                     <text x={padL - 6} y={y + lossRowH - 0.2} textAnchor="end" className="probe-strip-label">
                       {c.short}
                     </text>
                     <line x1={padL} x2={padL + plotW} y1={y + lossRowH / 2} y2={y + lossRowH / 2} stroke="var(--chart-grid)" strokeWidth={1} />
-                    {buckets.map((b, bIdx) => {
-                      const s = b[c.id]
-                      if (!s) return null
-                      const loss = Math.max(s.lossPct ?? 0, s.lossPeakPct ?? 0)
-                      if (loss <= 0) return null
-                      const isAlarm = loss >= frame.thresholds.lossAlarm
-                      return (
-                        <rect
-                          key={bIdx}
-                          x={xAt(b.t) - bucketPixelW / 2}
-                          y={y}
-                          width={bucketPixelW}
-                          height={lossRowH}
-                          rx={1}
-                          fill={isAlarm ? "var(--danger)" : `var(${c.colorVar})`}
-                          opacity={isAlarm ? 0.85 : 0.6}
-                        />
-                      )
-                    })}
+                    {bars.map(({ from, to, tone }) => (
+                      <rect
+                        key={from}
+                        x={xAt(from)}
+                        y={y}
+                        width={Math.max(2.5, xAt(to) - xAt(from))}
+                        height={lossRowH}
+                        rx={1}
+                        fill={tone === "carrier" ? "var(" + c.colorVar + ")" : "var(--" + tone + ")"}
+                        opacity={tone === "carrier" ? 0.6 : 0.85}
+                      />
+                    ))}
                   </g>
                 )
               })}
-              {/* 正交事件层补充：即使桶整体低丢包，有损原生子窗也绝不消失 */}
-              {frame.events
-                .filter((ev) => ev.kind === "loss")
-                .map((ev, i) => {
-                  const rowIdx = ev.track === "ct" ? 0 : ev.track === "cu" ? 1 : 2
-                  const y = lossTop + rowIdx * (lossRowH + lossGap)
-                  const x1 = xAt(Math.max(startMs, ev.from))
-                  const x2 = xAt(Math.min(endMs, ev.to))
-                  return (
-                    <rect
-                      key={`ev-loss-${i}`}
-                      x={x1}
-                      y={y}
-                      width={Math.max(2.5, x2 - x1)}
-                      height={lossRowH}
-                      rx={1}
-                      fill={ev.severity === "danger" ? "var(--danger)" : "var(--warn)"}
-                      opacity={0.9}
-                    />
-                  )
-                })}
             </g>
 
             {/* Layer 3: 34px Linux 内核 TCP 重传微图（常态石板灰，>1% 琥珀，>3% 红） */}

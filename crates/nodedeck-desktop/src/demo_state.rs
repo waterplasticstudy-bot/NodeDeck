@@ -40,7 +40,8 @@ use nodedeck_domain::model::{
 };
 use nodedeck_domain::node_pool::normalize_node_pool;
 use nodedeck_domain::probe_policy::{
-    compute_target_version, resolve_effective_targets, sha256_hex, validate_probe_policy,
+    compute_target_version, effective_probe_targets_equal, resolve_effective_targets, sha256_hex,
+    validate_probe_policy,
     validate_probe_target,
 };
 use nodedeck_domain::telemetry_agg::{
@@ -1188,7 +1189,13 @@ impl DemoState {
             .map(|n| n.id)
             .collect();
         let mut clean = validate_probe_policy(&req.policy, &valid_ids, true)?;
-        let new_rev = format!("rev-demo-{}", &Uuid::new_v4().simple().to_string()[..6]);
+        let new_rev = if self.config.probe_policy.revision != "rev-0"
+            && effective_probe_targets_equal(&self.config.probe_policy, &clean, &valid_ids)
+        {
+            self.config.probe_policy.revision.clone()
+        } else {
+            format!("rev-demo-{}", &Uuid::new_v4().simple().to_string()[..6])
+        };
         clean.revision = new_rev.clone();
         self.config.probe_policy = clean;
         let apply_ids = if req.apply_node_ids.is_empty() {
@@ -1351,7 +1358,7 @@ impl DemoState {
             .map(|nid| {
                 let upgraded = self.v3_upgraded.contains(nid);
                 let caps = demo_agent_caps(nid, upgraded, &self.config.probe_policy.revision, as_of);
-                let action = if caps.status == "ready" { "skip" } else { "upgrade" };
+                let action = if caps.status == "ready" && !caps.update_available { "skip" } else { "upgrade" };
                 DeployPlanRow {
                     node_id: nid.clone(),
                     binding_id: caps.binding_id.clone(),

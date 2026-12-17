@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type CSSProperties } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import {
   CheckCircle2,
   LoaderCircle,
@@ -36,36 +36,15 @@ import type {
   TrialResult,
 } from "../types/ipc"
 import { errorMessage, formatBytes } from "../utils/format"
+import {
+  demoPresetRegions, matchPresetFromDraft, presetDraft, snapshotToDraft, type DraftMap,
+} from "../utils/probePresentation"
 
 const CARRIERS: { id: Carrier; short: string; label: string; colorVar: string }[] = [
   { id: "ct", short: "CT", label: "中国电信", colorVar: "--chart-ct" },
   { id: "cu", short: "CU", label: "中国联通", colorVar: "--chart-cu" },
   { id: "cm", short: "CM", label: "中国移动", colorVar: "--chart-cm" },
 ]
-
-interface DraftRow {
-  enabled: boolean
-  host: string
-  proto: ProbeProto
-  port: string
-  timeoutMs: number
-}
-
-type DraftMap = Record<Carrier, DraftRow>
-
-function snapshotToDraft(snap: TargetSnapshot): DraftMap {
-  const mk = (c: Carrier): DraftRow => {
-    const t = snap.effective[c]
-    return {
-      enabled: Boolean(t),
-      host: t?.host ?? "",
-      proto: t?.proto ?? "tcping",
-      port: String(t?.port ?? 443),
-      timeoutMs: t?.timeoutMs ?? 1000,
-    }
-  }
-  return { ct: mk("ct"), cu: mk("cu"), cm: mk("cm") }
-}
 
 function estimateMonthlyBytes(draft: DraftMap, cadence: ProbeCadenceMode): number {
   const monthMs = 31 * 86_400 * 1000
@@ -118,7 +97,9 @@ export function GlassProbeTargetDrawer({
   onSaved: () => void
   onOpenDeploy: () => void
 }) {
-  const { toast, nodes, constants } = useApp()
+  const { toast, nodes, constants, meta, saveProbeTargets } = useApp()
+  const regions = useMemo(() => meta.demoMode
+    ? demoPresetRegions(uiConfig.probePresetRegions) : uiConfig.probePresetRegions, [meta.demoMode])
   const [snapshot, setSnapshot] = useState<TargetSnapshot>()
   const [loading, setLoading] = useState(false)
   const [loadErr, setLoadErr] = useState("")
@@ -129,28 +110,47 @@ export function GlassProbeTargetDrawer({
   })
   const [cadence, setCadence] = useState<ProbeCadenceMode>("budget20m")
   const [scope, setScope] = useState<"global" | "node">("global")
-  const [presetRegion, setPresetRegion] = useState<string>(uiConfig.probePresetRegions[0]?.id ?? "gd")
-  const [presetProto, setPresetProto] = useState<ProbeProto>("icmp")
+  const [preferredProto, setPreferredProto] = useState<ProbeProto>("icmp")
+  const matched = matchPresetFromDraft(draft, regions)
+  const presetRegion = matched === "custom" ? "custom" : matched.regionId
+  const presetProto = matched === "custom" ? preferredProto : matched.proto
   const [baselineRtt, setBaselineRtt] = useState<number>(constants.probeDefaultBaselineRttMs || 80)
   const [trialLoading, setTrialLoading] = useState(false)
   const [trialReqId, setTrialReqId] = useState<string | null>(null)
   const [trialResult, setTrialResult] = useState<TrialResult>()
   const [saving, setSaving] = useState(false)
+  const drawerSession = useRef(0)
+  useLayoutEffect(() => {
+    if (!open) return
+    setSaving(false)
+    setTrialLoading(false)
+    setTrialReqId(null)
+    return () => { drawerSession.current++ }
+  }, [open, node.id])
+
+  const restoreSnapshot = useCallback((snap: TargetSnapshot) => {
+    const restored = snapshotToDraft(snap, regions)
+    setSnapshot(snap)
+    setDraft(restored.draft)
+    setPreferredProto(restored.preferredProto)
+    setScope(restored.scoped ? "node" : "global")
+    setCadence(snap.policy.cadenceMode ?? "budget20m")
+    setBaselineRtt(snap.policy.baselineRttMs || constants.probeDefaultBaselineRttMs)
+    setTrialResult(undefined)
+  }, [regions, constants.probeDefaultBaselineRttMs])
 
   useEffect(() => {
     if (!open) return
     let cancelled = false
     setLoading(true)
+    setSnapshot(undefined)
     setLoadErr("")
     setTrialResult(undefined)
     api
       .getProbeTargets({ nodeId: node.id, refresh: true })
       .then((snap) => {
         if (cancelled) return
-        setSnapshot(snap)
-        setDraft(snapshotToDraft(snap))
-        setCadence(snap.policy.cadenceMode ?? "budget20m")
-        setBaselineRtt(snap.policy.baselineRttMs || 80)
+        restoreSnapshot(snap)
       })
       .catch((err) => {
         if (!cancelled) setLoadErr(errorMessage(err))
@@ -161,7 +161,7 @@ export function GlassProbeTargetDrawer({
     return () => {
       cancelled = true
     }
-  }, [open, node.id])
+  }, [open, node.id, restoreSnapshot])
 
   const validationErrors = useMemo(() => {
     const errs: Partial<Record<Carrier, string>> = {}
@@ -187,15 +187,18 @@ export function GlassProbeTargetDrawer({
   const hasValidationErr = Object.keys(validationErrors).length > 0
   const needsUpgrade = snapshot != null && snapshot.caps.status !== "ready"
 
-  function applySelectedPreset(regionId = presetRegion, proto = presetProto) {
-    const region = uiConfig.probePresetRegions.find((r) => r.id === regionId)
-    if (!region) return
-    const pack = proto === "icmp" ? region.icmp : region.tcping
-    setDraft({
-      ct: { enabled: true, ...pack.ct },
-      cu: { enabled: true, ...pack.cu },
-      cm: { enabled: true, ...pack.cm },
-    })
+  function applySelectedPreset(regionId: string, proto: ProbeProto) {
+    setPreferredProto(proto)
+    const region = regions.find((item) => item.id === regionId)
+    if (region) {
+      setDraft(presetDraft(region, proto))
+    } else if (presetRegion !== "custom") {
+      setDraft({
+        ct: { ...draft.ct, host: "" },
+        cu: { ...draft.cu, host: "" },
+        cm: { ...draft.cm, host: "" },
+      })
+    }
     setTrialResult(undefined)
   }
 
@@ -233,6 +236,7 @@ export function GlassProbeTargetDrawer({
   async function handleRunTrial() {
     if (!snapshot || hasValidationErr) return
     const reqId = `trial-${Date.now()}`
+    const session = drawerSession.current
     setTrialReqId(reqId)
     setTrialLoading(true)
     setTrialResult(undefined)
@@ -246,16 +250,19 @@ export function GlassProbeTargetDrawer({
           candidates: buildCandidates(),
         },
       })
-      setTrialResult(res)
+      if (session === drawerSession.current) setTrialResult(res)
     } catch (err) {
-      toast(errorMessage(err), "danger")
+      if (session === drawerSession.current) toast(errorMessage(err), "danger")
     } finally {
-      setTrialLoading(false)
-      setTrialReqId(null)
+      if (session === drawerSession.current) {
+        setTrialLoading(false)
+        setTrialReqId(null)
+      }
     }
   }
 
   async function handleClose() {
+    if (saving) return
     if (trialReqId) {
       void api.cancelProbeTrial({ clientRequestId: trialReqId }).catch(() => undefined)
     }
@@ -264,13 +271,15 @@ export function GlassProbeTargetDrawer({
 
   async function handleSave() {
     if (!snapshot || hasValidationErr) return
+    const session = drawerSession.current
     setSaving(true)
     try {
       const candidates = buildCandidates()
       const nextPolicy: ProbePolicy = {
         ...snapshot.policy,
-        enabled: Boolean(candidates.ct || candidates.cu || candidates.cm),
-        preset: "custom",
+        enabled: Boolean(candidates.ct || candidates.cu || candidates.cm ||
+          (scope === "node" && snapshot.policy.enabled)),
+        preset: matched === "custom" ? "custom" : "preset:" + matched.regionId + ":" + matched.proto,
         cadenceMode: cadence,
         baselineRttMs: Math.max(20, Math.min(500, Math.round(baselineRtt))),
         catalog: [...snapshot.policy.catalog],
@@ -329,16 +338,16 @@ export function GlassProbeTargetDrawer({
       }
 
       const applyIds = scope === "global" ? nodes.filter((n) => Boolean(n.host)).map((n) => n.id) : [node.id]
-      const res = await api.saveProbeTargets({
-        request: {
-          nodeId: node.id,
-          expectedRevision: snapshot.policy.revision,
-          clientRequestId: `save-${Date.now()}`,
-          scope,
-          policy: nextPolicy,
-          applyNodeIds: applyIds,
-        },
+      const res = await saveProbeTargets({
+        nodeId: node.id,
+        expectedRevision: snapshot.policy.revision,
+        clientRequestId: "save-" + Date.now(),
+        scope,
+        policy: nextPolicy,
+        applyNodeIds: applyIds,
       })
+      if (session !== drawerSession.current) return
+      restoreSnapshot(res.snapshot)
       const appliedCnt = res.rows.filter((r) => r.state === "applied").length
       toast(`三网目标已保存并唤醒首测（已同步 ${appliedCnt}/${res.rows.length} 台在线节点，数秒内出图）`, "good")
       onSaved()
@@ -346,7 +355,7 @@ export function GlassProbeTargetDrawer({
     } catch (err) {
       toast(errorMessage(err), "danger")
     } finally {
-      setSaving(false)
+      if (session === drawerSession.current) setSaving(false)
     }
   }
 
@@ -362,14 +371,14 @@ export function GlassProbeTargetDrawer({
           <GlassButton
             variant="ghost"
             disabled={!snapshot || saving || trialLoading}
-            onClick={() => snapshot && setDraft(snapshotToDraft(snapshot))}
+            onClick={() => snapshot && restoreSnapshot(snapshot)}
           >
             <RotateCcw size={14} />
             还原
           </GlassButton>
           <div className="row">
             <GlassButton
-              disabled={loading || hasValidationErr || trialLoading || saving || needsUpgrade}
+              disabled={!snapshot || loading || hasValidationErr || trialLoading || saving || needsUpgrade}
               loading={trialLoading}
               onClick={() => void handleRunTrial()}
             >
@@ -378,7 +387,7 @@ export function GlassProbeTargetDrawer({
             </GlassButton>
             <GlassButton
               variant="primary"
-              disabled={loading || hasValidationErr || saving}
+              disabled={!snapshot || loading || hasValidationErr || saving}
               loading={saving}
               onClick={() => void handleSave()}
             >
@@ -447,13 +456,10 @@ export function GlassProbeTargetDrawer({
                 aria-label="选择国内大区"
                 value={presetRegion}
                 disabled={loading || saving}
-                onChange={(e) => {
-                  const next = e.target.value
-                  setPresetRegion(next)
-                  applySelectedPreset(next, presetProto)
-                }}
+                onChange={(e) => applySelectedPreset(e.target.value, presetProto)}
               >
-                {uiConfig.probePresetRegions.map((r) => (
+                <option value="custom">自定义目标</option>
+                {regions.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.label}
                   </option>
@@ -462,10 +468,7 @@ export function GlassProbeTargetDrawer({
               <GlassSegmented<ProbeProto>
                 aria-label="预设协议"
                 value={presetProto}
-                onChange={(p) => {
-                  setPresetProto(p)
-                  applySelectedPreset(presetRegion, p)
-                }}
+                onChange={(proto) => applySelectedPreset(presetRegion, proto)}
                 options={[
                   { value: "icmp", label: "ICMP 回程" },
                   { value: "tcping", label: "TCP 80" },
@@ -473,7 +476,7 @@ export function GlassProbeTargetDrawer({
               />
               <GlassButton
                 variant="pill"
-                disabled={loading || saving}
+                disabled={loading || saving || presetRegion === "custom"}
                 onClick={() => applySelectedPreset(presetRegion, presetProto)}
               >
                 一键填入

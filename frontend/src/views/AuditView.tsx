@@ -102,13 +102,10 @@ export default function AuditView() {
   } = useApp()
   const nodeId = node?.id ?? ""
   const nodeFrame = useNodeFrame(frameStore, nodeId)
-  const [maintenanceHealth, setMaintenanceHealth] = useState<{ nodeId: string; health: StorageHealth }>()
   const [storageResult, setStorageResult] = useState<{ nodeId: string; tone: Tone; message: string }>()
 
   const [section, setSection] = useState<AuditSection>("members")
-  const [memberView, setMemberView] = useState<MemberViewMode>(
-    config.uiMemberView === "cards" ? "cards" : "list",
-  )
+  const memberView: MemberViewMode = config.uiMemberView === "cards" ? "cards" : "list"
   const [memberSearch, setMemberSearch] = useState("")
   const [showOffline, setShowOffline] = useState(false)
   const [inspectedName, setInspectedName] = useState<string>("")
@@ -123,12 +120,11 @@ export default function AuditView() {
 
   const [drawerMode, setDrawerMode] = useState<"dock" | "modal" | "sheet">("dock")
   const { busy, run } = useAction()
-  const { data, loading, error, reload } = useResource(() => api.fetchAudit({ nodeId }), [nodeId], {
+  const { data, setData, loading, error, reload } = useResource(() => api.fetchAudit({ nodeId }), [nodeId], {
     paused,
     enabled: Boolean(nodeId),
   })
   const rateHistory = useRateHistory(nodeId, data, config.pollIntervalSec)
-  useEffect(() => { setMaintenanceHealth(undefined) }, [data?.storageHealth])
 
   // 响应外部深链意图（来自 Overview 成员行 / 舰队风险胶囊 / 存储告警横幅）
   useEffect(() => {
@@ -154,11 +150,6 @@ export default function AuditView() {
     setInspectedName("")
     frozenOrderRef.current = []
   }, [nodeId])
-
-  // 同步外部配置中的视图偏好
-  useEffect(() => {
-    setMemberView(config.uiMemberView === "cards" ? "cards" : "list")
-  }, [config.uiMemberView])
 
   // 根据视口宽度自动决定抽屉停靠模式（>=1180px 右侧停靠，<640px 底部 sheet，中间右侧模态）
   useLayoutEffect(() => {
@@ -259,7 +250,7 @@ export default function AuditView() {
   const highRiskUsers = data?.sharingSummary?.flaggedUsers ?? members.filter((m) => m.risk.isRedAnchor).map((m) => m.name)
   const highRiskCount = highRiskUsers.length
   const ledgerActive = data?.ledger?.active ?? data?.ledger?.enabled ?? false
-  const storageHealth = maintenanceHealth?.nodeId === nodeId ? maintenanceHealth.health : data?.storageHealth ?? nodeFrame.storageHealth
+  const storageHealth = data?.storageHealth ?? nodeFrame.storageHealth
   const storageProblems = storageHealth?.problems ?? []
   const needsUpgrade =
     ledgerActive &&
@@ -286,7 +277,6 @@ export default function AuditView() {
   )
 
   function switchMemberView(next: MemberViewMode) {
-    setMemberView(next)
     updatePreferences({ uiMemberView: next })
   }
 
@@ -372,7 +362,9 @@ export default function AuditView() {
         const applied = result.applied === true
         const health = result.storageHealth as StorageHealth | null | undefined
         frameStore.invalidate(target, health)
-        if (health) setMaintenanceHealth({ nodeId: target, health })
+        if (health && prevNodeIdRef.current === target) {
+          setData((current) => current && { ...current, storageHealth: health })
+        }
         const bytes = typeof result.bytesFreed === "number" ? result.bytesFreed : undefined
         const reason = typeof result.reason === "string" ? result.reason : undefined
         const message = applied

@@ -2089,7 +2089,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-core"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "base64 0.22.1",
  "nodedeck-domain",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-desktop"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "nodedeck-core",
  "nodedeck-domain",
@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "nodedeck-domain"
-version = "2.2.0"
+version = "2.2.1"
 dependencies = [
  "base64 0.22.1",
  "qrcode",

@@ -156,6 +156,7 @@ export interface MemberPolicy {
 }
 
 export interface AppConfig {
+  probePolicy: ProbePolicy;
   monitoring: MonitoringConfig;
   name: string;
   providerName: string;
@@ -1411,6 +1412,7 @@ export interface Failure {
 }
 
 export interface AgentCaps {
+  updateAvailable: boolean;
   nodeId: string;
   bindingId: string;
   installationId: string | null;

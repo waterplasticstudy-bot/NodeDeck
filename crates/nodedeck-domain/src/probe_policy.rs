@@ -318,8 +318,13 @@ pub fn validate_probe_policy(
             "评分基准延迟必须在 {PROBE_MIN_BASELINE_RTT_MS}–{PROBE_MAX_BASELINE_RTT_MS} ms 之间"
         )));
     }
-    if !matches!(policy.preset.as_str(), "triDefault" | "custom" | "primaryOnly") {
-        return Err(CoreError::validation("探针预设仅允许 triDefault / custom / primaryOnly"));
+    let regional_preset = policy.preset.strip_prefix("preset:").is_some_and(|suffix| {
+        suffix.split_once(':').is_some_and(|(region, proto)| {
+            matches!(region, "gd" | "sh" | "bj" | "sc") && matches!(proto, "icmp" | "tcping")
+        })
+    });
+    if !regional_preset && !matches!(policy.preset.as_str(), "triDefault" | "custom" | "primaryOnly") {
+        return Err(CoreError::validation("探针预设无效，请重新选择大区或自定义目标"));
     }
     if policy.preset == "primaryOnly" && policy.primary.is_none() {
         return Err(CoreError::validation("仅主线路预设必须指定主运营商"));
@@ -432,6 +437,26 @@ pub fn resolve_effective_targets(policy: &ProbePolicy, node_id: &str) -> Tri<Opt
         cu: resolve_slot(policy, node_ov.map(|o| &o.cu), Carrier::Cu, &find_target),
         cm: resolve_slot(policy, node_ov.map(|o| &o.cm), Carrier::Cm, &find_target),
     }
+}
+
+/// Compare the effective endpoints for the complete node pool. Presentation,
+/// cadence, baseline and timeout edits do not create a new history revision.
+pub fn effective_probe_targets_equal(
+    previous: &ProbePolicy,
+    next: &ProbePolicy,
+    node_ids: &[String],
+) -> bool {
+    node_ids.iter().all(|node_id| {
+        let before = resolve_effective_targets(previous, node_id);
+        let after = resolve_effective_targets(next, node_id);
+        Carrier::ALL.into_iter().all(|carrier| {
+            match (before.get(carrier), after.get(carrier)) {
+                (Some(a), Some(b)) => a.host == b.host && a.proto == b.proto && a.port == b.port,
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    })
 }
 
 fn resolve_slot(
@@ -568,6 +593,48 @@ mod tests {
             validate_probe_host("192.0.2.11", true).unwrap(),
             ("192.0.2.11".to_string(), "v4")
         );
+    }
+
+    #[test]
+    fn regional_presets_and_effective_endpoint_comparison() {
+        let original = crate::demo_data::demo_probe_policy();
+        let ids = vec!["first".into(), "second".into()];
+        let mut edited = original.clone();
+        edited.preset = "preset:sh:icmp".into();
+        edited.cadence_mode = ProbeCadenceMode::HighFreq60s;
+        edited.baseline_rtt_ms += 1;
+        edited.catalog[0].target.timeout_ms = 800;
+        assert!(validate_probe_policy(&edited, &ids, true).is_ok());
+        assert!(effective_probe_targets_equal(&original, &edited, &ids));
+        for invalid in ["preset:sh", "preset:sh:icmp:extra", "preset:unknown:tcping"] {
+            edited.preset = invalid.into();
+            assert!(validate_probe_policy(&edited, &ids, true).is_err());
+        }
+        edited.preset = "custom".into();
+        edited.overrides.insert("second".into(), Tri {
+            ct: ProbeSlot::Off, cu: ProbeSlot::Inherit, cm: ProbeSlot::Inherit,
+        });
+        assert!(!effective_probe_targets_equal(&original, &edited, &ids));
+        edited.overrides.clear();
+        // Changing only a masked global default leaves every node's endpoint intact.
+        let mut masked = original.clone();
+        for id in &ids {
+            masked.overrides.insert(id.clone(), Tri {
+                ct: ProbeSlot::Off, cu: ProbeSlot::Inherit, cm: ProbeSlot::Inherit,
+            });
+        }
+        let mut changed_default = masked.clone();
+        changed_default.defaults.ct = None;
+        assert!(effective_probe_targets_equal(&masked, &changed_default, &ids));
+        edited.catalog[0].target.host = "192.0.2.111".into();
+        assert!(!effective_probe_targets_equal(&original, &edited, &ids));
+        edited.catalog[0].target.host = original.catalog[0].target.host.clone();
+        edited.catalog[0].target.port = Some(80);
+        assert!(!effective_probe_targets_equal(&original, &edited, &ids));
+        edited.catalog[0].target = original.catalog[0].target.clone();
+        edited.catalog[0].target.proto = ProbeProto::Icmp;
+        edited.catalog[0].target.port = None;
+        assert!(!effective_probe_targets_equal(&original, &edited, &ids));
     }
 
     #[test]

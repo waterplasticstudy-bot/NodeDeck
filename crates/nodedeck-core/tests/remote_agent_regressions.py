@@ -66,6 +66,82 @@ class RemoteAgentRegressions(unittest.TestCase):
     def write_config(self, rules):
         self.config_path.write_text(json.dumps({"inbounds": [{"users": []}], "route": {"rules": rules}}), encoding="utf-8")
 
+    def run_daemon_ticks(self, failed_tick=None):
+        root = self.config_path.parent
+        daemon = make_daemon(root)
+        clock = {"tick": 0, "now": 1_800_000_000.0, "net_reads": 0}
+        open_file = open
+
+        def fake_open(path, *args, **kwargs):
+            if path == "/proc/net/dev":
+                clock["net_reads"] += 1
+                value = clock["net_reads"] * 1000
+                return io.StringIO(f"head\nhead\neth0: {value} 10 0 0 0 0 0 0 {value * 2} 20 0 0\n")
+            if path == "/sys/class/net/eth0/ifindex":
+                return io.StringIO("2\n")
+            return open_file(path, *args, **kwargs)
+
+        def wait_for_tick(manifest, slot):
+            clock["tick"] += 1
+            clock["now"] = float(slot)
+            if clock["tick"] > 3:
+                daemon.RUNNING = False
+            return False
+
+        def disk_stats():
+            if clock["tick"] == failed_tick:
+                raise TypeError("transient\nproc failure")
+            return {"readonly": False, "free": 2_000_000_000, "usedPct": 10.0}
+
+        errors = io.StringIO()
+        targets = {carrier: {"host": "192.0.2.1", "proto": "icmp"} for carrier in ("ct", "cu", "cm")}
+        with patch.object(daemon, "open", fake_open, create=True), \
+             patch.object(daemon.signal, "signal"), \
+             patch.object(daemon, "time", SimpleNamespace(time=lambda: clock["now"], monotonic=lambda: clock["now"])), \
+             patch.object(daemon, "wait_for_sample_slot", wait_for_tick), \
+             patch.object(daemon, "read_default_iface", return_value="eth0"), \
+             patch.object(daemon, "read_cpu_jiffies", side_effect=lambda: (clock["now"] * 10, clock["now"] * 2)), \
+             patch.object(daemon, "read_snmp_tcp", return_value={"outSegs": 100, "retransSegs": 1}), \
+             patch.object(daemon, "read_mem_pct", return_value=20.0), \
+             patch.object(daemon, "read_disk_stats", disk_stats), \
+             patch.object(daemon, "compute_dir_bytes", return_value=0), \
+             patch.object(daemon, "load_targets", return_value={"enabled": True, "revision": "rev-test", "targets": targets}), \
+             patch.object(daemon, "execute_single_probe", return_value=(daemon.CODE_OK, 10_000, "v4")), \
+             patch.object(daemon, "ICMP_INTERVAL_SEC", 30), \
+             patch.object(daemon.sys, "stderr", errors):
+            # Non-string legacy callers fall back to the real proc path.
+            self.assertEqual(daemon.read_net_dev(None)["iface"], "eth0")
+            daemon.daemon_loop()
+        metrics = [json.loads(line) for line in Path(daemon.METRICS_V3_PATH).read_text().splitlines()]
+        probes = [json.loads(line) for line in Path(daemon.PROBE_V3_PATH).read_text().splitlines()]
+        return metrics, probes, errors.getvalue()
+
+    def test_v221_daemon_three_ticks_keep_epoch_and_network_deltas(self):
+        metrics, probes, errors = self.run_daemon_ticks()
+        self.assertEqual(errors, "")
+        self.assertEqual(len(metrics), 3)
+        self.assertEqual(len(probes), 3)
+        self.assertEqual(len({row["e"] for row in metrics + probes}), 1)
+        self.assertEqual(len({row["sessionEpoch"] for row in probes}), 1)
+        self.assertTrue(all(row["x"][3:] == [1000, 2000] for row in metrics))
+        for carrier in ("ct", "cu", "cm"):
+            self.assertEqual([row["carrierSeq"][carrier] for row in probes], [1, 2, 3])
+        self.assertEqual([row["q"] for row in metrics], [1, 2, 3])
+        self.assertTrue(all(row["iface"] == "eth0" for row in metrics))
+
+    def test_v221_daemon_recovers_after_single_tick_exception(self):
+        metrics, probes, errors = self.run_daemon_ticks(failed_tick=2)
+        self.assertEqual(len(metrics), 2)
+        self.assertEqual(len(probes), 2)
+        self.assertEqual(len({row["e"] for row in metrics + probes}), 1)
+        self.assertEqual(len(errors.splitlines()), 1)
+        self.assertIn("TypeError: transient proc failure", errors)
+        self.assertEqual(metrics[1]["t"] - metrics[0]["t"], 60)
+        self.assertEqual(metrics[1]["d"], 60_000)
+        self.assertTrue(all(row["x"][3:] == [1000, 2000] for row in metrics))
+        for carrier in ("ct", "cu", "cm"):
+            self.assertEqual([row["carrierSeq"][carrier] for row in probes], [1, 2])
+
     def test_t1_concurrent_cpu_and_light_overview(self):
         root = self.config_path.parent
         v3 = root / "v3"

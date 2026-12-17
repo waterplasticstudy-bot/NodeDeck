@@ -336,6 +336,8 @@ def read_default_iface(route_path="/proc/net/route"):
 
 def read_net_dev(dev_path="/proc/net/dev", preferred_iface=None):
     """按冒号分割并严格索引读取 /proc/net/dev，区分单向包与丢弃计数。"""
+    if not isinstance(dev_path, str):
+        dev_path = "/proc/net/dev"
     try:
         with open(dev_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.read().splitlines()
@@ -385,7 +387,7 @@ def read_net_dev(dev_path="/proc/net/dev", preferred_iface=None):
     try:
         with open(f"/sys/class/net/{chosen['iface']}/ifindex", "r", encoding="utf-8") as f:
             ifindex = int(f.read().strip())
-    except OSError:
+    except (OSError, ValueError):
         pass
     chosen["ifindex"] = ifindex
     return chosen
@@ -904,179 +906,183 @@ def daemon_loop():
 
     slot_sec = next_sample_slot(time.time())
     while RUNNING:
-        if wait_for_sample_slot(manifest, slot_sec):
-            next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
-        if not RUNNING:
-            break
-        process_control(manifest)
-        tick_start = time.monotonic()
-        server_time_sec = time.time()
-        now_sec = int(server_time_sec // SAMPLE_INTERVAL_SEC) * SAMPLE_INTERVAL_SEC
-        policy = load_policy()
-        disk = read_disk_stats()
+        try:
+            if wait_for_sample_slot(manifest, slot_sec):
+                next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
+            if not RUNNING:
+                break
+            process_control(manifest)
+            tick_start = time.monotonic()
+            server_time_sec = time.time()
+            now_sec = int(server_time_sec // SAMPLE_INTERVAL_SEC) * SAMPLE_INTERVAL_SEC
+            policy = load_policy()
+            disk = read_disk_stats()
 
-        # 低盘滞回保护（<512MiB OR >=92% 进入；>=768MiB AND <=90% 连续 3 次退出）
-        low_disk = bool(manifest.get("lowDiskGuard", False))
-        if disk is None or disk["readonly"] or disk["free"] < LOW_DISK_FREE_BYTES or (disk["usedPct"] or 0.0) >= LOW_DISK_USED_PCT:
-            low_disk = True
-            manifest["recoverOkCount"] = 0
-        elif low_disk:
-            if disk["free"] >= RECOVER_DISK_FREE_BYTES and (disk["usedPct"] or 100.0) <= RECOVER_DISK_USED_PCT:
-                manifest["recoverOkCount"] = int(manifest.get("recoverOkCount", 0)) + 1
-                if manifest["recoverOkCount"] >= 3:
-                    low_disk = False
-                    manifest["recoverOkCount"] = 0
-            else:
+            # 低盘滞回保护（<512MiB OR >=92% 进入；>=768MiB AND <=90% 连续 3 次退出）
+            low_disk = bool(manifest.get("lowDiskGuard", False))
+            if disk is None or disk["readonly"] or disk["free"] < LOW_DISK_FREE_BYTES or (disk["usedPct"] or 0.0) >= LOW_DISK_USED_PCT:
+                low_disk = True
                 manifest["recoverOkCount"] = 0
-        manifest["lowDiskGuard"] = low_disk
+            elif low_disk:
+                if disk["free"] >= RECOVER_DISK_FREE_BYTES and (disk["usedPct"] or 100.0) <= RECOVER_DISK_USED_PCT:
+                    manifest["recoverOkCount"] = int(manifest.get("recoverOkCount", 0)) + 1
+                    if manifest["recoverOkCount"] >= 3:
+                        low_disk = False
+                        manifest["recoverOkCount"] = 0
+                else:
+                    manifest["recoverOkCount"] = 0
+            manifest["lowDiskGuard"] = low_disk
 
-        cur_cpu = read_cpu_jiffies()
-        cur_net = read_net_dev()
-        cur_snmp = read_snmp_tcp()
-        dt_ms = int(round((tick_start - prev_mono) * 1000.0))
-        valid_dt = 800 <= dt_ms <= 120_000
+            cur_cpu = read_cpu_jiffies()
+            cur_net = read_net_dev(preferred_iface=prev_net["iface"] if prev_net else None)
+            cur_snmp = read_snmp_tcp()
+            dt_ms = int(round((tick_start - prev_mono) * 1000.0))
+            valid_dt = 800 <= dt_ms <= 120_000
 
-        cpu_10 = None
-        if valid_dt and prev_cpu and cur_cpu:
-            dtot = cur_cpu[0] - prev_cpu[0]
-            didle = cur_cpu[1] - prev_cpu[1]
-            if dtot > 0:
-                cpu_10 = int(round(max(0.0, min(100.0, (dtot - didle) * 100.0 / dtot)) * 10.0))
-        mem_pct = read_mem_pct()
-        mem_10 = int(round(mem_pct * 10.0)) if mem_pct is not None else None
-        disk_10 = int(round(disk["usedPct"] * 10.0)) if (disk and disk["usedPct"] is not None) else None
+            cpu_10 = None
+            if valid_dt and prev_cpu and cur_cpu:
+                dtot = cur_cpu[0] - prev_cpu[0]
+                didle = cur_cpu[1] - prev_cpu[1]
+                if dtot > 0:
+                    cpu_10 = int(round(max(0.0, min(100.0, (dtot - didle) * 100.0 / dtot)) * 10.0))
+            mem_pct = read_mem_pct()
+            mem_10 = int(round(mem_pct * 10.0)) if mem_pct is not None else None
+            disk_10 = int(round(disk["usedPct"] * 10.0)) if (disk and disk["usedPct"] is not None) else None
 
-        rx_d = tx_d = None
-        k_arr = [None] * 8
-        ifindex = cur_net["ifindex"] if cur_net else 0
-        if valid_dt and prev_net and cur_net and prev_net["iface"] == cur_net["iface"] and prev_net["ifindex"] == cur_net["ifindex"]:
-            if cur_net["rxBytes"] >= prev_net["rxBytes"]:
-                rx_d = cur_net["rxBytes"] - prev_net["rxBytes"]
-            if cur_net["txBytes"] >= prev_net["txBytes"]:
-                tx_d = cur_net["txBytes"] - prev_net["txBytes"]
-            for idx_k, key in ((2, "rxPackets"), (3, "rxDrops"), (4, "rxErrs"), (5, "txPackets"), (6, "txDrops"), (7, "txErrs")):
-                if cur_net[key] >= prev_net[key]:
-                    k_arr[idx_k] = cur_net[key] - prev_net[key]
-        if valid_dt and prev_snmp and cur_snmp:
-            if cur_snmp["outSegs"] >= prev_snmp["outSegs"]:
-                k_arr[0] = cur_snmp["outSegs"] - prev_snmp["outSegs"]
-            if cur_snmp["retransSegs"] >= prev_snmp["retransSegs"]:
-                k_arr[1] = cur_snmp["retransSegs"] - prev_snmp["retransSegs"]
+            rx_d = tx_d = None
+            k_arr = [None] * 8
+            ifindex = cur_net["ifindex"] if cur_net else 0
+            if valid_dt and prev_net and cur_net and prev_net["iface"] == cur_net["iface"] and prev_net["ifindex"] == cur_net["ifindex"]:
+                if cur_net["rxBytes"] >= prev_net["rxBytes"]:
+                    rx_d = cur_net["rxBytes"] - prev_net["rxBytes"]
+                if cur_net["txBytes"] >= prev_net["txBytes"]:
+                    tx_d = cur_net["txBytes"] - prev_net["txBytes"]
+                for idx_k, key in ((2, "rxPackets"), (3, "rxDrops"), (4, "rxErrs"), (5, "txPackets"), (6, "txDrops"), (7, "txErrs")):
+                    if cur_net[key] >= prev_net[key]:
+                        k_arr[idx_k] = cur_net[key] - prev_net[key]
+            if valid_dt and prev_snmp and cur_snmp:
+                if cur_snmp["outSegs"] >= prev_snmp["outSegs"]:
+                    k_arr[0] = cur_snmp["outSegs"] - prev_snmp["outSegs"]
+                if cur_snmp["retransSegs"] >= prev_snmp["retransSegs"]:
+                    k_arr[1] = cur_snmp["retransSegs"] - prev_snmp["retransSegs"]
 
-        prev_cpu = cur_cpu
-        prev_net = cur_net
-        prev_snmp = cur_snmp
-        prev_mono = tick_start
+            prev_cpu = cur_cpu
+            prev_net = cur_net
+            prev_snmp = cur_snmp
+            prev_mono = tick_start
 
-        if not low_disk:
-            manifest["metricsSeq"] = int(manifest.get("metricsSeq", 0)) + 1
-            rec = {
-                "v": SCHEMA_VERSION,
-                "t": now_sec,
-                "w": SAMPLE_INTERVAL_SEC,
-                "e": manifest["epoch"],
-                "q": manifest["metricsSeq"],
-                "i": ifindex,
-                "d": max(1, dt_ms),
-                "x": [cpu_10, mem_10, disk_10, rx_d, tx_d],
-                "k": k_arr,
-                "iface": cur_net["iface"] if cur_net else None,
-                "agentEpoch": manifest["sessionEpoch"],
-                "monotonicSec": tick_start,
-                "serverTimeSec": server_time_sec,
-                "cpuSource": "jiffies",
-            }
+            if not low_disk:
+                manifest["metricsSeq"] = int(manifest.get("metricsSeq", 0)) + 1
+                rec = {
+                    "v": SCHEMA_VERSION,
+                    "t": now_sec,
+                    "w": SAMPLE_INTERVAL_SEC,
+                    "e": manifest["epoch"],
+                    "q": manifest["metricsSeq"],
+                    "i": ifindex,
+                    "d": max(1, dt_ms),
+                    "x": [cpu_10, mem_10, disk_10, rx_d, tx_d],
+                    "k": k_arr,
+                    "iface": cur_net["iface"] if cur_net else None,
+                    "agentEpoch": manifest["sessionEpoch"],
+                    "monotonicSec": tick_start,
+                    "serverTimeSec": server_time_sec,
+                    "cpuSource": "jiffies",
+                }
+                try:
+                    append_history(METRICS_V3_PATH, rec)
+                except OSError:
+                    pass
+
+                # 独立执行到期的主动三网探测（带 31 天滚动预算账本）
+                targets_cfg = load_targets()
+                if isinstance(targets_cfg, dict) and targets_cfg.get("enabled"):
+                    rev = str(targets_cfg.get("revision") or "rev-0")
+                    manifest["appliedRevision"] = rev
+                    cadence = str(targets_cfg.get("cadenceMode") or "budget20m")
+                    slots = targets_cfg.get("targets") or {}
+                    if now_sec >= int(manifest.get("budgetResetAt", 0) or 0):
+                        manifest["budgetUsedBytes"] = 0
+                        manifest["budgetResetAt"] = now_sec + 31 * 86400
+
+                    row_x = [None, None, None]
+                    ran_any = False
+                    due_jobs = []
+                    for c_idx, carrier in enumerate(("ct", "cu", "cm")):
+                        t_obj = slots.get(carrier)
+                        if not isinstance(t_obj, dict) or not t_obj.get("host"):
+                            manifest["effectiveIntervalMs"][carrier] = None
+                            manifest["nextDueAtMs"][carrier] = None
+                            continue
+                        proto = t_obj.get("proto", "tcping")
+                        is_v6 = ":" in str(t_obj.get("host", ""))
+                        if proto == "icmp":
+                            interval_s = ICMP_INTERVAL_SEC
+                            est_b = ICMP_EST_BYTES
+                        elif cadence == "highFreq60s":
+                            interval_s = HIGH_FREQ_INTERVAL_SEC
+                            est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
+                        else:
+                            interval_s = TCP_V6_INTERVAL_SEC if is_v6 else TCP_V4_INTERVAL_SEC
+                            est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
+                        manifest["effectiveIntervalMs"][carrier] = interval_s * 1000
+                        if tick_start >= next_due[carrier]:
+                            ran_any = True
+                            if cadence == "budget20m" and int(manifest.get("budgetUsedBytes", 0)) + est_b > ACTIVE_BUDGET_CAP_BYTES:
+                                row_x[c_idx] = [CODE_BUDGET_PAUSED, None]
+                            else:
+                                due_jobs.append((c_idx, carrier, t_obj, est_b))
+                            next_due[carrier] = tick_start + interval_s
+                        manifest["nextDueAtMs"][carrier] = int((time.time() + max(0.0, next_due[carrier] - time.monotonic())) * 1000)
+
+                    if due_jobs:
+                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(due_jobs)) as pool:
+                            fut_map = {
+                                pool.submit(execute_single_probe, t_obj, False): (c_idx, est_b)
+                                for c_idx, _carrier, t_obj, est_b in due_jobs
+                            }
+                            for fut, (c_idx, est_b) in fut_map.items():
+                                try:
+                                    code, rtt_us, _fam = fut.result()
+                                except Exception:
+                                    code, rtt_us = CODE_LOCAL_ERROR, None
+                                manifest["budgetUsedBytes"] = int(manifest.get("budgetUsedBytes", 0)) + est_b
+                                row_x[c_idx] = [code, rtt_us]
+
+                    if ran_any:
+                        carrier_seq = {}
+                        for c_idx, carrier in enumerate(("ct", "cu", "cm")):
+                            if row_x[c_idx] is not None:
+                                manifest["carrierSeq"][carrier] += 1
+                                carrier_seq[carrier] = manifest["carrierSeq"][carrier]
+                        manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
+                        p_rec = {
+                            "v": SCHEMA_VERSION,
+                            "t": now_sec,
+                            "e": manifest["epoch"],
+                            "q": manifest["probeSeq"],
+                            "r": rev,
+                            "x": row_x,
+                            "carrierSeq": carrier_seq,
+                            "sessionEpoch": manifest["sessionEpoch"],
+                        }
+                        try:
+                            append_history(PROBE_V3_PATH, p_rec)
+                        except OSError:
+                            pass
+
+            if tick_start - last_prune >= PRUNE_INTERVAL_SEC or compute_dir_bytes(ROOT_DIR) > int(MAX_DIR_BYTES * 0.85):
+                enforce_quota_and_retention(policy)
+                last_prune = tick_start
+
+            manifest["heartbeatAt"] = now_sec
             try:
-                append_history(METRICS_V3_PATH, rec)
+                atomic_write_json(MANIFEST_PATH, manifest)
             except OSError:
                 pass
-
-            # 独立执行到期的主动三网探测（带 31 天滚动预算账本）
-            targets_cfg = load_targets()
-            if isinstance(targets_cfg, dict) and targets_cfg.get("enabled"):
-                rev = str(targets_cfg.get("revision") or "rev-0")
-                manifest["appliedRevision"] = rev
-                cadence = str(targets_cfg.get("cadenceMode") or "budget20m")
-                slots = targets_cfg.get("targets") or {}
-                if now_sec >= int(manifest.get("budgetResetAt", 0) or 0):
-                    manifest["budgetUsedBytes"] = 0
-                    manifest["budgetResetAt"] = now_sec + 31 * 86400
-
-                row_x = [None, None, None]
-                ran_any = False
-                due_jobs = []
-                for c_idx, carrier in enumerate(("ct", "cu", "cm")):
-                    t_obj = slots.get(carrier)
-                    if not isinstance(t_obj, dict) or not t_obj.get("host"):
-                        manifest["effectiveIntervalMs"][carrier] = None
-                        manifest["nextDueAtMs"][carrier] = None
-                        continue
-                    proto = t_obj.get("proto", "tcping")
-                    is_v6 = ":" in str(t_obj.get("host", ""))
-                    if proto == "icmp":
-                        interval_s = ICMP_INTERVAL_SEC
-                        est_b = ICMP_EST_BYTES
-                    elif cadence == "highFreq60s":
-                        interval_s = HIGH_FREQ_INTERVAL_SEC
-                        est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
-                    else:
-                        interval_s = TCP_V6_INTERVAL_SEC if is_v6 else TCP_V4_INTERVAL_SEC
-                        est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
-                    manifest["effectiveIntervalMs"][carrier] = interval_s * 1000
-                    if tick_start >= next_due[carrier]:
-                        ran_any = True
-                        if cadence == "budget20m" and int(manifest.get("budgetUsedBytes", 0)) + est_b > ACTIVE_BUDGET_CAP_BYTES:
-                            row_x[c_idx] = [CODE_BUDGET_PAUSED, None]
-                        else:
-                            due_jobs.append((c_idx, carrier, t_obj, est_b))
-                        next_due[carrier] = tick_start + interval_s
-                    manifest["nextDueAtMs"][carrier] = int((time.time() + max(0.0, next_due[carrier] - time.monotonic())) * 1000)
-
-                if due_jobs:
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(due_jobs)) as pool:
-                        fut_map = {
-                            pool.submit(execute_single_probe, t_obj, False): (c_idx, est_b)
-                            for c_idx, _carrier, t_obj, est_b in due_jobs
-                        }
-                        for fut, (c_idx, est_b) in fut_map.items():
-                            try:
-                                code, rtt_us, _fam = fut.result()
-                            except Exception:
-                                code, rtt_us = CODE_LOCAL_ERROR, None
-                            manifest["budgetUsedBytes"] = int(manifest.get("budgetUsedBytes", 0)) + est_b
-                            row_x[c_idx] = [code, rtt_us]
-
-                if ran_any:
-                    carrier_seq = {}
-                    for c_idx, carrier in enumerate(("ct", "cu", "cm")):
-                        if row_x[c_idx] is not None:
-                            manifest["carrierSeq"][carrier] += 1
-                            carrier_seq[carrier] = manifest["carrierSeq"][carrier]
-                    manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
-                    p_rec = {
-                        "v": SCHEMA_VERSION,
-                        "t": now_sec,
-                        "e": manifest["epoch"],
-                        "q": manifest["probeSeq"],
-                        "r": rev,
-                        "x": row_x,
-                        "carrierSeq": carrier_seq,
-                        "sessionEpoch": manifest["sessionEpoch"],
-                    }
-                    try:
-                        append_history(PROBE_V3_PATH, p_rec)
-                    except OSError:
-                        pass
-
-        if tick_start - last_prune >= PRUNE_INTERVAL_SEC or compute_dir_bytes(ROOT_DIR) > int(MAX_DIR_BYTES * 0.85):
-            enforce_quota_and_retention(policy)
-            last_prune = tick_start
-
-        manifest["heartbeatAt"] = now_sec
-        try:
-            atomic_write_json(MANIFEST_PATH, manifest)
-        except OSError:
-            pass
+        except Exception as exc:
+            detail = " ".join(str(exc).splitlines())
+            print(f"nodedeck-telemetry sample error: {type(exc).__name__}: {detail}", file=sys.stderr, flush=True)
 
         slot_sec = next_sample_slot(time.time())
 

@@ -68,6 +68,7 @@ import type {
 } from "../types/ipc"
 import {
   clampPct,
+  errorMessage,
   formatBytes,
   formatRate,
   formatRelativeAge,
@@ -501,7 +502,7 @@ function FleetOverview({
       ["low_disk_guard", "stale", "near_limit"].includes(r.cached.storageHealth.guardStatus),
   ).length
   const upgradableIds = rows
-    .filter((r) => Boolean(r.item.host) && r.pill?.caps.status !== "ready")
+    .filter((r) => Boolean(r.item.host) && (r.pill?.caps.status !== "ready" || r.pill.caps.updateAvailable))
     .map((r) => r.item.id)
 
   return (
@@ -802,6 +803,8 @@ export default function OverviewView() {
     monitoredIds,
     activeInterval,
     reloadTelemetryCache,
+    reloadConfig,
+    toast,
     navigate,
     openAudit,
     constants,
@@ -877,13 +880,17 @@ export default function OverviewView() {
   useEffect(() => {
     if (!windowVisible) return
     const timer = window.setTimeout(() => {
-      void refreshFleetProbes(automatic && mode === "fleet")
+      if (mode === "probe" && node?.host) {
+        void frameStore.fleet([node.id], "sync")
+      } else {
+        void refreshFleetProbes(automatic && mode === "fleet")
+      }
     }, uiConfig.monitoring.switchDebounceMs)
     const interval = automatic && mode === "fleet" ? window.setInterval(() => {
       void refreshFleetProbes(true)
     }, uiConfig.monitoring.probeSyncMs) : undefined
     return () => { window.clearTimeout(timer); window.clearInterval(interval) }
-  }, [refreshFleetProbes, automatic, mode, windowVisible])
+  }, [refreshFleetProbes, automatic, mode, windowVisible, frameStore, node?.id, node?.host])
 
   const syncStitchedHistory = useCallback((id: string, win: WindowId, request: "cacheOnly" | "sync") =>
     frameStore.history(id, win, "telemetry", request, plotWidthRef.current), [frameStore])
@@ -1180,6 +1187,14 @@ export default function OverviewView() {
         />
       ) : mode === "probe" && node ? (
         <div className={interrupted ? "stack probe-tab stale-chart" : "stack probe-tab"}>
+          {nodeCaps?.status === "ready" && nodeCaps.updateAvailable && (
+            <GlassNoticeBanner
+              tone="warn"
+              message="检测到该节点仍运行旧版 v3 守护（可能导致周期重启与抖动无法计算），建议一键原地升级"
+              actionLabel="一键升级"
+              onRetry={() => openDeployModal([node.id])}
+            />
+          )}
           <div className="toolbar between history-toolbar">
             <div className="row">
               <GlassSegmented<WindowId>
@@ -1386,10 +1401,12 @@ export default function OverviewView() {
 
       {node && (
         <GlassProbeTargetDrawer
+          key={node.id}
           open={targetDrawerOpen}
           node={node}
           onClose={() => setTargetDrawerOpen(false)}
           onSaved={() => {
+            void reloadConfig().catch((error) => toast(errorMessage(error), "warn"))
             void syncProbeHistory(node.id, windowId, "sync")
             void refreshFleetProbes(true)
             scheduleProbeFollowup(node.id, windowId)

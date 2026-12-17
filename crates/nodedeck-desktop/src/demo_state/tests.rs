@@ -541,3 +541,56 @@ fn v22_cache_generation_and_remote_pruning_are_independent() {
     assert!(state.clear_telemetry_cache(Some("missing".into())).is_err());
     assert_eq!(state.load_telemetry_cache().generation, 1);
 }
+
+#[test]
+fn v221_probe_saves_keep_history_revision_until_an_effective_endpoint_changes() {
+    let mut state = DemoState::default();
+    let request = |policy: nodedeck_domain::model::ProbePolicy, revision: &str| SaveTargetsInput {
+        node_id: MAIN_VPS_NODE_ID.into(),
+        expected_revision: revision.into(),
+        client_request_id: "v221-save".into(),
+        scope: "global".into(),
+        policy,
+        apply_node_ids: vec![MAIN_VPS_NODE_ID.into()],
+    };
+    let query = || TelemetryQuery {
+        node_id: MAIN_VPS_NODE_ID.into(),
+        window: WindowId::M15,
+        plot_width_px: 640,
+        mode: QueryMode::Sync,
+        request_id: "v221-history".into(),
+        frame_id: None,
+    };
+    let original = state.get_probe_targets(MAIN_VPS_NODE_ID, false).unwrap();
+    let before = state.fetch_probe_history(query()).unwrap();
+    let initial_count = before.carriers.ct.sample.as_ref().unwrap().sent;
+    assert!(initial_count > 1);
+    let mut edited = original.policy.clone();
+    edited.preset = "preset:sh:icmp".into();
+    edited.baseline_rtt_ms += 1;
+    edited.cadence_mode = nodedeck_domain::model::ProbeCadenceMode::HighFreq60s;
+    let saved = state.save_probe_targets(request(edited.clone(), &original.policy.revision)).unwrap();
+    assert_eq!(saved.saved_revision, original.policy.revision);
+    assert_eq!(saved.snapshot.policy.preset, "preset:sh:icmp");
+    assert_eq!(saved.rows[0].applied_revision.as_deref(), Some(original.policy.revision.as_str()));
+    let repeated = state.save_probe_targets(request(edited.clone(), &saved.saved_revision)).unwrap();
+    assert_eq!(repeated.saved_revision, original.policy.revision);
+    let after = state.fetch_probe_history(query()).unwrap();
+    assert!(after.carriers.ct.sample.as_ref().unwrap().sent > 1);
+    assert_eq!(before.carriers.ct.sample.as_ref().unwrap().target_version,
+        after.carriers.ct.sample.as_ref().unwrap().target_version);
+
+    edited.catalog[0].target.host = "192.0.2.111".into();
+    let changed = state.save_probe_targets(request(edited, &saved.saved_revision)).unwrap();
+    assert_ne!(changed.saved_revision, saved.saved_revision);
+    let reopened = state.get_probe_targets(MAIN_VPS_NODE_ID, false).unwrap();
+    assert_eq!(reopened.policy.revision, changed.saved_revision);
+    assert_eq!(reopened.effective.ct.as_ref().unwrap().host, "192.0.2.111");
+    assert_eq!(state.save_probe_targets(request(original.policy, &saved.saved_revision)).unwrap_err().code,
+        "REVISION_CONFLICT");
+
+    state.config.probe_policy.revision = "rev-0".into();
+    let policy = state.config.probe_policy.clone();
+    let initialized = state.save_probe_targets(request(policy, "rev-0")).unwrap();
+    assert_ne!(initialized.saved_revision, "rev-0");
+}

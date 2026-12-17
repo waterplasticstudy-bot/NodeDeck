@@ -16,11 +16,7 @@ use tauri::{Emitter, Manager, RunEvent, WindowEvent};
 
 fn window_title(demo: bool) -> String {
     if demo {
-        format!(
-            "NodeDeck v{}.{} (Demo)",
-            env!("CARGO_PKG_VERSION_MAJOR"),
-            env!("CARGO_PKG_VERSION_MINOR")
-        )
+        format!("NodeDeck v{} (Demo)", env!("CARGO_PKG_VERSION"))
     } else {
         "NodeDeck".into()
     }

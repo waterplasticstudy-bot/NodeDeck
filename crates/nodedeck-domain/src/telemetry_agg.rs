@@ -2274,6 +2274,8 @@ pub struct AgentCaps {
     pub binding_id: String,
     pub installation_id: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub update_available: bool,
     pub agent_schema: Option<u32>,
     pub history_schema: Option<u32>,
     pub ledger_format: Option<u32>,

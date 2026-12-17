@@ -189,6 +189,7 @@ pub fn demo_agent_caps(node_id: &str, upgraded_v3: bool, revision: &str, as_of_m
         binding_id: format!("bind-{node_id}"),
         installation_id: Some(format!("inst-{node_id}")),
         status: if ready_v3 { "ready" } else { "legacy" }.into(),
+        update_available: node_id == "vps_us_home" && !upgraded_v3,
         agent_schema: Some(if ready_v3 { REMOTE_TELEMETRY_SCHEMA_VERSION } else { REMOTE_LEDGER_SCHEMA_VERSION }),
         history_schema: Some(if ready_v3 { REMOTE_TELEMETRY_SCHEMA_VERSION } else { REMOTE_LEDGER_SCHEMA_VERSION }),
         ledger_format: Some(REMOTE_LEDGER_SCHEMA_VERSION),
@@ -444,8 +445,8 @@ pub fn demo_raw_probes(
             let ver = compute_target_version(target);
             let is_ct_peak_loss = is_main
                 && carrier == Carrier::Ct
-                && (0.62..=0.78).contains(&rel)
-                && seq.is_multiple_of(4);
+                && (0.46..=0.78).contains(&rel)
+                && seq.is_multiple_of(2);
             let is_cm_single_drop = is_main && carrier == Carrier::Cm && seq == (total_steps * 4 / 5);
             let (outcome, rtt_us) = if is_ct_peak_loss || is_cm_single_drop {
                 (AttemptOutcome::Timeout, None)

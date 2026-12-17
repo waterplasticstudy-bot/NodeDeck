@@ -270,7 +270,11 @@ export class NodeFrameStore {
     }
     const current = this.get(id)
     const storageHealth = health ?? current.storageHealth
-    const cached = current.cached && { ...current.cached, probeSummary: undefined, storageHealth }
+    const overview = current.cached?.overview
+    const cached = current.cached && {
+      ...current.cached, probeSummary: undefined, storageHealth,
+      overview: overview && { ...overview, storageHealth: storageHealth ?? overview.storageHealth },
+    }
     this.update(id, { cached, telemetry: {}, probe: {}, pill: undefined, storageHealth })
     if (cached) this.publish({ ...this.snapshot, nodes: { ...this.snapshot.nodes, [id]: cached } })
   }

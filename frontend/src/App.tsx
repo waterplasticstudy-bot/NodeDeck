@@ -143,7 +143,7 @@ function Navigation({ onMenu }: { onMenu: () => void }) {
           <div className="brand-text">
             <div className="row">
               <strong>NodeDeck</strong>
-              <span className="version">v{meta.version.split(".").slice(0, 2).join(".")}</span>
+              <span className="version">v{meta.version}</span>
             </div>
             <p className="truncate">
               {node?.host || "未配置主机"} · {meta.demoMode ? "演示" : "本机"}

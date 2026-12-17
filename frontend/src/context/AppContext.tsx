@@ -17,6 +17,7 @@ import type {
   ManagedNode,
   MonitoringConfig,
   NodePool,
+  SaveTargetsInput,
   TelemetryCacheSnapshot,
 } from "../types/ipc"
 import {
@@ -141,8 +142,8 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   }, [config.uiTheme, config.uiAccent, config.uiCompact])
 
   // 配置和主机绑定共用单一写队列。前一项失败不阻塞后续修改。
-  const enqueue = useCallback((operation: () => Promise<AppConfig>) => {
-    if (changingMode.current) return Promise.reject<AppConfig>(new Error("正在切换运行模式"))
+  const enqueue = useCallback(<T,>(operation: () => Promise<T>) => {
+    if (changingMode.current) return Promise.reject<T>(new Error("正在切换运行模式"))
     const result = writes.current.then(operation)
     writes.current = result.then(
       () => undefined,
@@ -162,6 +163,16 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     )
     return saved
   }, [])
+
+  const saveMemberConfig = (operation: () => Promise<AppConfig>) =>
+    enqueue(async () => commitSnapshot(await operation()))
+
+  const saveProbeTargets = (request: SaveTargetsInput) =>
+    enqueue(async () => {
+      const result = await api.saveProbeTargets({ request })
+      setConfig((previous) => ({ ...previous, probePolicy: result.snapshot.policy }))
+      return result
+    })
 
   const saveConfig = useCallback(
     (change: (current: AppConfig) => AppConfig) =>
@@ -193,7 +204,15 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     setConfig((previous) => ({ ...previous, ...patch }))
     void enqueue(async () => {
       const latest = await api.loadConfig()
-      return api.saveConfig({ config: { ...latest, ...patch } })
+      const saved = await api.saveConfig({ config: { ...latest, ...patch } })
+      setConfig((previous) => {
+        const next = { ...previous }
+        // A slower save must not undo a newer selection in this session.
+        for (const key of Object.keys(patch) as (keyof Preferences)[]) {
+          if (previous[key] === patch[key]) Object.assign(next, { [key]: saved[key] })
+        }
+        return next
+      })
     }).catch((reason) => toast("偏好仅在本次会话生效 · " + errorMessage(reason), "danger"))
   }
 
@@ -453,7 +472,8 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   return {
     meta,
     config,
-    setConfig,
+    saveMemberConfig,
+    saveProbeTargets,
     constants,
     pool,
     saveConfig,

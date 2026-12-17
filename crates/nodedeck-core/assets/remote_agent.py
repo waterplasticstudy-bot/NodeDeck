@@ -3809,7 +3809,7 @@ def handle_deploy_v3(params):
         "Restart=always\n"
         "RestartSec=5\n"
         "Nice=10\n"
-        "MemoryMax=48M\n\n"
+        "MemoryMax=64M\n\n"
         "[Install]\n"
         "WantedBy=multi-user.target\n"
     )

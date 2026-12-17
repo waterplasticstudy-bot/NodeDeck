@@ -81,7 +81,7 @@ export function MemberInspector({
   onClose,
   onMutated,
 }: MemberInspectorProps) {
-  const { setConfig, confirm, notify, openShare, openUsersWithSearch } = useApp()
+  const { saveMemberConfig, confirm, notify, openShare, openUsersWithSearch } = useApp()
   const { busy, run } = useAction()
   const [tab, setTab] = useState<InspectorTab>(initialTab)
   const [editingQuota, setEditingQuota] = useState(false)
@@ -174,14 +174,14 @@ export function MemberInspector({
     await run(
       "save-quota",
       async () => {
-        const nextCfg = await api.saveMemberQuota({
+        await saveMemberConfig(() => api.saveMemberQuota({
           nodeId,
           member: member.name,
           quotaGb: parsed,
           unlimited,
-        })
-        setConfig(nextCfg)
+        }))
         setEditingQuota(false)
+        await onMutated()
       },
       unlimited ? `已将「${member.name}」设为不限配额` : `已更新「${member.name}」月度配额为 ${parsed} GB`,
     )
@@ -252,13 +252,12 @@ export function MemberInspector({
     await run(
       "save-policy",
       async () => {
-        const nextCfg = await api.saveMemberPolicy({
+        await saveMemberConfig(() => api.saveMemberPolicy({
           nodeId,
           member: member.name,
           trustMultiExit,
           trustedCidrs,
-        })
-        setConfig(nextCfg)
+        }))
         await onMutated()
       },
       okMsg,

@@ -24,7 +24,8 @@ use nodedeck_domain::model::{
 };
 use nodedeck_domain::node_pool::normalize_node_pool;
 use nodedeck_domain::probe_policy::{
-    compute_target_version, effective_interval_ms, resolve_effective_targets, sha256_hex,
+    compute_target_version, effective_interval_ms, effective_probe_targets_equal,
+    resolve_effective_targets, sha256_hex,
     validate_probe_policy, validate_probe_target,
 };
 use nodedeck_domain::telemetry_agg::{
@@ -614,7 +615,7 @@ impl ProbeService {
                     .collect()
             })
             .unwrap_or_else(|| vec![ProbeProto::Tcping]);
-        let features = val
+        let features: Vec<String> = val
             .get("features")
             .and_then(Value::as_array)
             .map(|arr| {
@@ -632,6 +633,23 @@ impl ProbeService {
                 cm: obj.and_then(|m| m.get("cm")).and_then(Value::as_u64),
             }
         };
+        let transport = val.get("transport").and_then(Value::as_str).unwrap_or("pythonRpc");
+        let remote_sha = val
+            .get("v3sha")
+            .and_then(Value::as_str)
+            .or_else(|| features.iter().find_map(|feature| feature.strip_prefix("v3sha:")));
+        let expected_sha = if transport == "posix" {
+            &embedded_v3_sh_b64_and_sha256().1
+        } else {
+            &embedded_v3_py_b64_and_sha256().1
+        };
+        let update_available = status == "ready"
+            && remote_sha.is_some_and(|sha| {
+                let sha = sha.strip_prefix("v3sha:").unwrap_or(sha);
+                matches!(sha.len(), 16 | 64)
+                    && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    && !sha[..16].eq_ignore_ascii_case(&expected_sha[..16])
+            });
         AgentCaps {
             node_id: node_id.to_string(),
             binding_id: binding_id.to_string(),
@@ -640,14 +658,11 @@ impl ProbeService {
                 .and_then(Value::as_str)
                 .map(String::from),
             status: status.to_string(),
+            update_available,
             agent_schema: schema,
             history_schema: schema,
             ledger_format: val.get("ledgerFormat").and_then(Value::as_u64).map(|v| v as u32),
-            transport: val
-                .get("transport")
-                .and_then(Value::as_str)
-                .unwrap_or("pythonRpc")
-                .to_string(),
+            transport: transport.to_string(),
             supervisor: sup,
             methods,
             features,
@@ -675,6 +690,7 @@ impl ProbeService {
             binding_id: binding_id.to_string(),
             installation_id: None,
             status: status.to_string(),
+            update_available: false,
             agent_schema: None,
             history_schema: None,
             ledger_format: None,
@@ -1504,9 +1520,6 @@ impl ProbeService {
             .collect();
         let validated = validate_probe_policy(&req.policy, &valid_node_ids, false)?;
         let expected_rev = req.expected_revision.clone();
-        let new_rev = format!("rev-{}", &Uuid::new_v4().simple().to_string()[..10]);
-        let rev_clone = new_rev.clone();
-
         let saved_cfg = try_update_config_async(move |cfg| {
             if !expected_rev.is_empty() && cfg.probe_policy.revision != expected_rev {
                 return Err(format!(
@@ -1515,7 +1528,14 @@ impl ProbeService {
                 ));
             }
             let mut next_pol = validated;
-            next_pol.revision = rev_clone;
+            let node_ids: Vec<_> = normalize_node_pool(cfg).into_iter().map(|node| node.id).collect();
+            next_pol.revision = if cfg.probe_policy.revision != "rev-0"
+                && effective_probe_targets_equal(&cfg.probe_policy, &next_pol, &node_ids)
+            {
+                cfg.probe_policy.revision.clone()
+            } else {
+                format!("rev-{}", &Uuid::new_v4().simple().to_string()[..10])
+            };
             cfg.probe_policy = next_pol;
             Ok(())
         })
@@ -1528,6 +1548,7 @@ impl ProbeService {
             }
         })?;
 
+        let new_rev = saved_cfg.probe_policy.revision.clone();
         let apply_ids: Vec<String> = if req.apply_node_ids.is_empty() {
             vec![req.node_id.clone()]
         } else {
@@ -1808,7 +1829,6 @@ impl ProbeService {
 
         let (_, py_sha) = embedded_v3_py_b64_and_sha256();
         let (_, sh_sha) = embedded_v3_sh_b64_and_sha256();
-        let expected_py_tag = format!("v3sha:{}", &py_sha[..16]);
 
         // 并发预检全部节点，并自动比对内嵌 v3 源码 SHA-256（支持已装 v3 节点一键原地升级最新版）
         let cfg_arc = Arc::new(cfg);
@@ -1818,18 +1838,14 @@ impl ProbeService {
             let ssh = self.ssh.clone();
             let read_sem = self.read_sem.clone();
             let cfg_c = cfg_arc.clone();
-            let exp_tag = expected_py_tag.clone();
             plan_set.spawn(async move {
                 let _permit = read_sem.acquire().await;
                 let binding_id = Self::binding_id_for(&cfg_c, &nid);
                 let row = match Self::fetch_node_caps_with(&ssh, &cfg_c, &nid).await {
                     Ok(caps) => {
-                        let is_python_outdated = caps.status == "ready"
-                            && caps.transport == "pythonRpc"
-                            && !caps.features.iter().any(|f| f == &exp_tag);
                         let (eligible, action, impact) = if caps.supervisor == "none" {
                             (false, "blocked", vec!["未检测到 systemd 或 OpenRC 服务管理器".into()])
-                        } else if is_python_outdated {
+                        } else if caps.update_available {
                             (
                                 true,
                                 "upgrade",
@@ -1839,7 +1855,7 @@ impl ProbeService {
                                 ],
                             )
                         } else if caps.status == "ready" {
-                            (true, "skip", vec!["已运行最新 v3 独立遥测与三网探针守护".into()])
+                            (true, "skip", vec!["已运行 v3 独立遥测与三网探针守护".into()])
                         } else if caps.status == "legacy" {
                             (
                                 true,
@@ -2284,6 +2300,35 @@ impl ProbeService {
 #[cfg(test)]
 mod v22_tests {
     use super::*;
+
+    #[test]
+    fn caps_detect_known_outdated_assets_and_preserve_legacy_json() {
+        let (_, py_sha) = embedded_v3_py_b64_and_sha256();
+        let (_, sh_sha) = embedded_v3_sh_b64_and_sha256();
+        for (transport, current) in [("pythonRpc", py_sha), ("posix", sh_sha)] {
+            for supplied in [current.clone(), current[..16].to_uppercase()] {
+                let caps = ProbeService::parse_caps_value("node", "binding", "rev", &json!({
+                    "schema": 3, "transport": transport, "v3sha": supplied
+                }));
+                assert!(!caps.update_available);
+            }
+            let caps = ProbeService::parse_caps_value("node", "binding", "rev", &json!({
+                "schema": 3, "transport": transport, "features": ["v3sha:0000000000000000"]
+            }));
+            assert!(caps.update_available);
+            let mut old_json = serde_json::to_value(&caps).unwrap();
+            old_json.as_object_mut().unwrap().remove("updateAvailable");
+            assert!(!serde_json::from_value::<AgentCaps>(old_json).unwrap().update_available);
+        }
+        for value in [
+            json!({"schema": 3}),
+            json!({"schema": 2, "v3sha": "0000000000000000"}),
+            json!({"schema": 3, "v3sha": "invalid"}),
+            json!({"schema": 3, "v3sha": "00000000000000000"}),
+        ] {
+            assert!(!ProbeService::parse_caps_value("node", "binding", "rev", &value).update_available);
+        }
+    }
 
     #[test]
     fn decoding_preserves_new_and_legacy_probe_sequences() {

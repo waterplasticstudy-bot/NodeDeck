@@ -41,7 +41,7 @@ fn launch_policy_and_legacy_tray_preference() {
     for (demo, isolated) in [(true, false), (true, true), (false, true)] {
         assert!(!single_instance(demo, isolated));
     }
-    assert_eq!(window_title(true), "NodeDeck v2.2 (Demo)");
+    assert_eq!(window_title(true), concat!("NodeDeck v", env!("CARGO_PKG_VERSION"), " (Demo)"));
     let old: AppConfig = serde_json::from_value(json!({"closeToTray":false})).unwrap();
     assert!(!old.close_to_tray);
     assert_eq!(json!(old)["minimizeToTray"], false);
