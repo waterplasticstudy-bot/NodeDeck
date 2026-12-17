@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Build Windows (x64 · Tauri v2)
+    name: Build Windows (x64 · Flagship · Tauri v2)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,6 +22,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run typecheck
+      - run: node --experimental-strip-types --test frontend/tests/probePresentation.test.mjs
       - run: npm --prefix frontend run build
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -53,8 +54,9 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS (${{ matrix.arch_label }} · Tauri v2)
+    name: Build macOS (${{ matrix.arch_label }} · Community · Tauri v2)
     runs-on: macos-latest
+    continue-on-error: true
     strategy:
       fail-fast: false
       matrix:
@@ -74,6 +76,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       - run: npm --prefix frontend run typecheck
+      - run: node --experimental-strip-types --test frontend/tests/probePresentation.test.mjs
       - run: npm --prefix frontend run build
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -98,3 +101,87 @@ jobs:
           name: nodedeck-macos-${{ matrix.arch_label }}
           path: dist/${{ matrix.bin_name }}
           if-no-files-found: error
+
+  publish-release:
+    name: Publish Unified Release & SHA-256 Checksums
+    needs: [build-windows, build-macos]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download All Platform Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate Public SHA256SUMS.txt & Release Notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh release-assets
+
+          TAG_NAME="${GITHUB_REF_NAME}"
+          WIN_EXE_HASH=$(sha256sum release-assets/NodeDeck-windows-x64.exe | awk '{print $1}')
+          WIN_ZIP_HASH=$(sha256sum release-assets/NodeDeck-windows-x64-portable.zip | awk '{print $1}')
+
+          {
+            echo "# NodeDeck ${TAG_NAME} Release SHA-256 Checksums (Built cleanly by GitHub Actions)"
+            for asset in release-assets/*; do
+              if [ -f "$asset" ]; then
+                hash=$(sha256sum "$asset" | awk '{print $1}')
+                echo "${hash}  $(basename "$asset")"
+              fi
+            done
+            echo ""
+            cat SHA256SUMS-source.txt
+          } > release-assets/SHA256SUMS.txt
+
+          ROWS="| \`NodeDeck-windows-x64.exe\` (Windows x64 单文件便携版 · 主推) | \`${WIN_EXE_HASH}\` |\n| \`NodeDeck-windows-x64-portable.zip\` (Windows x64 便携包含配置示例) | \`${WIN_ZIP_HASH}\` |"
+          if [ -f release-assets/NodeDeck-macos-arm64.tar.gz ]; then
+            MAC_ARM_HASH=$(sha256sum release-assets/NodeDeck-macos-arm64.tar.gz | awk '{print $1}')
+            ROWS="${ROWS}\n| \`NodeDeck-macos-arm64.tar.gz\` (macOS Apple Silicon 社区构建) | \`${MAC_ARM_HASH}\` |"
+          fi
+          if [ -f release-assets/NodeDeck-macos-x64.tar.gz ]; then
+            MAC_X64_HASH=$(sha256sum release-assets/NodeDeck-macos-x64.tar.gz | awk '{print $1}')
+            ROWS="${ROWS}\n| \`NodeDeck-macos-x64.tar.gz\` (macOS Intel 社区构建) | \`${MAC_X64_HASH}\` |"
+          fi
+
+          cat > release_notes.md <<EOF
+          ## ✨ NodeDeck ${TAG_NAME} 更新摘要
+
+          - **多节点同步监测与零闪烁切机**：新增全节点后台分级监测（活跃全量 / 后台 30s 轻量轮询 / 并发≤4 / 最小化停询），切机保持历史连贯、无闪烁、无 CPU 100% / 吞吐假峰。
+          - **三网质量探针全面升级**：独立 v3 守护输出每运营商连续序号与 UTC 30s 对齐，支持四大区 × 双协议预设持久化回显、未改目标保留 \`revision\` 不重置样本、丢包红柱单槽去重与聚焦淡出，以及旧版 v3 守护一键原地升级提醒。
+          - **统一存储与防共用维护中心**：本地缓存与远端 v3/v2 历史四态健康监测、按保留天数与磁盘上限自动裁剪、一键清理（硬保护 \`traffic_ledger.json\` 与 \`config.json\`）。
+          - **纯 Rust + Tauri v2 主推 Windows x64**：单文件开箱即用，支持 \`NodeDeck-windows-x64.exe --demo\` 免配置沙箱体验。
+
+          ## 🔒 零遥测 · 纯本地运行承诺 / Zero-Telemetry & Local-Only
+
+          - **无服务端 / 无云端中转**：NodeDeck 不连接任何作者服务器，无统计埋点、无配置上传。
+          - **可复现公开构建**：下方全部发行产物均由 GitHub Actions 公开流水线从本仓库源码自动编译生成。
+
+          ## 🔐 SHA-256 文件完整性校验
+
+          | 平台与文件 | SHA-256 |
+          | :--- | :--- |
+          $(echo -e "$ROWS")
+
+          Windows PowerShell 一键校验：
+          \`\`\`powershell
+          Get-FileHash .\NodeDeck-windows-x64.exe -Algorithm SHA256
+          \`\`\`
+
+          完整产物与安全核心源码哈希见附件 \`SHA256SUMS.txt\`。
+          EOF
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "NodeDeck ${{ github.ref_name }}"
+          body_path: release_notes.md
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            release-assets/*
