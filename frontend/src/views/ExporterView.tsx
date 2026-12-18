@@ -420,24 +420,23 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
                   />
                 </label>
               )}
-              {format !== "bettbox_js" &&
-                (
-                  [
-                    ["customExitDomains", "落地"],
-                    ["customDirectDomains", "直连"],
-                    ["customRejectDomains", "拒绝"],
-                  ] as const
-                ).map(([key, label]) => (
-                  <label className="form-field" key={key}>
-                    {label}域名（每行一个）
-                    <textarea
-                      rows={2}
-                      spellCheck={false}
-                      value={options[key]}
-                      onChange={(event) => update({ [key]: event.target.value })}
-                    />
-                  </label>
-                ))}
+              {(
+                [
+                  ["customExitDomains", "落地"],
+                  ["customDirectDomains", "直连"],
+                  ["customRejectDomains", "拒绝"],
+                ] as const
+              ).map(([key, label]) => (
+                <label className="form-field" key={key}>
+                  {label}域名（每行一个）
+                  <textarea
+                    rows={2}
+                    spellCheck={false}
+                    value={options[key]}
+                    onChange={(event) => update({ [key]: event.target.value })}
+                  />
+                </label>
+              ))}
             </div>
           </details>
         </GlassCard>

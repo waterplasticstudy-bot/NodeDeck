@@ -1,22 +1,32 @@
-//! 纯本地三形态离线客户端配置生成器与结构护栏（替代 2,448 行 JS，支持 11 协议、3 格式、5 场景模板与完整自检）
+//! 纯本地三形态离线客户端配置生成器与结构护栏（替代 2,448 行 JS，支持 11 协议、3 格式、4 场景模板与完整自检）
 
 use crate::constants::{
-    CORE_CN_FALLBACK_DOMAINS, DEFAULT_DIALER_PROXY, DEFAULT_SNI, DEFAULT_WG_CLIENT_IP,
+    CORE_CN_FALLBACK_DOMAINS, DEFAULT_SNI, DEFAULT_WG_CLIENT_IP, EXPORT_AI_CORE_DOMAINS,
     EXPORT_AI_RULE_PROVIDERS, EXPORT_ANTI_LOCATION_DOMAINS, EXPORT_APAC_FILTER_RE2,
-    EXPORT_CN_EXTRA_DIRECT_DOMAINS, EXPORT_DNS_BOOTSTRAP, EXPORT_DNS_DOMESTIC,
-    EXPORT_DNS_OVERSEAS, EXPORT_FALLBACK_INTERVAL_SEC, EXPORT_FALLBACK_TIMEOUT_MS,
-    EXPORT_QUIC_BLOCK_RULE, EXPORT_SNIFFER_SKIP_CIDRS, MIHOMO_DELAY_TEST_URL, MRS_MIRRORS,
-    SS2022_DEFAULT_METHOD,
+    EXPORT_APPLE_LOCATION_DOMAIN, EXPORT_BETTBOX_PRESERVED_DNS_KEYS, EXPORT_BUILTIN_TARGETS,
+    EXPORT_CN_EXTRA_DIRECT_DOMAINS, EXPORT_KEEP_ALIVE_IDLE_SEC, EXPORT_KEEP_ALIVE_INTERVAL_SEC,
+    EXPORT_CN_ONLY_VENDORS, EXPORT_CN_STUN_DOMAINS, EXPORT_DNS_BOOTSTRAP, EXPORT_DNS_DOMESTIC,
+    EXPORT_DNS_OVERSEAS, EXPORT_DOMESTIC_DNS_POLICIES, EXPORT_FAKE_IP_FILTER_ENTRIES, EXPORT_FAKE_IP_RANGE,
+    EXPORT_FALLBACK_INTERVAL_SEC, EXPORT_FALLBACK_TIMEOUT_MS, EXPORT_GOOGLE_CN_DOMAIN, EXPORT_MEDIA_DOMAINS,
+    EXPORT_OVERSEAS_STUN_DOMAINS, EXPORT_PROXY_EXIT_DOMAINS, EXPORT_QUIC_BLOCK_RULE, EXPORT_RULE_CACHE_DIR,
+    EXPORT_RULE_INTERVAL_SEC, EXPORT_SERVICE_RULE_PROVIDERS, EXPORT_SHARED_RULE_PROVIDERS,
+    EXPORT_SNIFFER_FORCE_DOMAINS, EXPORT_SNIFFER_HTTP_PORTS, EXPORT_SNIFFER_SKIP_CIDRS,
+    EXPORT_SNIFFER_SKIP_DOMAINS, EXPORT_SNIFFER_TLS_PORTS, EXPORT_VENDOR_DIRECT_DOMAINS,
+    EXPORT_FRONT_CACHE_PATH, EXPORT_FRONT_HEALTH_SEC, EXPORT_FRONT_PROVIDER, EXPORT_FRONT_REFRESH_SEC,
+    EXPORT_FRONT_USER_AGENT, EXPORT_URL_TEST_INTERVAL_SEC, EXPORT_URL_TEST_TOLERANCE_MS,
+    GROUP_AI, GROUP_AIRPORT, GROUP_DAILY, GROUP_DEFAULT, GROUP_FAST, GROUP_FRONT, GROUP_FRONT_FALLBACK,
+    GROUP_GITHUB, GROUP_GOOGLE, GROUP_HOME_FALLBACK, GROUP_LANDING, GROUP_MEDIA, GROUP_OPS, GROUP_SOCIAL,
+    GROUP_STABLE, MIHOMO_DELAY_TEST_URL, MRS_MIRRORS, SS2022_DEFAULT_METHOD,
 };
 use crate::model::AppRouteRuleConfig;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::net::IpAddr;
 
-pub const INFO_FILTER_RE2: &str = "剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|邀请|返利|工单|Expire|Traffic|Reset|Website";
-pub const HIGH_MULT_RE2: &str = r"(?:^|[^0-9.])(?:1\.0*[1-9]\d*|(?:[2-9]|[1-9]\d+)(?:\.\d+)?)\s*(?:[xX×]|倍)|(?:倍率\s*[:：=]?\s*|×\s*)(?:1\.0*[1-9]\d*|(?:[2-9]|[1-9]\d+)(?:\.\d+)?)(?:$|[^a-zA-Z0-9.])|(?:^|[^a-zA-Z0-9.])[xX](?:1\.0*[1-9]\d*|(?:[2-9]|[1-579]\d|6[0-35-9]|8[0-57-9]|[1-9]\d{2,})(?:\.\d+)?)(?:$|[^a-zA-Z0-9.])";
+pub use crate::constants::{HIGH_MULT_RE2, INFO_FILTER_RE2};
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
@@ -139,16 +149,16 @@ fn json_str(s: &str) -> String {
     serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""))
 }
 
-fn is_valid_ip(host: &str) -> bool {
-    host.trim().parse::<std::net::IpAddr>().is_ok()
+fn normalize_domain(raw: &str) -> Option<String> {
+    let domain = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+    (domain.contains('.') && !domain.contains(char::is_whitespace)).then_some(domain)
 }
 
 fn normalize_domain_lines(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
-    for line in raw.lines().flat_map(|l| l.split(',')) {
-        let d = line.trim().trim_start_matches('.').to_ascii_lowercase();
-        if d.contains('.') && !d.contains(' ') && seen.insert(d.clone()) {
+    for d in raw.lines().flat_map(|l| l.split(',')).filter_map(normalize_domain) {
+        if seen.insert(d.clone()) {
             out.push(d);
         }
     }
@@ -388,7 +398,12 @@ fn rule_match_key(rule: &str) -> String {
         return t.to_string();
     }
     if parts.len() >= 2 {
-        format!("{kind},{}", parts[1])
+        let value = parts[1];
+        if matches!(kind.as_str(), "DOMAIN" | "DOMAIN-SUFFIX" | "DOMAIN-KEYWORD") {
+            format!("{kind},{}", value.to_ascii_lowercase())
+        } else {
+            format!("{kind},{value}")
+        }
     } else {
         t.to_string()
     }
@@ -406,145 +421,295 @@ fn dedupe_rules(rules: Vec<String>) -> Vec<String> {
     out
 }
 
-fn shared_compatibility_rules() -> Vec<String> {
-    let mut out: Vec<String> = EXPORT_ANTI_LOCATION_DOMAINS
-        .iter()
-        .map(|d| format!("DOMAIN-SUFFIX,{d},REJECT"))
-        .collect();
-    for d in ["stun.miwifi.com", "stun.qq.com", "stun.chat.bilibili.com", "stun.hitv.com", "stun.cdnbye.com"] {
-        out.push(format!("DOMAIN-SUFFIX,{d},REJECT"));
-    }
-    for d in ["stun.l.google.com", "stun.cloudflare.com", "global.stun.twilio.com", "stun.stunprotocol.org", "stun.nextcloud.com", "stun.sipgate.net"] {
-        out.push(format!("DOMAIN-SUFFIX,{d},落地出口"));
-    }
-    out
+#[derive(Clone, Copy, PartialEq)]
+enum Layout {
+    AllPlatform,
+    Minimal,
+    Standalone,
+    Bettbox,
 }
 
-fn shared_service_rules(exit_group: &str, ai_group: &str) -> Vec<String> {
-    let exit_domains = [
-        "ipinfo.io", "ippure.com", "ipure.dev", "scamalytics.com", "ipqualityscore.com",
-        "browserleaks.com", "ipleak.net", "whoer.net", "ip.net.coffee", "ip.sb", "ip.skk.moe",
-        "ping0.cc", "accounts.google.com", "apis.google.com", "oauth2.googleapis.com",
-        "challenges.cloudflare.com",
-    ];
-    let ai_domains = [
-        "aicode.googleapis.com", "generativelanguage.googleapis.com", "aistudio.google.com",
-        "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com", "ai.google.dev",
-        "deepmind.com", "deepmind.google", "notebooklm.google.com", "labs.google",
-        "jules.google.com", "antigravity.google", "gemini.google.com",
-        "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aiplatform.googleapis.com",
-        "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com",
-        "livekit.cloud", "ai.com", "anthropic.com", "claude.ai", "claude.com",
-        "claudeusercontent.com", "clau.de", "x.ai", "grok.com", "perplexity.ai",
-        "cursor.sh", "cursor.com",
-    ];
-    let mut out = Vec::with_capacity(exit_domains.len() + ai_domains.len());
-    for d in exit_domains {
-        out.push(format!("DOMAIN-SUFFIX,{d},{exit_group}"));
-    }
-    for d in ai_domains {
-        out.push(format!("DOMAIN-SUFFIX,{d},{ai_group}"));
-    }
-    out
+fn suffix_rules(rules: &mut Vec<String>, domains: &[&str], target: &str) {
+    rules.extend(domains.iter().map(|d| format!("DOMAIN-SUFFIX,{d},{target}")));
 }
 
-fn build_tail_rules(include_cn_fallback: bool, proxy_target: &str, match_target: &str) -> Vec<String> {
-    let mut out = vec![
-        "DOMAIN-SUFFIX,zoom.com.cn,DIRECT".to_string(),
-        "DOMAIN-SUFFIX,amazon.cn,DIRECT".to_string(),
-        "DOMAIN-SUFFIX,amazonaws.com.cn,DIRECT".to_string(),
-        "RULE-SET,apple_domain,DIRECT".to_string(),
-        "RULE-SET,microsoft_domain,DIRECT".to_string(),
-    ];
-    if include_cn_fallback {
-        for d in CORE_CN_FALLBACK_DOMAINS {
-            out.push(format!("DOMAIN-SUFFIX,{d},DIRECT"));
+fn clean_route_entries(entries: &[String]) -> impl Iterator<Item = &str> {
+    entries.iter()
+        .filter(|entry| !entry.contains([',', '\r', '\n']))
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+}
+
+fn process_mode(opts: &ExportOptions) -> &'static str {
+    if opts.app_routes.iter().any(|route| clean_route_entries(&route.processes).next().is_some()) {
+        "strict"
+    } else {
+        "off"
+    }
+}
+
+/// 三种输出共用首条命中顺序。布局只决定可用分组和选配服务。
+fn export_rules(
+    opts: &ExportOptions,
+    layout: Layout,
+    direct_ips: &[IpAddr],
+    managed_ips: &[IpAddr],
+    ops_target: &str,
+) -> Vec<String> {
+    let minimal = layout == Layout::Minimal;
+    let standalone = matches!(layout, Layout::Minimal | Layout::Standalone);
+    let proxy = match layout {
+        Layout::Minimal => GROUP_LANDING,
+        Layout::Standalone => GROUP_DAILY,
+        _ => GROUP_DEFAULT,
+    };
+    let airport = match layout {
+        Layout::AllPlatform => GROUP_AIRPORT,
+        Layout::Bettbox => GROUP_FRONT,
+        _ if !opts.front_ctxs.is_empty() => GROUP_FRONT,
+        _ => proxy,
+    };
+    let ai = if minimal { GROUP_LANDING } else { GROUP_AI };
+    let github = if standalone { proxy } else { GROUP_GITHUB };
+
+    // 1. 入口先于运维地址，防止代理回环。
+    let mut rules = Vec::new();
+    for (ips, target) in [(direct_ips, "DIRECT"), (managed_ips, ops_target)] {
+        for ip in ips {
+            let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
+            rules.push(format!("{kind},{},{target},no-resolve", host_cidr(ip)));
         }
     }
-    out.push(format!("RULE-SET,proxy_domain,{proxy_target}"));
-    out.push("RULE-SET,cn_domain,DIRECT".to_string());
-    out.push("RULE-SET,cn_ip,DIRECT".to_string());
-    out.push(format!("MATCH,{match_target}"));
-    out
+    rules.push("RULE-SET,private_domain,DIRECT".into());
+    rules.push("RULE-SET,private_ip,DIRECT,no-resolve".into());
+
+    // 2. 显式覆写优先，去重时保留第一次匹配。
+    for (raw, target) in [
+        (&opts.custom_reject_domains, "REJECT"),
+        (&opts.custom_direct_domains, "DIRECT"),
+        (&opts.custom_exit_domains, GROUP_LANDING),
+    ] {
+        for domain in normalize_domain_lines(raw) {
+            rules.push(format!("DOMAIN-SUFFIX,{domain},{target}"));
+        }
+    }
+    for route in &opts.app_routes {
+        let target = match route.target_mode.as_str() {
+            "airport" => airport,
+            "direct" => "DIRECT",
+            _ => GROUP_LANDING,
+        };
+        for (kind, entries) in [
+            ("PROCESS-NAME", &route.processes),
+            ("DOMAIN-KEYWORD", &route.keywords),
+        ] {
+            for entry in clean_route_entries(entries) {
+                rules.push(format!("{kind},{entry},{target}"));
+            }
+        }
+        for domain in clean_route_entries(&route.domains).filter_map(normalize_domain) {
+            rules.push(format!("DOMAIN-SUFFIX,{domain},{target}"));
+        }
+    }
+
+    // 3. 定位上报必须在 Apple 国内子集之前拦截。
+    suffix_rules(&mut rules, EXPORT_ANTI_LOCATION_DOMAINS, "REJECT");
+    suffix_rules(&mut rules, EXPORT_CN_STUN_DOMAINS, "REJECT");
+    suffix_rules(&mut rules, EXPORT_OVERSEAS_STUN_DOMAINS, GROUP_LANDING);
+    rules.push(EXPORT_QUIC_BLOCK_RULE.into());
+
+    // 4. 海外小域、AI 和 GitHub 在全部布局中前置。
+    suffix_rules(&mut rules, EXPORT_PROXY_EXIT_DOMAINS, GROUP_LANDING);
+    suffix_rules(&mut rules, EXPORT_AI_CORE_DOMAINS, ai);
+    for (key, _) in EXPORT_AI_RULE_PROVIDERS {
+        rules.push(format!("RULE-SET,{key},{ai}"));
+    }
+    rules.push(format!("RULE-SET,github_domain,{github}"));
+    if !minimal {
+        let media = if standalone { proxy } else { GROUP_MEDIA };
+        let social = if standalone { proxy } else { GROUP_SOCIAL };
+        suffix_rules(&mut rules, EXPORT_MEDIA_DOMAINS, media);
+        rules.push(format!("RULE-SET,youtube_domain,{media}"));
+        rules.push(format!("RULE-SET,netflix_domain,{media}"));
+        rules.push(format!("RULE-SET,google_domain,{GROUP_GOOGLE}"));
+        rules.push(format!("RULE-SET,telegram_domain,{social}"));
+        rules.push(format!("RULE-SET,telegram_ip,{social},no-resolve"));
+    }
+
+    // 5–7. 受限直连、海外大集、国内大集，最后兜底。
+    suffix_rules(&mut rules, EXPORT_VENDOR_DIRECT_DOMAINS, "DIRECT");
+    rules.push("RULE-SET,apple_cn_domain,DIRECT".into());
+    rules.push("RULE-SET,microsoft_cn_domain,DIRECT".into());
+    if opts.include_cn_fallback_direct {
+        suffix_rules(&mut rules, CORE_CN_FALLBACK_DOMAINS, "DIRECT");
+    }
+    rules.push(format!("RULE-SET,proxy_domain,{proxy}"));
+    rules.push("RULE-SET,cn_domain,DIRECT".into());
+    rules.push("RULE-SET,cn_ip,DIRECT".into());
+    rules.push(format!("MATCH,{}", if minimal { GROUP_LANDING } else { GROUP_DEFAULT }));
+    dedupe_rules(rules)
 }
 
-fn render_dns_and_sniffer_yaml() -> String {
-    let mut out = String::new();
-    out.push_str("ipv6: false\n\n");
-    out.push_str("dns:\n  enable: true\n  ipv6: false\n  enhanced-mode: fake-ip\n");
-    out.push_str("  fake-ip-range: 198.18.0.1/16\n  fake-ip-filter-mode: blacklist\n");
-    out.push_str("  fake-ip-filter:\n    - \"rule-set:private_domain\"\n    - \"rule-set:cn_domain\"\n    - \"*.cn\"\n    - \"+.cn\"\n");
-    for d in EXPORT_CN_EXTRA_DIRECT_DOMAINS {
-        let _ = writeln!(out, "    - \"+.{d}\"");
+fn host_cidr(ip: &IpAddr) -> String {
+    let prefix = if ip.is_ipv4() { 32 } else { 128 };
+    format!("{ip}/{prefix}")
+}
+
+fn dns_settings() -> Value {
+    let mut filter: Vec<String> = EXPORT_FAKE_IP_FILTER_ENTRIES.iter().map(|s| s.to_string()).collect();
+    filter.extend(EXPORT_CN_EXTRA_DIRECT_DOMAINS.iter().map(|d| format!("+.{d}")));
+    json!({
+        "enable": true, "ipv6": false, "respect-rules": true,
+        "enhanced-mode": "fake-ip", "fake-ip-range": EXPORT_FAKE_IP_RANGE,
+        "fake-ip-filter-mode": "blacklist", "fake-ip-filter": filter,
+        "default-nameserver": EXPORT_DNS_BOOTSTRAP,
+        "proxy-server-nameserver": EXPORT_DNS_DOMESTIC,
+        "direct-nameserver": EXPORT_DNS_DOMESTIC,
+        "nameserver": EXPORT_DNS_OVERSEAS,
+    })
+}
+
+/// 显式保留顺序，避免 JSON 对象按键排序将 cn 通配提前。
+fn dns_policies() -> Vec<(String, &'static [&'static str])> {
+    let mut policies = vec![(format!("+.{EXPORT_GOOGLE_CN_DOMAIN}"), EXPORT_DNS_OVERSEAS)];
+    for key in EXPORT_DOMESTIC_DNS_POLICIES {
+        policies.push((key.to_string(), EXPORT_DNS_DOMESTIC));
     }
-    out.push_str("    - \"+.lan\"\n    - \"+.local\"\n    - \"localhost.ptlogin2.qq.com\"\n");
-    out.push_str("  default-nameserver:\n");
-    for ip in EXPORT_DNS_BOOTSTRAP {
-        let _ = writeln!(out, "    - {ip}");
+    for domain in EXPORT_CN_EXTRA_DIRECT_DOMAINS {
+        policies.push((format!("+.{domain}"), EXPORT_DNS_DOMESTIC));
     }
-    out.push_str("  direct-nameserver:\n");
-    for ep in EXPORT_DNS_DOMESTIC {
-        let _ = writeln!(out, "    - {ep}");
-    }
-    out.push_str("  nameserver:\n");
-    for ep in EXPORT_DNS_OVERSEAS {
-        let _ = writeln!(out, "    - {ep}");
+    policies
+}
+
+fn sniffer_settings(direct_ips: &[IpAddr], managed_ips: &[IpAddr]) -> Value {
+    let mut skip: Vec<_> = direct_ips.iter().chain(managed_ips).map(host_cidr).collect();
+    skip.extend(EXPORT_SNIFFER_SKIP_CIDRS.iter().map(|cidr| cidr.to_string()));
+    json!({
+        "enable": true, "force-dns-mapping": true, "parse-pure-ip": true,
+        "override-destination": false, "force-domain": EXPORT_SNIFFER_FORCE_DOMAINS,
+        "skip-domain": EXPORT_SNIFFER_SKIP_DOMAINS, "skip-dst-address": skip,
+        "sniff": {
+            "HTTP": {"ports": EXPORT_SNIFFER_HTTP_PORTS, "override-destination": true},
+            "TLS": {"ports": EXPORT_SNIFFER_TLS_PORTS},
+            "QUIC": {"ports": EXPORT_SNIFFER_TLS_PORTS},
+        }
+    })
+}
+
+fn render_dns_and_sniffer_yaml(direct_ips: &[IpAddr], managed_ips: &[IpAddr]) -> String {
+    let mut out = String::from("ipv6: false\n\ndns:\n");
+    let dns = dns_settings();
+    for (key, value) in dns.as_object().expect("DNS settings") {
+        if value.is_array() {
+            let _ = writeln!(out, "  {key}:");
+            out.push_str(&render_yaml_value(value, 4));
+        } else if let Some(s) = value.as_str() {
+            let _ = writeln!(out, "  {key}: {s}");
+        } else {
+            let _ = writeln!(out, "  {key}: {value}");
+        }
     }
     out.push_str("  nameserver-policy:\n");
-    out.push_str("    \"rule-set:cn_domain,private_domain\":\n");
-    for ep in EXPORT_DNS_DOMESTIC {
-        let _ = writeln!(out, "      - {ep}");
+    for (key, servers) in dns_policies() {
+        let _ = writeln!(out, "    {}: {}", json_str(&key), json!(servers));
     }
-    let extra_keys: String = EXPORT_CN_EXTRA_DIRECT_DOMAINS
-        .iter()
-        .map(|d| format!("+.{d}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    let _ = writeln!(out, "    \"{extra_keys}\":");
-    for ep in EXPORT_DNS_DOMESTIC {
-        let _ = writeln!(out, "      - {ep}");
-    }
-    out.push_str("\nsniffer:\n  enable: true\n  parse-pure-ip: true\n  override-destination: true\n");
-    out.push_str("  sniff:\n    HTTP:\n      ports: [80, 8080-8880]\n    TLS:\n      ports: [443, 8443]\n    QUIC:\n      ports: [443, 8443]\n");
-    out.push_str("  skip-dst-address:\n");
-    for cidr in EXPORT_SNIFFER_SKIP_CIDRS {
-        let _ = writeln!(out, "    - {cidr}");
-    }
+    out.push_str("\nsniffer:\n");
+    out.push_str(&render_yaml_value(&sniffer_settings(direct_ips, managed_ips), 2));
     out
 }
 
-fn render_rule_provider(key: &str, sub_path: &str, behavior: &str, mirror: &str) -> String {
-    format!(
-        "  {key}:\n    type: http\n    behavior: {behavior}\n    format: mrs\n    url: {}\n    path: ./ruleset/{key}.mrs\n    interval: 86400",
-        json_str(&format!("{mirror}/{sub_path}"))
-    )
+#[derive(Serialize)]
+struct RuleProvider {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    behavior: &'static str,
+    format: &'static str,
+    url: String,
+    path: String,
+    interval: u64,
 }
 
-fn collect_proxies(ctxs: &[ExportNodeCtx], opts: &ExportOptions, is_standalone: bool) -> (Vec<Value>, Vec<Value>, Vec<String>, Vec<String>) {
+fn rule_providers(opts: &ExportOptions, layout: Layout) -> BTreeMap<&'static str, RuleProvider> {
+    let mirror = resolve_mrs_mirror(&opts.mrs_mirror_id);
+    let mut specs = EXPORT_SHARED_RULE_PROVIDERS.to_vec();
+    specs.extend(EXPORT_AI_RULE_PROVIDERS.iter().map(|&(key, path)| (key, path, "domain")));
+    if layout != Layout::Minimal {
+        specs.extend_from_slice(EXPORT_SERVICE_RULE_PROVIDERS);
+    }
+    specs
+        .into_iter()
+        .map(|(key, path, behavior)| {
+            let provider = RuleProvider {
+                kind: "http",
+                behavior,
+                format: "mrs",
+                url: format!("{mirror}/{path}"),
+                path: format!("{EXPORT_RULE_CACHE_DIR}/{key}.mrs"),
+                interval: EXPORT_RULE_INTERVAL_SEC,
+            };
+            (key, provider)
+        })
+        .collect()
+}
+
+fn append_yaml_policy(
+    out: &mut String,
+    opts: &ExportOptions,
+    layout: Layout,
+    direct_ips: &[IpAddr],
+    managed_ips: &[IpAddr],
+    ops_target: &str,
+) {
+    out.push_str("rule-providers:\n");
+    for (key, provider) in rule_providers(opts, layout) {
+        let _ = writeln!(out,
+            "  {key}:\n    type: {}\n    behavior: {}\n    format: {}\n    url: {}\n    path: {}\n    interval: {}",
+            provider.kind, provider.behavior, provider.format, json_str(&provider.url), provider.path, provider.interval);
+    }
+    out.push_str("\nrules:\n");
+    for rule in export_rules(opts, layout, direct_ips, managed_ips, ops_target) {
+        let _ = writeln!(out, "  - {}", json_str(&rule));
+    }
+    out.push('\n');
+    out.push_str(&render_dns_and_sniffer_yaml(direct_ips, managed_ips));
+}
+
+fn collect_proxies(
+    ctxs: &[ExportNodeCtx],
+    opts: &ExportOptions,
+    is_standalone: bool,
+) -> (Vec<Value>, Vec<Value>, Vec<IpAddr>, Vec<IpAddr>) {
     let mut front_proxies = Vec::new();
     let mut direct_ips = Vec::new();
     let mut seen_ip = HashSet::new();
+    let mut collect_ip = |host: &str, ips: &mut Vec<IpAddr>| {
+        if let Ok(ip) = host.trim().parse::<IpAddr>() {
+            if seen_ip.insert(ip) {
+                ips.push(ip);
+            }
+        }
+    };
     let mut used_names = HashSet::new();
 
+    let mut next_suffix = BTreeMap::new();
     let mut unique_name = |base: String| -> String {
         if used_names.insert(base.clone()) {
             return base;
         }
-        for i in 2..999 {
-            let c = format!("{base}-{i}");
-            if used_names.insert(c.clone()) {
-                return c;
+        let suffix = next_suffix.entry(base.clone()).or_insert(2);
+        loop {
+            let candidate = format!("{base}-{suffix}");
+            *suffix += 1;
+            if used_names.insert(candidate.clone()) {
+                return candidate;
             }
         }
-        base
     };
 
     for f in &opts.front_ctxs {
         let name = unique_name(format!("前置-{}", if f.node_name.is_empty() { "Node" } else { &f.node_name }));
         front_proxies.push(build_proxy_object(f, &name, None));
-        if is_valid_ip(&f.host) && seen_ip.insert(f.host.clone()) {
-            direct_ips.push(f.host.clone());
-        }
+        collect_ip(&f.host, &mut direct_ips);
     }
 
     let mut landing_proxies = Vec::new();
@@ -561,7 +726,7 @@ fn collect_proxies(ctxs: &[ExportNodeCtx], opts: &ExportOptions, is_standalone: 
             "Node".to_string()
         };
         if is_standalone {
-            let dialer = if has_front { Some("前置代理") } else { None };
+            let dialer = if has_front { Some(GROUP_FRONT) } else { None };
             let suffix = if has_front { "(链式)" } else { "(直连)" };
             let name = unique_name(format!("落地-{base_label}{suffix}"));
             landing_proxies.push(build_proxy_object(l, &name, dialer));
@@ -572,33 +737,51 @@ fn collect_proxies(ctxs: &[ExportNodeCtx], opts: &ExportOptions, is_standalone: 
             let name_d = unique_name(format!("落地-{base_label}(直连)"));
             landing_proxies.push(build_proxy_object(l, &name_d, None));
             let name_c = unique_name(format!("落地-{base_label}(链式)"));
-            landing_proxies.push(build_proxy_object(l, &name_c, Some(DEFAULT_DIALER_PROXY)));
+            landing_proxies.push(build_proxy_object(l, &name_c, Some(GROUP_FRONT)));
         } else {
             let name = unique_name(format!("落地-{base_label}(链式)"));
-            landing_proxies.push(build_proxy_object(l, &name, Some("前置代理")));
+            landing_proxies.push(build_proxy_object(l, &name, Some(GROUP_FRONT)));
         }
-        if is_valid_ip(&l.host) && seen_ip.insert(l.host.clone()) {
-            managed_ips.push(l.host.clone());
-        }
+        collect_ip(&l.host, &mut managed_ips);
     }
     if opts.include_ops_channel && opts.include_all_managed_ips {
         for ip in &opts.extra_managed_ips {
-            if is_valid_ip(ip) && seen_ip.insert(ip.clone()) {
-                managed_ips.push(ip.clone());
-            }
+            collect_ip(ip, &mut managed_ips);
         }
     }
     (front_proxies, landing_proxies, direct_ips, managed_ips)
 }
 
+fn append_select(out: &mut String, name: &str, members: &[&str], use_airport: bool) {
+    let _ = writeln!(out, "  - name: {}\n    type: select\n    proxies:", json_str(name));
+    for member in members {
+        let _ = writeln!(out, "      - {}", json_str(member));
+    }
+    if use_airport {
+        let _ = writeln!(out, "    use:\n      - {EXPORT_FRONT_PROVIDER}");
+    }
+    out.push('\n');
+}
+
+fn append_landing_group(out: &mut String, names: &[String], auto_switch: bool, fallback: &str) {
+    let mut members: Vec<_> = names.iter().map(String::as_str).collect();
+    if auto_switch {
+        members.insert(0, GROUP_HOME_FALLBACK);
+    }
+    if members.is_empty() {
+        members.push(fallback);
+    }
+    append_select(out, GROUP_LANDING, &members, false);
+}
+
 /// 1. 生成全平台单文件离线配置（含机场订阅 + 可选直连前置 + 链式/直连落地）
 pub fn build_all_platform_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> String {
     let (front_list, landing_list, direct_ips, managed_ips) = collect_proxies(ctxs, opts, false);
-    let mirror = resolve_mrs_mirror(&opts.mrs_mirror_id);
+    let process_mode = json_str(process_mode(opts));
     let test_url = if opts.test_url.trim().is_empty() { MIHOMO_DELAY_TEST_URL } else { opts.test_url.trim() };
     let front_url = if opts.front_sub_url.trim().is_empty() { "REPLACE_WITH_FRONT_AIRPORT_SUB_URL" } else { opts.front_sub_url.trim() };
     let emit_ops = opts.include_ops_channel && !managed_ips.is_empty();
-    let ops_target = if emit_ops { "🔧 运维通道" } else { "前置代理" };
+    let ops_target = if emit_ops { GROUP_OPS } else { GROUP_FRONT };
 
     let mut exclude_parts = Vec::new();
     if opts.exclude_high_mult {
@@ -618,181 +801,93 @@ pub fn build_all_platform_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> 
     let landing_names: Vec<String> = landing_list.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect();
     let front_names: Vec<String> = front_list.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect();
 
-    let mut rules = Vec::new();
-    for ip in &direct_ips {
-        rules.push(format!("IP-CIDR,{ip}/32,DIRECT,no-resolve"));
-    }
-    for ip in &managed_ips {
-        rules.push(format!("IP-CIDR,{ip}/32,{ops_target},no-resolve"));
-    }
-    rules.push("RULE-SET,private_domain,DIRECT".into());
-    rules.push("RULE-SET,private_ip,DIRECT,no-resolve".into());
-    for d in normalize_domain_lines(&opts.custom_reject_domains) {
-        rules.push(format!("DOMAIN-SUFFIX,{d},REJECT"));
-    }
-    for d in normalize_domain_lines(&opts.custom_direct_domains) {
-        rules.push(format!("DOMAIN-SUFFIX,{d},DIRECT"));
-    }
-    for d in normalize_domain_lines(&opts.custom_exit_domains) {
-        rules.push(format!("DOMAIN-SUFFIX,{d},落地出口"));
-    }
-    rules.extend(shared_compatibility_rules());
-    rules.push(EXPORT_QUIC_BLOCK_RULE.into());
-    for r in &opts.app_routes {
-        let target = if r.target_mode == "airport" { "🚀 机场直出" } else if r.target_mode == "direct" { "DIRECT" } else { "落地出口" };
-        for p in &r.processes { rules.push(format!("PROCESS-NAME,{p},{target}")); }
-        for k in &r.keywords { rules.push(format!("DOMAIN-KEYWORD,{k},{target}")); }
-        for d in &r.domains { rules.push(format!("DOMAIN-SUFFIX,{d},{target}")); }
-    }
-    rules.extend(shared_service_rules("落地出口", "🤖 AI 服务"));
-    for (k, _) in EXPORT_AI_RULE_PROVIDERS {
-        rules.push(format!("RULE-SET,{k},🤖 AI 服务"));
-    }
-    for d in ["googlevideo.com", "youtube.com", "youtu.be", "ytimg.com", "ggpht.com"] {
-        rules.push(format!("DOMAIN-SUFFIX,{d},🎬 YouTube & 流媒体"));
-    }
-    rules.push("RULE-SET,youtube_domain,🎬 YouTube & 流媒体".into());
-    rules.push("RULE-SET,netflix_domain,🎬 YouTube & 流媒体".into());
-    rules.push("RULE-SET,google_domain,🔍 Google 服务".into());
-    rules.push("RULE-SET,github_domain,💻 GitHub & 开发".into());
-    rules.push("RULE-SET,telegram_domain,💬 Telegram & 社交".into());
-    rules.push("RULE-SET,telegram_ip,💬 Telegram & 社交,no-resolve".into());
-    rules.extend(build_tail_rules(opts.include_cn_fallback_direct, "🐟 漏网之鱼", "🐟 漏网之鱼"));
-    let final_rules = dedupe_rules(rules);
-
     let mut out = String::with_capacity(16_384);
-    out.push_str("# NodeDeck 纯 Rust 离线全平台配置\nmode: rule\nallow-lan: false\nlog-level: error\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:\n");
+    let _ = write!(out, "# NodeDeck 纯 Rust 离线全平台配置\nmode: rule\nallow-lan: false\nlog-level: error\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: {process_mode}\nkeep-alive-interval: {EXPORT_KEEP_ALIVE_INTERVAL_SEC}\nkeep-alive-idle: {EXPORT_KEEP_ALIVE_IDLE_SEC}\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:\n");
     for p in front_list.iter().chain(landing_list.iter()) {
         out.push_str(&render_proxy_yaml_block(p));
         out.push_str("\n\n");
     }
-    let _ = writeln!(out, "proxy-providers:\n  front_airport:\n    type: http\n    url: {}\n    path: ./proxies/front_airport.yaml\n    interval: 86400\n    proxy: DIRECT\n    header:\n      User-Agent:\n        - \"clash.meta/v1.19.34\"\n    exclude-filter: {}\n    override:\n      ip-version: ipv4-prefer\n    health-check:\n      enable: true\n      url: {}\n      interval: 600\n      lazy: true\n", json_str(front_url), json_str(&format!("(?i)(?:{INFO_FILTER_RE2})")), json_str(test_url));
+    let _ = writeln!(out, "proxy-providers:
+  {EXPORT_FRONT_PROVIDER}:
+    type: http
+    url: {}
+    path: {EXPORT_FRONT_CACHE_PATH}
+    interval: {EXPORT_FRONT_REFRESH_SEC}
+    proxy: DIRECT
+    header:
+      User-Agent:
+        - {}
+    exclude-filter: {}
+    override:
+      ip-version: ipv4-prefer
+    health-check:
+      enable: true
+      url: {}
+      interval: {EXPORT_FRONT_HEALTH_SEC}
+      lazy: true\n",
+        json_str(front_url), json_str(EXPORT_FRONT_USER_AGENT),
+        json_str(&format!("(?i)(?:{INFO_FILTER_RE2})")), json_str(test_url));
 
-    out.push_str("proxy-groups:\n  - name: \"前置代理\"\n    type: select\n    proxies:\n");
-    for n in &front_names { let _ = writeln!(out, "      - {}", json_str(n)); }
-    out.push_str("      - \"🛡️ 前置稳定\"\n      - \"⚡ 前置测速\"\n    use:\n      - front_airport\n\n");
+    out.push_str("proxy-groups:\n");
+    let mut fronts: Vec<_> = front_names.iter().map(String::as_str).collect();
+    fronts.extend([GROUP_STABLE, GROUP_FAST]);
+    append_select(&mut out, GROUP_FRONT, &fronts, true);
 
     let apac_line = if opts.prefer_apac { format!("\n    filter: {}", json_str(EXPORT_APAC_FILTER_RE2)) } else { String::new() };
     let excl_line = if !exclude_filter.is_empty() { format!("\n    exclude-filter: {}", json_str(&exclude_filter)) } else { String::new() };
-    let _ = writeln!(out, "  - name: \"🛡️ 前置稳定\"\n    type: fallback\n    url: {}\n    interval: {EXPORT_FALLBACK_INTERVAL_SEC}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n    use:\n      - front_airport{apac_line}{excl_line}\n", json_str(test_url));
-    let _ = writeln!(out, "  - name: \"⚡ 前置测速\"\n    type: url-test\n    url: {}\n    interval: 300\n    tolerance: 80\n    lazy: true\n    use:\n      - front_airport{apac_line}{excl_line}\n", json_str(test_url));
+    let _ = writeln!(out, "  - name: \"{GROUP_STABLE}\"\n    type: fallback\n    url: {}\n    interval: {EXPORT_FALLBACK_INTERVAL_SEC}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n    use:\n      - {EXPORT_FRONT_PROVIDER}{apac_line}{excl_line}\n", json_str(test_url));
+    let _ = writeln!(out, "  - name: \"{GROUP_FAST}\"\n    type: url-test\n    url: {}\n    interval: {EXPORT_URL_TEST_INTERVAL_SEC}\n    tolerance: {EXPORT_URL_TEST_TOLERANCE_MS}\n    lazy: true\n    use:\n      - {EXPORT_FRONT_PROVIDER}{apac_line}{excl_line}\n", json_str(test_url));
 
     if has_direct_fb {
-        out.push_str("  - name: \"🛡️ 家宽自动切换\"\n    type: fallback\n    proxies:\n");
+        let _ = write!(out, "  - name: \"{GROUP_HOME_FALLBACK}\"\n    type: fallback\n    proxies:\n");
         for n in &direct_landings { let _ = writeln!(out, "      - {}", json_str(n)); }
         let _ = writeln!(out, "    url: {}\n    interval: {EXPORT_FALLBACK_INTERVAL_SEC}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n", json_str(test_url));
     }
 
-    out.push_str("  - name: \"落地出口\"\n    type: select\n    proxies:\n");
-    if has_direct_fb { out.push_str("      - \"🛡️ 家宽自动切换\"\n"); }
-    if landing_names.is_empty() { out.push_str("      - \"前置代理\"\n"); }
-    for n in &landing_names { let _ = writeln!(out, "      - {}", json_str(n)); }
-    out.push('\n');
+    append_landing_group(&mut out, &landing_names, has_direct_fb, GROUP_FRONT);
 
     if emit_ops {
-        out.push_str("  - name: \"🔧 运维通道\"\n    type: select\n    proxies:\n      - DIRECT\n      - \"前置代理\"\n\n");
+        append_select(&mut out, GROUP_OPS, &["DIRECT", GROUP_FRONT], false);
     }
 
     let gen_order = if opts.default_outbound_mode == "airport" {
-        ["🚀 机场直出", "落地出口", "前置代理", "DIRECT"]
+        [GROUP_AIRPORT, GROUP_LANDING, GROUP_FRONT, "DIRECT"]
     } else {
-        ["落地出口", "🚀 机场直出", "前置代理", "DIRECT"]
+        [GROUP_LANDING, GROUP_AIRPORT, GROUP_FRONT, "DIRECT"]
     };
-    let use_airport = if opts.allow_group_airport_select { "    use:\n      - front_airport\n" } else { "" };
-
     for (gname, proxies) in [
-        ("🤖 AI 服务", &["落地出口", "🚀 机场直出", "前置代理"][..]),
-        ("🔍 Google 服务", &["落地出口", "🚀 机场直出", "前置代理"][..]),
-        ("🎬 YouTube & 流媒体", &gen_order[..]),
-        ("💬 Telegram & 社交", &gen_order[..]),
-        ("💻 GitHub & 开发", &gen_order[..]),
-        ("🐟 漏网之鱼", &gen_order[..]),
+        (GROUP_AI, &[GROUP_LANDING, GROUP_AIRPORT, GROUP_FRONT][..]),
+        (GROUP_GOOGLE, &[GROUP_LANDING, GROUP_AIRPORT, GROUP_FRONT][..]),
+        (GROUP_MEDIA, &gen_order[..]),
+        (GROUP_SOCIAL, &gen_order[..]),
+        (GROUP_GITHUB, &gen_order[..]),
+        (GROUP_DEFAULT, &gen_order[..]),
     ] {
-        let _ = writeln!(out, "  - name: {}\n    type: select\n    proxies:", json_str(gname));
-        for p in proxies {
-            if *p == "DIRECT" { out.push_str("      - DIRECT\n"); } else { let _ = writeln!(out, "      - {}", json_str(p)); }
-        }
-        out.push_str(use_airport);
-        out.push('\n');
+        append_select(&mut out, gname, proxies, opts.allow_group_airport_select);
     }
-    out.push_str("  - name: \"🚀 机场直出\"\n    type: select\n    proxies:\n      - \"🛡️ 前置稳定\"\n      - \"⚡ 前置测速\"\n      - \"落地出口\"\n      - DIRECT\n    use:\n      - front_airport\n\n");
+    append_select(&mut out, GROUP_AIRPORT, &[GROUP_STABLE, GROUP_FAST, GROUP_LANDING, "DIRECT"], true);
 
-    out.push_str("rule-providers:\n");
-    let mut providers: Vec<(&str, &str, &str)> = vec![
-        ("private_domain", "geosite/private.mrs", "domain"),
-        ("private_ip", "geoip/private.mrs", "ipcidr"),
-    ];
-    for (k, p) in EXPORT_AI_RULE_PROVIDERS { providers.push((k, p, "domain")); }
-    providers.extend([
-        ("google_domain", "geosite/google.mrs", "domain"),
-        ("youtube_domain", "geosite/youtube.mrs", "domain"),
-        ("netflix_domain", "geosite/netflix.mrs", "domain"),
-        ("github_domain", "geosite/github.mrs", "domain"),
-        ("telegram_domain", "geosite/telegram.mrs", "domain"),
-        ("telegram_ip", "geoip/telegram.mrs", "ipcidr"),
-        ("apple_domain", "geosite/apple.mrs", "domain"),
-        ("microsoft_domain", "geosite/microsoft.mrs", "domain"),
-        ("proxy_domain", "geosite/geolocation-!cn.mrs", "domain"),
-        ("cn_domain", "geosite/cn.mrs", "domain"),
-        ("cn_ip", "geoip/cn.mrs", "ipcidr"),
-    ]);
-    for (k, p, b) in providers {
-        out.push_str(&render_rule_provider(k, p, b, mirror));
-        out.push('\n');
-    }
-
-    out.push_str("\nrules:\n");
-    for r in &final_rules {
-        let _ = writeln!(out, "  - {}", json_str(r));
-    }
-    out.push('\n');
-    out.push_str(&render_dns_and_sniffer_yaml());
+    append_yaml_policy(&mut out, opts, Layout::AllPlatform, &direct_ips, &managed_ips, ops_target);
     out
 }
 
 /// 2. 生成纯自建无订阅独立配置（minimal / standard / dual_landing）
 pub fn build_standalone_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> String {
     let (front_list, landing_list, direct_ips, managed_ips) = collect_proxies(ctxs, opts, true);
-    let mirror = resolve_mrs_mirror(&opts.mrs_mirror_id);
+    let process_mode = json_str(process_mode(opts));
     let test_url = if opts.test_url.trim().is_empty() { MIHOMO_DELAY_TEST_URL } else { opts.test_url.trim() };
     let minimal = opts.standalone_layout == "minimal";
     let has_front = !front_list.is_empty();
     let emit_ops = opts.include_ops_channel && !managed_ips.is_empty();
-    let ops_target = if emit_ops { "🔧 运维通道" } else if has_front { "前置代理" } else { "DIRECT" };
+    let ops_target = if emit_ops { GROUP_OPS } else if has_front { GROUP_FRONT } else { "DIRECT" };
 
     let front_names: Vec<String> = front_list.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect();
     let landing_names: Vec<String> = landing_list.iter().filter_map(|p| p.get("name").and_then(Value::as_str).map(String::from)).collect();
     let dual = opts.standalone_layout == "dual_landing" && landing_names.len() >= 2;
     let has_direct_fb = !has_front && !dual && landing_names.len() >= 2;
 
-    let ai_target = if minimal { "落地出口" } else { "🤖 AI 服务" };
-    let gen_target = if minimal { "落地出口" } else { "🌐 日常代理" };
-    let match_target = if minimal { "落地出口" } else { "🐟 漏网之鱼" };
-
-    let mut rules = Vec::new();
-    for ip in &direct_ips { rules.push(format!("IP-CIDR,{ip}/32,DIRECT,no-resolve")); }
-    for ip in &managed_ips { rules.push(format!("IP-CIDR,{ip}/32,{ops_target},no-resolve")); }
-    rules.push("RULE-SET,private_domain,DIRECT".into());
-    rules.push("RULE-SET,private_ip,DIRECT,no-resolve".into());
-    for d in normalize_domain_lines(&opts.custom_reject_domains) { rules.push(format!("DOMAIN-SUFFIX,{d},REJECT")); }
-    for d in normalize_domain_lines(&opts.custom_direct_domains) { rules.push(format!("DOMAIN-SUFFIX,{d},DIRECT")); }
-    for d in normalize_domain_lines(&opts.custom_exit_domains) { rules.push(format!("DOMAIN-SUFFIX,{d},落地出口")); }
-    rules.extend(shared_compatibility_rules());
-    rules.push(EXPORT_QUIC_BLOCK_RULE.into());
-    rules.extend(shared_service_rules("落地出口", ai_target));
-    for (k, _) in EXPORT_AI_RULE_PROVIDERS { rules.push(format!("RULE-SET,{k},{ai_target}")); }
-    if !minimal {
-        rules.push("RULE-SET,google_domain,🔍 Google 服务".into());
-        rules.push(format!("RULE-SET,youtube_domain,{gen_target}"));
-        rules.push(format!("RULE-SET,github_domain,{gen_target}"));
-        rules.push(format!("RULE-SET,telegram_domain,{gen_target}"));
-        rules.push(format!("RULE-SET,telegram_ip,{gen_target},no-resolve"));
-    }
-    rules.extend(build_tail_rules(opts.include_cn_fallback_direct, gen_target, match_target));
-    let final_rules = dedupe_rules(rules);
-
     let mut out = String::with_capacity(12_288);
-    let _ = writeln!(out, "# NodeDeck 纯自建无订阅配置 · {}\nmode: rule\nallow-lan: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: off\nkeep-alive-interval: 30\nkeep-alive-idle: 15\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:", opts.standalone_layout);
+    let _ = writeln!(out, "# NodeDeck 纯自建无订阅配置 · {}\nmode: rule\nallow-lan: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: {process_mode}\nkeep-alive-interval: {EXPORT_KEEP_ALIVE_INTERVAL_SEC}\nkeep-alive-idle: {EXPORT_KEEP_ALIVE_IDLE_SEC}\ngeodata-mode: false\ngeodata-loader: memconservative\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:", opts.standalone_layout);
     for p in front_list.iter().chain(landing_list.iter()) {
         out.push_str(&render_proxy_yaml_block(p));
         out.push_str("\n\n");
@@ -801,101 +896,322 @@ pub fn build_standalone_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
     out.push_str("proxy-groups:\n");
     if has_front {
         if front_names.len() >= 2 {
-            out.push_str("  - name: \"🛡️ 自建前置自动切换\"\n    type: fallback\n    proxies:\n");
+            let _ = write!(out, "  - name: \"{GROUP_FRONT_FALLBACK}\"\n    type: fallback\n    proxies:\n");
             for n in &front_names { let _ = writeln!(out, "      - {}", json_str(n)); }
             let _ = writeln!(out, "    url: {}\n    interval: {EXPORT_FALLBACK_INTERVAL_SEC}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n", json_str(test_url));
         }
-        out.push_str("  - name: \"前置代理\"\n    type: select\n    proxies:\n");
-        if front_names.len() >= 2 { out.push_str("      - \"🛡️ 自建前置自动切换\"\n"); }
-        for n in &front_names { let _ = writeln!(out, "      - {}", json_str(n)); }
-        out.push('\n');
+        let mut fronts: Vec<_> = front_names.iter().map(String::as_str).collect();
+        if front_names.len() >= 2 {
+            fronts.insert(0, GROUP_FRONT_FALLBACK);
+        }
+        append_select(&mut out, GROUP_FRONT, &fronts, false);
     }
     if has_direct_fb {
-        out.push_str("  - name: \"🛡️ 家宽自动切换\"\n    type: fallback\n    proxies:\n");
+        let _ = write!(out, "  - name: \"{GROUP_HOME_FALLBACK}\"\n    type: fallback\n    proxies:\n");
         for n in &landing_names { let _ = writeln!(out, "      - {}", json_str(n)); }
         let _ = writeln!(out, "    url: {}\n    interval: {EXPORT_FALLBACK_INTERVAL_SEC}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n", json_str(test_url));
     }
-    out.push_str("  - name: \"落地出口\"\n    type: select\n    proxies:\n");
-    if has_direct_fb { out.push_str("      - \"🛡️ 家宽自动切换\"\n"); }
-    if landing_names.is_empty() {
-        out.push_str(if has_front { "      - \"前置代理\"\n" } else { "      - DIRECT\n" });
-    }
-    for n in &landing_names { let _ = writeln!(out, "      - {}", json_str(n)); }
-    out.push('\n');
+    let fallback = if has_front { GROUP_FRONT } else { "DIRECT" };
+    append_landing_group(&mut out, &landing_names, has_direct_fb, fallback);
 
     if !minimal {
-        let fb = if has_front { "\"前置代理\"" } else { "DIRECT" };
-        let _ = writeln!(out, "  - name: \"🤖 AI 服务\"\n    type: select\n    proxies:\n      - \"落地出口\"\n      - {fb}\n");
-        let _ = writeln!(out, "  - name: \"🔍 Google 服务\"\n    type: select\n    proxies:\n      - \"落地出口\"\n      - {fb}\n");
-        let _ = writeln!(out, "  - name: \"🌐 日常代理\"\n    type: select\n    proxies:");
-        if dual { let _ = writeln!(out, "      - {}", json_str(&landing_names[1])); }
-        let _ = writeln!(out, "      - \"落地出口\"\n      - {fb}\n");
-        let _ = writeln!(out, "  - name: \"🐟 漏网之鱼\"\n    type: select\n    proxies:\n      - \"🌐 日常代理\"\n      - \"落地出口\"\n      - {fb}\n");
+        for name in [GROUP_AI, GROUP_GOOGLE] {
+            append_select(&mut out, name, &[GROUP_LANDING, fallback], false);
+        }
+        let mut daily = vec![GROUP_LANDING, fallback];
+        if dual {
+            daily.insert(0, &landing_names[1]);
+        }
+        append_select(&mut out, GROUP_DAILY, &daily, false);
+        append_select(&mut out, GROUP_DEFAULT, &[GROUP_DAILY, GROUP_LANDING, fallback], false);
     }
     if emit_ops {
-        let alt = if has_front { "\"前置代理\"" } else { "\"落地出口\"" };
-        let _ = writeln!(out, "  - name: \"🔧 运维通道\"\n    type: select\n    proxies:\n      - DIRECT\n      - {alt}\n");
+        let alt = if has_front { GROUP_FRONT } else { GROUP_LANDING };
+        append_select(&mut out, GROUP_OPS, &["DIRECT", alt], false);
     }
 
-    out.push_str("rule-providers:\n");
-    let mut providers: Vec<(&str, &str, &str)> = vec![
-        ("private_domain", "geosite/private.mrs", "domain"),
-        ("private_ip", "geoip/private.mrs", "ipcidr"),
-    ];
-    for (k, p) in EXPORT_AI_RULE_PROVIDERS { providers.push((k, p, "domain")); }
-    providers.extend([
-        ("apple_domain", "geosite/apple.mrs", "domain"),
-        ("microsoft_domain", "geosite/microsoft.mrs", "domain"),
-        ("proxy_domain", "geosite/geolocation-!cn.mrs", "domain"),
-        ("cn_domain", "geosite/cn.mrs", "domain"),
-        ("cn_ip", "geoip/cn.mrs", "ipcidr"),
-    ]);
-    if !minimal {
-        providers.extend([
-            ("google_domain", "geosite/google.mrs", "domain"),
-            ("youtube_domain", "geosite/youtube.mrs", "domain"),
-            ("github_domain", "geosite/github.mrs", "domain"),
-            ("telegram_domain", "geosite/telegram.mrs", "domain"),
-            ("telegram_ip", "geoip/telegram.mrs", "ipcidr"),
-        ]);
-    }
-    for (k, p, b) in providers {
-        out.push_str(&render_rule_provider(k, p, b, mirror));
-        out.push('\n');
-    }
-    out.push_str("\nrules:\n");
-    for r in &final_rules { let _ = writeln!(out, "  - {}", json_str(r)); }
-    out.push('\n');
-    out.push_str(&render_dns_and_sniffer_yaml());
+    append_yaml_policy(&mut out, opts, if minimal { Layout::Minimal } else { Layout::Standalone }, &direct_ips, &managed_ips, ops_target);
     out
 }
+
+// 成品门禁核对整段覆写，避免在白名单复制与最终赋值之间混入旧订阅字段。
+const BETTBOX_DNS_OVERRIDE: &str = r#"  const policy = {};
+  for (const [key, servers] of member.dnsPolicies) policy[key] = servers;
+  const preservedDns = {};
+  const sourceDns = config.dns;
+  if (sourceDns && typeof sourceDns === "object" &&
+      Object.prototype.toString.call(sourceDns) === "[object Object]") {
+    for (const key of member.preservedDnsKeys) {
+      if (Object.prototype.hasOwnProperty.call(sourceDns, key) && sourceDns[key] !== undefined) {
+        preservedDns[key] = sourceDns[key];
+      }
+    }
+  }
+  config.dns = Object.assign(preservedDns, member.dns, { "nameserver-policy": policy });
+"#;
+
+// 静态成员随配置序列化，脚本只需补入原订阅的节点、provider 和拨号依赖。
+fn bettbox_groups(fronts: &[Value], landings: &[Value], airport_first: bool, ops: bool) -> Vec<Value> {
+    let names = |nodes: &[Value]| nodes.iter().map(|p| p["name"].clone()).collect::<Vec<_>>();
+    let mut exits = names(landings);
+    if exits.is_empty() {
+        exits.push(json!(GROUP_FRONT));
+    }
+    let mut groups = vec![
+        json!({"name": GROUP_FRONT, "type": "select", "proxies": names(fronts)}),
+        json!({"name": GROUP_LANDING, "type": "select", "proxies": exits}),
+    ];
+    for name in [GROUP_AI, GROUP_GOOGLE] {
+        groups.push(json!({"name": name, "type": "select", "proxies": [GROUP_LANDING, GROUP_FRONT]}));
+    }
+    let general = if airport_first {
+        [GROUP_FRONT, GROUP_LANDING, "DIRECT"]
+    } else {
+        [GROUP_LANDING, GROUP_FRONT, "DIRECT"]
+    };
+    for name in [GROUP_MEDIA, GROUP_SOCIAL, GROUP_GITHUB, GROUP_DEFAULT] {
+        groups.push(json!({"name": name, "type": "select", "proxies": general}));
+    }
+    if ops {
+        groups.push(json!({"name": GROUP_OPS, "type": "select", "proxies": ["DIRECT", GROUP_FRONT]}));
+    }
+    groups
+}
+
+const BETTBOX_RULE_PROVIDER_OVERRIDE: &str = r#"  function isRetiredProvider(key, provider) {
+    const paths = [provider?.url, provider?.path]
+      .filter(value => typeof value === "string")
+      .map(value => "/" + value.split(/[?#]/, 1)[0].replace(/\\/g, "/").replace(/\/+$/, ""));
+    return member.cnOnlyVendors.some(vendor =>
+      key === vendor + "_domain" || paths.some(path =>
+        path.endsWith("/geosite/" + vendor + ".mrs") || path.endsWith("/" + vendor + "_domain.mrs")));
+  }
+  const retainedRules = Object.entries(config["rule-providers"] || {})
+    .filter(([key, provider]) => !isRetiredProvider(key, provider));
+  config["rule-providers"] = { ...Object.fromEntries(retainedRules), ...member["rule-providers"] };
+"#;
+
+const BETTBOX_PROXY_OVERRIDE: &str = r#"  const injected = [...member.frontNodes, ...member.landingNodes];
+  const groups = member["proxy-groups"].map(g => ({ ...g, proxies: g.proxies.slice() }));
+  const occupied = new Set([...groups, ...injected].map(item => item.name));
+  for (const name of member.builtinTargets) occupied.add(name);
+  const nextSuffix = new Map();
+  function allocate(name, prefix) {
+    let candidate = name;
+    if (occupied.has(name)) {
+      const base = prefix + name;
+      let suffix = nextSuffix.get(base) || 1;
+      do {
+        candidate = suffix === 1 ? base : base + "-" + suffix;
+        suffix++;
+      } while (occupied.has(candidate));
+      nextSuffix.set(base, suffix);
+    }
+    occupied.add(candidate);
+    return candidate;
+  }
+
+  // 忽略对象键顺序，数组顺序和所有可序列化字段均参与比较。
+  function signature(node) {
+    return JSON.stringify(node, (_, value) => {
+      if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+      const sorted = Object.create(null);
+      for (const key of Object.keys(value).sort()) sorted[key] = value[key];
+      return sorted;
+    });
+  }
+  // 仅完整产物允许剥离前缀，单个等价节点也可能承载原订阅的拨号链。
+  const inputProxies = Array.isArray(config.proxies) ? config.proxies : [];
+  const inputGroups = Array.isArray(config["proxy-groups"]) ? config["proxy-groups"] : [];
+  const isReentry = inputProxies.length >= injected.length &&
+    injected.every((p, i) => signature(inputProxies[i]) === signature(p)) &&
+    inputGroups.length >= groups.length &&
+    groups.every((g, i) => inputGroups[i]?.name === g.name &&
+      (i === 0 || signature(inputGroups[i]) === signature(g))) &&
+    Array.isArray(config.rules) && signature(config.rules) === signature(member.rules);
+  const rawExisting = isReentry ? inputProxies.slice(injected.length) : inputProxies.filter(p => p && p.name);
+  const originalGroupList = isReentry ? inputGroups.slice(groups.length) : inputGroups;
+  const proxyRenameMap = new Map();
+  const existing = rawExisting.map(p => {
+    const name = allocate(p.name, "原订阅-");
+    // 重名节点均保留，按名引用指向首个定义。
+    if (!proxyRenameMap.has(p.name)) proxyRenameMap.set(p.name, name);
+    return { ...p, name };
+  });
+
+  const providers = config["proxy-providers"];
+  const hasProviders = Object.prototype.toString.call(providers) === "[object Object]";
+  const nextProviders = { ...(hasProviders ? providers : {}), ...member["proxy-providers"] };
+  const providerNames = Object.keys(nextProviders);
+  for (const key of providerNames) {
+    const copy = { ...nextProviders[key] };
+    if (copy.override) copy.override = { ...copy.override };
+    nextProviders[key] = copy;
+  }
+  if (hasProviders || providerNames.length) config["proxy-providers"] = nextProviders;
+  const front = groups[0];
+  const fronts = [...front.proxies, ...existing.map(p => p.name)];
+  if (providerNames.length) front.use = providerNames;
+  if (fronts.length) front.proxies = fronts;
+  else if (providerNames.length) delete front.proxies;
+  else front.proxies = ["DIRECT"];
+
+  const originals = new Map();
+  for (const g of originalGroupList) {
+    if (g && g.name && !originals.has(g.name)) originals.set(g.name, g);
+  }
+  const groupRenameMap = new Map();
+  const dependencies = [];
+  function enqueue(name) {
+    if (!originals.has(name) || groupRenameMap.has(name)) return;
+    groupRenameMap.set(name, allocate(name, "原订阅组-"));
+    dependencies.push(originals.get(name));
+  }
+  // 记录副本上的引用位置，闭包完成后再统一消歧。
+  const references = [];
+  function track(owner, key) {
+    const name = owner?.[key];
+    if (typeof name !== "string" || !name) return;
+    enqueue(name);
+    references.push([owner, key]);
+  }
+  for (const p of existing) track(p, "dialer-proxy");
+  for (const provider of Object.values(nextProviders)) {
+    track(provider, "proxy");
+    track(provider.override, "dialer-proxy");
+  }
+  // 每个原组最多入队一次，遍历上界为原组数。
+  for (let i = 0; i < dependencies.length; i++) {
+    const members = dependencies[i].proxies;
+    if (Array.isArray(members)) members.forEach(enqueue);
+  }
+  function resolve(name) {
+    return groupRenameMap.get(name) || proxyRenameMap.get(name) || name;
+  }
+  for (const [owner, key] of references) {
+    const target = resolve(owner[key]);
+    if (!occupied.has(target)) throw new Error("无效的 " + key + ": " + target);
+    owner[key] = target;
+  }
+  for (const g of dependencies) {
+    const copy = { ...g, name: groupRenameMap.get(g.name) };
+    if (Array.isArray(g.proxies)) {
+      copy.proxies = g.proxies.map(name => {
+        const target = resolve(name);
+        // 原组与自己的成员节点同名时，避免改写为组自身。
+        return target === copy.name && proxyRenameMap.has(name) ? proxyRenameMap.get(name) : target;
+      });
+    }
+    groups.push(copy);
+  }
+  config.proxies = [...injected, ...existing];
+  config["proxy-groups"] = groups;
+
+  // 以对象为顶点，provider 与节点可同名。内置目标没有出边。
+  const nodes = new Map([...config.proxies, ...groups].map(item => [item.name, item]));
+  const graph = new Map();
+  function targets(names) {
+    const edges = [];
+    for (const name of names) {
+      if (!name || member.builtinTargets.includes(name)) continue;
+      if (!nodes.has(name)) throw new Error("无效的代理目标: " + name);
+      edges.push(nodes.get(name));
+    }
+    return edges;
+  }
+  for (const p of config.proxies) graph.set(p, targets([p["dialer-proxy"]]));
+  for (const provider of Object.values(nextProviders)) {
+    graph.set(provider, targets([provider.proxy, provider.override?.["dialer-proxy"]]));
+  }
+  for (const g of groups) {
+    const edges = targets(g.proxies || []);
+    for (const key of g.use || []) {
+      if (!Object.prototype.hasOwnProperty.call(nextProviders, key)) {
+        throw new Error("无效的 proxy-provider: " + key);
+      }
+      edges.push(nextProviders[key]);
+    }
+    graph.set(g, edges);
+  }
+  // 闭包外的组没有来自输出图的入边，仍须拒绝它们之间自带的环。
+  for (const [name, group] of originals) {
+    if (groupRenameMap.has(name)) continue;
+    const edges = [];
+    for (const target of group.proxies || []) {
+      if (target === name && proxyRenameMap.has(target)) continue;
+      if (originals.has(target) && !groupRenameMap.has(target)) edges.push(originals.get(target));
+    }
+    graph.set(group, edges);
+  }
+  // 显式栈避免长链耗尽宿主调用栈。未着色为 0，栈中为 1，完成为 2。
+  const colors = new Map();
+  for (const root of graph.keys()) {
+    if (colors.has(root)) continue;
+    const stack = [{ node: root, index: 0 }];
+    colors.set(root, 1);
+    while (stack.length) {
+      const frame = stack[stack.length - 1];
+      const edges = graph.get(frame.node);
+      if (frame.index === edges.length) {
+        colors.set(frame.node, 2);
+        stack.pop();
+        continue;
+      }
+      const next = edges[frame.index++];
+      if (colors.get(next) === 1) throw new Error("检测到代理循环依赖");
+      if (!colors.has(next)) {
+        colors.set(next, 1);
+        stack.push({ node: next, index: 0 });
+      }
+    }
+  }
+"#;
 
 /// 3. 生成 Bettbox / Clash Verge Rev 万能覆写脚本 (.js)
 pub fn build_bettbox_universal_js(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> String {
     let (front_list, landing_list, direct_ips, managed_ips) = collect_proxies(ctxs, opts, false);
-    let mirror = resolve_mrs_mirror(&opts.mrs_mirror_id);
-    let test_url = if opts.test_url.trim().is_empty() { MIHOMO_DELAY_TEST_URL } else { opts.test_url.trim() };
+    let emit_ops = opts.include_ops_channel && !managed_ips.is_empty();
+    let ops_target = if emit_ops { GROUP_OPS } else { GROUP_FRONT };
+    let groups = bettbox_groups(&front_list, &landing_list, opts.default_outbound_mode == "airport", emit_ops);
     let member_cfg = json!({
-        "directFrontIps": direct_ips,
-        "managedServerIps": managed_ips,
         "frontNodes": front_list,
         "landingNodes": landing_list,
-        "excludeHighMult": opts.exclude_high_mult,
-        "customExclude": opts.custom_exclude,
-        "defaultOutboundMode": opts.default_outbound_mode,
-        "testUrl": test_url,
-        "mrsMirror": mirror,
-        "compatibilityRules": shared_compatibility_rules(),
-        "serviceRules": shared_service_rules("落地出口", "🤖 AI 服务"),
-        "quicBlockRule": EXPORT_QUIC_BLOCK_RULE,
-        "cnFallbackDomains": if opts.include_cn_fallback_direct { CORE_CN_FALLBACK_DOMAINS } else { &[] },
-        "extraDirectDomains": EXPORT_CN_EXTRA_DIRECT_DOMAINS,
-        "snifferSkipCidrs": EXPORT_SNIFFER_SKIP_CIDRS,
+        "proxy-groups": groups,
+        "builtinTargets": EXPORT_BUILTIN_TARGETS,
+        "cnOnlyVendors": EXPORT_CN_ONLY_VENDORS,
+        "processMode": process_mode(opts),
+        "rule-providers": rule_providers(opts, Layout::Bettbox),
+        "rules": export_rules(opts, Layout::Bettbox, &direct_ips, &managed_ips, ops_target),
+        "dns": dns_settings(),
+        "preservedDnsKeys": EXPORT_BETTBOX_PRESERVED_DNS_KEYS,
+        "dnsPolicies": dns_policies(),
+        "sniffer": sniffer_settings(&direct_ips, &managed_ips),
     });
-    format!(
-        "// NodeDeck 万能覆写脚本（Bettbox / Clash Verge Rev / FlClash）\nconst MEMBER_CONFIG = {};\n\nfunction main(config) {{\n  config = config || {{}};\n  config.ipv6 = false;\n  config.dns = Object.assign({{}}, config.dns || {{}}, {{\n    enable: true, ipv6: false, \"enhanced-mode\": \"fake-ip\", \"fake-ip-filter-mode\": \"blacklist\",\n    \"fake-ip-filter\": [\"rule-set:private_domain\", \"rule-set:cn_domain\", \"*.cn\", \"+.cn\", ...MEMBER_CONFIG.extraDirectDomains.map((d) => \"+.\" + d), \"+.lan\", \"+.local\"],\n  }});\n  const existing = (config.proxies || []).filter((p) => p && p.name);\n  const injectNames = new Set([...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes].map((p) => p.name));\n  config.proxies = [...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes, ...existing.filter((p) => !injectNames.has(p.name))];\n  const airportNames = existing.filter((p) => !injectNames.has(p.name)).map((p) => p.name);\n  const frontNames = [...MEMBER_CONFIG.frontNodes.map((p) => p.name), ...airportNames];\n  const landingNames = MEMBER_CONFIG.landingNodes.map((p) => p.name);\n  config[\"proxy-groups\"] = [\n    {{ name: \"前置代理\", type: \"select\", proxies: frontNames.length ? frontNames : [\"DIRECT\"] }},\n    {{ name: \"落地出口\", type: \"select\", proxies: landingNames.length ? landingNames : [\"前置代理\"] }},\n    {{ name: \"🤖 AI 服务\", type: \"select\", proxies: [\"落地出口\", \"前置代理\"] }},\n    {{ name: \"🐟 漏网之鱼\", type: \"select\", proxies: MEMBER_CONFIG.defaultOutboundMode === \"airport\" ? [\"前置代理\", \"落地出口\", \"DIRECT\"] : [\"落地出口\", \"前置代理\", \"DIRECT\"] }},\n  ];\n  config.rules = [\n    ...MEMBER_CONFIG.directFrontIps.map((ip) => \"IP-CIDR,\" + ip + \"/32,DIRECT,no-resolve\"),\n    ...MEMBER_CONFIG.managedServerIps.map((ip) => \"IP-CIDR,\" + ip + \"/32,前置代理,no-resolve\"),\n    ...MEMBER_CONFIG.compatibilityRules,\n    MEMBER_CONFIG.quicBlockRule,\n    ...MEMBER_CONFIG.serviceRules,\n    ...MEMBER_CONFIG.cnFallbackDomains.map((d) => \"DOMAIN-SUFFIX,\" + d + \",DIRECT\"),\n    \"RULE-SET,cn_domain,DIRECT\",\n    \"RULE-SET,cn_ip,DIRECT\",\n    \"MATCH,🐟 漏网之鱼\",\n  ];\n  return config;\n}}\n",
-        serde_json::to_string_pretty(&member_cfg).unwrap_or_default()
-    )
+    let mut out = String::from(
+        "// NodeDeck 万能覆写脚本（Bettbox / Clash Verge Rev / FlClash）\nconst MEMBER_CONFIG = ",
+    );
+    out.push_str(&serde_json::to_string_pretty(&member_cfg).expect("JSON configuration"));
+    out.push_str(
+        r#";
+
+function main(config) {
+  config = { ...config };
+  const member = MEMBER_CONFIG;
+  config.ipv6 = false;
+  config["find-process-mode"] = member.processMode;
+"#,
+    );
+    out.push_str(BETTBOX_RULE_PROVIDER_OVERRIDE);
+    out.push_str(BETTBOX_DNS_OVERRIDE);
+    out.push_str("  config.sniffer = member.sniffer;\n");
+    out.push_str(BETTBOX_PROXY_OVERRIDE);
+    out.push_str(
+        r#"  config.rules = member.rules.slice();
+  return config;
+}
+"#,
+    );
+    out
 }
 
 /// 导出前草稿校验（正则合法性、Go RE2 禁前瞻、必填字段）
@@ -931,35 +1247,400 @@ pub fn validate_export_draft(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> Ex
     }
 }
 
-/// 生成成品结构自检护栏（拦截 Tab、双层 IPv6 泄漏、国内直连顺序倒置等）
-pub fn lint_generated_export(content: &str, format: &str) -> ExportValidation {
-    let mut errors = Vec::new();
-    let warnings = Vec::new();
-    if content.trim().is_empty() {
-        errors.push("导出内容为空".into());
+/// 仅解析本生成器的顶层 YAML 段，避免节点名称、注释或 DNS 文本冒充规则。
+fn yaml_section<'a>(content: &'a str, header: &str) -> impl Iterator<Item = &'a str> {
+    content
+        .split_once(header)
+        .map_or("", |(_, rest)| rest)
+        .lines()
+        .take_while(|line| line.is_empty() || line.starts_with(' '))
+        .filter(|line| !line.trim().is_empty())
+}
+
+fn lint_rule_order(rules: &[String], errors: &mut Vec<String>) {
+    // 顺序只看顶层匹配项，QUIC 的 NOT/OR 中也会引用同名国内集。
+    let mut positions = BTreeMap::new();
+    for (index, rule) in rules.iter().enumerate() {
+        let mut fields = rule.split(',');
+        if let (Some(kind @ ("DOMAIN-SUFFIX" | "RULE-SET")), Some(key)) = (fields.next(), fields.next()) {
+            positions.entry((kind, key)).or_insert(index);
+        }
     }
-    if format != "bettbox_js" {
-        if content.contains('\t') {
-            errors.push("YAML 包含非法 Tab 缩进".into());
+    let mut require = |kind, key| {
+        let pos = positions.get(&(kind, key)).copied();
+        if pos.is_none() {
+            errors.push(format!("缺少关键规则 {kind},{key}"));
         }
-        if !content.contains("ipv6: false") {
-            errors.push("缺少顶层/DNS 双层 ipv6: false 护栏".into());
+        pos
+    };
+    let location = require("DOMAIN-SUFFIX", EXPORT_APPLE_LOCATION_DOMAIN);
+    let google = require("DOMAIN-SUFFIX", EXPORT_GOOGLE_CN_DOMAIN);
+    let github = require("RULE-SET", "github_domain");
+    let proxy = require("RULE-SET", "proxy_domain");
+    let apple = require("RULE-SET", "apple_cn_domain");
+    let microsoft = require("RULE-SET", "microsoft_cn_domain");
+    let cn = require("RULE-SET", "cn_domain");
+    let cn_ip = require("RULE-SET", "cn_ip");
+    let mut before = |first: Option<usize>, name: &str, second: Option<usize>, other: &str| {
+        if matches!((first, second), (Some(a), Some(b)) if a >= b) {
+            errors.push(format!("规则顺序错误：{name} 必须先于 {other}"));
         }
-        if !content.contains("fake-ip-filter-mode: blacklist") {
-            errors.push("缺少 fake-ip-filter-mode: blacklist".into());
-        }
-        if let (Some(cn_pos), Some(proxy_pos)) = (content.find("DOMAIN-SUFFIX,fenbi.com,DIRECT"), content.find("RULE-SET,proxy_domain,")) {
-            if cn_pos > proxy_pos {
-                errors.push("国内直连兜底规则落在了 proxy_domain 之后".into());
+    };
+    before(location, EXPORT_APPLE_LOCATION_DOMAIN, apple, "apple_cn_domain");
+    for (pos, key) in [(apple, "apple_cn_domain"), (microsoft, "microsoft_cn_domain"), (cn, "cn_domain")] {
+        before(google, EXPORT_GOOGLE_CN_DOMAIN, pos, key);
+        before(github, "github_domain", pos, key);
+    }
+    before(proxy, "proxy_domain", cn, "cn_domain");
+    before(proxy, "proxy_domain", cn_ip, "cn_ip");
+    for domain in CORE_CN_FALLBACK_DOMAINS {
+        let pos = positions.get(&("DOMAIN-SUFFIX", domain)).copied();
+        before(pos, domain, proxy, "proxy_domain");
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct ExportRefs {
+    name: String,
+    #[serde(rename = "dialer-proxy")]
+    dialer: Option<String>,
+    #[serde(default)]
+    proxies: Vec<String>,
+    #[serde(default, rename = "use")]
+    uses: Vec<String>,
+}
+
+fn yaml_string(raw: &str) -> String {
+    let raw = raw.trim();
+    serde_json::from_str(raw).unwrap_or_else(|_| raw.trim_matches('\'').to_owned())
+}
+
+// 生成器使用块列表，兼容单项和行内静态列表。
+fn yaml_members(raw: &str) -> Vec<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    if let Some(items) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return serde_json::from_str(raw).unwrap_or_else(|_| {
+            items.split(',').filter(|s| !s.trim().is_empty()).map(yaml_string).collect()
+        });
+    }
+    vec![yaml_string(raw)]
+}
+
+fn yaml_refs(content: &str, section: &str) -> Vec<ExportRefs> {
+    let mut entries = Vec::new();
+    let mut list = "";
+    for line in yaml_section(content, section) {
+        if let Some(name) = line.strip_prefix("  - name: ") {
+            entries.push(ExportRefs { name: yaml_string(name), ..Default::default() });
+            list = "";
+        } else if let Some(entry) = entries.last_mut() {
+            if let Some(member) = line.strip_prefix("      - ") {
+                match list {
+                    "proxies" => entry.proxies.push(yaml_string(member)),
+                    "use" => entry.uses.push(yaml_string(member)),
+                    _ => {}
+                }
+            } else if let Some((field, value)) = line.strip_prefix("    ").and_then(|s| s.split_once(':')) {
+                list = field;
+                match field {
+                    "dialer-proxy" => entry.dialer = Some(yaml_string(value)),
+                    "proxies" => entry.proxies.extend(yaml_members(value)),
+                    "use" => entry.uses.extend(yaml_members(value)),
+                    _ => {}
+                }
             }
         }
-    } else if !content.contains("config.ipv6 = false") {
-        errors.push("Bettbox 覆写脚本缺少强制关闭 IPv6".into());
     }
-    ExportValidation {
-        ok: errors.is_empty(),
-        errors,
-        warnings,
-        node_count: 0,
+    entries
+}
+
+// 显式栈三色 DFS，按出边下标续遍，长链也只占用堆内存。
+fn has_proxy_cycle(graph: &[Vec<usize>]) -> bool {
+    let mut colors = vec![0u8; graph.len()];
+    let mut stack = Vec::new();
+    for root in 0..graph.len() {
+        if colors[root] != 0 {
+            continue;
+        }
+        colors[root] = 1;
+        stack.push((root, 0));
+        while let Some((node, index)) = stack.last_mut() {
+            let Some(&next) = graph[*node].get(*index) else {
+                colors[*node] = 2;
+                stack.pop();
+                continue;
+            };
+            *index += 1;
+            match colors[next] {
+                1 => return true,
+                0 => {
+                    colors[next] = 1;
+                    stack.push((next, 0));
+                }
+                _ => {}
+            }
+        }
     }
+    false
+}
+
+fn lint_references(
+    proxies: &[ExportRefs],
+    groups: &[ExportRefs],
+    rules: &[String],
+    providers: &HashSet<&str>,
+    proxy_providers: &HashSet<String>,
+    errors: &mut Vec<String>,
+) {
+    let mut names = HashMap::new();
+    let mut graph = vec![Vec::new(); proxies.len() + groups.len()];
+    for (i, item) in proxies.iter().chain(groups).enumerate() {
+        if item.name.is_empty() || names.insert(item.name.as_str(), i).is_some() {
+            errors.push(format!("节点或策略组名称为空或重复：{}", item.name));
+        }
+    }
+    for (i, proxy) in proxies.iter().enumerate() {
+        if let Some(target) = &proxy.dialer {
+            if let Some(&next) = names.get(target.as_str()) {
+                graph[i].push(next);
+            } else if !EXPORT_BUILTIN_TARGETS.contains(&target.as_str()) {
+                errors.push(format!("节点 {} 的 dialer-proxy 引用无效：{target}", proxy.name));
+            }
+        }
+    }
+    let group_names: HashSet<_> = groups.iter().map(|g| g.name.as_str()).collect();
+    for (i, group) in groups.iter().enumerate() {
+        for member in &group.proxies {
+            if let Some(&next) = names.get(member.as_str()) {
+                graph[proxies.len() + i].push(next);
+            } else if !EXPORT_BUILTIN_TARGETS.contains(&member.as_str()) {
+                errors.push(format!("策略组 {} 的静态成员引用无效：{member}", group.name));
+            }
+        }
+        for key in &group.uses {
+            if !proxy_providers.contains(key) {
+                errors.push(format!("策略组 {} 的 use 引用 {key} 未在 proxy-providers 中定义", group.name));
+            }
+        }
+    }
+    if has_proxy_cycle(&graph) {
+        errors.push("检测到代理循环依赖".into());
+    }
+    let mut missing = HashSet::new();
+    for rule in rules {
+        let body = rule.strip_suffix(",no-resolve").unwrap_or(rule);
+        let target = body.rsplit_once(',').map_or("", |(_, name)| name.trim());
+        if !EXPORT_BUILTIN_TARGETS.contains(&target) && !group_names.contains(target) {
+            errors.push(format!("规则目标未定义：{target}"));
+        }
+        // 逐一读取每个子表达式的首个字段，兼容任意深度的 AND / OR / NOT。
+        for part in rule.split('(') {
+            if let Some(rest) = part.trim_start().strip_prefix("RULE-SET,") {
+                let key = rest.split([',', ')']).next().unwrap_or_default().trim();
+                lint_retired_provider(key, errors);
+                if !providers.contains(key) && missing.insert(key) {
+                    errors.push(format!("RULE-SET,{key} 未在 rule-providers 中定义"));
+                }
+            }
+        }
+    }
+    lint_rule_order(rules, errors);
+}
+
+fn lint_retired_provider(value: &str, errors: &mut Vec<String>) {
+    let normalized = value.replace('\\', "/");
+    let path = normalized.split(['?', '#']).next().unwrap_or_default().trim_end_matches('/');
+    let file = path.rsplit('/').next().unwrap_or_default();
+    for vendor in EXPORT_CN_ONLY_VENDORS {
+        let full = format!("geosite/{vendor}.mrs");
+        if path == full || path.ends_with(&format!("/{full}")) {
+            errors.push(format!("禁止使用旧全量规则集 {full}"));
+        }
+        if file.strip_suffix(".mrs").unwrap_or(file) == format!("{vendor}_domain") {
+            errors.push(format!("禁止使用旧规则集或缓存 {file}"));
+        }
+    }
+}
+
+/// 防止子集改名后意外指向另一份缓存，或只修改了缓存文件名。
+fn lint_vendor_provider(key: &str, url: &str, path: &str, errors: &mut Vec<String>) {
+    for value in [key, url, path] {
+        lint_retired_provider(value, errors);
+    }
+    let Some(vendor) = key.strip_suffix("_cn_domain") else { return };
+    if !EXPORT_CN_ONLY_VENDORS.contains(&vendor) {
+        return;
+    }
+    if !url.ends_with(&format!("/geosite/{vendor}@cn.mrs")) {
+        errors.push(format!("{key} 必须使用 {vendor}@cn.mrs 国内子集"));
+    }
+    let wanted = format!("{EXPORT_RULE_CACHE_DIR}/{key}.mrs");
+    if path != wanted {
+        errors.push(format!("{key} 必须使用独立缓存路径 {wanted}"));
+    }
+}
+
+fn lint_yaml(content: &str, errors: &mut Vec<String>) {
+    if content.contains('\t') {
+        errors.push("YAML 包含非法 Tab 缩进".into());
+    }
+    let mut providers = HashSet::new();
+    let mut lines = yaml_section(content, "\nrule-providers:\n").peekable();
+    while let Some(line) = lines.next() {
+        let Some(key) = line.strip_prefix("  ").and_then(|s| s.strip_suffix(':')) else { continue };
+        let key = key.trim_matches(['\'', '"']);
+        let mut url = String::new();
+        let mut path = String::new();
+        while let Some(field) = lines.next_if(|s| s.starts_with("    ")) {
+            if let Some(value) = field.strip_prefix("    url: ") {
+                url = yaml_string(value);
+            } else if let Some(value) = field.strip_prefix("    path: ") {
+                path = yaml_string(value);
+            }
+        }
+        lint_vendor_provider(key, &url, &path, errors);
+        if !url.is_empty() && !path.is_empty() {
+            providers.insert(key);
+        }
+    }
+    let mut rules = Vec::new();
+    for line in yaml_section(content, "\nrules:\n") {
+        let raw = line.trim_start().strip_prefix("- ").unwrap_or_default();
+        if raw.starts_with('"') {
+            match serde_json::from_str::<String>(raw) {
+                Ok(rule) => rules.push(rule),
+                Err(_) => errors.push("YAML 规则字符串无效".into()),
+            }
+        } else {
+            rules.push(raw.trim_matches('\'').to_string());
+        }
+    }
+    let proxies = yaml_refs(content, "\nproxies:\n");
+    let groups = yaml_refs(content, "\nproxy-groups:\n");
+    let proxy_providers = yaml_section(content, "\nproxy-providers:\n")
+        .filter_map(|line| line.strip_prefix("  ").filter(|key| !key.starts_with(' ')))
+        .filter_map(|line| line.strip_suffix(':').or_else(|| line.split_once(": ").map(|(key, _)| key)))
+        .map(yaml_string)
+        .collect();
+    lint_references(&proxies, &groups, &rules, &providers, &proxy_providers, errors);
+    let dns: Vec<_> = yaml_section(content, "\ndns:\n").collect();
+    if !content.lines().any(|line| line == "ipv6: false") || !dns.contains(&"  ipv6: false") {
+        errors.push("缺少顶层/DNS 双层 ipv6: false 护栏".into());
+    }
+    if !dns.contains(&"  respect-rules: true") {
+        errors.push("DNS 缺少 respect-rules: true".into());
+    }
+    if !dns.contains(&"  fake-ip-filter-mode: blacklist") {
+        errors.push("缺少 fake-ip-filter-mode: blacklist".into());
+    }
+    let actual = dns.iter().skip_while(|line| **line != "  nameserver-policy:").skip(1);
+    let expected = dns_policies()
+        .into_iter()
+        .map(|(key, servers)| format!("    {}: {}", json_str(&key), json!(servers)));
+    if !actual.copied().eq(expected) {
+        errors.push(format!("DNS +.{EXPORT_GOOGLE_CN_DOMAIN} 海外 DoH 或国内策略顺序错误"));
+    }
+    if dns.iter().any(|line| matches!(line.trim(), "- \"*.cn\"" | "- \"+.cn\"")) {
+        errors.push("fake-ip-filter 禁止通配整个 cn 后缀".into());
+    }
+}
+
+fn lint_bettbox(content: &str, errors: &mut Vec<String>) {
+    let Some((_, body)) = content.split_once("\nconst MEMBER_CONFIG = ") else {
+        errors.push("Bettbox 缺少 MEMBER_CONFIG".into());
+        return;
+    };
+    let Some((raw, script)) = body.split_once(";\n\nfunction main(config)") else {
+        errors.push("Bettbox 缺少 main(config)".into());
+        return;
+    };
+    let Ok(member) = serde_json::from_str::<Value>(raw) else {
+        errors.push("Bettbox 配置 JSON 无效".into());
+        return;
+    };
+    let mut providers = HashSet::new();
+    if let Some(definitions) = member["rule-providers"].as_object() {
+        for (key, provider) in definitions {
+            let url = provider["url"].as_str().unwrap_or_default();
+            let path = provider["path"].as_str().unwrap_or_default();
+            lint_vendor_provider(key, url, path, errors);
+            if !url.is_empty() && !path.is_empty() {
+                providers.insert(key.as_str());
+            }
+        }
+    }
+    if !script.contains(BETTBOX_RULE_PROVIDER_OVERRIDE)
+        || script.matches(r#"config["rule-providers"] ="#).count() != 1
+        || member["cnOnlyVendors"] != json!(EXPORT_CN_ONLY_VENDORS)
+        || !script.contains("config.rules = member.rules.slice()") {
+        errors.push("Bettbox 缺少 rule-providers 旧厂商过滤、合并或 rules 注入".into());
+    }
+    if !script.contains(BETTBOX_PROXY_OVERRIDE) || member["builtinTargets"] != json!(EXPORT_BUILTIN_TARGETS) {
+        errors.push("Bettbox 节点或策略组覆写逻辑不完整".into());
+    }
+    let proxy_providers = member["proxy-providers"].as_object()
+        .map(|definitions| definitions.keys().cloned().collect())
+        .unwrap_or_default();
+    let parse_refs = |key: &str| Vec::<ExportRefs>::deserialize(&member[key]);
+    match (parse_refs("frontNodes"), parse_refs("landingNodes"), parse_refs("proxy-groups")) {
+        (Ok(mut proxies), Ok(landings), Ok(groups)) => {
+            proxies.extend(landings);
+            if groups.first().is_none_or(|g| g.name != GROUP_FRONT) {
+                errors.push("Bettbox 缺少首位前置策略组".into());
+            }
+            match Vec::<String>::deserialize(&member["rules"]) {
+                Ok(rules) => lint_references(&proxies, &groups, &rules, &providers, &proxy_providers, errors),
+                Err(_) => errors.push("Bettbox 缺少有效规则列表".into()),
+            }
+        }
+        _ => errors.push("Bettbox 节点或策略组引用格式无效".into()),
+    }
+    let dns = &member["dns"];
+    if !script.contains("config.ipv6 = false;") || dns["ipv6"] != false {
+        errors.push("缺少顶层/DNS 双层 ipv6: false 护栏".into());
+    }
+    if dns["respect-rules"] != true {
+        errors.push("DNS 缺少 respect-rules: true".into());
+    }
+    if dns["fake-ip-filter-mode"] != "blacklist" {
+        errors.push("缺少 fake-ip-filter-mode: blacklist".into());
+    }
+    if member["dnsPolicies"] != json!(dns_policies()) {
+        errors.push(format!("DNS +.{EXPORT_GOOGLE_CN_DOMAIN} 海外 DoH 或国内策略顺序错误"));
+    }
+    if member["preservedDnsKeys"] != json!(EXPORT_BETTBOX_PRESERVED_DNS_KEYS) {
+        errors.push("Bettbox DNS 宿主键白名单 preservedDnsKeys 不匹配".into());
+    }
+    if !script.contains(BETTBOX_DNS_OVERRIDE) || script.matches("config.dns =").count() != 1 {
+        errors.push("Bettbox DNS 必须按白名单重建，禁止透传订阅 DNS".into());
+    }
+    if dns["fake-ip-filter"]
+        .as_array()
+        .is_some_and(|filter| filter.iter().any(|v| v == "*.cn" || v == "+.cn"))
+    {
+        errors.push("fake-ip-filter 禁止通配整个 cn 后缀".into());
+    }
+}
+
+/// 在导出预览处阻断旧缓存、悬空规则、优先级倒置与 DNS 漂移。
+pub fn lint_generated_export(content: &str, format: &str) -> ExportValidation {
+    let normalized;
+    let content = if content.contains("\r\n") {
+        normalized = content.replace("\r\n", "\n");
+        &normalized
+    } else {
+        content
+    };
+    let mut errors = Vec::new();
+    if content.trim().is_empty() {
+        errors.push("导出内容为空".into());
+    } else if format == "bettbox_js" {
+        lint_bettbox(content, &mut errors);
+    } else {
+        lint_yaml(content, &mut errors);
+    }
+    ExportValidation { ok: errors.is_empty(), errors, ..Default::default() }
 }

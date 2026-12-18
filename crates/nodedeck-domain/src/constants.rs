@@ -122,7 +122,7 @@ pub const CONNECTIVITY_PROBES: &[(&str, &str, &str)] = &[
 
 pub const MIHOMO_GROUP_TYPES: &[&str] = &["Selector", "URLTest", "Fallback", "LoadBalance"];
 pub const MIHOMO_PRIORITY_GROUPS: &[&str] = &[
-    "PROXY", "Proxy", "前置代理", "节点选择", "自动选择", "Auto", "Fallback", "漏网之鱼", "GLOBAL",
+    "PROXY", "Proxy", GROUP_FRONT, "节点选择", "自动选择", "Auto", "Fallback", "漏网之鱼", "GLOBAL",
 ];
 
 /// 安全校验正则（防命令注入、路径穿越与非法配置）
@@ -220,6 +220,9 @@ pub const MIHOMO_DELAY_WARN_MS: u64 = 300;
 pub const PROBE_GOOD_MS: u64 = 600;
 pub const PROBE_WARN_MS: u64 = 1400;
 
+/// Apple 定位域也在国内子集中，单列供顺序门禁复用。
+pub const EXPORT_APPLE_LOCATION_DOMAIN: &str = "gs-loc.apple.com";
+
 /// 13 域防送中/防定位上报清单（与远端探针严格对齐）
 pub const EXPORT_ANTI_LOCATION_DOMAINS: &[&str] = &[
     "locationhistory-pa.googleapis.com",
@@ -233,7 +236,7 @@ pub const EXPORT_ANTI_LOCATION_DOMAINS: &[&str] = &[
     "gllto1.glpals.com",
     "gllto2.glpals.com",
     "location.services.mozilla.com",
-    "gs-loc.apple.com",
+    EXPORT_APPLE_LOCATION_DOMAIN,
     "gs-loc-cn.apple.com",
 ];
 
@@ -254,27 +257,176 @@ pub const EXPORT_AI_RULE_PROVIDERS: &[(&str, &str)] = &[
     ("ai_domain", "geosite/category-ai-!cn.mrs"),
 ];
 
+/// 共享 MRS 注册表（键、镜像相对路径、行为）。键决定磁盘文件名，厂商子集必须独立缓存。
+pub const EXPORT_SHARED_RULE_PROVIDERS: &[(&str, &str, &str)] = &[
+    ("private_domain", "geosite/private.mrs", "domain"),
+    ("private_ip", "geoip/private.mrs", "ipcidr"),
+    ("github_domain", "geosite/github.mrs", "domain"),
+    ("apple_cn_domain", "geosite/apple@cn.mrs", "domain"),
+    ("microsoft_cn_domain", "geosite/microsoft@cn.mrs", "domain"),
+    ("proxy_domain", "geosite/geolocation-!cn.mrs", "domain"),
+    ("cn_domain", "geosite/cn.mrs", "domain"),
+    ("cn_ip", "geoip/cn.mrs", "ipcidr"),
+];
+/// 非极简布局的专用分组，增删必须同步其路由目标。
+pub const EXPORT_SERVICE_RULE_PROVIDERS: &[(&str, &str, &str)] = &[
+    ("youtube_domain", "geosite/youtube.mrs", "domain"),
+    ("netflix_domain", "geosite/netflix.mrs", "domain"),
+    ("google_domain", "geosite/google.mrs", "domain"),
+    ("telegram_domain", "geosite/telegram.mrs", "domain"),
+    ("telegram_ip", "geoip/telegram.mrs", "ipcidr"),
+];
+/// MRS 本地缓存目录和更新周期（秒），影响离线复用与刷新频率。
+pub const EXPORT_RULE_CACHE_DIR: &str = "./ruleset";
+pub const EXPORT_RULE_INTERVAL_SEC: u64 = 86_400;
+/// 禁用旧版全量厂商库和同名缓存，防止离线回退误直连。
+pub const EXPORT_CN_ONLY_VENDORS: &[&str] = &["apple", "microsoft"];
+/// Mihomo 内置目标，无需定义节点或策略组，导出校验和 Bettbox 消歧共用。
+pub const EXPORT_BUILTIN_TARGETS: &[&str] = &["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"];
+/// 两种 YAML 配置的 TCP 保活探测间隔（秒）。
+pub const EXPORT_KEEP_ALIVE_INTERVAL_SEC: u64 = 30;
+/// 两种 YAML 配置的 TCP 连接空闲到首次保活探测的时间（秒）。
+pub const EXPORT_KEEP_ALIVE_IDLE_SEC: u64 = 15;
+
+/// 国内 STUN 拦截，海外 STUN 固定走落地，调整会改变 WebRTC 暴露的出口。
+pub const EXPORT_CN_STUN_DOMAINS: &[&str] = &[
+    "stun.miwifi.com", "stun.qq.com", "stun.chat.bilibili.com", "stun.hitv.com", "stun.cdnbye.com",
+];
+pub const EXPORT_OVERSEAS_STUN_DOMAINS: &[&str] = &[
+    "stun.l.google.com", "stun.cloudflare.com", "global.stun.twilio.com",
+    "stun.stunprotocol.org", "stun.nextcloud.com", "stun.sipgate.net",
+];
+/// Play 服务同时用于海外路由和 DoH 特例，必须优先于国内后缀。
+pub const EXPORT_GOOGLE_CN_DOMAIN: &str = "googleapis.cn";
+/// 出口体检、登录与挑战域固定走落地，删减可能导致认证与业务出口不同。
+pub const EXPORT_PROXY_EXIT_DOMAINS: &[&str] = &[
+    "ipinfo.io", "ippure.com", "ipure.dev", "scamalytics.com", "ipqualityscore.com",
+    "browserleaks.com", "ipleak.net", "whoer.net", "ip.net.coffee", "ip.sb", "ip.skk.moe",
+    "ping0.cc", "iplark.com", "accounts.google.com", "apis.google.com", "oauth2.googleapis.com",
+    EXPORT_GOOGLE_CN_DOMAIN, "challenges.cloudflare.com",
+];
+/// AI 核心接口优先于通用 Google 与国内规则集，调整会影响登录和模型请求。
+pub const EXPORT_AI_CORE_DOMAINS: &[&str] = &[
+    "aicode.googleapis.com", "generativelanguage.googleapis.com", "aistudio.google.com",
+    "makersuite.google.com", "alkalimakersuite-pa.clients6.google.com", "ai.google.dev",
+    "deepmind.com", "deepmind.google", "notebooklm.google.com", "labs.google",
+    "jules.google.com", "antigravity.google", "gemini.google.com",
+    "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "aiplatform.googleapis.com",
+    "proactivebackend-pa.googleapis.com", "robinfrontend-pa.googleapis.com",
+    "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com",
+    "livekit.cloud", "ai.com", "anthropic.com", "claude.ai", "claude.com",
+    "claudeusercontent.com", "clau.de", "x.ai", "grok.com", "perplexity.ai",
+    "cursor.sh", "cursor.com",
+];
+/// 流媒体精确域先于 Google 大集，避免视频流错组。
+pub const EXPORT_MEDIA_DOMAINS: &[&str] = &[
+    "googlevideo.com", "youtube.com", "youtu.be", "ytimg.com", "ggpht.com",
+];
+/// 只放行厂商的国内后缀，扩大范围会覆盖海外业务。
+pub const EXPORT_VENDOR_DIRECT_DOMAINS: &[&str] = &["zoom.com.cn", "amazon.cn", "amazonaws.com.cn"];
+
+/// 国内解析策略排在 Play 特例之后，扩大集合会改变真实地址解析出口。
+pub const EXPORT_DOMESTIC_DNS_POLICIES: &[&str] = &[
+    "rule-set:private_domain,apple_cn_domain,microsoft_cn_domain,cn_domain", "+.cn",
+];
+/// Fake-IP 黑名单仅豁免指定规则集、支付银行、连通性探测、校时与局域网服务。
+/// 禁止通配整个 cn 后缀，额外国内域由 EXPORT_CN_EXTRA_DIRECT_DOMAINS 补入。
+pub const EXPORT_FAKE_IP_FILTER_ENTRIES: &[&str] = &[
+    "rule-set:private_domain", "rule-set:cn_domain", "+.alipay.com", "+.alipayobjects.com",
+    "+.tenpay.com", "+.unionpay.com", "+.weixin.qq.com", "+.wechat.com", "localhost.ptlogin2.qq.com",
+    "+.icbc.com.cn", "+.ccb.com", "+.boc.cn", "+.abchina.com", "+.cmbchina.com",
+    "connectivitycheck.gstatic.com", "connectivitycheck.android.com", "captive.apple.com",
+    "+.msftconnecttest.com", "+.msftncsi.com", "+.ntp.org", "time.*.com", "ntp.*.com",
+    "time.windows.com", "+.lan", "+.local", "+.localhost", "+.home.arpa",
+];
+/// 虚拟地址池影响本机路由，改动前应检查地址段冲突。
+pub const EXPORT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+/// 强制识别关键服务，跳过局域网与证书敏感业务，避免错误改写目标。
+pub const EXPORT_SNIFFER_FORCE_DOMAINS: &[&str] = &["+.google.com", "+.youtube.com", "+.github.com"];
+pub const EXPORT_SNIFFER_SKIP_DOMAINS: &[&str] = &[
+    "Mijia Cloud", "+.lan", "+.local", "+.push.apple.com", "+.wechat.com", "+.weixin.qq.com",
+];
+/// 仅 HTTP 端口允许重写目标，TLS 和 QUIC 只识别域名。
+pub const EXPORT_SNIFFER_HTTP_PORTS: (u16, &str) = (80, "8080-8880");
+pub const EXPORT_SNIFFER_TLS_PORTS: &[u16] = &[443, 8443];
+
+/// 订阅公告和高倍率节点的排除表达式，调整会改变前置候选池。
+pub const INFO_FILTER_RE2: &str = "剩余|到期|重置|官网|套餐|流量|订阅|续费|更新|公告|网址|群组|客服|故障|说明|过期|邀请|返利|工单|Expire|Traffic|Reset|Website";
+pub const HIGH_MULT_RE2: &str = r"(?:^|[^0-9.])(?:1\.0*[1-9]\d*|(?:[2-9]|[1-9]\d+)(?:\.\d+)?)\s*(?:[xX×]|倍)|(?:倍率\s*[:：=]?\s*|×\s*)(?:1\.0*[1-9]\d*|(?:[2-9]|[1-9]\d+)(?:\.\d+)?)(?:$|[^a-zA-Z0-9.])|(?:^|[^a-zA-Z0-9.])[xX](?:1\.0*[1-9]\d*|(?:[2-9]|[1-579]\d|6[0-35-9]|8[0-57-9]|[1-9]\d{2,})(?:\.\d+)?)(?:$|[^a-zA-Z0-9.])";
+
 /// 亚太低延迟前置优选正则（Go RE2 兼容）
 pub const EXPORT_APAC_FILTER_RE2: &str = r"(?i)(?:香港|台湾|日本|东京|大阪|新加坡|韩国|澳门|Hong\s*Kong|Taiwan|Japan|Tokyo|Osaka|Singapore|Korea|Macau|(?:^|[^a-zA-Z])(?:HK|TW|JP|SG|KR|MO)(?:$|[^a-zA-Z]))";
 
-/// 离线配置故障转移组参数与公共 DoH/直连/嗅探例外
+/// 全平台 YAML 引用机场订阅的 provider 键，须与各组 use 一致。
+pub const EXPORT_FRONT_PROVIDER: &str = "front_airport";
+/// 机场订阅下载后的本地缓存文件，相对于客户端配置目录。
+pub const EXPORT_FRONT_CACHE_PATH: &str = "./proxies/front_airport.yaml";
+/// 机场订阅刷新间隔（秒），独立于规则集更新周期。
+pub const EXPORT_FRONT_REFRESH_SEC: u64 = 86_400;
+/// 机场订阅请求使用的客户端标识，影响服务商返回的配置格式。
+pub const EXPORT_FRONT_USER_AGENT: &str = "clash.meta/v1.19.34";
+/// 订阅节点健康检查间隔（秒）。
+pub const EXPORT_FRONT_HEALTH_SEC: u64 = 600;
+/// 前置测速组重新测速的间隔（秒）。
+pub const EXPORT_URL_TEST_INTERVAL_SEC: u64 = 300;
+/// 前置测速组切换节点所需的延迟差（毫秒）。
+pub const EXPORT_URL_TEST_TOLERANCE_MS: u64 = 80;
+/// 故障转移组的可用性检查间隔（秒）。
 pub const EXPORT_FALLBACK_INTERVAL_SEC: u64 = 120;
+/// 故障转移组单次检查超时（毫秒）。
 pub const EXPORT_FALLBACK_TIMEOUT_MS: u64 = 3000;
+
+/// 链式落地节点拨号和机场分流共用的入口。
+pub const GROUP_FRONT: &str = "前置代理";
+/// 自建落地选择及指定域名出口。
+pub const GROUP_LANDING: &str = "落地出口";
+/// 托管地址的运维分流目标。
+pub const GROUP_OPS: &str = "🔧 运维通道";
+/// 全平台订阅直出选择组。
+pub const GROUP_AIRPORT: &str = "🚀 机场直出";
+/// 非极简布局的人工智能服务出口。
+pub const GROUP_AI: &str = "🤖 AI 服务";
+/// 非极简布局的谷歌服务出口。
+pub const GROUP_GOOGLE: &str = "🔍 Google 服务";
+/// 视频与流媒体服务出口。
+pub const GROUP_MEDIA: &str = "🎬 YouTube & 流媒体";
+/// 社交服务出口。
+pub const GROUP_SOCIAL: &str = "💬 Telegram & 社交";
+/// 开发服务出口。
+pub const GROUP_GITHUB: &str = "💻 GitHub & 开发";
+/// 非极简布局的最终兜底组。
+pub const GROUP_DEFAULT: &str = "🐟 漏网之鱼";
+/// 纯自建布局的通用代理组。
+pub const GROUP_DAILY: &str = "🌐 日常代理";
+/// 机场前置故障转移组。
+pub const GROUP_STABLE: &str = "🛡️ 前置稳定";
+/// 机场自动测速选择组。
+pub const GROUP_FAST: &str = "⚡ 前置测速";
+/// 多条直连落地的故障转移组。
+pub const GROUP_HOME_FALLBACK: &str = "🛡️ 家宽自动切换";
+/// 多条自建前置的故障转移组。
+pub const GROUP_FRONT_FALLBACK: &str = "🛡️ 自建前置自动切换";
+
+/// 始终使用国内 DoH 并豁免 Fake-IP 的教育域名，独立于国内兜底路由开关。
 pub const EXPORT_CN_EXTRA_DIRECT_DOMAINS: &[&str] = &[
     "fenbi.com", "fbcontent.cn", "fbstatic.cn", "yuanfudao.com",
 ];
+/// 仅在启用国内兜底时于通用海外集之前直连，包含教育域名及常用国内服务。
 pub const CORE_CN_FALLBACK_DOMAINS: &[&str] = &[
     "fenbi.com", "fbcontent.cn", "fbstatic.cn", "yuanfudao.com",
     "qq.com", "wechat.com", "weixin.qq.com", "alipay.com", "taobao.com", "tmall.com",
     "jd.com", "baidu.com", "bilibili.com", "douyin.com", "163.com", "126.com",
     "weibo.com", "zhihu.com", "aliyun.com", "aliyuncs.com",
 ];
-pub const EXPORT_QUIC_BLOCK_RULE: &str = "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_domain),(RULE-SET,microsoft_domain)))))),REJECT";
+/// UDP/443 仅豁免内网与国内规则集，改名必须同步嵌套引用。
+pub const EXPORT_QUIC_BLOCK_RULE: &str = "AND,((NETWORK,UDP),(DST-PORT,443),(NOT,((OR,((RULE-SET,private_domain),(RULE-SET,private_ip,no-resolve),(RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_cn_domain),(RULE-SET,microsoft_cn_domain)))))),REJECT";
+/// 静态嗅探例外和动态节点地址合并，避免 Telegram 等连接被改写。
 pub const EXPORT_SNIFFER_SKIP_CIDRS: &[&str] = &[
     "91.105.192.0/23", "91.108.4.0/22", "91.108.8.0/21", "91.108.16.0/21",
     "91.108.56.0/22", "95.161.64.0/20", "149.154.160.0/20", "185.76.151.0/24",
     "2001:67c:4e0::/44", "2001:b28:f230::/44", "2a0a:f280::/29",
 ];
+/// 启动解析器与分区 DoH 端点，改变后会影响节点解析和业务 DNS 出口。
 pub const EXPORT_DNS_BOOTSTRAP: &[&str] = &["223.5.5.5", "119.29.29.29"];
 pub const EXPORT_DNS_DOMESTIC: &[&str] = &[
     "https://223.5.5.5/dns-query",
@@ -283,6 +435,10 @@ pub const EXPORT_DNS_DOMESTIC: &[&str] = &[
 pub const EXPORT_DNS_OVERSEAS: &[&str] = &[
     "https://1.1.1.1/dns-query",
     "https://8.8.8.8/dns-query",
+];
+/// Bettbox 覆写仅保留宿主的监听、Hosts 与缓存设置。扩展白名单可能引入旧订阅分流策略，造成与 YAML 的 DNS 行为差异。
+pub const EXPORT_BETTBOX_PRESERVED_DNS_KEYS: &[&str] = &[
+    "listen", "listen-routing-mark", "use-hosts", "use-system-hosts", "cache-algorithm", "cache-max-size",
 ];
 
 /// MRS 规则集镜像目录：(id, label, base_url)

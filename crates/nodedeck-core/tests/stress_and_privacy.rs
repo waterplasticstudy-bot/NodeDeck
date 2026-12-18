@@ -216,6 +216,361 @@ fn pure_rust_domain_scale_benchmark_beats_js_baseline() {
 }
 
 #[test]
+fn bettbox_override_preserves_subscription_and_is_idempotent() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let node = ExportNodeCtx {
+        host: "203.0.113.42".into(),
+        node_name: "Demo".into(),
+        landing_name: "Exit".into(),
+        proto: "trojan".into(),
+        credential: "offline-example".into(),
+        port: 443,
+        ..Default::default()
+    };
+    let opts = ExportOptions {
+        front_ctxs: vec![ExportNodeCtx { host: "192.0.2.1".into(), ..node.clone() }],
+        include_cn_fallback_direct: false,
+        landing_access_mode: "chained".into(),
+        custom_exit_domains: "exit.example.com,exit.example.com".into(),
+        custom_direct_domains: "direct.example.com".into(),
+        custom_reject_domains: "reject.example.com".into(),
+        ..Default::default()
+    };
+    let script = build_bettbox_universal_js(std::slice::from_ref(&node), &opts);
+    let backup_script = build_bettbox_universal_js(
+        std::slice::from_ref(&node),
+        &ExportOptions { landing_access_mode: "direct_with_chain_backup".into(), ..opts.clone() },
+    );
+    let provider_only_script = build_bettbox_universal_js(
+        &[node], &ExportOptions { front_ctxs: Vec::new(), ..opts },
+    );
+    let lint = lint_generated_export(&script, "bettbox_js");
+    assert!(lint.ok, "{:?}", lint.errors);
+    let broken = script.replace("member[\"rule-providers\"]", "{}");
+    let lint = lint_generated_export(&broken, "bettbox_js");
+    assert!(lint.errors.iter().any(|message| message.contains("rule-providers")));
+
+    let run_node = |args: &[&str], source: &str| {
+        let mut child = Command::new("node")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start Node.js");
+        child.stdin.take().unwrap().write_all(source.as_bytes()).unwrap();
+        let result = child.wait_with_output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+    };
+    run_node(&["--check", "-"], &script);
+    let checks = r#"
+const assert = require("node:assert/strict");
+const original = {
+  custom: { type: "file", path: "./ruleset/custom_apple_domain.mrs", extra: { enabled: true } },
+  github_domain: { type: "old" },
+  apple_domain: { type: "file" },
+  microsoft_domain: { type: "file" },
+  retiredUrl: { url: "https://example.com/geosite/apple.mrs?test=1" },
+  retiredPath: { path: ".\\ruleset\\microsoft_domain.mrs" },
+  retiredFull: { path: ".\\geosite\\microsoft.mrs" },
+  retiredCache: { url: "https://example.com/apple_domain.mrs#demo" },
+};
+const originalSnapshot = structuredClone(original);
+const hostDns = {
+  listen: "192.0.2.53:1053",
+  "listen-routing-mark": 0,
+  "use-hosts": true,
+  "use-system-hosts": false,
+  "cache-algorithm": "arc",
+  "cache-max-size": 512,
+};
+const conflictingDns = {
+  fallback: ["https://203.0.113.99/dns-query"],
+  "fallback-filter": { geoip: true },
+  "fallback-lazy-query": true,
+  "proxy-server-nameserver-policy": { "+.example": ["192.0.2.53"] },
+  "direct-nameserver-follow-policy": true,
+  "fake-ip-disable-mapping": true,
+  "fake-ip-range6": "demo-only",
+  "prefer-h3": true,
+};
+const config = main({
+  proxies: [{ name: "Demo Airport" }],
+  "rule-providers": original,
+  dns: { ...hostDns, ...conflictingDns },
+});
+for (const [key, value] of Object.entries(hostDns)) assert.equal(config.dns[key], value, key);
+for (const key of Object.keys(conflictingDns)) assert.equal(config.dns[key], undefined, key);
+assert.deepEqual(config["rule-providers"].custom, original.custom);
+assert.deepEqual(original, originalSnapshot);
+assert.deepEqual(config["rule-providers"], { custom: original.custom, ...MEMBER_CONFIG["rule-providers"] });
+assert.equal(original.github_domain.type, "old");
+assert.equal(config["rule-providers"].github_domain.path, "./ruleset/github_domain.mrs");
+assert.equal(config.ipv6, false);
+assert.equal(config.dns.ipv6, false);
+assert.equal(config.dns["respect-rules"], true);
+const policy = config.dns["nameserver-policy"];
+assert.equal(Object.keys(policy)[0], "+.googleapis.cn");
+assert.deepEqual(policy["+.googleapis.cn"], config.dns.nameserver);
+assert.deepEqual(policy["+.cn"], config.dns["proxy-server-nameserver"]);
+assert.ok(!config.dns["fake-ip-filter"].some(d => ["*.cn", "+.cn"].includes(d)));
+assert.equal(config.sniffer["override-destination"], false);
+assert.equal(config.sniffer.sniff.HTTP["override-destination"], true);
+assert.deepEqual(config.sniffer["skip-dst-address"].slice(0, 2), ["192.0.2.1/32", "203.0.113.42/32"]);
+assert.equal(config.rules.filter(r => r.includes("exit.example.com")).length, 1);
+assert.ok(!config.rules.includes("DOMAIN-SUFFIX,fenbi.com,DIRECT"));
+const groups = new Set(config["proxy-groups"].map(g => g.name));
+for (const rule of config.rules) {
+  for (const [, key] of rule.matchAll(/RULE-SET,([^,)]+)/g)) assert.ok(config["rule-providers"][key], key);
+  const target = rule.replace(/,no-resolve$/, "").split(",").pop();
+  assert.ok(["DIRECT", "REJECT"].includes(target) || groups.has(target), target);
+}
+const before = JSON.stringify(config);
+assert.equal(JSON.stringify(main(config)), before);
+const empty = main({});
+assert.ok(empty["rule-providers"].private_ip);
+assert.deepEqual(empty.dns, { ...MEMBER_CONFIG.dns, "nameserver-policy": policy });
+assert.deepEqual(config.dns, { ...hostDns, ...empty.dns });
+for (const dns of [null, false, 42, "invalid", [], new Date(), /example/, { listen: undefined }]) {
+  if (Array.isArray(dns) || dns instanceof Date || dns instanceof RegExp) Object.assign(dns, hostDns);
+  assert.deepEqual(main({ dns }).dns, empty.dns);
+}
+const vm = require("node:vm");
+const foreign = vm.runInNewContext("({ ...hostDns, ...conflictingDns })", { hostDns, conflictingDns });
+assert.notEqual(Object.getPrototypeOf(foreign), Object.prototype);
+assert.equal(Object.keys(conflictingDns).length, 8);
+for (const dns of [foreign, Object.assign(Object.create(null), foreign)]) {
+  const rebuilt = main({ dns }).dns;
+  for (const [key, value] of Object.entries(hostDns)) assert.equal(rebuilt[key], value, key);
+  for (const key of Object.keys(conflictingDns)) assert.ok(!Object.hasOwn(rebuilt, key), key);
+}
+assert.ok(config.rules.includes("DOMAIN-SUFFIX,exit.example.com,落地出口"));
+assert.ok(config.rules.includes("DOMAIN-SUFFIX,direct.example.com,DIRECT"));
+assert.ok(config.rules.includes("DOMAIN-SUFFIX,reject.example.com,REJECT"));
+"#;
+    run_node(&["-"], &format!("{script}{checks}"));
+
+    let graph_checks = r#"
+const assert = require("node:assert/strict");
+const injected = [...MEMBER_CONFIG.frontNodes, ...MEMBER_CONFIG.landingNodes];
+const builtin = new Set(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"]);
+// 用拓扑排序独立核对所有边。provider 和同名节点是不同顶点。
+function verifyGraph(config) {
+  const providers = config["proxy-providers"] || {};
+  const nodes = [...config.proxies, ...config["proxy-groups"]];
+  const edges = new Map(nodes.map(item => [item, []]));
+  const byName = new Map(nodes.map(item => [item.name, item]));
+  assert.equal(byName.size, nodes.length);
+  function connect(item, target) {
+    if (!target || builtin.has(target)) return;
+    assert.ok(byName.has(target), target);
+    edges.get(item).push(byName.get(target));
+  }
+  for (const provider of Object.values(providers)) {
+    edges.set(provider, []);
+    connect(provider, provider.proxy);
+    connect(provider, provider.override?.["dialer-proxy"]);
+  }
+  for (const p of config.proxies) connect(p, p["dialer-proxy"]);
+  for (const g of config["proxy-groups"]) {
+    for (const target of g.proxies || []) connect(g, target);
+    for (const key of g.use || []) {
+      assert.ok(Object.hasOwn(providers, key), key);
+      edges.get(g).push(providers[key]);
+    }
+  }
+  const incoming = new Map([...edges.keys()].map(item => [item, 0]));
+  for (const targets of edges.values()) {
+    for (const target of targets) incoming.set(target, incoming.get(target) + 1);
+  }
+  const ready = [...edges.keys()].filter(item => incoming.get(item) === 0);
+  for (const item of ready) {
+    for (const target of edges.get(item)) {
+      incoming.set(target, incoming.get(target) - 1);
+      if (!incoming.get(target)) ready.push(target);
+    }
+  }
+  assert.equal(ready.length, edges.size, "cycle in final graph");
+}
+function verify(input) {
+  const before = structuredClone(input);
+  const first = main(input);
+  assert.notEqual(first, input);
+  assert.deepEqual(input, before);
+  const snapshot = JSON.stringify(first);
+  const second = main(first);
+  assert.equal(JSON.stringify(first), snapshot);
+  assert.equal(JSON.stringify(second), snapshot);
+  assert.deepEqual(second, first);
+  assert.deepEqual(first.proxies.slice(0, injected.length), injected);
+  const groups = first["proxy-groups"];
+  verifyGraph(first);
+  for (const rule of first.rules) {
+    const target = rule.replace(/,no-resolve$/, "").split(",").pop();
+    assert.ok(builtin.has(target) || groups.some(g => g.name === target), target);
+    for (const [, key] of rule.matchAll(/RULE-SET,([^,)]+)/g)) assert.ok(first["rule-providers"][key]);
+  }
+  return first;
+}
+const providers = { Airport: { type: "file", path: "./demo.yaml" }, Backup: { type: "inline", payload: [] } };
+const providerConfig = verify({ "proxy-providers": providers });
+const front = providerConfig["proxy-groups"].find(g => g.name === "前置代理");
+assert.deepEqual(front.use, ["Airport", "Backup"]);
+assert.deepEqual(front.proxies || [], MEMBER_CONFIG.frontNodes.map(p => p.name));
+assert.deepEqual(providerConfig["proxy-providers"], providers);
+const chained = MEMBER_CONFIG.landingNodes.find(p => p["dialer-proxy"]);
+assert.equal(chained.name, "落地-Exit(链式)");
+assert.equal(providerConfig.proxies.find(p => p.name === chained.name)["dialer-proxy"], front.name);
+if (!MEMBER_CONFIG.frontNodes.length) {
+  assert.deepEqual(verify({})["proxy-groups"][0].proxies, ["DIRECT"]);
+  assert.deepEqual(verify({ "proxy-providers": ["invalid"] })["proxy-groups"][0].proxies, ["DIRECT"]);
+}
+const chain = verify({
+  proxies: [
+    { name: "OriginalExit", "dialer-proxy": "OriginalFront" },
+    { name: "Relay", "dialer-proxy": "Leaf" },
+    { name: "Leaf" },
+  ],
+  "proxy-providers": providers,
+  "proxy-groups": [
+    { name: "Unused", type: "select", proxies: ["DIRECT"] },
+    { name: "Inner", type: "select", proxies: ["Relay"], use: ["Backup"] },
+    { name: "OriginalFront", type: "select", proxies: ["Inner"] },
+  ],
+});
+assert.deepEqual(chain["proxy-groups"].slice(-2).map(g => g.name), ["OriginalFront", "Inner"]);
+assert.deepEqual(chain["proxy-groups"].at(-1).use, ["Backup"]);
+assert.equal(chain.proxies.find(p => p.name === "OriginalExit")["dialer-proxy"], "OriginalFront");
+assert.equal(chain.proxies.find(p => p.name === "Relay")["dialer-proxy"], "Leaf");
+assert.throws(() => main({
+  proxies: [{ name: "External", "dialer-proxy": "🔍 Google 服务" }],
+}), /检测到代理循环依赖/);
+const duplicateGroup = verify({
+  proxies: [{ name: "Exit", "dialer-proxy": "OriginalFront" }, { name: "Leaf" }],
+  "proxy-groups": [
+    { name: "OriginalFront", type: "select", proxies: ["Leaf"] },
+    { name: "OriginalFront", type: "select", proxies: ["DIRECT"] },
+  ],
+});
+assert.deepEqual(duplicateGroup["proxy-groups"].at(-1).proxies, ["Leaf"]);
+const injectedName = MEMBER_CONFIG.landingNodes[0].name;
+const collision = verify({
+  proxies: [
+    { name: "原订阅-前置代理" }, { name: "前置代理" }, { name: "前置代理" },
+    { name: "🔍 Google 服务" }, { name: injectedName, server: "198.51.100.7" },
+    { name: "原订阅组-前置代理" }, { name: "Exit", "dialer-proxy": "前置代理" },
+    { name: "Chained", "dialer-proxy": injectedName },
+    { name: "Repeated" }, { name: "Repeated" },
+    Object.fromEntries(Object.entries(MEMBER_CONFIG.landingNodes[0]).reverse()),
+  ],
+  "proxy-groups": [
+    { name: "前置代理", type: "select", proxies: ["Nested", "前置代理"] },
+    { name: "Nested", type: "select", proxies: ["🔍 Google 服务", injectedName, "Repeated"] },
+  ],
+});
+const kept = collision.proxies.slice(injected.length);
+assert.deepEqual(kept.map(p => p.name), [
+  "原订阅-前置代理", "原订阅-前置代理-2", "原订阅-前置代理-3",
+  "原订阅-🔍 Google 服务", "原订阅-" + injectedName, "原订阅组-前置代理",
+  "Exit", "Chained", "Repeated", "原订阅-Repeated",
+  "原订阅-" + injectedName + "-2",
+]);
+assert.equal(kept[4].server, "198.51.100.7");
+assert.equal(kept[6]["dialer-proxy"], "原订阅组-前置代理-2");
+assert.equal(kept[7]["dialer-proxy"], kept[4].name);
+const [outer, inner] = collision["proxy-groups"].slice(-2);
+assert.equal(outer.name, kept[6]["dialer-proxy"]);
+assert.deepEqual(outer.proxies, ["Nested", kept[1].name]);
+assert.deepEqual(inner.proxies, [kept[3].name, kept[4].name, "Repeated"]);
+for (const proxies of [[], [{ name: "CycleExit", "dialer-proxy": "A" }]]) {
+  assert.throws(() => main({
+    proxies,
+    "proxy-groups": [
+      { name: "A", type: "select", proxies: ["B"] },
+      { name: "B", type: "select", proxies: ["A", "DIRECT"] },
+    ],
+  }), /检测到代理循环依赖/);
+}
+assert.throws(() => main({
+  proxies: [{ name: "Exit", "dialer-proxy": "Self" }],
+  "proxy-groups": [{ name: "Self", proxies: ["Self"] }],
+}), /检测到代理循环依赖/);
+const providerInput = {
+  proxies: [{ name: "Leaf" }],
+  "proxy-providers": {
+    Leaf: { type: "file", proxy: "OriginalFront", override: { "dialer-proxy": "OriginalFront" } },
+    Backup: { type: "file", override: { "dialer-proxy": "前置代理", udp: true } },
+    Other: { type: "file", proxy: "前置代理" },
+  },
+  "proxy-groups": [
+    { name: "OriginalFront", proxies: ["Inner"] },
+    { name: "Inner", proxies: ["REJECT-DROP", "PASS", "COMPATIBLE"] },
+    { name: "前置代理", proxies: ["Leaf"] },
+  ],
+};
+const providerResult = verify(providerInput);
+const resolved = providerResult["proxy-providers"];
+assert.notEqual(resolved, providerInput["proxy-providers"]);
+assert.notEqual(resolved.Backup, providerInput["proxy-providers"].Backup);
+assert.notEqual(resolved.Backup.override, providerInput["proxy-providers"].Backup.override);
+assert.deepEqual(resolved.Leaf, providerInput["proxy-providers"].Leaf);
+assert.equal(resolved.Other.proxy, "原订阅组-前置代理");
+assert.deepEqual(resolved.Backup.override, { "dialer-proxy": "原订阅组-前置代理", udp: true });
+const preserved = new Map(providerResult["proxy-groups"].map(g => [g.name, g]));
+assert.deepEqual(preserved.get("OriginalFront").proxies, ["Inner"]);
+assert.deepEqual(preserved.get("Inner").proxies, ["REJECT-DROP", "PASS", "COMPATIBLE"]);
+assert.deepEqual(preserved.get("原订阅组-前置代理").proxies, ["Leaf"]);
+const renamedProvider = verify({
+  proxies: [{ name: chained.name, server: "192.0.2.11" }],
+  "proxy-providers": { P: { proxy: chained.name, override: { "dialer-proxy": chained.name } } },
+})["proxy-providers"].P;
+assert.equal(renamedProvider.proxy, "原订阅-" + chained.name);
+assert.equal(renamedProvider.override["dialer-proxy"], renamedProvider.proxy);
+assert.throws(() => main({
+  proxies: [{ name: "Relay", "dialer-proxy": "A" }],
+  "proxy-groups": [{ name: "A", use: ["MISSING"] }],
+}), /MISSING/);
+for (const target of ["proxy", "override"]) {
+  const provider = name => target === "proxy" ? { proxy: name } : { override: { "dialer-proxy": name } };
+  const exclusive = verify({
+    "proxy-providers": { P: provider("OriginalFront") },
+    "proxy-groups": [{ name: "OriginalFront", proxies: ["REJECT-DROP"] }],
+  });
+  assert.deepEqual(exclusive["proxy-groups"].at(-1), { name: "OriginalFront", proxies: ["REJECT-DROP"] });
+  assert.throws(() => main({ "proxy-providers": { P: provider("MISSING") } }), /MISSING/);
+  assert.throws(() => main({
+    "proxy-providers": { P: provider("A") },
+    "proxy-groups": [{ name: "A", use: ["P"] }],
+  }), /检测到代理循环依赖/);
+}
+const equivalent = injected.map(p => Object.fromEntries(Object.entries(p).reverse()));
+const retained = verify({
+  proxies: [...equivalent, { name: "Relay", "dialer-proxy": chained.name }, { name: "Leaf" }],
+  "proxy-groups": [{ name: "前置代理", type: "select", proxies: ["Leaf"] }],
+});
+const byName = new Map(retained.proxies.map(p => [p.name, p]));
+for (const p of injected) assert.ok(byName.has("原订阅-" + p.name));
+assert.equal(byName.get("Relay")["dialer-proxy"], "原订阅-" + chained.name);
+assert.equal(byName.get("原订阅-" + chained.name)["dialer-proxy"], "原订阅组-前置代理");
+assert.deepEqual(retained["proxy-groups"].at(-1), {
+  name: "原订阅组-前置代理", type: "select", proxies: ["Leaf"],
+});
+// 节点前缀完全匹配，只有规则或非首组发生变化，仍属于首次覆写。
+for (const changeRules of [true, false]) {
+  const input = structuredClone(main({ proxies: [{ name: "Leaf" }] }));
+  input["proxy-groups"][0].proxies = ["Leaf"];
+  if (changeRules) input.rules = ["MATCH,DIRECT"];
+  else input["proxy-groups"][1].proxies = ["DIRECT"];
+  assert.equal(verify(input).proxies.length, 2 * injected.length + 1);
+}
+"#;
+    for source in [script, provider_only_script, backup_script] {
+        run_node(&["-"], &(source + graph_checks));
+    }
+}
+
+#[test]
 fn remote_agent_scripts_are_strict_lf_and_concurrent() {
     let py = include_str!("../assets/remote_agent.py");
     let sh = include_str!("../assets/remote_agent_alpine.sh");
