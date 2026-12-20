@@ -3,7 +3,7 @@
 use crate::constants::{
     ASSET_DETAILS_KEY, DEFAULT_HOST_EXIT_API_URL, DEFAULT_NAT_SINGBOX_CONFIG, DEFAULT_SERVICE_PORT,
     DEFAULT_SSH_PORT, DEFAULT_SSH_USER, DEFAULT_VPS_SINGBOX_CONFIG, EXIT_CODE_PATTERN,
-    MAIN_VPS_NODE_ID, PROFILE_ID_PATTERN,
+    MAIN_VPS_NODE_ID, PROFILE_ID_PATTERN, TRAFFIC_RESET_DAY_MAX, TRAFFIC_RESET_DAY_MIN,
 };
 use crate::format::{calc_monthly_cost, country_flag};
 use crate::model::{AppConfig, EngineProfileConfig, ExitAdapterConfig, ManagedNode};
@@ -98,6 +98,7 @@ pub fn normalize_node_pool(cfg: &AppConfig) -> Vec<ManagedNode> {
             reality_public_key: cfg.reality_public_key.clone(),
             monthly_quota_gb: cfg.monthly_quota_gb,
             traffic_billing_mode: cfg.traffic_billing_mode.clone(),
+            traffic_reset_day: cfg.traffic_reset_day.filter(|d| (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(d)),
             port_bandwidth_mbps: cfg.port_bandwidth_mbps,
             price_cny: cfg.price_cny,
             billing_cycle: if cfg.billing_cycle.is_empty() { "monthly".into() } else { cfg.billing_cycle.clone() },
@@ -169,6 +170,7 @@ pub fn normalize_node_pool(cfg: &AppConfig) -> Vec<ManagedNode> {
             reality_public_key: n.reality_public_key.clone(),
             monthly_quota_gb: n.monthly_quota_gb,
             traffic_billing_mode: n.traffic_billing_mode.clone(),
+            traffic_reset_day: n.traffic_reset_day.filter(|d| (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(d)),
             port_bandwidth_mbps: n.port_bandwidth_mbps,
             price_cny: n.price_cny,
             billing_cycle: if n.billing_cycle.is_empty() { "monthly".into() } else { n.billing_cycle.clone() },

@@ -1679,7 +1679,14 @@ export function GlassSparkline({
   const last = reduced.at(-1)
   return (
     <span className="glass-sparkline" data-tone={tone} data-fleet={fleet || undefined}>
-      <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label={label}>
+      <svg
+        width={width}
+        height={height}
+        viewBox={`0 0 ${width} ${height}`}
+        preserveAspectRatio={fleet ? "none" : undefined}
+        role="img"
+        aria-label={label}
+      >
         {d ? (
           <>
             <defs>
@@ -1694,6 +1701,7 @@ export function GlassSparkline({
               fill="none"
               stroke="var(--tone)"
               strokeWidth={fleet ? 1.25 : 1.6}
+              vectorEffect={fleet ? "non-scaling-stroke" : undefined}
               strokeLinecap="round"
               strokeLinejoin="round"
               opacity={idle ? 0.45 : 0.95}
@@ -1708,6 +1716,7 @@ export function GlassSparkline({
             y2={baseline}
             stroke="var(--line)"
             strokeWidth="1.2"
+            vectorEffect={fleet ? "non-scaling-stroke" : undefined}
             strokeDasharray={fleet ? undefined : "3 3"}
           />
         )}

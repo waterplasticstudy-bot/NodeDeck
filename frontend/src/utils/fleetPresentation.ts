@@ -80,3 +80,116 @@ export function latestFleetRates(samples: TelemetrySample[], overview: Overview 
     tx: recent("tx", overview?.network.txBps),
   }
 }
+
+export function deriveResetDay(explicit?: number | null, expiresAt?: string | null) {
+  if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1 && explicit <= 31) {
+    return explicit
+  }
+  const trimmed = String(expiresAt ?? "").trim()
+  if (trimmed.length >= 10) {
+    const day = Number.parseInt(trimmed.slice(8, 10), 10)
+    if (Number.isInteger(day) && day >= 1 && day <= 31) return day
+  }
+  return 1
+}
+
+export function summarizeFleetTotals(items: Array<{
+  online: boolean
+  rxBps?: number
+  txBps?: number
+  expiringUrgent?: boolean
+}>) {
+  let rxBps = 0
+  let txBps = 0
+  let hasRate = false
+  let expiringCount = 0
+  for (const item of items) {
+    if (item.expiringUrgent) expiringCount += 1
+    if (!item.online) continue
+    if (typeof item.rxBps === "number" && Number.isFinite(item.rxBps) && item.rxBps >= 0) {
+      rxBps += item.rxBps
+      hasRate = true
+    }
+    if (typeof item.txBps === "number" && Number.isFinite(item.txBps) && item.txBps >= 0) {
+      txBps += item.txBps
+      hasRate = true
+    }
+  }
+  return {
+    rxBps: hasRate ? rxBps : undefined,
+    txBps: hasRate ? txBps : undefined,
+    expiringCount,
+  }
+}
+
+export function collectFleetGroups<T extends { groupName?: string | null }>(nodes: T[], fallbackLabel: string) {
+  const counts = new Map<string, number>()
+  for (const node of nodes) {
+    const key = node.groupName?.trim() || fallbackLabel
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+  }
+  return Array.from(counts, ([name, count]) => ({ name, count }))
+}
+
+export function orderFleetNodes<T extends { id: string }>(nodes: T[], order?: readonly string[] | null): T[] {
+  if (!order?.length) return [...nodes]
+  const byId = new Map(nodes.map((node) => [node.id, node]))
+  const ordered: T[] = []
+  const seen = new Set<string>()
+  for (const id of order) {
+    const match = byId.get(id)
+    if (match && !seen.has(id)) {
+      ordered.push(match)
+      seen.add(id)
+    }
+  }
+  for (const node of nodes) {
+    if (!seen.has(node.id)) ordered.push(node)
+  }
+  return ordered
+}
+
+export function reorderFleetIds(allIds: readonly string[], fromId: string, toId: string): string[] {
+  if (!fromId || !toId || fromId === toId) return [...allIds]
+  const next = [...allIds]
+  const fromIdx = next.indexOf(fromId)
+  const toIdx = next.indexOf(toId)
+  if (fromIdx < 0 || toIdx < 0) return next
+  const [moved] = next.splice(fromIdx, 1)
+  next.splice(toIdx, 0, moved!)
+  return next
+}
+
+export function moveFleetId(
+  allIds: readonly string[],
+  id: string,
+  delta: -1 | 1,
+  visibleIds?: readonly string[],
+): string[] {
+  const scope = visibleIds?.length ? visibleIds : allIds
+  const pos = scope.indexOf(id)
+  if (pos < 0) return [...allIds]
+  const target = scope[pos + delta]
+  if (!target) return [...allIds]
+  return reorderFleetIds(allIds, id, target)
+}
+
+export function calibrationBytesForInput(
+  billingMode: string,
+  options: { split: boolean; totalGb: number; txGb: number; rxGb: number; unit: "GB" | "GiB" },
+): { rxBytes: number; txBytes: number } | null {
+  const factor = options.unit === "GB" ? 1e9 : 1024 ** 3
+  const toBytes = (gb: number) => (Number.isFinite(gb) && gb >= 0 ? Math.round(gb * factor) : null)
+  if (options.split) {
+    const rx = toBytes(options.rxGb)
+    const tx = toBytes(options.txGb)
+    return rx == null || tx == null ? null : { rxBytes: rx, txBytes: tx }
+  }
+  const total = toBytes(options.totalGb)
+  if (total == null) return null
+  if (billingMode === "unidirectional" || billingMode === "max_direction") {
+    return { rxBytes: 0, txBytes: total }
+  }
+  const tx = Math.floor(total / 2)
+  return { rxBytes: total - tx, txBytes: tx }
+}

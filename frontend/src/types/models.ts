@@ -124,6 +124,7 @@ export interface NatNodeConfig {
   servicePort: number;
   monthlyQuotaGB: number;
   trafficBillingMode: string;
+  trafficResetDay?: number | null;
   portBandwidthMbps: number;
   billingCycle: string;
   priceCny: number;
@@ -203,6 +204,7 @@ export interface AppConfig {
   engineProfile: EngineProfileConfig;
   monthlyQuotaGB: number;
   trafficBillingMode: string;
+  trafficResetDay?: number | null;
   portBandwidthMbps: number;
   clashApiPort: number;
   mihomoApiUrl: string;
@@ -221,6 +223,9 @@ export interface AppConfig {
   uiAccent: string;
   uiCompact: boolean;
   uiFleetView?: 'cards' | 'list';
+  uiFleetOrder?: string[];
+  uiFleetCardScale?: 'compact' | 'comfortable' | 'wide';
+  uiFleetCardSpans?: Record<string, 'normal' | 'wide'>;
   uiMemberView?: 'list' | 'cards' | string;
   pollIntervalSec: number;
   termFontSize: number;
@@ -246,6 +251,7 @@ export interface ManagedNode {
   realityPublicKey: string;
   monthlyQuotaGb: number;
   trafficBillingMode: string;
+  trafficResetDay?: number | null;
   portBandwidthMbps: number;
   priceCny: number;
   billingCycle: string;

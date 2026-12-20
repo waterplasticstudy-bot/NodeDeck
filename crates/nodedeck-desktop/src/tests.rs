@@ -161,6 +161,24 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     assert!(!call("get_health_events", empty.clone()).as_array().unwrap().is_empty());
     call("clear_health_events", empty.clone());
     assert_eq!(call("get_health_events", empty.clone()), json!([]));
+    let cycle_sync = call(
+        "sync_node_cycle_traffic",
+        json!({"request":{"nodeId":MAIN_VPS_NODE_ID,"resetDay":5,"tzOffsetMin":480,"rxBytes":100_000,"txBytes":200_000}}),
+    );
+    assert_eq!(cycle_sync["applied"], true);
+    assert_eq!(cycle_sync["resetDay"], 5);
+    assert_eq!(cycle_sync["rxBytes"], 100_000);
+    assert_eq!(cycle_sync["txBytes"], 200_000);
+    assert!(invoke(
+        &window,
+        "sync_node_cycle_traffic",
+        json!({"request":{"nodeId":MAIN_VPS_NODE_ID,"resetDay":0}})
+    ).is_err());
+    assert!(invoke(
+        &window,
+        "sync_node_cycle_traffic",
+        json!({"request":{"nodeId":MAIN_VPS_NODE_ID,"resetDay":5,"rxBytes":100}})
+    ).is_err());
     let constants = call("domain_get_constants", empty.clone());
     assert_eq!(
         constants["antiLocationDomains"].as_array().unwrap().len(),

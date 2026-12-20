@@ -60,7 +60,18 @@ export interface AuditIntent {
 }
 type Editor = "inbound" | "panel" | "wizard"
 const editors = { inbound: InboundEditorModal, panel: RemotePanelModal, wizard: SetupWizardModal }
-type Preferences = Pick<AppConfig, "uiTheme" | "uiAccent" | "uiCompact" | "pollIntervalSec" | "uiMemberView" | "uiFleetView">
+type Preferences = Pick<
+  AppConfig,
+  | "uiTheme"
+  | "uiAccent"
+  | "uiCompact"
+  | "pollIntervalSec"
+  | "uiMemberView"
+  | "uiFleetView"
+  | "uiFleetOrder"
+  | "uiFleetCardScale"
+  | "uiFleetCardSpans"
+>
 interface Session {
   meta: AppMeta
   constants: DomainConstants
@@ -85,8 +96,14 @@ async function loadSession(preferences?: Preferences): Promise<Session> {
 }
 
 function appearance(config: AppConfig): Preferences {
-  const { uiTheme, uiAccent, uiCompact, pollIntervalSec, uiMemberView, uiFleetView } = config
-  return { uiTheme, uiAccent, uiCompact, pollIntervalSec, uiMemberView, uiFleetView }
+  const {
+    uiTheme, uiAccent, uiCompact, pollIntervalSec, uiMemberView, uiFleetView,
+    uiFleetOrder, uiFleetCardScale, uiFleetCardSpans,
+  } = config
+  return {
+    uiTheme, uiAccent, uiCompact, pollIntervalSec, uiMemberView, uiFleetView,
+    uiFleetOrder, uiFleetCardScale, uiFleetCardSpans,
+  }
 }
 
 function useSessionState(session: Session, switchMode: (preferences: Preferences) => Promise<void>) {

@@ -248,6 +248,7 @@ pub fn clear_primary_binding(cfg: &mut AppConfig) {
     cfg.auto_renew = false;
     cfg.service_port = 0;
     cfg.traffic_billing_mode.clear();
+    cfg.traffic_reset_day = None;
     cfg.port_bandwidth_mbps = 0;
     cfg.billing_cycle = "monthly".to_string();
     cfg.primary_node_metadata = None;
@@ -333,6 +334,7 @@ pub fn promote_primary_binding(
             service_port: cfg.service_port,
             monthly_quota_gb: cfg.monthly_quota_gb,
             traffic_billing_mode: cfg.traffic_billing_mode.clone(),
+            traffic_reset_day: cfg.traffic_reset_day,
             port_bandwidth_mbps: cfg.port_bandwidth_mbps,
             price_cny: cfg.price_cny,
             expires_at: cfg.expires_at.clone(),
@@ -377,6 +379,25 @@ pub fn promote_primary_binding(
             r.landing_keys = r.landing_keys.iter().filter_map(|k| remap(k)).collect();
         }
     }
+    let remap_node_id = |id: &str| -> Option<String> {
+        if id == node_id {
+            Some("vps_main".to_string())
+        } else if id == "vps_main" {
+            demoted.clone()
+        } else {
+            Some(id.to_string())
+        }
+    };
+    cfg.ui_fleet_order = cfg
+        .ui_fleet_order
+        .iter()
+        .filter_map(|id| remap_node_id(id))
+        .collect();
+    cfg.ui_fleet_card_spans = cfg
+        .ui_fleet_card_spans
+        .iter()
+        .filter_map(|(id, span)| remap_node_id(id).map(|mapped| (mapped, span.clone())))
+        .collect();
     let old_key = cfg.key_path.clone();
     let new_key = if node.ssh_key_path.trim().is_empty() {
         cfg.key_path.clone()
@@ -408,6 +429,7 @@ pub fn promote_primary_binding(
     cfg.engine_profile = node.engine_profile.clone();
     cfg.monthly_quota_gb = node.monthly_quota_gb;
     cfg.traffic_billing_mode = node.traffic_billing_mode.clone();
+    cfg.traffic_reset_day = node.traffic_reset_day;
     cfg.port_bandwidth_mbps = node.port_bandwidth_mbps;
     match node.extra.get(ASSET_DETAILS_KEY) {
         Some(details) => {

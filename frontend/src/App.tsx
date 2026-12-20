@@ -12,6 +12,7 @@ import {
   LockKeyhole,
   Logs,
   Maximize2,
+  Minimize2,
   Minus,
   Moon,
   Network,
@@ -276,24 +277,60 @@ function Clock() {
 
 function TitleBar() {
   const { toast } = useApp()
+  const [maximized, setMaximized] = useState(false)
+  useEffect(() => {
+    if (!isDesktop) return
+    let active = true
+    const syncMaximized = () => {
+      void windowControls
+        .isMaximized()
+        .then((next) => {
+          if (!active) return
+          setMaximized(next)
+          document.documentElement.toggleAttribute("data-maximized", next)
+        })
+        .catch(() => undefined)
+    }
+    syncMaximized()
+    window.addEventListener("resize", syncMaximized)
+    return () => {
+      active = false
+      window.removeEventListener("resize", syncMaximized)
+      document.documentElement.removeAttribute("data-maximized")
+    }
+  }, [])
   if (!isDesktop) return null
   const controls = [
     ["minimize", "最小化", Minus],
-    ["toggleMaximize", "最大化或还原", Maximize2],
+    ["toggleMaximize", maximized ? "还原窗口" : "最大化窗口", maximized ? Minimize2 : Maximize2],
     ["close", "关闭", X],
   ] as const
   function perform(action: "minimize" | "toggleMaximize" | "close" | "startDragging") {
-    void windowControls[action]().catch((reason) => toast(errorMessage(reason), "danger"))
+    void windowControls[action]()
+      .then(() => {
+        if (action === "toggleMaximize") {
+          return windowControls.isMaximized().then((next) => {
+            setMaximized(next)
+            document.documentElement.toggleAttribute("data-maximized", next)
+          })
+        }
+        return undefined
+      })
+      .catch((reason) => toast(errorMessage(reason), "danger"))
   }
   return (
     <div className="title-row row">
       <div
         className="drag-region"
         data-tauri-drag-region=""
-        onMouseDown={(event) => {
-          if (event.button !== 0) return
+        onDoubleClick={(event) => {
           event.stopPropagation()
-          perform(event.detail === 2 ? "toggleMaximize" : "startDragging")
+          perform("toggleMaximize")
+        }}
+        onMouseDown={(event) => {
+          if (event.button !== 0 || event.detail !== 1) return
+          event.stopPropagation()
+          perform("startDragging")
         }}
       />
       <div className="glass window-controls row">

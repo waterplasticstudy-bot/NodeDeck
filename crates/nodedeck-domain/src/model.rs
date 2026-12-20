@@ -1,11 +1,13 @@
 //! 核心持久化数据模型（100% 兼容既有 config.json 字段并无损保留未知扩展键）
 
 use crate::constants::{
-    DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY, DEFAULT_HOST, DEFAULT_KEY_PATH,
-    DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB, DEFAULT_NAT_SINGBOX_CONFIG,
+    DEFAULT_CLASH_API_PORT, DEFAULT_DIALER_PROXY, DEFAULT_FLEET_CARD_SCALE, DEFAULT_HOST,
+    DEFAULT_KEY_PATH, DEFAULT_MIHOMO_API_URL, DEFAULT_MONTHLY_QUOTA_GB, DEFAULT_NAT_SINGBOX_CONFIG,
     DEFAULT_POLL_INTERVAL_SEC, DEFAULT_SERVER_NAME, DEFAULT_SSH_PORT, DEFAULT_SSH_USER,
-    MONITOR_DEFAULT_NODES, MONITOR_IDLE_DEFAULT_SEC, MONITOR_IDLE_MIN_SEC, MONITOR_IDLE_MAX_SEC,
-    MONITOR_MAX_NODES, PROBE_DEFAULT_BASELINE_RTT_MS,
+    MONITOR_DEFAULT_NODES, MONITOR_IDLE_DEFAULT_SEC, MONITOR_IDLE_MAX_SEC, MONITOR_IDLE_MIN_SEC,
+    MONITOR_MAX_NODES, PROBE_DEFAULT_BASELINE_RTT_MS, TRAFFIC_CALIBRATION_MAX_BYTES,
+    TRAFFIC_CYCLE_DEFAULT_TZ_OFFSET_MIN, TRAFFIC_CYCLE_TZ_MAX, TRAFFIC_CYCLE_TZ_MIN,
+    TRAFFIC_RESET_DAY_MAX, TRAFFIC_RESET_DAY_MIN,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -447,6 +449,8 @@ pub struct NatNodeConfig {
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: u64,
     pub traffic_billing_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_reset_day: Option<u8>,
     pub port_bandwidth_mbps: u64,
     pub billing_cycle: String,
     pub price_cny: f64,
@@ -484,6 +488,7 @@ impl Default for NatNodeConfig {
             service_port: 0,
             monthly_quota_gb: 100,
             traffic_billing_mode: String::new(),
+            traffic_reset_day: None,
             port_bandwidth_mbps: 0,
             billing_cycle: "monthly".to_string(),
             price_cny: 0.0,
@@ -581,6 +586,8 @@ pub struct AppConfig {
     #[serde(rename = "monthlyQuotaGB")]
     pub monthly_quota_gb: u64,
     pub traffic_billing_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_reset_day: Option<u8>,
     pub port_bandwidth_mbps: u64,
     pub clash_api_port: u16,
     #[serde(alias = "bettboxApiUrl")]
@@ -605,6 +612,11 @@ pub struct AppConfig {
     pub ui_compact: bool,
     pub ui_member_view: String,
     pub ui_fleet_view: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ui_fleet_order: Vec<String>,
+    pub ui_fleet_card_scale: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ui_fleet_card_spans: BTreeMap<String, String>,
     pub poll_interval_sec: u64,
     pub term_font_size: f32,
     pub term_right_click_paste: bool,
@@ -660,6 +672,7 @@ impl Default for AppConfig {
             engine_profile: EngineProfileConfig::default(),
             monthly_quota_gb: DEFAULT_MONTHLY_QUOTA_GB,
             traffic_billing_mode: String::new(),
+            traffic_reset_day: None,
             port_bandwidth_mbps: 0,
             clash_api_port: DEFAULT_CLASH_API_PORT,
             mihomo_api_url: DEFAULT_MIHOMO_API_URL.to_string(),
@@ -679,6 +692,9 @@ impl Default for AppConfig {
             ui_compact: false,
             ui_member_view: "list".to_string(),
             ui_fleet_view: "cards".to_string(),
+            ui_fleet_order: Vec::new(),
+            ui_fleet_card_scale: DEFAULT_FLEET_CARD_SCALE.to_string(),
+            ui_fleet_card_spans: BTreeMap::new(),
             poll_interval_sec: DEFAULT_POLL_INTERVAL_SEC,
             term_font_size: crate::constants::DEFAULT_TERM_FONT,
             term_right_click_paste: true,
@@ -709,6 +725,8 @@ pub struct ManagedNode {
     pub reality_public_key: String,
     pub monthly_quota_gb: u64,
     pub traffic_billing_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_reset_day: Option<u8>,
     pub port_bandwidth_mbps: u64,
     pub price_cny: f64,
     pub billing_cycle: String,
@@ -724,4 +742,82 @@ pub struct ManagedNode {
     pub asset_details: Option<Value>,
     pub engine_profile: EngineProfileConfig,
     pub exit_adapter: ExitAdapterConfig,
+}
+
+/// 远端 v3 守护账期流量配置与人工校准入参
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleTrafficSyncInput {
+    pub node_id: String,
+    pub reset_day: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset_min: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rx_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_bytes: Option<u64>,
+}
+
+impl CycleTrafficSyncInput {
+    /// 统一校验账单日、时区偏移与成对校准字节数，返回归一化后的时区偏移分钟数
+    pub fn validate(&self) -> Result<i16, CoreError> {
+        if self.node_id.trim().is_empty() {
+            return Err(CoreError::validation("缺少目标节点标识"));
+        }
+        if !(TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(&self.reset_day) {
+            return Err(CoreError::validation("账单重置日必须为 1–31 的整数"));
+        }
+        let tz = self.tz_offset_min.unwrap_or(TRAFFIC_CYCLE_DEFAULT_TZ_OFFSET_MIN);
+        if !(TRAFFIC_CYCLE_TZ_MIN..=TRAFFIC_CYCLE_TZ_MAX).contains(&tz) {
+            return Err(CoreError::validation("时区偏移必须为 -720 至 840 分钟"));
+        }
+        match (self.rx_bytes, self.tx_bytes) {
+            (Some(rx), Some(tx)) => {
+                if rx > TRAFFIC_CALIBRATION_MAX_BYTES || tx > TRAFFIC_CALIBRATION_MAX_BYTES {
+                    return Err(CoreError::validation("校准流量超出允许范围"));
+                }
+            }
+            (None, None) => {}
+            _ => return Err(CoreError::validation("校准上下行流量必须成对提供")),
+        }
+        Ok(tz)
+    }
+}
+
+/// 远端 v3 守护账期流量同步回执
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CycleTrafficSyncResult {
+    pub ok: bool,
+    pub applied: bool,
+    pub cycle_start: String,
+    pub reset_day: u8,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated_at: Option<u64>,
+    pub message: String,
+}
+
+#[cfg(test)]
+mod layout_and_cycle_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_config_defaults_cycle_and_fleet_layout_fields() {
+        let cfg: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(cfg.traffic_reset_day, None);
+        assert!(cfg.ui_fleet_order.is_empty());
+        assert_eq!(cfg.ui_fleet_card_scale, DEFAULT_FLEET_CARD_SCALE);
+        assert!(cfg.ui_fleet_card_spans.is_empty());
+
+        let loaded: AppConfig = serde_json::from_str(
+            r#"{"trafficResetDay":5,"uiFleetOrder":["vps_b","vps_main"],"uiFleetCardScale":"compact","uiFleetCardSpans":{"vps_main":"wide"}}"#,
+        )
+        .unwrap();
+        assert_eq!(loaded.traffic_reset_day, Some(5));
+        assert_eq!(loaded.ui_fleet_order, vec!["vps_b", "vps_main"]);
+        assert_eq!(loaded.ui_fleet_card_scale, "compact");
+        assert_eq!(loaded.ui_fleet_card_spans.get("vps_main").map(String::as_str), Some("wide"));
+    }
 }

@@ -35,8 +35,8 @@ use nodedeck_domain::demo_data::{
     demo_storage_health, demo_storage_v3,
 };
 use nodedeck_domain::model::{
-    AppConfig, Carrier, CoreError, ManagedNode, MemberPolicy, MonitoringConfig, TrafficSnapshot,
-    Tri, TrustedCidrEntry,
+    AppConfig, Carrier, CoreError, CycleTrafficSyncInput, CycleTrafficSyncResult, ManagedNode,
+    MemberPolicy, MonitoringConfig, TrafficSnapshot, Tri, TrustedCidrEntry,
 };
 use nodedeck_domain::node_pool::normalize_node_pool;
 use nodedeck_domain::probe_policy::{

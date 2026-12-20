@@ -650,6 +650,63 @@ impl DemoState {
             session_id: session_id.into(),
         }])
     }
+
+    pub fn sync_node_cycle_traffic(
+        &mut self,
+        input: CycleTrafficSyncInput,
+    ) -> Result<CycleTrafficSyncResult, CoreError> {
+        let tz_offset = input.validate()?;
+        if input.node_id != MAIN_VPS_NODE_ID
+            && self
+                .config
+                .nat_nodes
+                .iter()
+                .any(|n| n.id == input.node_id && n.node_role != "vps")
+        {
+            return Err(CoreError::new(
+                "UNSUPPORTED_OPERATION",
+                "当前节点使用 Alpine/无 Python 适配器，暂不支持远端 v3 账期流量校准",
+                None,
+            ));
+        }
+        let node = self.node_mut(&input.node_id)?;
+        let existing = node.overview["network"]["monthlyBilled"].clone();
+        let prev_rx = existing["rxBytes"].as_u64().unwrap_or(0);
+        let prev_tx = existing["txBytes"].as_u64().unwrap_or(0);
+        let has_cal = input.rx_bytes.is_some() && input.tx_bytes.is_some();
+        let rx_bytes = input.rx_bytes.unwrap_or(prev_rx);
+        let tx_bytes = input.tx_bytes.unwrap_or(prev_tx);
+        let now_sec = now_ms() / 1000;
+        let cycle_start = format!("2026-12-{:02}", input.reset_day.min(28));
+        let calibrated_at = if has_cal {
+            Some(now_sec)
+        } else {
+            existing["calibratedAt"].as_u64()
+        };
+        node.overview["network"]["monthlyBilled"] = json!({
+            "rxBytes": rx_bytes,
+            "txBytes": tx_bytes,
+            "cycleStart": cycle_start,
+            "resetDay": input.reset_day,
+            "tzOffsetMin": tz_offset,
+            "calibratedAt": calibrated_at,
+            "source": "v3_cycle",
+        });
+        Ok(CycleTrafficSyncResult {
+            ok: true,
+            applied: true,
+            cycle_start,
+            reset_day: input.reset_day,
+            rx_bytes,
+            tx_bytes,
+            calibrated_at,
+            message: if has_cal {
+                "已同步远端账期流量基线".into()
+            } else {
+                "已同步远端账单重置日".into()
+            },
+        })
+    }
 }
 
 fn validate_name(name: &str) -> Result<(), CoreError> {

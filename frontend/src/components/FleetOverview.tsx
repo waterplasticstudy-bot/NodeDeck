@@ -1,7 +1,8 @@
-import { memo, useEffect, useState } from "react"
+import { memo, useEffect, useState, type DragEvent } from "react"
 import {
-  ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, CalendarDays, Clock3, Cpu, Database, HardDrive,
-  MemoryStick, Radar, RefreshCw, Rocket, Server, ShieldAlert, Zap, type LucideIcon,
+  ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpDown, CalendarDays, Clock3, Columns2, Cpu, Database,
+  GripVertical, HardDrive, LayoutGrid, MemoryStick, Radar, RefreshCw, RotateCcw, Rocket, Server,
+  ShieldAlert, Zap, type LucideIcon,
 } from "lucide-react"
 import {
   GlassButton, GlassCard, GlassCarrierMetricCard, GlassDrawer, GlassEmptyState, GlassModal, GlassNoticeBanner,
@@ -19,7 +20,10 @@ import { formatBytes, formatRate, formatRelativeAge, formatRtt, formatTime, form
 import { summarizeNodeRisk } from "../utils/sharing"
 import { isProbeNode } from "../utils/probePresentation"
 import { totalTraffic } from "../utils/overviewTraffic"
-import { detectDistro, formatBandwidth, formatUptimeCompact, isWireguardGateway, wireguardSummary } from "../utils/fleetPresentation"
+import {
+  collectFleetGroups, detectDistro, formatBandwidth, formatUptimeCompact, isWireguardGateway,
+  latestFleetRates, moveFleetId, orderFleetNodes, reorderFleetIds, summarizeFleetTotals, wireguardSummary,
+} from "../utils/fleetPresentation"
 import "./FleetOverview.css"
 const percentText = (value: number) => Number(value.toFixed(1)) + "%"
 
@@ -140,16 +144,17 @@ function DistroBadge({ os }: { os?: string }) {
   </svg>
 }
 
-function CardResource({ icon: Icon, name, value, caption, warnAt = uiConfig.thresholds.resourceWarnPct }: {
-  icon: LucideIcon; name: string; value?: number; caption: string; warnAt?: number
+function CardResource({ icon: Icon, name, value, displayValue, caption, hint, warnAt = uiConfig.thresholds.resourceWarnPct }: {
+  icon: LucideIcon; name: string; value?: number; displayValue?: string; caption: string; hint?: string; warnAt?: number
 }) {
   const known = value != null && Number.isFinite(value)
   const tone = !known ? "neutral" : value >= uiConfig.thresholds.resourceDangerPct ? "danger"
     : value >= warnAt ? "warn" : "good"
+  const tooltip = hint ? `${caption} · ${hint}` : caption
   return <div className="fleet-card-resource">
-    <div><Icon aria-hidden="true" />{name}<b data-tone={tone}>{known ? percentText(value) : uiConfig.fleet.labels.missing}</b></div>
+    <div><Icon aria-hidden="true" />{name}<b data-tone={tone}>{displayValue ?? (known ? percentText(value) : uiConfig.fleet.labels.missing)}</b></div>
     <GlassThinBar label={name} value={value} tone={tone} />
-    <small title={caption}>{caption}</small>
+    <small title={tooltip}>{caption}</small>
   </div>
 }
 
@@ -205,8 +210,23 @@ function GatewayCards({ item, wg, health }: {
   </div>
 }
 
-const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
-  item: ManagedNode; busy: boolean; fresh: boolean; viewMode: "cards" | "list"
+interface LayoutHandlers {
+  editing: boolean
+  span: "normal" | "wide"
+  canMovePrev: boolean
+  canMoveNext: boolean
+  dragging: boolean
+  dropTarget: boolean
+  onMove: (delta: -1 | 1) => void
+  onToggleSpan: () => void
+  onDragStart: (event: DragEvent<HTMLDivElement>) => void
+  onDragOver: (event: DragEvent<HTMLDivElement>) => void
+  onDrop: (event: DragEvent<HTMLDivElement>) => void
+  onDragEnd: () => void
+}
+
+const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }: {
+  item: ManagedNode; busy: boolean; fresh: boolean; viewMode: "cards" | "list"; layout: LayoutHandlers
 }) {
   const { config, pool, frameStore, selectNode, openAudit, setOverviewMode, automatic, monitoring } = useApp()
   const frame = useNodeFrame(frameStore, item.id)
@@ -272,6 +292,44 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
   const checkButton = <GlassButton variant="ghost" loading={checking} disabled={!item.host || busy || checking} onClick={() => void scanOne()}>
     <RefreshCw size={14} />{labels.check}
   </GlassButton>
+  const layoutBar = layout.editing ? (
+    <div className="fleet-layout-controls row between">
+      <span className="row fleet-drag-handle" title={labels.dragHint}>
+        <GripVertical size={14} aria-hidden="true" />
+        <span>{item.name}</span>
+      </span>
+      <div className="row">
+        <GlassButton variant="ghost" disabled={!layout.canMovePrev} aria-label={labels.movePrev} title={labels.movePrev} onClick={() => layout.onMove(-1)}>
+          <ArrowLeft size={13} />{labels.movePrev}
+        </GlassButton>
+        <GlassButton variant="ghost" disabled={!layout.canMoveNext} aria-label={labels.moveNext} title={labels.moveNext} onClick={() => layout.onMove(1)}>
+          {labels.moveNext}<ArrowRight size={13} />
+        </GlassButton>
+        {viewMode === "cards" && (
+          <GlassButton
+            variant={layout.span === "wide" ? "pill" : "ghost"}
+            aria-pressed={layout.span === "wide"}
+            onClick={layout.onToggleSpan}
+          >
+            <Columns2 size={13} />
+            {layout.span === "wide" ? labels.spanWide : labels.spanNormal}
+          </GlassButton>
+        )}
+      </div>
+    </div>
+  ) : null
+  const dragProps = layout.editing
+    ? {
+        draggable: true,
+        onDragStart: layout.onDragStart,
+        onDragOver: layout.onDragOver,
+        onDrop: layout.onDrop,
+        onDragEnd: layout.onDragEnd,
+        "data-editing": "true",
+        "data-dragging": layout.dragging ? "true" : undefined,
+        "data-drop-target": layout.dropTarget ? "true" : undefined,
+      }
+    : {}
   if (viewMode === "cards") {
     const os = ov?.os || ov?.system?.os || item.assetDetails?.os
     const mappedRole = uiConfig.fleet.topologyRole(item.topologyRole)
@@ -287,7 +345,13 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
       ? formatBytes(ov.disk.used) + " / " + formatBytes(ov.disk.total)
       : os ? uiConfig.fleet.distroNames[detectDistro(os)] : labels.missing
     const statusHint = cached?.updatedAtMs ? statusText + " · " + formatRelativeAge(cached.updatedAtMs) : statusText
-    return <GlassCard className="fleet-node fleet-wall-card" data-risk={risk.tone === "danger" ? "high" : undefined}>
+    return <GlassCard
+      className="fleet-node fleet-wall-card"
+      data-risk={risk.tone === "danger" ? "high" : undefined}
+      data-span={layout.span}
+      {...dragProps}
+    >
+      {layoutBar}
       <div className="fleet-card-head">
         <div className="fleet-card-title">
           <i className={statusTone === "good" ? "pulse" : "pill-dot"} data-tone={statusTone}
@@ -311,6 +375,7 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
           caption={formatBytes(m?.memUsed) + " / " + formatBytes(m?.memTotal)} />
         <CardResource icon={HardDrive} name={labels.disk} value={m?.disk} caption={diskCaption} />
         <CardResource icon={ArrowUpDown} name={labels.traffic} value={traffic?.percent}
+          displayValue={traffic?.displayPercent} hint={traffic?.detailHint}
           warnAt={uiConfig.thresholds.trafficWarnPct} caption={traffic?.caption ?? labels.pending} />
       </div>
       <FleetTiles item={item} ov={ov} samples={cached?.samples ?? []} traffic={traffic} expiry={nodeMeta?.expiry} />
@@ -325,7 +390,8 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
   }
 
   const loadPercent = Number.isFinite(loadValue) && cores ? loadValue / cores * 100 : undefined
-  return <GlassCard className="fleet-node" data-risk={risk.tone === "danger" ? "high" : undefined}>
+  return <GlassCard className="fleet-node" data-risk={risk.tone === "danger" ? "high" : undefined} {...dragProps}>
+    {layoutBar}
     <div className="fleet-node-head">
       <button type="button" className="fleet-node-name" onClick={() => openNode("detail")}>
         <span className="fleet-flag" aria-hidden="true">{nodeMeta?.flag}</span>
@@ -358,11 +424,11 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
         sparkline={monitoring.fleetSparklineEnabled} />
       <div className="fleet-resource">
         <div className="row between"><span>{traffic?.percent == null ? traffic?.title : labels.remaining}</span>
-          <b>{traffic?.percent == null ? "—" : percentText(Math.max(0, 100 - traffic.percent))}</b></div>
+          <b>{traffic?.displayPercent ?? (traffic?.percent == null ? "—" : percentText(Math.max(0, 100 - traffic.percent)))}</b></div>
         <GlassSegmentedBar label={labels.remaining}
           value={traffic?.percent == null ? undefined : Math.max(0, 100 - traffic.percent)}
           tone={(traffic?.percent ?? 0) >= uiConfig.thresholds.trafficWarnPct ? "warn" : "good"} />
-        <small className="muted">{traffic?.caption ?? labels.pending}</small>
+        <small className="muted" title={traffic?.detailHint}>{traffic?.caption ?? labels.pending}</small>
         {traffic?.monthlyRx != null && traffic.monthlyTx != null && (
           <small className="muted">↓ {formatBytes(traffic.monthlyRx)} · ↑ {formatBytes(traffic.monthlyTx)}</small>
         )}
@@ -398,9 +464,19 @@ export function FleetOverview({
   onOpenDeploy: (nodeIds?: string[]) => void
   onRefreshFleetProbes: () => Promise<void>
 }) {
-  const { config, nodes, frameStore, navigate, monitoring, setMonitoring, automatic, idleInterval, activeInterval, updatePreferences } = useApp()
+  const { config, pool, nodes, frameStore, navigate, monitoring, setMonitoring, automatic, idleInterval, activeInterval, updatePreferences, toast } = useApp()
   const [eventsOpen, setEventsOpen] = useState(false)
+  const [editingLayout, setEditingLayout] = useState(false)
+  const [selectedGroup, setSelectedGroup] = useState("")
+  const [onlyExpiring, setOnlyExpiring] = useState(false)
+  const [dragId, setDragId] = useState<string | null>(null)
+  const [dropId, setDropId] = useState<string | null>(null)
   const fleetView = config.uiFleetView === "list" ? "list" : "cards"
+  const cardScale = config.uiFleetCardScale === "compact" || config.uiFleetCardScale === "wide"
+    ? config.uiFleetCardScale
+    : "comfortable"
+  const cardSpans = config.uiFleetCardSpans ?? {}
+  const labels = uiConfig.fleet.labels
   const [cacheOpen, setCacheOpen] = useState(false)
   const running = automatic && monitoring.backgroundEnabled
   const monitored = nodes.filter((item) => item.host).length
@@ -429,12 +505,20 @@ export function FleetOverview({
     }, "全部节点检测与三网摘要已更新")
   }
 
-  const rows = nodes.map((item) => {
+  const orderedNodes = orderFleetNodes(nodes, config.uiFleetOrder)
+  const orderedIds = orderedNodes.map((item) => item.id)
+  const groups = collectFleetGroups(orderedNodes, labels.ungrouped)
+  const activeGroup = selectedGroup && groups.some((g) => g.name === selectedGroup) ? selectedGroup : ""
+  const metaById = new Map(pool.nodes.map((entry) => [entry.id, entry]))
+
+  const rows = orderedNodes.map((item) => {
     const cached = telemetryCache.nodes[item.id]
     const ov = cached?.overview
     const risk = summarizeNodeRisk(freshNodes.has(item.id) ? cached?.sharing ?? ov?.sharingSummary : null)
     const pill = frameStore.get(item.id).pill ?? cached?.probeSummary
-    return { item, cached, ov, risk, pill }
+    const rates = latestFleetRates(cached?.samples ?? [], ov, uiConfig.fleet.maxRateGapMs)
+    const expiryUrgent = Boolean(metaById.get(item.id)?.expiry.urgent)
+    return { item, cached, ov, risk, pill, rates, expiryUrgent }
   })
   const onlineNodes = rows.filter((r) => r.ov && !r.cached?.lastError).length
   const riskNodes = rows.filter((r) => r.risk.tone === "danger").length
@@ -443,85 +527,252 @@ export function FleetOverview({
       r.cached?.storageHealth &&
       ["low_disk_guard", "stale", "near_limit"].includes(r.cached.storageHealth.guardStatus),
   ).length
+  const totals = summarizeFleetTotals(
+    rows.map((r) => ({
+      online: Boolean(r.ov && !r.cached?.lastError),
+      rxBps: r.rates.rx,
+      txBps: r.rates.tx,
+      expiringUrgent: r.expiryUrgent,
+    })),
+  )
+  const expiringFilterOn = onlyExpiring && totals.expiringCount > 0
+  const visibleRows = rows.filter((r) => {
+    if (expiringFilterOn && !r.expiryUrgent) return false
+    if (activeGroup && (r.item.groupName.trim() || labels.ungrouped) !== activeGroup) return false
+    return true
+  })
+  const visibleIds = visibleRows.map((r) => r.item.id)
   const upgradableIds = rows
     .filter((r) => Boolean(r.item.host) && isProbeNode(config.probePolicy, r.item.id) && (r.pill?.caps.status !== "ready" || r.pill.caps.updateAvailable))
     .map((r) => r.item.id)
 
+  function commitOrder(nextOrder: string[]) {
+    updatePreferences({ uiFleetOrder: nextOrder })
+  }
+
+  function toggleCardSpan(nodeId: string) {
+    const next = { ...cardSpans }
+    if (next[nodeId] === "wide") {
+      delete next[nodeId]
+    } else {
+      next[nodeId] = "wide"
+    }
+    updatePreferences({ uiFleetCardSpans: next })
+  }
+
+  function resetLayout() {
+    updatePreferences({
+      uiFleetOrder: [],
+      uiFleetCardScale: "comfortable",
+      uiFleetCardSpans: {},
+    })
+    toast(labels.layoutResetToast)
+  }
+
   return (
     <div className="stack fleet-view" style={{ "--spark-hover": uiConfig.monitoring.sparklineHoverMs + "ms" } as React.CSSProperties}>
-      <GlassCard className="toolbar between fleet-summary">
-        <div className="row fleet-pills">
-          <GlassPill tone="accent">共 {nodes.length} 台托管节点</GlassPill>
-          <GlassPill tone={onlineNodes ? "good" : "neutral"} dot>
-            {onlineNodes} 台已有快照
-          </GlassPill>
-          {riskNodes > 0 && (
-            <GlassPill tone="danger" dot>
-              <ShieldAlert size={12} />
-              {riskNodes} 台存在疑似共用
+      <GlassCard className="stack fleet-toolbar-card">
+        <div className="toolbar between fleet-summary">
+          <div className="row fleet-pills">
+            <GlassPill tone="accent">共 {nodes.length} 台托管节点</GlassPill>
+            <GlassPill tone={onlineNodes ? "good" : "neutral"} dot>
+              {onlineNodes} 台已有快照
             </GlassPill>
-          )}
-          {storageAlertNodes > 0 && (
-            <GlassPill tone="warn" dot>
-              {storageAlertNodes} 台存储需关注
-            </GlassPill>
-          )}
-          <button type="button" className="fleet-cache-meta" onClick={() => {
-            setCacheOpen(true)
-            void frameStore.reload().catch(() => undefined)
-          }}>
-            <GlassPill><Database size={13} /> 本机缓存 {formatBytes(telemetryCache.cacheBytes)}</GlassPill>
-          </button>
-          <button type="button" className="monitor-switch" role="switch" aria-checked={monitoring.backgroundEnabled}
-            disabled={busy !== null}
-            title={automatic ? "当前节点每 " + activeInterval + " 秒完整采集，其他节点每 " + idleInterval + " 秒轻量采集。关闭后仅在全部节点页轻采。" : "手动模式或窗口隐藏时暂停轮询"}
-            onClick={() => void run("monitor", () => setMonitoring({ backgroundEnabled: !monitoring.backgroundEnabled }))}>
-            <GlassPill tone={running ? "good" : "neutral"} pulse={running} dot={!running}>
-              {running ? "多节点监测中 · 每 " + idleInterval + " 秒 · " + monitored + " 台" : "多节点监测已暂停"}
-            </GlassPill>
-          </button>
+            {totals.rxBps != null && totals.txBps != null && (
+              <GlassPill title={labels.fleetRate}>
+                <ArrowDown size={12} aria-hidden="true" />
+                {formatRate(totals.rxBps, true)}
+                <span>·</span>
+                <ArrowUp size={12} aria-hidden="true" />
+                {formatRate(totals.txBps, true)}
+              </GlassPill>
+            )}
+            {totals.expiringCount > 0 && (
+              <button
+                type="button"
+                className="fleet-filter-pill"
+                aria-pressed={expiringFilterOn}
+                onClick={() => setOnlyExpiring((v) => !v)}
+              >
+                <GlassPill tone={expiringFilterOn ? "danger" : "warn"} dot>
+                  <CalendarDays size={12} aria-hidden="true" />
+                  {expiringFilterOn ? labels.expiringFilterActive : labels.expiringSoon(totals.expiringCount)}
+                </GlassPill>
+              </button>
+            )}
+            {riskNodes > 0 && (
+              <GlassPill tone="danger" dot>
+                <ShieldAlert size={12} />
+                {riskNodes} 台存在疑似共用
+              </GlassPill>
+            )}
+            {storageAlertNodes > 0 && (
+              <GlassPill tone="warn" dot>
+                {storageAlertNodes} 台存储需关注
+              </GlassPill>
+            )}
+            <button type="button" className="fleet-cache-meta" onClick={() => {
+              setCacheOpen(true)
+              void frameStore.reload().catch(() => undefined)
+            }}>
+              <GlassPill><Database size={13} /> 本机缓存 {formatBytes(telemetryCache.cacheBytes)}</GlassPill>
+            </button>
+            <button type="button" className="monitor-switch" role="switch" aria-checked={monitoring.backgroundEnabled}
+              disabled={busy !== null}
+              title={automatic ? "当前节点每 " + activeInterval + " 秒完整采集，其他节点每 " + idleInterval + " 秒轻量采集。关闭后仅在全部节点页轻采。" : "手动模式或窗口隐藏时暂停轮询"}
+              onClick={() => void run("monitor", () => setMonitoring({ backgroundEnabled: !monitoring.backgroundEnabled }))}>
+              <GlassPill tone={running ? "good" : "neutral"} pulse={running} dot={!running}>
+                {running ? "多节点监测中 · 每 " + idleInterval + " 秒 · " + monitored + " 台" : "多节点监测已暂停"}
+              </GlassPill>
+            </button>
+          </div>
+          <div className="row fleet-actions">
+            <GlassSegmented value={fleetView} aria-label={labels.view}
+              onChange={(view) => updatePreferences({ uiFleetView: view })}
+              options={[{ value: "cards", label: labels.cards }, { value: "list", label: labels.list }]} />
+            {nodes.length > 0 && (
+              <GlassButton
+                variant={editingLayout ? "pill" : "ghost"}
+                aria-pressed={editingLayout}
+                onClick={() => setEditingLayout((v) => !v)}
+              >
+                <LayoutGrid size={14} />
+                {editingLayout ? labels.layoutDone : labels.layoutToggle}
+              </GlassButton>
+            )}
+            <GlassButton variant="ghost" onClick={() => setEventsOpen(true)}>{labels.events}</GlassButton>
+            {nodes.some((n) => Boolean(n.host) && isProbeNode(config.probePolicy, n.id)) && (
+              <GlassButton
+                variant={upgradableIds.length > 0 ? "pill" : "ghost"}
+                disabled={!!busy}
+                onClick={() => onOpenDeploy(upgradableIds.length ? upgradableIds : undefined)}
+              >
+                <Rocket size={14} />
+                {upgradableIds.length > 0 ? `升级 v3 探针守护 (${upgradableIds.length})` : "v3 探针守护管理"}
+              </GlassButton>
+            )}
+            {nodes.length >= 2 && (
+              <GlassButton variant="ghost" onClick={() => setShowHopModal(true)}>
+                <ArrowRight size={14} />
+                链路探测
+              </GlassButton>
+            )}
+            <GlassButton variant="primary" loading={busy === "scan-all"} disabled={!!busy} onClick={() => void scanAll()}>
+              <RefreshCw size={15} />
+              立刻全部检测
+            </GlassButton>
+          </div>
         </div>
-        <div className="row fleet-actions">
-          <GlassSegmented value={fleetView} aria-label={uiConfig.fleet.labels.view}
-            onChange={(view) => updatePreferences({ uiFleetView: view })}
-            options={[{ value: "cards", label: uiConfig.fleet.labels.cards }, { value: "list", label: uiConfig.fleet.labels.list }]} />
-          <GlassButton variant="ghost" onClick={() => setEventsOpen(true)}>{uiConfig.fleet.labels.events}</GlassButton>
-          {nodes.some((n) => Boolean(n.host) && isProbeNode(config.probePolicy, n.id)) && (
-            <GlassButton
-              variant={upgradableIds.length > 0 ? "pill" : "ghost"}
-              disabled={!!busy}
-              onClick={() => onOpenDeploy(upgradableIds.length ? upgradableIds : undefined)}
+        {groups.length >= 2 && (
+          <div className="fleet-group-tabs row" role="tablist" aria-label="节点分组筛选">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeGroup === ""}
+              className="fleet-group-tab"
+              onClick={() => setSelectedGroup("")}
             >
-              <Rocket size={14} />
-              {upgradableIds.length > 0 ? `升级 v3 探针守护 (${upgradableIds.length})` : "v3 探针守护管理"}
+              {labels.allGroups} ({orderedNodes.length})
+            </button>
+            {groups.map((group) => (
+              <button
+                key={group.name}
+                type="button"
+                role="tab"
+                aria-selected={activeGroup === group.name}
+                className="fleet-group-tab"
+                onClick={() => setSelectedGroup(group.name)}
+              >
+                {group.name} ({group.count})
+              </button>
+            ))}
+          </div>
+        )}
+        {editingLayout && (
+          <div className="fleet-layout-bar toolbar between">
+            <div className="row">
+              {fleetView === "cards" && (
+                <>
+                  <span className="muted">{labels.layoutScale}</span>
+                  <GlassSegmented
+                    aria-label={labels.layoutScale}
+                    value={cardScale}
+                    onChange={(uiFleetCardScale) => updatePreferences({ uiFleetCardScale })}
+                    options={[...uiConfig.fleet.cardScales]}
+                  />
+                </>
+              )}
+              <span className="muted">{labels.dragHint}</span>
+            </div>
+            <GlassButton variant="ghost" onClick={resetLayout}>
+              <RotateCcw size={14} />
+              {labels.layoutReset}
             </GlassButton>
-          )}
-          {nodes.length >= 2 && (
-            <GlassButton variant="ghost" onClick={() => setShowHopModal(true)}>
-              <ArrowRight size={14} />
-              链路探测
-            </GlassButton>
-          )}
-          <GlassButton variant="primary" loading={busy === "scan-all"} disabled={!!busy} onClick={() => void scanAll()}>
-            <RefreshCw size={15} />
-            立刻全部检测
-          </GlassButton>
-        </div>
+          </div>
+        )}
       </GlassCard>
 
-      {rows.length ? (
-        <div className={"fleet-nodes fleet-nodes-" + fleetView}>
-          {nodes.map((item) => <FleetRow key={item.id} item={item} viewMode={fleetView} busy={Boolean(busy)} fresh={freshNodes.has(item.id)} />)}
+      {visibleRows.length ? (
+        <div
+          className={"fleet-nodes fleet-nodes-" + fleetView}
+          data-scale={cardScale}
+        >
+          {visibleRows.map(({ item }, idx) => (
+            <FleetRow
+              key={item.id}
+              item={item}
+              viewMode={fleetView}
+              busy={Boolean(busy)}
+              fresh={freshNodes.has(item.id)}
+              layout={{
+                editing: editingLayout,
+                span: cardSpans[item.id] === "wide" ? "wide" : "normal",
+                canMovePrev: idx > 0,
+                canMoveNext: idx < visibleRows.length - 1,
+                dragging: dragId === item.id,
+                dropTarget: dropId === item.id && dragId !== null && dragId !== item.id,
+                onMove: (delta) => commitOrder(moveFleetId(orderedIds, item.id, delta, visibleIds)),
+                onToggleSpan: () => toggleCardSpan(item.id),
+                onDragStart: (event) => {
+                  setDragId(item.id)
+                  event.dataTransfer.effectAllowed = "move"
+                  event.dataTransfer.setData("text/plain", item.id)
+                },
+                onDragOver: (event) => {
+                  event.preventDefault()
+                  event.dataTransfer.dropEffect = "move"
+                  if (dropId !== item.id) setDropId(item.id)
+                },
+                onDrop: (event) => {
+                  event.preventDefault()
+                  const from = dragId || event.dataTransfer.getData("text/plain")
+                  if (from && from !== item.id) commitOrder(reorderFleetIds(orderedIds, from, item.id))
+                  setDragId(null)
+                  setDropId(null)
+                },
+                onDragEnd: () => {
+                  setDragId(null)
+                  setDropId(null)
+                },
+              }}
+            />
+          ))}
         </div>
       ) : (
         <GlassEmptyState
           icon={Server}
-          title="尚未添加托管节点"
-          description="前往资产管理添加机器，即可在此一屏巡检所有节点状态与三网质量。"
+          title={rows.length ? "当前筛选条件下暂无节点" : "尚未添加托管节点"}
+          description={rows.length ? "切换分组或取消临期筛选后可查看全部节点。" : "前往资产管理添加机器，即可在此一屏巡检所有节点状态与三网质量。"}
         >
-          <GlassButton variant="primary" onClick={() => navigate("assets")}>
-            管理机器
-          </GlassButton>
+          {rows.length ? (
+            <GlassButton variant="primary" onClick={() => { setSelectedGroup(""); setOnlyExpiring(false) }}>
+              显示全部节点
+            </GlassButton>
+          ) : (
+            <GlassButton variant="primary" onClick={() => navigate("assets")}>
+              管理机器
+            </GlassButton>
+          )}
         </GlassEmptyState>
       )}
       <GlassDrawer open={cacheOpen} title="本机缓存" mode="modal" onClose={() => setCacheOpen(false)}>

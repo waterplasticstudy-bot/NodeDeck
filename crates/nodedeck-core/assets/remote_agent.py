@@ -1,6 +1,7 @@
 """NodeDeck 远端 VPS 采集与配置守护脚本（经持久加密 SSH 管道按行 JSON-RPC 运行，零远端落盘）。"""
 
 import base64
+import calendar
 import datetime
 import glob
 import contextlib
@@ -144,6 +145,12 @@ STORAGE_CACHE_TTL_SEC = 30
 VNSTAT_CACHE_TTL_SEC = 120
 CONTROL_TIMEOUT_SEC = 1.2
 V3_MAX_BYTES = 4 * 1024 * 1024
+CYCLE_V3_BIN = "/usr/local/bin/nodedeck-telemetry.py"
+CYCLE_DEFAULT_TZ_OFFSET_MIN = 480
+CYCLE_MAX_BYTES = 10_000_000_000_000_000
+CYCLE_APPLY_WAIT_SEC = 2.0
+CYCLE_WRAP32_FLOOR = (1 << 32) - (1 << 29)
+CYCLE_WRAP32_CEIL = 1 << 29
 
 STATE = {
     "cpu_last_pct": None,
@@ -356,6 +363,84 @@ def get_conntrack_info():
             "percent": round(100.0 * count / max_cnt, 1),
         }
     except Exception:
+        return None
+
+
+def _compute_cycle_key(now_sec, reset_day=1, tz_offset_min=CYCLE_DEFAULT_TZ_OFFSET_MIN):
+    day = max(1, min(31, int(reset_day or 1)))
+    mins = max(-720, min(840, int(tz_offset_min if tz_offset_min is not None else CYCLE_DEFAULT_TZ_OFFSET_MIN)))
+    tz = datetime.timezone(datetime.timedelta(minutes=mins))
+    dt = datetime.datetime.fromtimestamp(max(0, int(now_sec)), tz)
+    eff_day = min(day, calendar.monthrange(dt.year, dt.month)[1])
+    if dt.day >= eff_day:
+        sy, sm, sd = dt.year, dt.month, eff_day
+    else:
+        sy, sm = (dt.year - 1, 12) if dt.month == 1 else (dt.year, dt.month - 1)
+        sd = min(day, calendar.monthrange(sy, sm)[1])
+    return f"{sy:04d}-{sm:02d}-{sd:02d}"
+
+
+def _calc_cycle_delta(prev_raw, cur_raw):
+    if prev_raw is None or cur_raw is None or prev_raw < 0 or cur_raw < 0:
+        return 0
+    if cur_raw >= prev_raw:
+        return cur_raw - prev_raw
+    if CYCLE_WRAP32_FLOOR <= prev_raw < (1 << 32) and cur_raw < CYCLE_WRAP32_CEIL:
+        return ((1 << 32) - prev_raw) + cur_raw
+    return cur_raw
+
+
+def get_cycle_traffic_monthly(iface, cur_rx=None, cur_tx=None):
+    """优先读取 v3 守护按账单日维护的抗重启账期累计，并叠加实时未落盘网卡增量。"""
+    path = os.path.join(LEDGER_DIR, "v3", "cycle_traffic.json")
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    try:
+        if os.path.getsize(path) > 8192:
+            return None
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return None
+        cycle_key = raw.get("cycleKey")
+        rx = raw.get("rxBytes")
+        tx = raw.get("txBytes")
+        if (
+            not isinstance(cycle_key, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cycle_key)
+            or not isinstance(rx, int) or isinstance(rx, bool) or rx < 0
+            or not isinstance(tx, int) or isinstance(tx, bool) or tx < 0
+        ):
+            return None
+        reset_day = max(1, min(31, int(raw.get("resetDay", 1) or 1)))
+        tz_offset = max(-720, min(840, int(raw.get("tzOffsetMin", CYCLE_DEFAULT_TZ_OFFSET_MIN) if raw.get("tzOffsetMin") is not None else CYCLE_DEFAULT_TZ_OFFSET_MIN)))
+        expected = _compute_cycle_key(time.time(), reset_day, tz_offset)
+        calibrated_at = raw.get("calibratedAt") if isinstance(raw.get("calibratedAt"), int) and not isinstance(raw.get("calibratedAt"), bool) else None
+        if expected > cycle_key:
+            live_rx, live_tx, cycle_key, calibrated_at = 0, 0, expected, None
+        else:
+            live_rx, live_tx = rx, tx
+            saved_iface = raw.get("iface")
+            last_rx = raw.get("lastRawRx")
+            last_tx = raw.get("lastRawTx")
+            if (
+                iface and saved_iface == iface
+                and isinstance(cur_rx, int) and not isinstance(cur_rx, bool) and cur_rx >= 0
+                and isinstance(cur_tx, int) and not isinstance(cur_tx, bool) and cur_tx >= 0
+                and isinstance(last_rx, int) and not isinstance(last_rx, bool) and last_rx >= 0
+                and isinstance(last_tx, int) and not isinstance(last_tx, bool) and last_tx >= 0
+            ):
+                live_rx += _calc_cycle_delta(last_rx, cur_rx)
+                live_tx += _calc_cycle_delta(last_tx, cur_tx)
+        return {
+            "rxBytes": live_rx,
+            "txBytes": live_tx,
+            "cycleStart": cycle_key,
+            "resetDay": reset_day,
+            "tzOffsetMin": tz_offset,
+            "calibratedAt": calibrated_at,
+            "source": "v3_cycle",
+        }
+    except (OSError, ValueError, TypeError, OverflowError):
         return None
 
 
@@ -984,7 +1069,7 @@ def handle_overview(params):
             "udpStats": get_udp_stats(),
             "tcpStates": None if light else get_tcp_states(),
             "conntrack": get_conntrack_info(),
-            "monthlyBilled": get_vnstat_monthly(iface),
+            "monthlyBilled": get_cycle_traffic_monthly(iface, rx_bytes, tx_bytes) or get_vnstat_monthly(iface),
         },
         "singbox": {
             "installed": config_exists,
@@ -3495,10 +3580,13 @@ def handle_telemetry_caps(_params):
     v3_manifest = os.path.join(LEDGER_DIR, "v3", "manifest.json")
     v3_installed = os.path.isfile(v3_bin)
     v3_sha_tag = None
+    v3_has_cycle = False
     if v3_installed:
         try:
             with open(v3_bin, "rb") as bf:
-                v3_sha_tag = "v3sha:" + hashlib.sha256(bf.read()).hexdigest()[:16]
+                raw_daemon = bf.read()
+                v3_sha_tag = "v3sha:" + hashlib.sha256(raw_daemon).hexdigest()[:16]
+                v3_has_cycle = b"CYCLE_TRAFFIC_PATH" in raw_daemon
         except OSError:
             v3_sha_tag = None
     act_out, _, act_rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=3)
@@ -3521,6 +3609,8 @@ def handle_telemetry_caps(_params):
         if (v3_installed and v3_active)
         else (["ledgerV2", "pagedHistory"] if ledger_schema >= 2 else ["pagedHistory"])
     )
+    if v3_installed and v3_active and v3_has_cycle:
+        feats.append("cycleTraffic")
     if v3_sha_tag:
         feats.append(v3_sha_tag)
     return {
@@ -4156,6 +4246,103 @@ def handle_targets_apply(params):
     return {"ok": True, "appliedRevision": payload.get("revision")}
 
 
+def handle_cycle_traffic_apply(params):
+    reset_day = params.get("resetDay")
+    if type(reset_day) is not int or not 1 <= reset_day <= 31:
+        raise ValueError("账单重置日必须为 1–31 的整数")
+    tz_offset = params.get("tzOffsetMin", CYCLE_DEFAULT_TZ_OFFSET_MIN)
+    if tz_offset is None:
+        tz_offset = CYCLE_DEFAULT_TZ_OFFSET_MIN
+    if type(tz_offset) is not int or not -720 <= tz_offset <= 840:
+        raise ValueError("时区偏移必须为 -720 至 840 分钟")
+    rx_bytes = params.get("rxBytes")
+    tx_bytes = params.get("txBytes")
+    has_cal = rx_bytes is not None or tx_bytes is not None
+    if has_cal:
+        if (
+            type(rx_bytes) is not int or type(tx_bytes) is not int
+            or rx_bytes < 0 or tx_bytes < 0
+            or rx_bytes > CYCLE_MAX_BYTES or tx_bytes > CYCLE_MAX_BYTES
+        ):
+            raise ValueError("校准流量必须为成对的有效非负字节数")
+
+    if not os.path.isfile(CYCLE_V3_BIN) or os.path.islink(CYCLE_V3_BIN):
+        raise ValueError("请先在 v3 探针守护管理中部署并升级该节点的探针守护，再启用账单日统计与流量校准")
+    try:
+        with open(CYCLE_V3_BIN, "rb") as daemon:
+            if b"CYCLE_TRAFFIC_PATH" not in daemon.read():
+                raise ValueError("请先在 v3 探针守护管理中升级该节点的探针守护，再启用账单日统计与流量校准")
+    except OSError as exc:
+        raise RuntimeError(f"无法读取远端 v3 探针守护: {exc}")
+
+    root = os.path.join(LEDGER_DIR, "v3")
+    if os.path.islink(LEDGER_DIR) or os.path.islink(root):
+        raise ValueError("不支持符号链接历史目录")
+    os.makedirs(root, mode=0o700, exist_ok=True)
+    policy_path = os.path.join(root, "cycle_policy.json")
+    traffic_path = os.path.join(root, "cycle_traffic.json")
+    if os.path.islink(policy_path) or os.path.islink(traffic_path):
+        raise ValueError("账期流量文件为符号链接，已拒绝覆盖")
+
+    req_id = uuid.uuid4().hex if has_cal else None
+    with directory_guard(os.path.join(root, "control.lock")):
+        existing = _read_json_object(policy_path)
+        next_policy = {
+            "resetDay": reset_day,
+            "tzOffsetMin": tz_offset,
+            "updatedAt": int(time.time()),
+        }
+        if has_cal:
+            next_policy["calibration"] = {
+                "id": req_id,
+                "rxBytes": rx_bytes,
+                "txBytes": tx_bytes,
+                "requestedAt": int(time.time()),
+            }
+        elif isinstance(existing.get("calibration"), dict):
+            next_policy["calibration"] = existing["calibration"]
+        _put_control(policy_path, next_policy)
+
+    if shutil.which("systemctl"):
+        run_cmd(["systemctl", "kill", "--kill-who=main", "-s", "HUP", "nodedeck-telemetry"], timeout=3)
+
+    applied = False
+    deadline = time.monotonic() + CYCLE_APPLY_WAIT_SEC
+    snapshot = {}
+    while True:
+        snapshot = _read_json_object(traffic_path)
+        if snapshot.get("version") == 1:
+            if has_cal:
+                if snapshot.get("lastCalibrationId") == req_id:
+                    applied = True
+                    break
+            elif snapshot.get("resetDay") == reset_day and snapshot.get("tzOffsetMin") == tz_offset:
+                applied = True
+                break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
+
+    iface = get_iface()
+    cur_rx, cur_tx = read_net_bytes(iface)[:2] if iface else (None, None)
+    live = get_cycle_traffic_monthly(iface, cur_rx, cur_tx)
+    cycle_start = (live or {}).get("cycleStart") or snapshot.get("cycleKey") or _compute_cycle_key(time.time(), reset_day, tz_offset)
+    final_rx = int((live or {}).get("rxBytes", rx_bytes if has_cal else snapshot.get("rxBytes", 0)) or 0)
+    final_tx = int((live or {}).get("txBytes", tx_bytes if has_cal else snapshot.get("txBytes", 0)) or 0)
+    calibrated_at = (live or {}).get("calibratedAt") if live else snapshot.get("calibratedAt")
+    return {
+        "ok": True,
+        "applied": applied,
+        "cycleStart": cycle_start,
+        "resetDay": reset_day,
+        "rxBytes": final_rx,
+        "txBytes": final_tx,
+        "calibratedAt": calibrated_at,
+        "message": ("已同步远端账期流量基线" if has_cal else "已同步远端账单重置日") if applied else "已下发配置，等待 v3 守护下一拍生效",
+    }
+
+
 def handle_probe_once(params):
     import concurrent.futures
     import errno
@@ -4418,6 +4605,7 @@ HANDLERS = {
     "telemetry_page": handle_telemetry_page,
     "probe_targets_get": handle_probe_targets_get,
     "targets_apply": handle_targets_apply,
+    "cycle_traffic_apply": handle_cycle_traffic_apply,
     "probe_once": handle_probe_once,
     "deploy_v3": handle_deploy_v3,
 }

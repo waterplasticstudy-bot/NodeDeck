@@ -50,6 +50,7 @@ export function createApi(transport: Transport) {
     clearHealthEvents: bind("clear_health_events"),
     getLocalLinkLatency: bind("get_local_link_latency"),
     pruneRemoteHistory: bind("prune_remote_history"),
+    syncNodeCycleTraffic: bind("sync_node_cycle_traffic"),
     loadTelemetryCache: bind("load_telemetry_cache"),
     clearTelemetryCache: bind("clear_telemetry_cache"),
     scanAllNodesOverview: bind("scan_all_nodes_overview"),

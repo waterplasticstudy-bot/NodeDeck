@@ -89,6 +89,25 @@ export interface HopLatency {
   error: string
 }
 
+export interface CycleTrafficSyncInput {
+  nodeId: string
+  resetDay: number
+  tzOffsetMin?: number | null
+  rxBytes?: number | null
+  txBytes?: number | null
+}
+
+export interface CycleTrafficSyncResult {
+  ok: boolean
+  applied: boolean
+  cycleStart: string
+  resetDay: number
+  rxBytes: number
+  txBytes: number
+  calibratedAt?: number | null
+  message: string
+}
+
 interface Command<Args, Result> { args: Args; result: Result }
 
 /** Wire names match the registered Tauri commands. Arguments use camelCase. */
@@ -119,6 +138,7 @@ export interface IpcCommands {
   clear_health_events: Command<void, void>
   get_local_link_latency: Command<{ nodeId: string; includeTcp?: boolean; forceRefresh?: boolean }, M.LocalLinkLatency>
   prune_remote_history: Command<{ nodeId: string; scope: "metrics" | "probes" | "all" }, M.PruneRemoteResult>
+  sync_node_cycle_traffic: Command<{ request: CycleTrafficSyncInput }, CycleTrafficSyncResult>
   load_telemetry_cache: Command<void, M.TelemetryCacheSnapshot>
   clear_telemetry_cache: Command<{ nodeId?: string | null }, M.TelemetryCacheSnapshot>
   scan_all_nodes_overview: Command<void, M.NodeOverviewScanResult[]>

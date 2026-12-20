@@ -2,8 +2,9 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { uiConfig } from "../src/config/uiConfig.ts"
 import {
-  detectDistro, formatBandwidth, formatUptimeCompact, heatLevel, recentHeatSlots,
-  isWireguardGateway, latestFleetRates as readRates, wireguardSummary,
+  calibrationBytesForInput, collectFleetGroups, deriveResetDay, detectDistro, formatBandwidth,
+  formatUptimeCompact, heatLevel, isWireguardGateway, latestFleetRates as readRates, moveFleetId,
+  orderFleetNodes, recentHeatSlots, reorderFleetIds, summarizeFleetTotals, wireguardSummary,
 } from "../src/utils/fleetPresentation.ts"
 
 const latestFleetRates = (samples, overview) => readRates(samples, overview, uiConfig.fleet.maxRateGapMs)
@@ -77,4 +78,55 @@ test("20-slot matrices preserve empty slots, zero loss and the most recent readi
     assert.deepEqual([null, Number.NaN, ...levels, levels[2] + 1].map((v) => heatLevel(v, levels)),
       ["empty", "empty", "good", "yellow", "orange", "danger"])
   }
+})
+
+test("fleet totals, groups and reset day derivation handle empty and mixed nodes", () => {
+  assert.deepEqual(summarizeFleetTotals([]), { rxBps: undefined, txBps: undefined, expiringCount: 0 })
+  assert.deepEqual(
+    summarizeFleetTotals([
+      { online: true, rxBps: 100, txBps: 200, expiringUrgent: true },
+      { online: false, rxBps: 999, txBps: 999, expiringUrgent: true },
+      { online: true, rxBps: 0, txBps: 50, expiringUrgent: false },
+    ]),
+    { rxBps: 100, txBps: 250, expiringCount: 2 },
+  )
+  assert.deepEqual(
+    collectFleetGroups(
+      [{ groupName: "线路机" }, { groupName: "" }, { groupName: "线路机" }, { groupName: "家宽" }],
+      "未分组",
+    ),
+    [{ name: "线路机", count: 2 }, { name: "未分组", count: 1 }, { name: "家宽", count: 1 }],
+  )
+  assert.equal(deriveResetDay(5, "2027-01-20"), 5)
+  assert.equal(deriveResetDay(0, "2027-01-20"), 20)
+  assert.equal(deriveResetDay(null, "2027-01-04"), 4)
+  assert.equal(deriveResetDay(null, ""), 1)
+})
+
+test("fleet layout ordering preserves unknown additions, prunes removed nodes and supports filtered reordering", () => {
+  const list = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }]
+  assert.deepEqual(orderFleetNodes(list, ["c", "gone", "a"]).map((x) => x.id), ["c", "a", "b", "d"])
+  assert.deepEqual(reorderFleetIds(["a", "b", "c", "d"], "d", "b"), ["a", "d", "b", "c"])
+  // Only a and c are visible under a group filter; moving c backward swaps relative to a without losing b/d
+  assert.deepEqual(moveFleetId(["a", "b", "c", "d"], "c", -1, ["a", "c"]), ["c", "a", "b", "d"])
+  assert.deepEqual(moveFleetId(["a", "b", "c", "d"], "a", -1, ["a", "c"]), ["a", "b", "c", "d"])
+})
+
+test("calibration byte helper converts decimal/binary units and rejects invalid values", () => {
+  assert.deepEqual(
+    calibrationBytesForInput("unidirectional", { split: false, totalGb: 200, txGb: 0, rxGb: 0, unit: "GB" }),
+    { rxBytes: 0, txBytes: 200_000_000_000 },
+  )
+  assert.deepEqual(
+    calibrationBytesForInput("bidirectional", { split: false, totalGb: 10, txGb: 0, rxGb: 0, unit: "GiB" }),
+    { rxBytes: 5 * 1024 ** 3, txBytes: 5 * 1024 ** 3 },
+  )
+  assert.deepEqual(
+    calibrationBytesForInput("bidirectional", { split: true, totalGb: 0, txGb: 1.5, rxGb: 2.5, unit: "GB" }),
+    { rxBytes: 2_500_000_000, txBytes: 1_500_000_000 },
+  )
+  assert.equal(
+    calibrationBytesForInput("bidirectional", { split: false, totalGb: -1, txGb: 0, rxGb: 0, unit: "GB" }),
+    null,
+  )
 })

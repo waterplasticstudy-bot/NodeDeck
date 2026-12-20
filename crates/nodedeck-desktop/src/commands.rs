@@ -27,7 +27,10 @@ use nodedeck_domain::{
         build_standard_node_link, describe_singbox_rule, calc_monthly_cost, get_expiry_meta, parse_traffic_text,
         NodeLinkInput,
     },
-    model::{AppConfig, Carrier, CoreError, MonitoringConfig, TrafficSnapshot, TrustedCidrEntry},
+    model::{
+        AppConfig, Carrier, CoreError, CycleTrafficSyncInput, CycleTrafficSyncResult,
+        MonitoringConfig, TrafficSnapshot, TrustedCidrEntry,
+    },
     node_pool::{cost_for_pool, infer_exit_flag, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
     qr::encode_qr,
     route_classify::{BidirectionalRouteTrace, MeshNode},
@@ -434,6 +437,14 @@ async fn prune_remote_history(
     scope: String,
 ) -> IpcResult<PruneRemoteResult> {
     dispatch!(state, prune_remote_history(&node_id, &scope))
+}
+
+#[tauri::command]
+async fn sync_node_cycle_traffic(
+    state: Desktop<'_>,
+    request: CycleTrafficSyncInput,
+) -> IpcResult<CycleTrafficSyncResult> {
+    dispatch!(state, sync_node_cycle_traffic(request))
 }
 
 #[tauri::command]
@@ -1094,6 +1105,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         get_health_events,
         clear_health_events,
         prune_remote_history,
+        sync_node_cycle_traffic,
         load_telemetry_cache,
         clear_telemetry_cache,
         scan_all_nodes_overview,

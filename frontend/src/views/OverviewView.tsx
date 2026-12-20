@@ -150,7 +150,14 @@ function Indicators({ data, node, exits }: { data: Overview; node: ManagedNode; 
             : data.system?.os.split(" (")[0] || "文件系统"
         }
       />
-      <GlassRingCard {...traffic} color={ringColor(trafficHealth.tone)} icon={Gauge} {...trafficHealth} />
+      <GlassRingCard
+        title={traffic.title}
+        percent={traffic.percent}
+        caption={traffic.detailHint ? `${traffic.caption} · ${traffic.detailHint}` : traffic.caption}
+        color={ringColor(trafficHealth.tone)}
+        icon={Gauge}
+        {...trafficHealth}
+      />
     </div>
   )
 }

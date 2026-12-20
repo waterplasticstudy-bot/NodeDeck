@@ -1,6 +1,7 @@
 """Execute remote-agent regressions locally with every external operation stubbed."""
 import ast
 from concurrent.futures import ThreadPoolExecutor
+import datetime
 import importlib.util
 import io
 import time
@@ -1108,6 +1109,110 @@ class RevisionSevenRegressions(unittest.TestCase):
         self.assertTrue(page["complete"])
         self.assertEqual(len(page["rows"]), 1)
         self.assertEqual(page["rows"][0]["q"], 2)
+
+    def test_cycle_traffic_short_months_reboot_wrap_iface_and_calibration(self):
+        daemon = make_daemon(self.root)
+        # UTC+8 短月与跨年账期起点验证
+        def ts(y, m, d, h=12):
+            return int(datetime.datetime(y, m, d, h, 0, tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp())
+
+        self.assertEqual(daemon.compute_cycle_key(ts(2026, 3, 15), 31, 480), "2026-02-28")
+        self.assertEqual(daemon.compute_cycle_key(ts(2026, 2, 28), 31, 480), "2026-02-28")
+        self.assertEqual(daemon.compute_cycle_key(ts(2028, 3, 10), 31, 480), "2028-02-29")
+        self.assertEqual(daemon.compute_cycle_key(ts(2027, 1, 3), 5, 480), "2026-12-05")
+        self.assertEqual(daemon.compute_cycle_key(ts(2027, 1, 5), 5, 480), "2027-01-05")
+
+        # 正常增量 -> 重启归零续算 -> 32 位上限回绕 -> 切换网卡 -> 幂等校准 -> 跨账期归零
+        pol = {"resetDay": 5, "tzOffsetMin": 480, "calibration": None}
+        net = lambda rx, tx, iface="eth0", idx=2: {"iface": iface, "ifindex": idx, "rxBytes": rx, "txBytes": tx}
+        st, dirty, flush = daemon.advance_cycle_traffic(None, net(1000, 500), ts(2026, 12, 10), pol)
+        self.assertTrue(dirty and flush)
+        self.assertEqual((st["cycleKey"], st["rxBytes"], st["txBytes"]), ("2026-12-05", 0, 0))
+
+        st, dirty, flush = daemon.advance_cycle_traffic(st, net(3000, 1500), ts(2026, 12, 10, 13), pol)
+        self.assertTrue(dirty and not flush)
+        self.assertEqual((st["rxBytes"], st["txBytes"]), (2000, 1000))
+
+        # 重启后内核计数器归零重跑，必须续加而非清空当月累计
+        st, dirty, flush = daemon.advance_cycle_traffic(st, net(400, 250), ts(2026, 12, 10, 14), pol)
+        self.assertTrue(flush)
+        self.assertEqual((st["rxBytes"], st["txBytes"]), (2400, 1250))
+
+        # 32 位上限附近回绕
+        near_max = (1 << 32) - 100
+        st["lastRawRx"] = near_max
+        st["lastRawTx"] = near_max
+        st, _, _ = daemon.advance_cycle_traffic(st, net(50, 20), ts(2026, 12, 10, 15), pol)
+        self.assertEqual((st["rxBytes"], st["txBytes"]), (2550, 1370))
+
+        # 切换网卡只重置基线，不把新网卡历史启动累计叠加进来
+        st, _, flush = daemon.advance_cycle_traffic(st, net(999_999, 888_888, iface="ens3", idx=3), ts(2026, 12, 10, 16), pol)
+        self.assertTrue(flush)
+        self.assertEqual((st["iface"], st["rxBytes"], st["txBytes"]), ("ens3", 2550, 1370))
+
+        # 幂等校准：同 ID 重复调用不再重置累计
+        cal_pol = {"resetDay": 5, "tzOffsetMin": 480, "calibration": {"id": "cal-1", "rxBytes": 100_000, "txBytes": 50_000}}
+        st, _, flush = daemon.advance_cycle_traffic(st, net(1_000_000, 900_000, iface="ens3", idx=3), ts(2026, 12, 11), cal_pol)
+        self.assertTrue(flush)
+        self.assertEqual((st["rxBytes"], st["txBytes"], st["lastCalibrationId"]), (100_000, 50_000, "cal-1"))
+        st, _, _ = daemon.advance_cycle_traffic(st, net(1_000_500, 900_200, iface="ens3", idx=3), ts(2026, 12, 11, 13), cal_pol)
+        self.assertEqual((st["rxBytes"], st["txBytes"]), (100_500, 50_200))
+
+        # 跨入下月账单日自动归零
+        st, _, flush = daemon.advance_cycle_traffic(st, net(1_001_000, 900_600, iface="ens3", idx=3), ts(2027, 1, 5), cal_pol)
+        self.assertTrue(flush)
+        self.assertEqual((st["cycleKey"], st["rxBytes"], st["txBytes"]), ("2027-01-05", 0, 0))
+
+    def test_remote_agent_cycle_traffic_live_delta_and_apply(self):
+        v3 = self.root / "v3"
+        v3.mkdir()
+        now = int(time.time())
+        cycle_start = self.ctx["_compute_cycle_key"](now, 5, 480)
+        (v3 / "cycle_traffic.json").write_text(json.dumps({
+            "version": 1, "cycleKey": cycle_start, "resetDay": 5, "tzOffsetMin": 480,
+            "iface": "eth0", "ifindex": 2, "rxBytes": 10_000, "txBytes": 20_000,
+            "lastRawRx": 500, "lastRawTx": 800, "lastCalibrationId": None, "calibratedAt": None, "updatedAt": now,
+        }), encoding="utf-8")
+
+        live = self.ctx["get_cycle_traffic_monthly"]("eth0", 900, 1100)
+        self.assertEqual(live["source"], "v3_cycle")
+        self.assertEqual(live["cycleStart"], cycle_start)
+        self.assertEqual((live["rxBytes"], live["txBytes"]), (10_400, 20_300))
+
+        # 旧版守护文件缺少 CYCLE_TRAFFIC_PATH 时拒绝并提示升级
+        fake_bin = self.root / "old-daemon.py"
+        fake_bin.write_text("#!/usr/bin/env python3\n# old\n", encoding="utf-8")
+        self.ctx["CYCLE_V3_BIN"] = str(fake_bin)
+        with self.assertRaises(ValueError):
+            self.ctx["handle_cycle_traffic_apply"]({"resetDay": 5})
+
+        # 参数非法拦截
+        fake_bin.write_text("#!/usr/bin/env python3\nCYCLE_TRAFFIC_PATH = 'ok'\n", encoding="utf-8")
+        with self.assertRaises(ValueError):
+            self.ctx["handle_cycle_traffic_apply"]({"resetDay": 0})
+        with self.assertRaises(ValueError):
+            self.ctx["handle_cycle_traffic_apply"]({"resetDay": 5, "rxBytes": 100})
+
+        # 正常下发并由 SIGHUP 模拟守护即时落盘确认
+        self.ctx["CYCLE_APPLY_WAIT_SEC"] = 0.2
+        self.ctx["get_iface"] = lambda: "eth0"
+        self.ctx["read_net_bytes"] = lambda iface: (2000, 3000, 0, 0, 0, 0, 0, 0)
+
+        def fake_kill(cmd, timeout=3):
+            pol = json.loads((v3 / "cycle_policy.json").read_text(encoding="utf-8"))
+            cal = pol["calibration"]
+            (v3 / "cycle_traffic.json").write_text(json.dumps({
+                "version": 1, "cycleKey": cycle_start, "resetDay": pol["resetDay"], "tzOffsetMin": pol["tzOffsetMin"],
+                "iface": "eth0", "ifindex": 2, "rxBytes": cal["rxBytes"], "txBytes": cal["txBytes"],
+                "lastRawRx": 2000, "lastRawTx": 3000, "lastCalibrationId": cal["id"], "calibratedAt": now, "updatedAt": now,
+            }), encoding="utf-8")
+            return "", "", 0
+
+        self.ctx["run_cmd"] = fake_kill
+        with patch.object(self.ctx["shutil"], "which", return_value="/bin/systemctl"):
+            res = self.ctx["handle_cycle_traffic_apply"]({"resetDay": 5, "tzOffsetMin": 480, "rxBytes": 123_456, "txBytes": 654_321})
+        self.assertTrue(res["ok"] and res["applied"])
+        self.assertEqual((res["rxBytes"], res["txBytes"], res["resetDay"]), (123_456, 654_321, 5))
 
 
 if __name__ == "__main__":

@@ -548,6 +548,17 @@ pub fn demo_overview(node_id: &str) -> Value {
             "tcpRetrans": { "totalPct": 0.34, "deltaPct": 0.12 },
             "tcpStates": { "ESTABLISHED": 48, "TIME_WAIT": 12, "SYN_RECV": 1 },
             "conntrack": { "used": 142, "max": 65536, "pct": 0.22 },
+            "monthlyBilled": if !is_nat {
+                json!({
+                    "rxBytes": if is_main { 124_000_000_000u64 } else { 62_000_000_000u64 },
+                    "txBytes": if is_main { 118_500_000_000u64 } else { 58_400_000_000u64 },
+                    "cycleStart": "2026-12-05",
+                    "resetDay": 5,
+                    "tzOffsetMin": 480,
+                    "calibratedAt": Value::Null,
+                    "source": "v3_cycle"
+                })
+            } else { Value::Null },
             "wireguard": if !is_nat {
                 json!({
                     "interface": "wg0",

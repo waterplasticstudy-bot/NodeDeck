@@ -166,6 +166,16 @@ pub const TLS_INBOUND_PROTOS: &[&str] = &["hysteria2", "tuic", "anytls", "trojan
 pub const SS2022_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
 pub const TOPOLOGY_ROLES: &[&str] = &["", "front", "landing", "standalone"];
 pub const TRAFFIC_BILLING_MODES: &[&str] = &["", "bidirectional", "unidirectional", "max_direction"];
+/// 账单月流量重置日边界（1–31）与默认统计时区偏移（UTC+8 = 480 分钟）
+pub const TRAFFIC_RESET_DAY_MIN: u8 = 1;
+pub const TRAFFIC_RESET_DAY_MAX: u8 = 31;
+pub const TRAFFIC_CYCLE_DEFAULT_TZ_OFFSET_MIN: i16 = 480;
+pub const TRAFFIC_CYCLE_TZ_MIN: i16 = -720;
+pub const TRAFFIC_CYCLE_TZ_MAX: i16 = 840;
+/// 人工校准单向流量字节上限（10 PB，防溢出与畸形输入）
+pub const TRAFFIC_CALIBRATION_MAX_BYTES: u64 = 10_000_000_000_000_000;
+/// 舰队卡片默认尺寸档位（compact / comfortable / wide）
+pub const DEFAULT_FLEET_CARD_SCALE: &str = "comfortable";
 /// Non-sensitive provider inventory kept in flattened configuration extras.
 pub const ASSET_DETAILS_KEY: &str = "assetDetails";
 

@@ -45,8 +45,9 @@ use nodedeck_domain::constants::{
     TELEMETRY_MAX_RATE_DELTA_SEC, TELEMETRY_MIN_RATE_DELTA_SEC,
 };
 use nodedeck_domain::model::{
-    AppConfig, CoreError, ExportPresetConfig, MemberPolicy, MonitoringConfig, NatNodeConfig, ProviderAccountConfig,
-    TerminalSnippet, TrafficSnapshot, TrustedCidrEntry,
+    AppConfig, CoreError, CycleTrafficSyncInput, CycleTrafficSyncResult, ExportPresetConfig,
+    MemberPolicy, MonitoringConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
+    TrafficSnapshot, TrustedCidrEntry,
 };
 use nodedeck_domain::telemetry_agg::{
     DeployInput, DeployJob, DeployPlan, FleetPill, ProbeFrame, SaveTargetsInput, SaveTargetsResult,
@@ -1183,6 +1184,49 @@ impl NodeDeckCore {
         };
         let result = self.manage_node_ledger(node_id, action, None, None, None).await?;
         serde_json::from_value(result).map_err(|e| CoreError::new("PRUNE_RESPONSE", e.to_string(), None))
+    }
+
+    pub async fn sync_node_cycle_traffic(
+        &self,
+        input: CycleTrafficSyncInput,
+    ) -> Result<CycleTrafficSyncResult, CoreError> {
+        let tz_offset = input.validate()?;
+        let cfg = load_config_async().await;
+        if input.node_id != MAIN_VPS_NODE_ID
+            && cfg
+                .nat_nodes
+                .iter()
+                .any(|n| n.id == input.node_id && n.node_role != "vps")
+        {
+            return Err(CoreError::new(
+                "UNSUPPORTED_OPERATION",
+                "当前节点使用 Alpine/无 Python 适配器，暂不支持远端 v3 账期流量校准",
+                None,
+            ));
+        }
+        let (target, ..) = Self::resolve_vps_target(&cfg, &input.node_id)?;
+        let params = json!({
+            "resetDay": input.reset_day,
+            "tzOffsetMin": tz_offset,
+            "rxBytes": input.rx_bytes,
+            "txBytes": input.tx_bytes,
+        });
+        let (value, _) = match self
+            .ssh
+            .call_target(&target, "cycle_traffic_apply", params, SSH_MUTATE_CALL_TIMEOUT_MS)
+            .await
+        {
+            Ok(pair) => pair,
+            Err(e) if e.code == "NO_PYTHON3" => {
+                return Err(CoreError::new(
+                    "UNSUPPORTED_OPERATION",
+                    "当前节点未安装 Python 3，暂不支持远端 v3 账期流量校准",
+                    Some(e.error),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        serde_json::from_value(value).map_err(|e| CoreError::new("CYCLE_RESPONSE", e.to_string(), None))
     }
 
     pub async fn manage_node_ledger(

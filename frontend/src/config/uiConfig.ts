@@ -73,6 +73,26 @@ export const uiConfig = {
   },
   assets: {
     profileIdMaxLength: 36, // 与本机隔离浏览器档案标识上限一致，防止保存后无法启动
+    cycle: {
+      defaultTzOffsetMin: 480, // 默认东八区（UTC+8），与常见国内/美西商家北京时间账单日一致
+      minDay: 1,
+      maxDay: 31,
+      title: "远端 v3 账期流量校准",
+      resetDayLabel: "每月账单重置日 (1–31)",
+      resetDayAuto: (day: number) => `留空自动（当前按每月 ${day} 日）`,
+      syncButton: "同步账单日 / 下发校准",
+      syncOnlyHint: "不填流量则仅下发账单日，不改动当前已用累计；填入商家后台当前已用值可立即对齐基线。",
+      totalInputLabel: "当前已用流量（按计费方向单值）",
+      txInputLabel: "已用上行 TX",
+      rxInputLabel: "已用下行 RX",
+      splitMode: "分别校准上行 / 下行",
+      totalMode: "按总已用快捷校准",
+      unitDecimal: "十进制 GB",
+      unitBinary: "二进制 GiB",
+      unsavedHint: "请先保存新建机器，再同步远端账期校准",
+      unsupportedHint: "仅独立 Python VPS 支持远端 v3 账期流量校准",
+      invalidValue: "请输入大于等于 0 的有效流量数值",
+    },
   },
   provision: {
     alternatePort: 8443, // 默认监听端口已占用时，从此端口开始推荐空闲端口
@@ -156,6 +176,11 @@ export const uiConfig = {
     rttThresholdsMs: [180, 250, 350],
     lossThresholdsPct: [1, 3, 5],
     handshakeFreshSec: 180,
+    cardScales: [
+      { value: "compact", label: "紧凑" },
+      { value: "comfortable", label: "标准" },
+      { value: "wide", label: "宽大" },
+    ] as const,
     carriersShort: { ct: "电信", cu: "联通", cm: "移动" },
     distroNames: { debian: "Debian", ubuntu: "Ubuntu", alpine: "Alpine", linux: "Linux" },
     topologyRole: (role: string) =>
@@ -226,7 +251,26 @@ export const uiConfig = {
       handshake: "上次握手",
       secondsAgo: "秒前",
       check: "检测",
-      primary: "主 VPS"
+      primary: "主 VPS",
+      allGroups: "全部",
+      ungrouped: "未分组",
+      expiringSoon: (count: number) => `近期到期 ${count} 台`,
+      expiringFilterActive: "已筛选临期",
+      fleetRate: "全集群实时吞吐",
+      unlimitedQuota: "∞",
+      cycleSourceV3: "v3 账期累计",
+      cycleSourceVnstat: "vnstat 自然月",
+      cycleSince: (date: string) => `账期 ${date} 起`,
+      layoutToggle: "布局",
+      layoutDone: "完成布局",
+      layoutScale: "卡片尺寸",
+      layoutReset: "重置布局",
+      layoutResetToast: "已恢复默认节点排序与卡片尺寸",
+      dragHint: "拖动卡片调整位置顺序，或用每张卡的按钮微调",
+      movePrev: "前移",
+      moveNext: "后移",
+      spanNormal: "1× 标准",
+      spanWide: "2× 加宽",
     },
     eventKinds: {
       loss: "三网高丢包",

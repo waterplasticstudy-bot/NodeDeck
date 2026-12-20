@@ -1,13 +1,15 @@
 import { useState } from "react"
-import { ScanLine, Save, WandSparkles } from "lucide-react"
+import { RefreshCw, ScanLine, Save, WandSparkles } from "lucide-react"
 import { useAction, useApp } from "../context/AppContext"
 import { uiConfig } from "../config/uiConfig"
 import { api } from "../services/api"
 import type { ManagedNode, NatNodeConfig } from "../types/ipc"
+import { calibrationBytesForInput, deriveResetDay } from "../utils/fleetPresentation"
+import { formatBytes } from "../utils/format"
 import { GlassButton, GlassModal } from "./glass"
 
 export default function MachineEditorModal({ node, onClose }: { node?: ManagedNode; onClose: () => void }) {
-  const { config, constants, saveConfig, toast } = useApp()
+  const { config, constants, frameStore, saveConfig, toast } = useApp()
   const { busy, run } = useAction()
   const original = node && !node.isPrimary ? config.natNodes.find((item) => item.id === node.id) : undefined
   const defaults = constants.defaultConfig
@@ -31,6 +33,7 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
           servicePort: node?.servicePort ?? defaults.servicePort,
           monthlyQuotaGB: node?.monthlyQuotaGb ?? defaults.monthlyQuotaGB,
           trafficBillingMode: node?.trafficBillingMode || "",
+          trafficResetDay: node?.trafficResetDay ?? null,
           portBandwidthMbps: node?.portBandwidthMbps || 0,
           billingCycle: node?.billingCycle || "monthly",
           priceCny: node?.priceCny || 0,
@@ -55,8 +58,56 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
         },
   )
   const [quickText, setQuickText] = useState("")
+  const [calSplit, setCalSplit] = useState(false)
+  const [calUnit, setCalUnit] = useState<"GB" | "GiB">(
+    draft.assetDetails?.quotaUnit === "GB" ? "GB" : "GiB",
+  )
+  const [calTotalGb, setCalTotalGb] = useState("")
+  const [calTxGb, setCalTxGb] = useState("")
+  const [calRxGb, setCalRxGb] = useState("")
+  const cycleText = uiConfig.assets.cycle
+  const effectiveResetDay = deriveResetDay(draft.trafficResetDay, draft.expiresAt)
+  const canSyncRemoteCycle = Boolean(node && draft.publicIp.trim() && (node.isPrimary || draft.nodeRole === "vps"))
   const field = <K extends keyof NatNodeConfig>(key: K, value: NatNodeConfig[K]) =>
     setDraft((prev) => ({ ...prev, [key]: value }))
+  async function syncCycleTraffic() {
+    if (!node) return
+    const hasInput = calSplit
+      ? calTxGb.trim() !== "" || calRxGb.trim() !== ""
+      : calTotalGb.trim() !== ""
+    let pair: { rxBytes: number; txBytes: number } | null = null
+    if (hasInput) {
+      pair = calibrationBytesForInput(draft.trafficBillingMode, {
+        split: calSplit,
+        totalGb: Number(calTotalGb),
+        txGb: Number(calTxGb || 0),
+        rxGb: Number(calRxGb || 0),
+        unit: calUnit,
+      })
+      if (!pair) {
+        toast(cycleText.invalidValue, "danger")
+        return
+      }
+    }
+    await run("cycle-sync", async () => {
+      const res = await api.syncNodeCycleTraffic({
+        request: {
+          nodeId: node.id,
+          resetDay: effectiveResetDay,
+          tzOffsetMin: cycleText.defaultTzOffsetMin,
+          rxBytes: pair?.rxBytes ?? null,
+          txBytes: pair?.txBytes ?? null,
+        },
+      })
+      toast(
+        `${res.message}（账期 ${res.cycleStart} 起 · ↓ ${formatBytes(res.rxBytes)} / ↑ ${formatBytes(res.txBytes)}）`,
+      )
+      setCalTotalGb("")
+      setCalTxGb("")
+      setCalRxGb("")
+      void frameStore.poll(node.id, false, true).catch(() => undefined)
+    })
+  }
   async function parse() {
     await run("parse", async () => {
       const result = await api.domainParseQuickImport({ text: quickText })
@@ -126,6 +177,7 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
               servicePort: next.servicePort,
               monthlyQuotaGB: next.monthlyQuotaGB,
               trafficBillingMode: next.trafficBillingMode,
+              trafficResetDay: next.trafficResetDay ?? null,
               portBandwidthMbps: next.portBandwidthMbps,
               billingCycle: next.billingCycle,
               priceCny: next.priceCny,
@@ -446,6 +498,100 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
             <option value="max_direction">入出取大</option>
           </select>
         </label>
+        <label>
+          {cycleText.resetDayLabel}
+          <input
+            type="number"
+            min={cycleText.minDay}
+            max={cycleText.maxDay}
+            placeholder={cycleText.resetDayAuto(deriveResetDay(null, draft.expiresAt))}
+            value={draft.trafficResetDay ?? ""}
+            onChange={(e) => {
+              const raw = e.target.value.trim()
+              if (!raw) {
+                field("trafficResetDay", null)
+                return
+              }
+              const parsed = Math.max(cycleText.minDay, Math.min(cycleText.maxDay, Math.trunc(Number(raw))))
+              if (Number.isFinite(parsed)) field("trafficResetDay", parsed)
+            }}
+          />
+        </label>
+        <div className="subcard full-span stack">
+          <div className="row between">
+            <strong>{cycleText.title}</strong>
+            <div className="row">
+              <GlassButton
+                variant="ghost"
+                disabled={!!busy}
+                onClick={() => setCalUnit((u) => (u === "GB" ? "GiB" : "GB"))}
+              >
+                {calUnit === "GB" ? cycleText.unitDecimal : cycleText.unitBinary}
+              </GlassButton>
+              <GlassButton variant="ghost" disabled={!!busy} onClick={() => setCalSplit((v) => !v)}>
+                {calSplit ? cycleText.totalMode : cycleText.splitMode}
+              </GlassButton>
+            </div>
+          </div>
+          <p className="muted">
+            {!node ? cycleText.unsavedHint : !canSyncRemoteCycle ? cycleText.unsupportedHint : cycleText.syncOnlyHint}
+          </p>
+          {canSyncRemoteCycle && (
+            <>
+              <div className="form-grid">
+                {calSplit ? (
+                  <>
+                    <label>
+                      {cycleText.txInputLabel} ({calUnit})
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="0"
+                        value={calTxGb}
+                        onChange={(e) => setCalTxGb(e.target.value)}
+                      />
+                    </label>
+                    <label>
+                      {cycleText.rxInputLabel} ({calUnit})
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        placeholder="0"
+                        value={calRxGb}
+                        onChange={(e) => setCalRxGb(e.target.value)}
+                      />
+                    </label>
+                  </>
+                ) : (
+                  <label className="full-span">
+                    {cycleText.totalInputLabel} ({calUnit})
+                    <input
+                      type="number"
+                      min="0"
+                      step="0.01"
+                      placeholder="留空则仅同步账单重置日"
+                      value={calTotalGb}
+                      onChange={(e) => setCalTotalGb(e.target.value)}
+                    />
+                  </label>
+                )}
+              </div>
+              <div className="row between">
+                <span className="muted">将按每月 {effectiveResetDay} 日（UTC+8）下发至远端 v3 守护</span>
+                <GlassButton
+                  loading={busy === "cycle-sync"}
+                  disabled={!!busy}
+                  onClick={() => void syncCycleTraffic()}
+                >
+                  <RefreshCw size={14} />
+                  {cycleText.syncButton}
+                </GlassButton>
+              </div>
+            </>
+          )}
+        </div>
         <label>
           每期价格 / CNY
           <input

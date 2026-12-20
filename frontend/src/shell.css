@@ -50,6 +50,7 @@ tbody tr:hover { background-color: var(--surface); }
 .boot img { width: 72px; }
 .switch-mask { position: fixed; inset: 0; z-index: 12; align-content: center; gap: var(--gap); background: var(--surface); backdrop-filter: blur(var(--glass-blur)); }
 .app-shell { display: flex; height: 100dvh; }
+:root[data-maximized] .app-shell { padding: var(--maximized-inset); }
 .workspace { display: flex; flex-direction: column; flex: 1; min-width: 0; }
 .title-row { flex-shrink: 0; height: 39px; margin-right: var(--inset); gap: 0; }
 .drag-region { flex: 1; align-self: stretch; user-select: none; }
@@ -105,6 +106,8 @@ tbody tr:hover { background-color: var(--surface); }
 .compact-choice { font-size: 13px; }
 .more-menu { width: min(380px, var(--modal-max-width)); }
 main { flex: 1; min-height: 0; overflow: auto; padding: 0 clamp(18px, 2vw, 34px) 32px; scroll-padding: 16px; }
+main > .page-head,
+main > :not(.terminal-outlet) { max-width: var(--content-max-width); width: 100%; margin-inline: auto; }
 .page-head { display: flex; flex-direction: column; gap: 12px; padding: 2px 0 var(--gap); }
 .heading-row { gap: 8px; }
 .refresh-btn { min-width: 76px; }

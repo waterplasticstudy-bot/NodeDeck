@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 # NODEDECK_TELEMETRY_SCHEMA=3
 """NodeDeck v3 Independent Telemetry & Tri-Carrier Probe Daemon (Python 3 stdlib only)."""
+import calendar
 import concurrent.futures
 import copy
 from contextlib import contextmanager
+import datetime
 import errno
 import hashlib
 import ipaddress
@@ -35,6 +37,8 @@ PROBE_V3_PATH = os.path.join(V3_DIR, "probe_history.jsonl")
 MANIFEST_PATH = os.path.join(V3_DIR, "manifest.json")
 CONTROL_PATH = os.path.join(V3_DIR, "control.json")
 ACK_PATH = os.path.join(V3_DIR, "ack.json")
+CYCLE_POLICY_PATH = os.path.join(V3_DIR, "cycle_policy.json")
+CYCLE_TRAFFIC_PATH = os.path.join(V3_DIR, "cycle_traffic.json")
 TARGETS_PATH = os.path.join(ROOT_DIR, "probe_targets.json")
 POLICY_PATH = os.path.join(ROOT_DIR, "storage_policy.json")
 LEGACY_METRICS_PATH = os.path.join(ROOT_DIR, "metrics_history.jsonl")
@@ -42,6 +46,12 @@ LEDGER_JSON_PATH = os.path.join(ROOT_DIR, "traffic_ledger.json")
 
 SAMPLE_INTERVAL_SEC = 30
 PRUNE_INTERVAL_SEC = 600
+CYCLE_FLUSH_INTERVAL_SEC = 600
+CYCLE_DEFAULT_RESET_DAY = 1
+CYCLE_DEFAULT_TZ_OFFSET_MIN = 480
+CYCLE_MAX_BYTES = 10_000_000_000_000_000
+CYCLE_WRAP32_FLOOR = (1 << 32) - (1 << 29)
+CYCLE_WRAP32_CEIL = 1 << 29
 DEFAULT_RETENTION_DAYS = 7
 ALLOWED_RETENTION_DAYS = (1, 3, 7, 14, 30)
 MAX_DIR_BYTES = 4 * 1024 * 1024
@@ -600,6 +610,236 @@ def load_targets():
     except Exception:
         pass
     return None
+
+
+def _clamp_reset_day(value):
+    if isinstance(value, bool):
+        return CYCLE_DEFAULT_RESET_DAY
+    try:
+        day = int(value)
+    except (TypeError, ValueError):
+        return CYCLE_DEFAULT_RESET_DAY
+    return max(1, min(31, day))
+
+
+def _clamp_tz_offset(value):
+    if isinstance(value, bool):
+        return CYCLE_DEFAULT_TZ_OFFSET_MIN
+    try:
+        mins = int(value)
+    except (TypeError, ValueError):
+        return CYCLE_DEFAULT_TZ_OFFSET_MIN
+    return max(-720, min(840, mins))
+
+
+def compute_cycle_key(now_sec, reset_day=CYCLE_DEFAULT_RESET_DAY, tz_offset_min=CYCLE_DEFAULT_TZ_OFFSET_MIN):
+    """按固定时区与短月截断计算当前账期起始日 YYYY-MM-DD（如 31 号在 2 月按 28/29 日重置）。"""
+    day = _clamp_reset_day(reset_day)
+    tz = datetime.timezone(datetime.timedelta(minutes=_clamp_tz_offset(tz_offset_min)))
+    dt = datetime.datetime.fromtimestamp(max(0, int(now_sec)), tz)
+    eff_day = min(day, calendar.monthrange(dt.year, dt.month)[1])
+    if dt.day >= eff_day:
+        sy, sm, sd = dt.year, dt.month, eff_day
+    else:
+        sy, sm = (dt.year - 1, 12) if dt.month == 1 else (dt.year, dt.month - 1)
+        sd = min(day, calendar.monthrange(sy, sm)[1])
+    return f"{sy:04d}-{sm:02d}-{sd:02d}"
+
+
+def calc_cycle_delta(prev_raw, cur_raw):
+    """网卡累计字节差值：兼容正常递增、32 位计数回绕与重启归零续算。"""
+    if prev_raw is None or cur_raw is None or prev_raw < 0 or cur_raw < 0:
+        return 0
+    if cur_raw >= prev_raw:
+        return cur_raw - prev_raw
+    if CYCLE_WRAP32_FLOOR <= prev_raw < (1 << 32) and cur_raw < CYCLE_WRAP32_CEIL:
+        return ((1 << 32) - prev_raw) + cur_raw
+    return cur_raw
+
+
+def load_cycle_policy(path=None):
+    policy = {
+        "resetDay": CYCLE_DEFAULT_RESET_DAY,
+        "tzOffsetMin": CYCLE_DEFAULT_TZ_OFFSET_MIN,
+        "calibration": None,
+    }
+    target = path or CYCLE_POLICY_PATH
+    if not os.path.isfile(target) or os.path.islink(target):
+        return policy
+    try:
+        if os.path.getsize(target) > 4096:
+            return policy
+        with open(target, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            return policy
+        if raw.get("resetDay") is not None:
+            policy["resetDay"] = _clamp_reset_day(raw.get("resetDay"))
+        if raw.get("tzOffsetMin") is not None:
+            policy["tzOffsetMin"] = _clamp_tz_offset(raw.get("tzOffsetMin"))
+        cal = raw.get("calibration")
+        if isinstance(cal, dict):
+            cal_id = cal.get("id")
+            rx = cal.get("rxBytes")
+            tx = cal.get("txBytes")
+            if (
+                isinstance(cal_id, str)
+                and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", cal_id)
+                and isinstance(rx, int) and not isinstance(rx, bool) and 0 <= rx <= CYCLE_MAX_BYTES
+                and isinstance(tx, int) and not isinstance(tx, bool) and 0 <= tx <= CYCLE_MAX_BYTES
+            ):
+                policy["calibration"] = {"id": cal_id, "rxBytes": rx, "txBytes": tx}
+    except Exception:
+        pass
+    return policy
+
+
+def load_cycle_traffic(path=None):
+    target = path or CYCLE_TRAFFIC_PATH
+    if not os.path.isfile(target) or os.path.islink(target):
+        return None
+    try:
+        if os.path.getsize(target) > 8192:
+            return None
+        with open(target, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or raw.get("version") != 1:
+            return None
+        cycle_key = raw.get("cycleKey")
+        rx = raw.get("rxBytes")
+        tx = raw.get("txBytes")
+        if (
+            not isinstance(cycle_key, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cycle_key)
+            or not isinstance(rx, int) or isinstance(rx, bool) or rx < 0
+            or not isinstance(tx, int) or isinstance(tx, bool) or tx < 0
+        ):
+            return None
+        return {
+            "version": 1,
+            "cycleKey": cycle_key,
+            "resetDay": _clamp_reset_day(raw.get("resetDay")),
+            "tzOffsetMin": _clamp_tz_offset(raw.get("tzOffsetMin")),
+            "iface": raw.get("iface") if isinstance(raw.get("iface"), str) else None,
+            "ifindex": int(raw.get("ifindex", 0) or 0),
+            "rxBytes": rx,
+            "txBytes": tx,
+            "lastRawRx": raw.get("lastRawRx") if isinstance(raw.get("lastRawRx"), int) and not isinstance(raw.get("lastRawRx"), bool) and raw.get("lastRawRx") >= 0 else None,
+            "lastRawTx": raw.get("lastRawTx") if isinstance(raw.get("lastRawTx"), int) and not isinstance(raw.get("lastRawTx"), bool) and raw.get("lastRawTx") >= 0 else None,
+            "lastCalibrationId": raw.get("lastCalibrationId") if isinstance(raw.get("lastCalibrationId"), str) else None,
+            "calibratedAt": raw.get("calibratedAt") if isinstance(raw.get("calibratedAt"), int) and not isinstance(raw.get("calibratedAt"), bool) else None,
+            "updatedAt": int(raw.get("updatedAt", 0) or 0),
+        }
+    except Exception:
+        return None
+
+
+def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
+    """纯状态推进函数：返回 (next_state, dirty, must_flush)。"""
+    pol = policy if isinstance(policy, dict) else {
+        "resetDay": CYCLE_DEFAULT_RESET_DAY,
+        "tzOffsetMin": CYCLE_DEFAULT_TZ_OFFSET_MIN,
+        "calibration": None,
+    }
+    reset_day = _clamp_reset_day(pol.get("resetDay"))
+    tz_offset = _clamp_tz_offset(pol.get("tzOffsetMin"))
+    now_i = max(0, int(now_sec))
+    cycle_key = compute_cycle_key(now_i, reset_day, tz_offset)
+
+    cur_iface = cur_net.get("iface") if isinstance(cur_net, dict) else None
+    cur_ifindex = int(cur_net.get("ifindex", 0) or 0) if isinstance(cur_net, dict) else 0
+    cur_rx = int(cur_net["rxBytes"]) if isinstance(cur_net, dict) and isinstance(cur_net.get("rxBytes"), int) and cur_net["rxBytes"] >= 0 else None
+    cur_tx = int(cur_net["txBytes"]) if isinstance(cur_net, dict) and isinstance(cur_net.get("txBytes"), int) and cur_net["txBytes"] >= 0 else None
+
+    must_flush = False
+    dirty = False
+    if state is None:
+        nxt = {
+            "version": 1,
+            "cycleKey": cycle_key,
+            "resetDay": reset_day,
+            "tzOffsetMin": tz_offset,
+            "iface": cur_iface,
+            "ifindex": cur_ifindex,
+            "rxBytes": 0,
+            "txBytes": 0,
+            "lastRawRx": cur_rx,
+            "lastRawTx": cur_tx,
+            "lastCalibrationId": None,
+            "calibratedAt": None,
+            "updatedAt": now_i,
+        }
+        must_flush = True
+        dirty = True
+    else:
+        nxt = dict(state)
+
+    cal = pol.get("calibration")
+    if (
+        isinstance(cal, dict)
+        and isinstance(cal.get("id"), str)
+        and cal["id"]
+        and cal["id"] != nxt.get("lastCalibrationId")
+    ):
+        nxt["cycleKey"] = cycle_key
+        nxt["resetDay"] = reset_day
+        nxt["tzOffsetMin"] = tz_offset
+        nxt["rxBytes"] = int(cal["rxBytes"])
+        nxt["txBytes"] = int(cal["txBytes"])
+        nxt["lastCalibrationId"] = cal["id"]
+        nxt["calibratedAt"] = now_i
+        if cur_iface is not None and cur_rx is not None and cur_tx is not None:
+            nxt["iface"] = cur_iface
+            nxt["ifindex"] = cur_ifindex
+            nxt["lastRawRx"] = cur_rx
+            nxt["lastRawTx"] = cur_tx
+        nxt["updatedAt"] = now_i
+        return nxt, True, True
+
+    reset_changed = nxt.get("resetDay") != reset_day or nxt.get("tzOffsetMin") != tz_offset
+    if reset_changed:
+        nxt["resetDay"] = reset_day
+        nxt["tzOffsetMin"] = tz_offset
+        must_flush = True
+        dirty = True
+
+    rolled = False
+    if cycle_key > str(nxt.get("cycleKey") or ""):
+        nxt["cycleKey"] = cycle_key
+        nxt["rxBytes"] = 0
+        nxt["txBytes"] = 0
+        nxt["calibratedAt"] = None
+        rolled = True
+        must_flush = True
+        dirty = True
+    elif reset_changed and cycle_key != str(nxt.get("cycleKey") or ""):
+        nxt["cycleKey"] = cycle_key
+        must_flush = True
+        dirty = True
+
+    if cur_iface is not None and cur_rx is not None and cur_tx is not None:
+        same_iface = nxt.get("iface") == cur_iface and nxt.get("ifindex") == cur_ifindex
+        if same_iface and nxt.get("lastRawRx") is not None and nxt.get("lastRawTx") is not None:
+            drx = calc_cycle_delta(nxt["lastRawRx"], cur_rx)
+            dtx = calc_cycle_delta(nxt["lastRawTx"], cur_tx)
+            if not rolled:
+                nxt["rxBytes"] = int(nxt["rxBytes"]) + drx
+                nxt["txBytes"] = int(nxt["txBytes"]) + dtx
+            if drx > 0 or dtx > 0 or cur_rx != nxt["lastRawRx"] or cur_tx != nxt["lastRawTx"]:
+                dirty = True
+            if cur_rx < nxt["lastRawRx"] or cur_tx < nxt["lastRawTx"]:
+                must_flush = True
+        else:
+            if nxt.get("iface") != cur_iface or nxt.get("ifindex") != cur_ifindex:
+                must_flush = True
+            nxt["iface"] = cur_iface
+            nxt["ifindex"] = cur_ifindex
+            dirty = True
+        nxt["lastRawRx"] = cur_rx
+        nxt["lastRawTx"] = cur_tx
+
+    if dirty or must_flush:
+        nxt["updatedAt"] = now_i
+    return nxt, dirty, must_flush
 
 
 def load_or_init_manifest():
@@ -1227,6 +1467,17 @@ def daemon_loop():
     prev_snmp = read_snmp_tcp()
     prev_mono = time.monotonic()
     last_prune = time.monotonic()
+    cycle_state = load_cycle_traffic()
+    cycle_state, cycle_dirty, cycle_must_flush = advance_cycle_traffic(
+        cycle_state, prev_net, int(time.time()), load_cycle_policy()
+    )
+    last_cycle_flush = time.monotonic()
+    if cycle_must_flush and not bool(manifest.get("lowDiskGuard", False)):
+        try:
+            atomic_write_json(CYCLE_TRAFFIC_PATH, cycle_state)
+            cycle_dirty = False
+        except OSError:
+            pass
     next_wg_probe = 0.0
     wg_latency = None
     next_due = {}
@@ -1327,6 +1578,21 @@ def daemon_loop():
             prev_snmp = cur_snmp
             prev_mono = tick_start
 
+            cycle_state, tick_cycle_dirty, tick_cycle_flush = advance_cycle_traffic(
+                cycle_state, cur_net, now_sec, load_cycle_policy()
+            )
+            cycle_dirty = cycle_dirty or tick_cycle_dirty
+            if not low_disk and (
+                tick_cycle_flush
+                or (cycle_dirty and tick_start - last_cycle_flush >= CYCLE_FLUSH_INTERVAL_SEC)
+            ):
+                try:
+                    atomic_write_json(CYCLE_TRAFFIC_PATH, cycle_state)
+                    cycle_dirty = False
+                    last_cycle_flush = tick_start
+                except OSError:
+                    pass
+
             if tick_start >= next_wg_probe:
                 wg_latency = read_wireguard_latency()
                 next_wg_probe = tick_start + WG_PROBE_INTERVAL_SEC
@@ -1382,6 +1648,11 @@ def daemon_loop():
 
         slot_sec = next_sample_slot(time.time())
     _ON_IDLE_WAIT = None
+    if cycle_state is not None and cycle_dirty and not bool(manifest.get("lowDiskGuard", False)):
+        try:
+            atomic_write_json(CYCLE_TRAFFIC_PATH, cycle_state)
+        except OSError:
+            pass
     probe_cancel.set()
     if probe_future is not None and probe_future.done():
         _merge_probe_tick(probe_future, manifest, next_due, str((load_targets() or {}).get("revision") or "rev-0"))

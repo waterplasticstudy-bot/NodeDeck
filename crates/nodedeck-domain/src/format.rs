@@ -3,7 +3,7 @@
 use crate::constants::{
     DEFAULT_DIALER_PROXY, DEFAULT_SNI, DEFAULT_VLESS_FLOW, DEFAULT_VLESS_FP,
     DEFAULT_WG_CLIENT_ADDRESS, EXPIRY_DANGER_DAYS, EXPIRY_WARN_DAYS, SS2022_DEFAULT_METHOD,
-    EXPORT_ANTI_LOCATION_DOMAINS, P2P_DOMAIN_SUFFIXES,
+    EXPORT_ANTI_LOCATION_DOMAINS, P2P_DOMAIN_SUFFIXES, TRAFFIC_RESET_DAY_MAX, TRAFFIC_RESET_DAY_MIN,
 };
 use crate::model::{ManagedNode, TrafficSnapshot};
 use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD, URL_SAFE_NO_PAD as B64_URL};
@@ -162,6 +162,24 @@ pub struct ExpiryMeta {
     pub urgent: bool,
 }
 
+/// 从节点显式账单日或到期日推算有效每月账单重置日（1–31，缺省回退 1 号）
+pub fn derive_effective_reset_day(explicit: Option<u8>, expires_at: &str) -> u8 {
+    if let Some(day) = explicit {
+        if (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(&day) {
+            return day;
+        }
+    }
+    let trimmed = expires_at.trim();
+    if trimmed.len() >= 10 {
+        if let Ok(day) = trimmed[8..10].parse::<u8>() {
+            if (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(&day) {
+                return day;
+            }
+        }
+    }
+    TRAFFIC_RESET_DAY_MIN
+}
+
 pub fn get_expiry_meta(date_str: &str, auto_renew: bool) -> ExpiryMeta {
     let Some(target_days) = ymd_to_days(date_str) else {
         return ExpiryMeta { days: None, text: "未设到期日".into(), tone: "gray", urgent: false };
@@ -174,6 +192,8 @@ pub fn get_expiry_meta(date_str: &str, auto_renew: bool) -> ExpiryMeta {
     let suffix = if auto_renew { " · 自动续费" } else { "" };
     if diff < 0 {
         ExpiryMeta { days: Some(diff), text: format!("已过期 {} 天", diff.abs()), tone: "red", urgent: true }
+    } else if diff == 0 {
+        ExpiryMeta { days: Some(0), text: format!("今日到期{suffix}"), tone: "red", urgent: true }
     } else if diff <= EXPIRY_DANGER_DAYS {
         ExpiryMeta { days: Some(diff), text: format!("{diff} 天后到期{suffix}"), tone: "red", urgent: true }
     } else if diff <= EXPIRY_WARN_DAYS {
@@ -610,6 +630,25 @@ mod rule_description_tests {
         ];
         for (rule, title) in cases { assert_eq!(describe_singbox_rule(&rule).0, title); }
         assert!(describe_singbox_rule(&json!({ "ip_is_private": true, "action": "reject" })).1.contains("SSRF"));
+    }
+
+    #[test]
+    fn expiry_today_and_reset_day_derivation() {
+        let now_sec = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let today = unix_to_ymd(now_sec);
+        let meta = get_expiry_meta(&today, false);
+        assert_eq!(meta.days, Some(0));
+        assert_eq!(meta.text, "今日到期");
+        assert_eq!(meta.tone, "red");
+        assert!(meta.urgent);
+
+        let auto = get_expiry_meta(&today, true);
+        assert_eq!(auto.text, "今日到期 · 自动续费");
+
+        assert_eq!(derive_effective_reset_day(Some(15), "2027-01-05"), 15);
+        assert_eq!(derive_effective_reset_day(Some(0), "2027-01-05"), 5);
+        assert_eq!(derive_effective_reset_day(None, "2027-01-20"), 20);
+        assert_eq!(derive_effective_reset_day(None, ""), 1);
     }
 
     #[test]
