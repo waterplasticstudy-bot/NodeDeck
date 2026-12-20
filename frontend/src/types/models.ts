@@ -1725,3 +1725,41 @@ export interface AgentDeployEvent {
   completed: number;
   total: number;
 }
+export interface PacketLossBucket {
+  sizeBytes: number
+  sent: number
+  received: number
+  lossPct: number
+  avgMs: number | null
+  p95Ms: number | null
+  jitterMs: number | null
+  mtuBlocked: boolean
+  error: string | null
+}
+
+export interface PacketLossLeg {
+  target: string
+  interface: string | null
+  bypassVerified: boolean | null
+  buckets: PacketLossBucket[]
+  note: string | null
+}
+
+export interface NodePacketLossRow {
+  nodeId: string
+  nodeName: string
+  endpoint: string
+  outbound: PacketLossLeg | null
+  inbound: PacketLossLeg | null
+  wireguard: PacketLossLeg | null
+  error: string | null
+}
+
+export interface FleetPacketLossReport {
+  carrier: Carrier
+  count: number
+  testedAtMs: number
+  rows: NodePacketLossRow[]
+  bestNodeId: string | null
+  diagnostics: string[]
+}

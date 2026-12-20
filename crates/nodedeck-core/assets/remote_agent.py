@@ -51,6 +51,15 @@ HISTORY_PAGE_MAX_ROWS = 4096
 HISTORY_PAGE_MAX_BYTES = 2 * 1024 * 1024
 HISTORY_GZIP_MAX_BYTES = 90 * 1024  # Base64 remains below 120 KiB.
 WG_DF_PAYLOAD = 1292
+# Manual packet-loss RPC mirrors the domain payload limits; no daemon scheduling.
+PACKET_LOSS_PUBLIC_SIZES = (56, 512, 1400)
+PACKET_LOSS_WG_SIZES = (56, 512, WG_DF_PAYLOAD)
+PACKET_LOSS_MAX_PUBLIC_SIZE = 1472
+PACKET_LOSS_MAX_WG_SIZE = 1292
+PACKET_LOSS_MIN_SIZE = 32
+PACKET_LOSS_COUNT_RANGE = range(5, 21)
+PACKET_LOSS_TIMEOUT_SEC = 25
+PACKET_LOSS_DISCOVERY_TIMEOUT_SEC = 5
 WG_PRIVATE_CIDRS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
@@ -3774,14 +3783,19 @@ def handle_telemetry_page(params):
     return result
 
 
-def _trace_destination(host):
+def _trace_destination(host, *, prefer_ipv4=False):
     if not isinstance(host, str) or len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9:.\-]+", host):
         raise ValueError("路由目标无效")
     try:
         address = ipaddress.ip_address(host)
         addresses = [str(address)]
     except ValueError:
-        addresses = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)))
+        if not re.fullmatch(DOMAIN_PATTERN, host):
+            raise ValueError("路由目标主机名无效")
+        records = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+        if prefer_ipv4:
+            records = sorted(records, key=lambda info: info[0] != socket.AF_INET)
+        addresses = list(dict.fromkeys(info[4][0] for info in records))
     if not addresses or any(not _v3_is_globally_routable(address) for address in addresses):
         raise ValueError("路由目标解析为非公网地址，已拒绝")
     return addresses[0]
@@ -4151,6 +4165,144 @@ def handle_wg_inspect(params):
             _, _, code = run_cmd(command, timeout=3)
             result["dfResult"] = "passed" if code == 0 else "failed"
     return result
+
+
+def _packet_loss_discover(public_target, include_wireguard):
+    address = _trace_destination(public_target, prefer_ipv4=True) if public_target else None
+    tunnel = get_wg_tunnel_info() if include_wireguard else None
+    wireguard = _private_wg_host(tunnel["interfaces"]) if tunnel else None
+    if wireguard and probe_interface_error(wireguard[0]):
+        raise ValueError("WireGuard 出口网卡无效或不存在")
+    return address, wireguard
+
+
+def _packet_loss_ping(address, interface, size, count, deadline):
+    bucket = {"sizeBytes": size, "sent": 0, "received": 0, "samplesMs": [],
+              "mtuBlocked": False, "error": None}
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        bucket["error"] = "大小包测试总预算已用尽，此档未发包"
+        return bucket
+    command = ["ping", "-n", "-c", str(count), "-i", "0.2", "-W", "1", "-M", "do", "-s", str(size)]
+    if interface:
+        command.extend(["-I", interface])
+    command.append(address)
+    timed_out = False
+    try:
+        process = subprocess.run(command, capture_output=True, text=True, timeout=remaining,
+                                 env=dict(os.environ, LC_ALL="C", LANG="C"))
+        output = process.stdout + "\n" + process.stderr
+        code = process.returncode
+    except subprocess.TimeoutExpired as exc:
+        def decode(value):
+            return value.decode("utf-8", errors="replace") if isinstance(value, bytes) else (value or "")
+        output = decode(exc.stdout) + "\n" + decode(exc.stderr)
+        code = 1
+        timed_out = True
+    except OSError:
+        bucket["error"] = "ping 工具不可用或无法执行"
+        return bucket
+    replies = []
+    sequences = set()
+    for line in output.splitlines():
+        sequence = re.search(r"\bicmp_seq[= ](\d+)\b", line)
+        if sequence:
+            sequences.add(int(sequence[1]))
+        rtt = re.search(r"\btime\s*([=<])\s*(\d+(?:\.\d+)?)\s*ms\b", line)
+        if rtt and "(DUP!)" not in line:
+            replies.append(0.5 if rtt[1] == "<" else float(rtt[2]))
+    summary = re.search(r"(\d+)\s+packets transmitted,\s*(\d+)\s+(?:packets\s+)?received", output)
+    bucket["mtuBlocked"] = bool(re.search(r"message too long|frag needed|mtu\s*=", output, re.I))
+    if summary:
+        bucket["sent"] = min(count, int(summary[1]))
+        bucket["received"] = min(bucket["sent"], int(summary[2]))
+    elif timed_out or replies:
+        # Without a summary, retain only the transmissions evidenced in the output.
+        bucket["sent"] = min(count, max(sequences, default=len(replies)))
+        bucket["received"] = min(bucket["sent"], len(replies))
+    bucket["samplesMs"] = replies[:bucket["received"]]
+    if timed_out:
+        bucket["error"] = "大小包测试达到总时间预算，已保留可确认的部分结果"
+    elif bucket["mtuBlocked"]:
+        bucket["error"] = None
+    elif not summary:
+        bucket["error"] = "ping 未返回有效收发统计，请检查工具和出口权限"
+    elif code not in (0, 1) or bucket["sent"] != count:
+        bucket["error"] = "ping 执行失败，请检查工具和出口权限"
+    return bucket
+
+
+def handle_packet_loss_test(params):
+    deadline = time.monotonic() + PACKET_LOSS_TIMEOUT_SEC
+    count = params.get("count")
+    if type(count) is not int or count not in PACKET_LOSS_COUNT_RANGE:
+        raise ValueError("大小包发包数必须为 5 至 20 的整数")
+    public_target = params.get("publicTarget")
+    if public_target is not None and (not isinstance(public_target, str) or len(public_target) > 253):
+        raise ValueError("大小包公网目标无效")
+    interface = params.get("egressInterface")
+    if probe_interface_error(interface):
+        raise ValueError("大小包出口网卡无效或不存在")
+    sizes = params.get("publicSizes", list(PACKET_LOSS_PUBLIC_SIZES))
+    if (not isinstance(sizes, list) or not 1 <= len(sizes) <= len(PACKET_LOSS_PUBLIC_SIZES)
+            or any(type(size) is not int or not PACKET_LOSS_MIN_SIZE <= size <= PACKET_LOSS_MAX_PUBLIC_SIZE for size in sizes)):
+        raise ValueError("公网包长必须为 32 至 1472 的整数，最多三档")
+    include_wireguard = params.get("includeWireguard", True)
+    if type(include_wireguard) is not bool:
+        raise ValueError("includeWireguard 必须为布尔值")
+    if max(PACKET_LOSS_WG_SIZES) > PACKET_LOSS_MAX_WG_SIZE:
+        raise ValueError("WireGuard 包长超出隧道上限")
+    discovered = []
+    errors = []
+
+    def discover():
+        try:
+            discovered.append(_packet_loss_discover(public_target, include_wireguard))
+        except Exception as exc:
+            errors.append(exc)
+
+    # DNS and WG tools can block. No packets are sent by this bounded discovery worker.
+    worker = threading.Thread(target=discover, daemon=True)
+    worker.start()
+    worker.join(min(PACKET_LOSS_DISCOVERY_TIMEOUT_SEC, max(0, deadline - time.monotonic())))
+    if worker.is_alive():
+        raise ValueError("大小包目标解析或 WireGuard 发现超时")
+    if errors:
+        if isinstance(errors[0], ValueError):
+            raise errors[0]
+        raise ValueError("大小包目标解析或 WireGuard 发现失败") from errors[0]
+    address, wireguard = discovered[0]
+
+    def measure(target, bound_interface, payloads):
+        return {"target": target, "interface": bound_interface or None,
+                "buckets": [_packet_loss_ping(target, bound_interface, size, count, deadline)
+                            for size in sorted(payloads)]}
+
+    if address and wireguard:
+        results = {}
+        leg_errors = []
+
+        def run_leg(key, target, bound_interface, payloads):
+            try:
+                results[key] = measure(target, bound_interface, payloads)
+            except Exception as exc:
+                leg_errors.append(exc)
+
+        # Public eth0 and WG tunnel legs run concurrently so 20-packet tests fit inside the 25s budget;
+        # within each leg payloads still run strictly small -> medium -> large sequentially.
+        t_in = threading.Thread(target=run_leg, args=("inbound", address, interface, sizes), daemon=True)
+        t_wg = threading.Thread(target=run_leg, args=("wireguard", wireguard[1], wireguard[0], PACKET_LOSS_WG_SIZES), daemon=True)
+        t_in.start()
+        t_wg.start()
+        t_in.join()
+        t_wg.join()
+        if leg_errors:
+            raise leg_errors[0]
+        return {"inbound": results.get("inbound"), "wireguard": results.get("wireguard")}
+
+    return {"inbound": measure(address, interface, sizes) if address else None,
+            "wireguard": measure(wireguard[1], wireguard[0], PACKET_LOSS_WG_SIZES)
+                         if wireguard else None}
 
 
 def handle_probe_targets_get(_params):
@@ -4609,6 +4761,7 @@ HANDLERS = {
     "history": handle_history,
     "probe_tcp_hop": handle_probe_tcp_hop,
     "route_trace": handle_route_trace,
+    "packet_loss_test": handle_packet_loss_test,
     "wg_inspect": handle_wg_inspect,
     "telemetry_caps": handle_telemetry_caps,
     "telemetry_page": handle_telemetry_page,

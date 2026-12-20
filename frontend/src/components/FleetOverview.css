@@ -2,22 +2,6 @@
 .fleet-toolbar-card { gap: var(--fleet-card-gap); padding: var(--fleet-card-gap) var(--pad); }
 .fleet-toolbar-card > .fleet-summary { padding: 0; }
 .fleet-filter-pill { border-radius: var(--pill-radius); }
-.fleet-group-tabs { flex-wrap: wrap; gap: var(--fleet-panel-gap); border-top: 1px solid var(--line); padding-top: var(--fleet-panel-gap); }
-.fleet-group-tab {
-  padding: var(--fleet-inline-gap) var(--fleet-card-gap);
-  border-radius: var(--pill-radius);
-  font-size: var(--fs-caption);
-  font-weight: 600;
-  color: var(--muted);
-  border: 1px solid var(--line);
-  background: var(--surface);
-}
-.fleet-group-tab:hover { color: var(--ink); background: var(--hover); }
-.fleet-group-tab[aria-selected="true"] {
-  color: var(--accent-ink);
-  border-color: var(--accent-glow);
-  background: var(--accent-soft);
-}
 .fleet-layout-bar {
   border-top: 1px solid var(--line);
   padding-top: var(--fleet-panel-gap);

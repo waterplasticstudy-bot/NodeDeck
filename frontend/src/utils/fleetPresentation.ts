@@ -128,15 +128,6 @@ export function summarizeFleetTotals(items: Array<{
   }
 }
 
-export function collectFleetGroups<T extends { groupName?: string | null }>(nodes: T[], fallbackLabel: string) {
-  const counts = new Map<string, number>()
-  for (const node of nodes) {
-    const key = node.groupName?.trim() || fallbackLabel
-    counts.set(key, (counts.get(key) ?? 0) + 1)
-  }
-  return Array.from(counts, ([name, count]) => ({ name, count }))
-}
-
 export function orderFleetNodes<T extends { id: string }>(nodes: T[], order?: readonly string[] | null): T[] {
   if (!order?.length) return [...nodes]
   const byId = new Map(nodes.map((node) => [node.id, node]))

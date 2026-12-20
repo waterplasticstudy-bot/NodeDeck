@@ -1,7 +1,20 @@
 import type { uiConfig } from "../config/uiConfig"
-import type { Carrier, GapSpan, ProbeCadenceMode, ProbeFrame, ProbePolicy, ProbeProto, ProbeTarget, TargetSnapshot } from "../types/ipc"
+import type { Carrier, GapSpan, PacketLossBucket, ProbeCadenceMode, ProbeFrame, ProbePolicy, ProbeProto, ProbeTarget, TargetSnapshot } from "../types/ipc"
 
 type Regions = typeof uiConfig.probePresetRegions
+
+export function packetLossBucketView(bucket: PacketLossBucket | undefined, config: typeof uiConfig.probeUi.packetLoss) {
+  if (!bucket) return { tone: "neutral" as const, metric: config.unavailable, tooltip: config.unavailable }
+  const measurable = bucket.sent > 0 && Number.isFinite(bucket.lossPct) && (!bucket.error || bucket.received > 0)
+  const tone = bucket.mtuBlocked ? "danger" : !measurable || bucket.error ? "neutral"
+    : bucket.lossPct >= config.thresholds.danger ? "danger" : bucket.lossPct >= config.thresholds.warn ? "warn" : "good"
+  return {
+    tone,
+    metric: measurable ? config.metric(bucket.avgMs, bucket.lossPct) : config.noSamples,
+    tooltip: [config.tooltip(bucket.p95Ms, bucket.jitterMs, bucket.sent, bucket.received), bucket.error].filter(Boolean).join(" · "),
+  }
+}
+
 const carriers: Carrier[] = ["ct", "cu", "cm"]
 export type DraftMap = Record<Carrier, {
   enabled: boolean

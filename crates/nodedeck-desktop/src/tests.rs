@@ -147,6 +147,34 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         assert_eq!(trace["carrier"], carrier);
         assert!(trace["inbound"]["hops"][0]["ip"].is_string());
         assert!(trace["outbound"]["hops"][0]["rttMs"].is_number());
+        let count = if carrier == "ct" { 10 } else { 20 };
+        let report = call("run_fleet_packet_loss_test", json!({"carrier":carrier, "count":count}));
+        assert_eq!(report["carrier"], carrier);
+        assert_eq!(report["count"], count);
+        assert_eq!(report["bestNodeId"], MAIN_VPS_NODE_ID);
+        assert!(report["testedAtMs"].is_u64());
+        let rows = report["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0]["endpoint"], "198.51.100.10:443");
+        assert_eq!(rows[0]["outbound"]["bypassVerified"], true);
+        for leg in ["outbound", "inbound", "wireguard"] {
+            let buckets = rows[0][leg]["buckets"].as_array().unwrap();
+            let large = if leg == "wireguard" { 1292 } else { 1400 };
+            assert_eq!(buckets.iter().map(|b| b["sizeBytes"].as_u64().unwrap()).collect::<Vec<_>>(), [56, 512, large]);
+            assert!(buckets.iter().all(|bucket| bucket["sent"] == count));
+            assert!(buckets[0]["p95Ms"].is_number() && buckets[0]["jitterMs"].is_number());
+        }
+        assert_eq!(rows[1]["inbound"]["buckets"][1]["received"], count - 1);
+        assert!(rows[2]["error"].is_string() && rows[2]["inbound"].is_null());
+        assert!(rows[2]["outbound"]["buckets"][0]["avgMs"].is_number());
+        let messages = report["diagnostics"].to_string();
+        assert!(messages.contains("TUN"));
+        assert_eq!(messages.contains("目标自身限速"), carrier == "cu");
+        assert_eq!(messages.contains("MTU"), carrier == "cm");
+    }
+    for count in [0, 5, 11, 21] {
+        let error = invoke(&window, "run_fleet_packet_loss_test", json!({"carrier":"ct", "count":count})).unwrap_err();
+        assert_eq!(error["code"], "VALIDATION_ERROR");
     }
     let mesh = call("inspect_wireguard_mesh", empty.clone());
     assert_eq!(mesh[0]["checks"].as_array().unwrap().len(), 6);
@@ -539,6 +567,7 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         .filter_map(|line| line.trim().split_once(": Command<").map(|(name, _)| name))
         .collect();
     assert_eq!(seen, declared);
+    assert_eq!(seen.len(), 88);
     for name in seen {
         assert!(api.contains(&format!("bind(\"{name}\")")));
     }

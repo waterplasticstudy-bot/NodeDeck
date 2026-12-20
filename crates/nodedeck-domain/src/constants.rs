@@ -93,6 +93,30 @@ pub const LINK_SAMPLE_STAGGER_MS: u64 = 35;
 pub const MESH_RPC_TIMEOUT_MS: u64 = 25_000;
 pub const WG_EXPECTED_MTU: u32 = 1320;
 pub const WG_DF_PAYLOAD: u32 = WG_EXPECTED_MTU - 28;
+/// 手动 ICMP 压测的公网 payload 档位，按小、中、大顺序发送。
+pub const PACKET_LOSS_PUBLIC_SIZES: &[u16] = &[56, 512, 1400];
+/// WG 的 IPv4 + ICMP 头占 28 B，大包适配 1320 B 隧道 MTU。
+pub const PACKET_LOSS_WG_SIZES: &[u16] = &[56, 512, 1292];
+/// 桌面只支持快速和精准两档，数量按每条链路的每个包长计算。
+pub const PACKET_LOSS_ALLOWED_COUNTS: &[u8] = &[10, 20];
+/// 默认使用快速档。
+pub const PACKET_LOSS_DEFAULT_COUNT: u8 = 10;
+/// 公网 IPv4 MTU 1500 扣除 IP 和 ICMP 头后的上限。
+pub const PACKET_LOSS_MAX_PUBLIC_SIZE: u16 = 1472;
+/// WG 强制上限，不能沿用公网大包。
+pub const PACKET_LOSS_MAX_WG_SIZE: u16 = 1292;
+/// 同目标大包丢包达到此百分比时，结合小包判断目标限速。
+pub const PACKET_LOSS_RATE_LIMIT_LARGE_PCT: f64 = 80.0;
+/// 小包丢包必须严格低于此百分比。
+pub const PACKET_LOSS_RATE_LIMIT_SMALL_PCT: f64 = 20.0;
+/// 需要至少两台不同线路机的同目标证据。
+pub const PACKET_LOSS_RATE_LIMIT_MIN_NODES: usize = 2;
+/// 本机 ICMP 发包间隔、单包超时和 IPv4 TTL。
+pub const PACKET_LOSS_INTERVAL_MS: u64 = 100;
+pub const PACKET_LOSS_TIMEOUT_MS: u32 = 1_000;
+pub const PACKET_LOSS_TTL: u8 = 128;
+/// 远端采样总预算 25 秒，另留 5 秒供 SSH 传输回执。
+pub const PACKET_LOSS_RPC_TIMEOUT_MS: u64 = 30_000;
 /// Local sanitized telemetry limits, included in the shared 4 MiB budget.
 pub const HEALTH_EVENT_LIMIT: usize = 180;
 pub const DIRECT_HISTORY_LIMIT: usize = 60;

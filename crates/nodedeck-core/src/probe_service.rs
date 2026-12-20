@@ -2375,18 +2375,31 @@ mod v22_tests {
         assert_eq!(merged[0].rx_bps, Some(100.0));
     }
 
+    // The generation counter is process-wide. Parallel telemetry_store clears must not
+    // invalidate these tests' cache tokens between fetching a frame and checking it.
+    fn in_isolated_cache_process(test_name: &str) -> bool {
+        const CHILD: &str = "NODEDECK_MIRROR_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok(test_name) {
+            return true;
+        }
+        let root = std::env::temp_dir().join(format!("nd-mirror-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([test_name, "--nocapture"])
+            .env(CHILD, test_name)
+            .env("NODEDECK_DATA_DIR", &root)
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        println!("{stdout}");
+        assert!(result.status.success() && stdout.contains("1 passed"), "{}", String::from_utf8_lossy(&result.stderr));
+        false
+    }
+
     #[tokio::test]
     async fn v3_mirror_restart_hydrates_frames_and_clear_rejects_queued_writes() {
-        const CHILD: &str = "NODEDECK_MIRROR_TEST_CHILD";
-        if std::env::var_os(CHILD).is_none() {
-            let root = std::env::temp_dir().join(format!("nd-mirror-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir(&root).unwrap();
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["v3_mirror_restart_hydrates_frames", "--nocapture"])
-                .env(CHILD, "1").env("NODEDECK_DATA_DIR", &root).output().unwrap();
-            std::fs::remove_dir_all(root).unwrap();
-            println!("{}", String::from_utf8_lossy(&result.stdout));
-            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        if !in_isolated_cache_process("v3_mirror_restart_hydrates_frames_and_clear_rejects_queued_writes") {
             return;
         }
         let cfg = load_config_async().await;
@@ -2444,6 +2457,9 @@ mod v22_tests {
 
     #[tokio::test]
     async fn cache_only_reuses_probes_and_clear_rejects_inflight_tokens() {
+        if !in_isolated_cache_process("cache_only_reuses_probes_and_clear_rejects_inflight_tokens") {
+            return;
+        }
         let service = ProbeService::new(Arc::new(PersistentSshClient::new()));
         let cfg = AppConfig::default();
         let node = MAIN_VPS_NODE_ID;

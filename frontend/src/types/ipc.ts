@@ -133,6 +133,7 @@ export interface IpcCommands {
   fetch_overview: Command<{ nodeId: string; light?: boolean; force?: boolean }, M.Overview>
   set_monitoring_config: Command<{ monitoring: M.MonitoringConfig }, M.AppConfig>
   run_bidirectional_route_trace: Command<{ nodeId: string; carrier: M.Carrier; skipLocalOutbound?: boolean }, M.BidirectionalRouteTrace>
+  run_fleet_packet_loss_test: Command<{ carrier: M.Carrier; count: number }, M.FleetPacketLossReport>
   inspect_wireguard_mesh: Command<{ testNodeId?: string }, M.MeshNode[]>
   get_health_events: Command<void, M.HealthEvent[]>
   clear_health_events: Command<void, void>

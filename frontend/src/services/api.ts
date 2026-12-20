@@ -45,6 +45,7 @@ export function createApi(transport: Transport) {
     fetchOverview: bind("fetch_overview"),
     setMonitoringConfig: bind("set_monitoring_config"),
     runBidirectionalRouteTrace: bind("run_bidirectional_route_trace"),
+    runFleetPacketLossTest: bind("run_fleet_packet_loss_test"),
     inspectWireguardMesh: bind("inspect_wireguard_mesh"),
     getHealthEvents: bind("get_health_events"),
     clearHealthEvents: bind("clear_health_events"),

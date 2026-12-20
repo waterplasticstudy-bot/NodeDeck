@@ -1243,5 +1243,136 @@ class RevisionSevenRegressions(unittest.TestCase):
         self.assertEqual((res["rxBytes"], res["txBytes"], res["resetDay"]), (123_456, 654_321, 5))
 
 
+class PacketLossRegressions(unittest.TestCase):
+    def setUp(self):
+        self.ctx = sandbox(SOURCE.parent)
+        self.ctx["probe_interface_error"] = lambda interface: 0
+        self.ctx["get_wg_tunnel_info"] = lambda: None
+        self.ctx["_v3_is_globally_routable"] = lambda address: address.startswith("192.0.2.")
+        self.result = SimpleNamespace(stdout="10 packets transmitted, 2 received, 80% packet loss\n"
+                                     "64 bytes: icmp_seq=1 ttl=50 time=12.25 ms\n"
+                                     "64 bytes: icmp_seq=2 ttl=50 time<1 ms\n",
+                                     stderr="", returncode=0)
+        self.process = patch.object(self.ctx["subprocess"], "run", return_value=self.result)
+        self.run = self.process.start()
+        self.addCleanup(self.process.stop)
+
+    def test_packet_loss_parses_rtt_and_keeps_df_and_binding(self):
+        result = self.ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "192.0.2.1", "egressInterface": "eth0"})
+        self.assertEqual(result["inbound"]["target"], "192.0.2.1")
+        self.assertIsNone(result["wireguard"])
+        self.assertEqual([bucket["sizeBytes"] for bucket in result["inbound"]["buckets"]], [56, 512, 1400])
+        bucket = result["inbound"]["buckets"][0]
+        self.assertEqual((bucket["sent"], bucket["received"], bucket["samplesMs"]), (10, 2, [12.25, 0.5]))
+        for call in self.run.call_args_list:
+            command = call.args[0]
+            self.assertEqual(command[command.index("-M") + 1], "do")
+            self.assertEqual(command[command.index("-I") + 1], "eth0")
+            self.assertLessEqual(call.kwargs["timeout"], 25)
+            self.assertEqual(call.kwargs["env"]["LC_ALL"], "C")
+
+    def test_packet_loss_validates_count_size_bool_interface_and_target(self):
+        with self.assertRaises(ValueError):
+            self.ctx["handle_packet_loss_test"]({})
+        cases = [{"count": value} for value in (True, False, 4, 21, "10", 10.0)]
+        cases += [{"publicSizes": value} for value in ([True], [31], [1473], [], [56] * 4, "56")]
+        cases += [{"publicTarget": value} for value in (True, "example.com;id", "-localhost", "192.0.2.1%eth0", chr(0))]
+        cases += [{"includeWireguard": value} for value in (1, None, "true")]
+        for params in cases:
+            with self.subTest(params=params), self.assertRaises(ValueError):
+                self.ctx["handle_packet_loss_test"]({"count": 10, **params})
+        self.ctx["probe_interface_error"] = lambda interface: 11
+        with self.assertRaises(ValueError):
+            self.ctx["handle_packet_loss_test"]({"count": 10, "egressInterface": "bad;iface"})
+        self.run.assert_not_called()
+
+    def test_packet_loss_rejects_any_unroutable_dns_result_and_prefers_ipv4(self):
+        socket = self.ctx["socket"]
+        addresses = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 0)),
+                     (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.51.100.1", 0))]
+        with patch.object(socket, "getaddrinfo", return_value=addresses):
+            with self.assertRaises(ValueError):
+                self.ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "example.com"})
+        self.run.assert_not_called()
+        self.ctx["_v3_is_globally_routable"] = lambda address: True
+        # Only the family tag is simulated. Both opaque test endpoints stay in RFC 5737.
+        addresses[0] = (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 0, 0, 0))
+        with patch.object(socket, "getaddrinfo", return_value=addresses):
+            result = self.ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "example.com"})
+        self.assertEqual(result["inbound"]["target"], "198.51.100.1")
+        self.assertTrue(all(call.args[0][-1] == "198.51.100.1" for call in self.run.call_args_list))
+
+    def test_packet_loss_reserved_literal_rejected_by_real_route_guard(self):
+        ctx = sandbox(SOURCE.parent)
+        with self.assertRaisesRegex(ValueError, "非公网"):
+            ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "203.0.113.2"})
+        self.run.assert_not_called()
+
+    def test_packet_loss_wg_payload_is_fixed_capped_and_interface_bound(self):
+        self.ctx["get_wg_tunnel_info"] = lambda: {"interfaces": [{"name": "wg0", "peers": []}]}
+        self.ctx["_private_wg_host"] = lambda interfaces: ("wg0", "192.0.2.2")
+        result = self.ctx["handle_packet_loss_test"]({"count": 10, "publicSizes": [1472]})
+        buckets = result["wireguard"]["buckets"]
+        self.assertEqual([bucket["sizeBytes"] for bucket in buckets], [56, 512, 1292])
+        for call in self.run.call_args_list:
+            command = call.args[0]
+            self.assertEqual(command[command.index("-I") + 1], "wg0")
+            self.assertLessEqual(int(command[command.index("-s") + 1]), 1292)
+        self.assertIsNone(result["inbound"])
+        self.run.reset_mock()
+        self.assertIsNone(self.ctx["handle_packet_loss_test"]({"count": 5, "includeWireguard": False})["wireguard"])
+        self.run.assert_not_called()
+
+    def test_packet_loss_public_and_bound_tunnel_legs_keep_ascending_sizes_and_wg_cap(self):
+        self.ctx["get_wg_tunnel_info"] = lambda: {"interfaces": [{"name": "wg0", "peers": []}]}
+        self.ctx["_private_wg_host"] = lambda interfaces: ("wg0", "192.0.2.2")
+        params = {"count": 20, "publicTarget": "192.0.2.1", "egressInterface": "eth0",
+                  "publicSizes": [1400, 56, 512], "wireguardSizes": [1472]}
+        self.ctx["handle_packet_loss_test"](params)
+        commands = [call.args[0] for call in self.run.call_args_list]
+        eth_sizes = [int(cmd[cmd.index("-s") + 1]) for cmd in commands if cmd[cmd.index("-I") + 1] == "eth0"]
+        wg_sizes = [int(cmd[cmd.index("-s") + 1]) for cmd in commands if cmd[cmd.index("-I") + 1] == "wg0"]
+        self.assertEqual(eth_sizes, [56, 512, 1400])
+        self.assertEqual(wg_sizes, [56, 512, 1292])
+        self.assertEqual(len(commands), 6)
+        self.assertTrue(all(cmd[cmd.index("-c") + 1] == "20" for cmd in commands))
+        self.ctx["PACKET_LOSS_WG_SIZES"] = (56, 512, 1400)
+        with self.assertRaises(ValueError):
+            self.ctx["handle_packet_loss_test"](params)
+        self.assertEqual(self.run.call_count, 6)
+
+    def test_packet_loss_detects_mtu_block_and_reports_execution_failure(self):
+        self.result.returncode = 1
+        for message in ("ping: local error: Message too long", "Frag needed", "mtu=1320"):
+            self.result.stderr = message
+            result = self.ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "192.0.2.1"})
+            self.assertTrue(all(bucket["mtuBlocked"] for bucket in result["inbound"]["buckets"]))
+        self.result.stdout = ""
+        self.result.stderr = "operation not permitted"
+        self.result.returncode = 2
+        result = self.ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "192.0.2.1"})
+        self.assertTrue(all(bucket["sent"] == 0 and bucket["error"] for bucket in result["inbound"]["buckets"]))
+
+    def test_packet_loss_discovery_timeout_sends_no_packets(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        self.ctx["PACKET_LOSS_DISCOVERY_TIMEOUT_SEC"] = 0.01
+        self.ctx["_packet_loss_discover"] = lambda *_args: (release.wait(1), None)
+        with self.assertRaisesRegex(ValueError, "超时"):
+            self.ctx["handle_packet_loss_test"]({"count": 10, "publicTarget": "192.0.2.1"})
+        self.run.assert_not_called()
+
+    def test_packet_loss_budget_preserves_partial_output_without_unsent_loss(self):
+        subprocess = self.ctx["subprocess"]
+        self.run.side_effect = subprocess.TimeoutExpired("ping", 1, output=b"64 bytes: icmp_seq=1 ttl=50 time=2 ms\n")
+        bucket = self.ctx["_packet_loss_ping"]("192.0.2.1", None, 56, 20, time.monotonic() + 1)
+        self.assertEqual((bucket["sent"], bucket["received"], bucket["samplesMs"]), (1, 1, [2.0]))
+        self.assertIsNotNone(bucket["error"])
+        self.run.reset_mock()
+        bucket = self.ctx["_packet_loss_ping"]("192.0.2.1", None, 56, 20, time.monotonic() - 1)
+        self.assertEqual((bucket["sent"], bucket["received"]), (0, 0))
+        self.run.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

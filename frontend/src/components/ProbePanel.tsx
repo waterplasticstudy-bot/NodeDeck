@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
-import { ArrowRight, Copy, RefreshCw, Route } from "lucide-react"
+import { Activity, ArrowRight, Copy, RefreshCw, Route } from "lucide-react"
 import { uiConfig } from "../config/uiConfig"
 import { useApp, useResource } from "../context/AppContext"
 import { useNodeFrame } from "../context/nodeFrameStore"
 import { api } from "../services/api"
-import type { Carrier, ManagedNode, ProbeProto, WindowId } from "../types/ipc"
+import type { Carrier, FleetPacketLossReport, ManagedNode, PacketLossLeg, ProbeProto, WindowId } from "../types/ipc"
 import { errorMessage, formatRtt } from "../utils/format"
-import { collapseTrailingHops, isProbeNode, protocolFrame, recommendedLines } from "../utils/probePresentation"
+import { collapseTrailingHops, isProbeNode, packetLossBucketView, protocolFrame, recommendedLines } from "../utils/probePresentation"
 import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill, GlassSegmented } from "./glass"
 import { GlassProbeComparisonChart } from "./glass/Charts"
 import "./probe-panel.css"
 
-type Subview = "single" | "compare" | "route"
+type Subview = typeof uiConfig.probeUi.subviews[number]["value"]
 type TraceResult = Awaited<ReturnType<typeof api.runBidirectionalRouteTrace>>
 
 function LinkStages({ node }: { node: ManagedNode }) {
@@ -185,6 +185,93 @@ function RouteTrace({ node }: { node: ManagedNode }) {
   </div>
 }
 
+function PacketLossLegCell({ leg, sizes, outbound = false }: { leg: PacketLossLeg | null; sizes: number[]; outbound?: boolean }) {
+  const text = uiConfig.probeUi.packetLoss
+  if (!leg) return <td className="muted">{text.unavailable}</td>
+  return <td>
+    <div className="packet-loss-buckets">{sizes.map((size) => {
+      const bucket = leg.buckets.find((item) => item.sizeBytes === size)
+      const view = packetLossBucketView(bucket, text)
+      return <div key={size} className="packet-loss-bucket" data-tone={view.tone}
+        tabIndex={0} title={view.tooltip} aria-label={`${text.size(size)} · ${view.metric} · ${view.tooltip}`}>
+        <small>{text.size(size)}</small><strong>{view.metric}</strong>
+        {bucket?.mtuBlocked && <GlassPill tone="danger">{text.mtuBlocked}</GlassPill>}
+        {bucket?.error && <small className="packet-loss-error">{bucket.error}</small>}
+      </div>
+    })}</div>
+    <div className="packet-loss-leg-detail">
+      <code>{leg.target}</code>{leg.interface && <span>{leg.interface}</span>}
+      {outbound && <GlassPill tone={leg.bypassVerified ? "good" : "warn"}>
+        {leg.bypassVerified ? text.bypassVerified : text.bypassPending}
+      </GlassPill>}
+      {leg.note && <small>{leg.note}</small>}
+    </div>
+  </td>
+}
+
+function PacketLossComparison() {
+  const { config, nodes, toast, viewCache } = useApp()
+  const text = uiConfig.probeUi.packetLoss
+  const policy = config.probePolicy
+  const participants = nodes.filter((node) =>
+    node.host.trim() && node.topologyRole !== "gateway" && isProbeNode(policy, node.id))
+  const scope = "packet-loss:" + JSON.stringify([policy.revision, policy.enabled,
+    participants.map((node) => [node.id, node.name, node.host, node.sshPort, node.servicePort,
+      config.monitoring?.bindingIds?.[node.id], policy.egressInterfaces?.[node.id]])])
+  const optionsKey = scope + ":options"
+  const subscribeOptions = useCallback((listener: () => void) => viewCache.subscribe(optionsKey, listener), [optionsKey, viewCache])
+  const options = useSyncExternalStore(subscribeOptions,
+    () => viewCache.get<{ carrier: Carrier; count: number }>(optionsKey)).data
+  const carrier = options?.carrier ?? policy.primary ?? text.defaultCarrier
+  const count = options?.count ?? text.defaultCount
+  const cacheKey = scope + JSON.stringify([carrier, count])
+  const subscribe = useCallback((listener: () => void) => viewCache.subscribe(cacheKey, listener), [cacheKey, viewCache])
+  const { data: report, loading, error } = useSyncExternalStore(subscribe, () => viewCache.get<FleetPacketLossReport>(cacheKey))
+  const run = () => viewCache.refresh(cacheKey, async () => {
+    try { return await api.runFleetPacketLossTest({ carrier, count }) }
+    catch (err) { throw new Error(errorMessage(err)) }
+  })
+  async function copy(endpoint: string) {
+    try { await navigator.clipboard.writeText(endpoint); toast(uiConfig.probeUi.copied, "good") }
+    catch (err) { toast(errorMessage(err), "danger") }
+  }
+  return <div className="stack packet-loss-comparison" aria-busy={loading}>
+    <div className="toolbar between">
+      <GlassSegmented<Carrier> aria-label={text.carrierLabel} value={carrier} disabled={loading} options={uiConfig.probeUi.carriers}
+        onChange={(next) => viewCache.set(optionsKey, { carrier: next, count })} />
+      <GlassSegmented<number> aria-label={text.countLabel} value={count} disabled={loading} options={text.countOptions}
+        onChange={(next) => viewCache.set(optionsKey, { carrier, count: next })} />
+      <GlassButton variant="primary" loading={loading} disabled={!participants.length} onClick={() => void run()}>
+        <Activity aria-hidden="true" />{text.start}
+      </GlassButton>
+    </div>
+    <p className="muted packet-loss-hint" role="status">{loading ? text.running : text.hint}</p>
+    {error && <GlassNoticeBanner message={error} onRetry={() => void run()} />}
+    {report?.diagnostics.map((message, index) => <GlassNoticeBanner key={`${index}-${message}`} tone="warn" message={message} />)}
+    {report?.rows.length ? <>
+      <small className="muted">{text.testedAt} · {new Date(report.testedAtMs).toLocaleString()}</small>
+      <GlassCard className="packet-loss-scroll" tabIndex={0} role="region" aria-label={text.carrierLabel}>
+        <table className="packet-loss-table">
+          <thead><tr><th scope="col">{text.node}</th><th scope="col">{text.outbound}</th><th scope="col">{text.inbound}</th><th scope="col">{text.wireguard}</th></tr></thead>
+          <tbody>{report.rows.map((row) => <tr key={row.nodeId} data-best={report.bestNodeId === row.nodeId || undefined}>
+            <th scope="row"><strong>{row.nodeName}</strong>
+              {report.bestNodeId === row.nodeId && <GlassPill tone="good">{uiConfig.probeUi.recommended}</GlassPill>}
+              {row.endpoint && <GlassButton variant="ghost" onClick={() => void copy(row.endpoint)}
+                title={text.copy} aria-label={`${text.copy} ${row.endpoint}`}>
+                <code>{row.endpoint}</code><Copy aria-hidden="true" />
+              </GlassButton>}
+              {row.error && <small className="packet-loss-error">{row.error}</small>}
+            </th>
+            <PacketLossLegCell leg={row.outbound} sizes={text.publicSizes} outbound />
+            <PacketLossLegCell leg={row.inbound} sizes={text.publicSizes} />
+            <PacketLossLegCell leg={row.wireguard} sizes={text.wireguardSizes} />
+          </tr>)}</tbody>
+        </table>
+      </GlassCard>
+    </> : !loading && !error && <GlassEmptyState title={report || !participants.length ? uiConfig.probeUi.empty : text.pending} icon={Activity} />}
+  </div>
+}
+
 export function ProbePanel({ node, windowId, onWindowChange, children }: {
   node: ManagedNode; windowId: WindowId; onWindowChange: (window: WindowId) => void; children: ReactNode
 }) {
@@ -193,6 +280,7 @@ export function ProbePanel({ node, windowId, onWindowChange, children }: {
     <LinkStages node={node} />
     <GlassSegmented<Subview> aria-label={uiConfig.probeUi.compareTitle} value={subview} onChange={setSubview} options={uiConfig.probeUi.subviews} />
     {subview === "single" ? children : subview === "compare"
-      ? <ProbeComparison windowId={windowId} onWindowChange={onWindowChange} /> : <RouteTrace key={node.id} node={node} />}
+      ? <ProbeComparison windowId={windowId} onWindowChange={onWindowChange} /> : subview === "route"
+        ? <RouteTrace key={node.id} node={node} /> : <PacketLossComparison />}
   </div>
 }

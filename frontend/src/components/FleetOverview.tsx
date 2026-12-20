@@ -21,7 +21,7 @@ import { summarizeNodeRisk } from "../utils/sharing"
 import { isProbeNode } from "../utils/probePresentation"
 import { totalTraffic } from "../utils/overviewTraffic"
 import {
-  collectFleetGroups, detectDistro, formatBandwidth, formatUptimeCompact, isWireguardGateway,
+  detectDistro, formatBandwidth, formatUptimeCompact, isWireguardGateway,
   latestFleetRates, moveFleetId, orderFleetNodes, reorderFleetIds, summarizeFleetTotals, wireguardSummary,
 } from "../utils/fleetPresentation"
 import "./FleetOverview.css"
@@ -467,7 +467,6 @@ export function FleetOverview({
   const { config, pool, nodes, frameStore, navigate, monitoring, setMonitoring, automatic, idleInterval, activeInterval, updatePreferences, toast } = useApp()
   const [eventsOpen, setEventsOpen] = useState(false)
   const [editingLayout, setEditingLayout] = useState(false)
-  const [selectedGroup, setSelectedGroup] = useState("")
   const [onlyExpiring, setOnlyExpiring] = useState(false)
   const [dragId, setDragId] = useState<string | null>(null)
   const [dropId, setDropId] = useState<string | null>(null)
@@ -507,8 +506,6 @@ export function FleetOverview({
 
   const orderedNodes = orderFleetNodes(nodes, config.uiFleetOrder)
   const orderedIds = orderedNodes.map((item) => item.id)
-  const groups = collectFleetGroups(orderedNodes, labels.ungrouped)
-  const activeGroup = selectedGroup && groups.some((g) => g.name === selectedGroup) ? selectedGroup : ""
   const metaById = new Map(pool.nodes.map((entry) => [entry.id, entry]))
 
   const rows = orderedNodes.map((item) => {
@@ -536,11 +533,7 @@ export function FleetOverview({
     })),
   )
   const expiringFilterOn = onlyExpiring && totals.expiringCount > 0
-  const visibleRows = rows.filter((r) => {
-    if (expiringFilterOn && !r.expiryUrgent) return false
-    if (activeGroup && (r.item.groupName.trim() || labels.ungrouped) !== activeGroup) return false
-    return true
-  })
+  const visibleRows = rows.filter((r) => !expiringFilterOn || r.expiryUrgent)
   const visibleIds = visibleRows.map((r) => r.item.id)
   const upgradableIds = rows
     .filter((r) => Boolean(r.item.host) && isProbeNode(config.probePolicy, r.item.id) && (r.pill?.caps.status !== "ready" || r.pill.caps.updateAvailable))
@@ -663,31 +656,6 @@ export function FleetOverview({
             </GlassButton>
           </div>
         </div>
-        {groups.length >= 2 && (
-          <div className="fleet-group-tabs row" role="tablist" aria-label="节点分组筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeGroup === ""}
-              className="fleet-group-tab"
-              onClick={() => setSelectedGroup("")}
-            >
-              {labels.allGroups} ({orderedNodes.length})
-            </button>
-            {groups.map((group) => (
-              <button
-                key={group.name}
-                type="button"
-                role="tab"
-                aria-selected={activeGroup === group.name}
-                className="fleet-group-tab"
-                onClick={() => setSelectedGroup(group.name)}
-              >
-                {group.name} ({group.count})
-              </button>
-            ))}
-          </div>
-        )}
         {editingLayout && (
           <div className="fleet-layout-bar toolbar between">
             <div className="row">
@@ -762,10 +730,10 @@ export function FleetOverview({
         <GlassEmptyState
           icon={Server}
           title={rows.length ? "当前筛选条件下暂无节点" : "尚未添加托管节点"}
-          description={rows.length ? "切换分组或取消临期筛选后可查看全部节点。" : "前往资产管理添加机器，即可在此一屏巡检所有节点状态与三网质量。"}
+          description={rows.length ? "取消临期筛选后可查看全部节点。" : "前往资产管理添加机器，即可在此一屏巡检所有节点状态与三网质量。"}
         >
           {rows.length ? (
-            <GlassButton variant="primary" onClick={() => { setSelectedGroup(""); setOnlyExpiring(false) }}>
+            <GlassButton variant="primary" onClick={() => setOnlyExpiring(false)}>
               显示全部节点
             </GlassButton>
           ) : (

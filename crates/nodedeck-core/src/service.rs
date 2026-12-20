@@ -45,10 +45,11 @@ use nodedeck_domain::constants::{
     TELEMETRY_MAX_RATE_DELTA_SEC, TELEMETRY_MIN_RATE_DELTA_SEC,
 };
 use nodedeck_domain::model::{
-    AppConfig, CoreError, CycleTrafficSyncInput, CycleTrafficSyncResult, ExportPresetConfig,
+    AppConfig, Carrier, CoreError, CycleTrafficSyncInput, CycleTrafficSyncResult, ExportPresetConfig,
     MemberPolicy, MonitoringConfig, NatNodeConfig, ProviderAccountConfig, TerminalSnippet,
     TrafficSnapshot, TrustedCidrEntry,
 };
+use nodedeck_domain::packet_loss::FleetPacketLossReport;
 use nodedeck_domain::telemetry_agg::{
     DeployInput, DeployJob, DeployPlan, FleetPill, ProbeFrame, SaveTargetsInput, SaveTargetsResult,
     TargetSnapshot, TelemetryFrame, TelemetryQuery, TrialInput, TrialResult,
@@ -1551,6 +1552,14 @@ impl NodeDeckCore {
 
     pub async fn run_probe_trial_fleet(&self, req: TrialInput) -> Result<Vec<TrialResult>, CoreError> {
         self.probe.run_probe_trial_fleet(req).await
+    }
+
+    pub async fn run_fleet_packet_loss_test(
+        &self,
+        carrier: Carrier,
+        count: u8,
+    ) -> Result<FleetPacketLossReport, CoreError> {
+        diagnostics::run_fleet_packet_loss_test(self, carrier, count).await
     }
 
     pub async fn run_probe_now(&self, req: TrialInput) -> Result<TrialResult, CoreError> {

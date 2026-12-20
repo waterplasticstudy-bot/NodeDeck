@@ -4,12 +4,42 @@ import { uiConfig } from "../src/config/uiConfig.ts"
 import {
   comparisonDraft, demoPresetRegions, hasProbeOverride, isProbeNode, matchPresetFromDraft, presetDraft,
   probeCadenceText, probeLossSpans, probeSavePolicy, snapshotToDraft, probeStepMs, splitProbePoints,
-  collapseTrailingHops, plannedProbeSchedule, protocolFrame, recommendedLines,
+  collapseTrailingHops, packetLossBucketView, plannedProbeSchedule, protocolFrame, recommendedLines,
 } from "../src/utils/probePresentation.ts"
 
 const regions = demoPresetRegions(uiConfig.probePresetRegions)
 const sh = regions.find((region) => region.id === "sh")
 const policy = { enabled: true, preset: "preset:gd:tcping", overrides: {} }
+
+test("packet loss display uses shared thresholds and distinguishes unavailable samples from total loss", () => {
+  const config = uiConfig.probeUi.packetLoss
+  const bucket = { sizeBytes: 56, sent: 10, received: 10, lossPct: 0, avgMs: 12.34,
+    p95Ms: 15.15, jitterMs: 1.25, mtuBlocked: false, error: null }
+  const view = packetLossBucketView(bucket, config)
+  assert.equal(view.tone, "good")
+  assert.equal(view.metric, "12.3 ms · 0.0%")
+  assert.match(view.tooltip, /P95 15\.2 ms.*抖动 1\.3 ms.*发送 10 \/ 接收 10/)
+  assert.equal(packetLossBucketView({ ...bucket, lossPct: config.thresholds.warn }, config).tone, "warn")
+  assert.equal(packetLossBucketView({ ...bucket, lossPct: config.thresholds.danger }, config).tone, "danger")
+  assert.equal(packetLossBucketView({ ...bucket, mtuBlocked: true }, config).tone, "danger")
+  assert.equal(packetLossBucketView(undefined, config).metric, config.unavailable)
+  const failed = packetLossBucketView({ ...bucket, sent: 0, received: 0, avgMs: null, error: "unavailable" }, config)
+  assert.equal(failed.tone, "neutral")
+  assert.equal(failed.metric, config.noSamples)
+  assert.match(failed.tooltip, /unavailable/)
+  const lost = packetLossBucketView({ ...bucket, received: 0, lossPct: 100, avgMs: null }, config)
+  assert.equal(lost.tone, "danger")
+  assert.equal(lost.metric, "— · 100.0%")
+})
+
+test("packet loss controls expose both packet counts and safe public and tunnel payloads", () => {
+  const config = uiConfig.probeUi.packetLoss
+  assert.deepEqual(config.countOptions.map(option => option.value), [10, 20])
+  assert.deepEqual(config.publicSizes, [56, 512, 1400])
+  assert.deepEqual(config.wireguardSizes, [56, 512, 1292])
+  assert.ok(config.wireguardSizes.every(size => size <= 1292))
+  assert.equal(uiConfig.probeUi.subviews.at(-1).value, "packetLoss")
+})
 
 test("dual protocol schedules use the shared active cap and preserve high-frequency estimates", () => {
   const drafts = [presetDraft(sh, "icmp"), presetDraft(sh, "tcping")]

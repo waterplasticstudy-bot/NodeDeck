@@ -32,6 +32,7 @@ use nodedeck_domain::{
         MonitoringConfig, TrafficSnapshot, TrustedCidrEntry,
     },
     node_pool::{cost_for_pool, infer_exit_flag, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
+    packet_loss::FleetPacketLossReport,
     qr::encode_qr,
     route_classify::{BidirectionalRouteTrace, MeshNode},
     telemetry_agg::{
@@ -413,6 +414,15 @@ async fn get_local_link_latency(
 #[tauri::command]
 async fn run_bidirectional_route_trace(state: Desktop<'_>, node_id: String, carrier: Carrier, skip_local_outbound: Option<bool>) -> IpcResult<BidirectionalRouteTrace> {
     dispatch!(state, run_bidirectional_route_trace(&node_id, carrier, skip_local_outbound.unwrap_or_default()))
+}
+
+#[tauri::command]
+async fn run_fleet_packet_loss_test(
+    state: Desktop<'_>,
+    carrier: Carrier,
+    count: u8,
+) -> IpcResult<FleetPacketLossReport> {
+    dispatch!(state, run_fleet_packet_loss_test(carrier, count))
 }
 
 #[tauri::command]
@@ -1101,6 +1111,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         set_monitoring_config,
         get_local_link_latency,
         run_bidirectional_route_trace,
+        run_fleet_packet_loss_test,
         inspect_wireguard_mesh,
         get_health_events,
         clear_health_events,

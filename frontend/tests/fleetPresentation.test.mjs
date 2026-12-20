@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { uiConfig } from "../src/config/uiConfig.ts"
 import {
-  calibrationBytesForInput, collectFleetGroups, deriveResetDay, detectDistro, formatBandwidth,
+  calibrationBytesForInput, deriveResetDay, detectDistro, formatBandwidth,
   formatUptimeCompact, heatLevel, isWireguardGateway, latestFleetRates as readRates, moveFleetId,
   orderFleetNodes, recentHeatSlots, reorderFleetIds, summarizeFleetTotals, wireguardSummary,
 } from "../src/utils/fleetPresentation.ts"
@@ -80,7 +80,7 @@ test("20-slot matrices preserve empty slots, zero loss and the most recent readi
   }
 })
 
-test("fleet totals, groups and reset day derivation handle empty and mixed nodes", () => {
+test("fleet totals and reset day derivation handle empty and mixed nodes", () => {
   assert.deepEqual(summarizeFleetTotals([]), { rxBps: undefined, txBps: undefined, expiringCount: 0 })
   assert.deepEqual(
     summarizeFleetTotals([
@@ -89,13 +89,6 @@ test("fleet totals, groups and reset day derivation handle empty and mixed nodes
       { online: true, rxBps: 0, txBps: 50, expiringUrgent: false },
     ]),
     { rxBps: 100, txBps: 250, expiringCount: 2 },
-  )
-  assert.deepEqual(
-    collectFleetGroups(
-      [{ groupName: "线路机" }, { groupName: "" }, { groupName: "线路机" }, { groupName: "家宽" }],
-      "未分组",
-    ),
-    [{ name: "线路机", count: 2 }, { name: "未分组", count: 1 }, { name: "家宽", count: 1 }],
   )
   assert.equal(deriveResetDay(5, "2027-01-20", "2027-01-04"), 5)
   assert.equal(deriveResetDay(0, "2027-01-20", "2027-01-04"), 4)

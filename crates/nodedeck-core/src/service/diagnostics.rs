@@ -1,43 +1,51 @@
 //! On-demand diagnostics. Live-only IO is kept out of the domain and Demo paths.
-use super::{load_config_async, NodeDeckCore};
+use super::{load_config_async, NodeDeckCore, PersistentSshClient, SshTarget};
 use crate::telemetry_store::{self, HealthEvent};
 use nodedeck_domain::constants::{
-    DEFAULT_SERVICE_PORT, MESH_RPC_TIMEOUT_MS, MONITOR_CONCURRENCY,
-    TCP_PING_TIMEOUT_MS, TRACE_RPC_TIMEOUT_MS, WG_DF_PAYLOAD,
-    LOCAL_ROUTE_TTL_SEC, OUTBOUND_TRACE_TTL_SEC, LINK_SAMPLE_STAGGER_MS,
+    DEFAULT_SERVICE_PORT, LINK_SAMPLE_STAGGER_MS, LOCAL_ROUTE_TTL_SEC, MESH_RPC_TIMEOUT_MS,
+    MONITOR_CONCURRENCY, OUTBOUND_TRACE_TTL_SEC, PACKET_LOSS_INTERVAL_MS, PACKET_LOSS_MAX_PUBLIC_SIZE,
+    PACKET_LOSS_MAX_WG_SIZE, PACKET_LOSS_PUBLIC_SIZES, PACKET_LOSS_RPC_TIMEOUT_MS,
+    PACKET_LOSS_TIMEOUT_MS, PACKET_LOSS_WG_SIZES, TCP_PING_TIMEOUT_MS, TRACE_RPC_TIMEOUT_MS,
+    WG_DF_PAYLOAD,
 };
-use nodedeck_domain::model::{Carrier, CoreError};
+use nodedeck_domain::model::{AppConfig, Carrier, CoreError, ManagedNode};
+use nodedeck_domain::packet_loss::{
+    finalize_fleet_packet_loss_report, packet_loss_nodes, summarize_packet_loss_samples,
+    validate_packet_loss_count, FleetPacketLossReport, NodePacketLossRow, PacketLossLeg,
+};
 use nodedeck_domain::probe_policy::{
-    is_globally_routable_ip, resolve_effective_targets, validate_probe_host,
+    is_globally_routable_ip, resolve_effective_targets, valid_probe_interface, validate_probe_host,
 };
 use nodedeck_domain::route_classify::{
     classify_route, correlate_mesh, BidirectionalRouteTrace, MeshNode, RouteLeg,
 };
-use serde_json::json;
+use serde::Deserialize;
+use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(windows)]
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::{lookup_host, TcpSocket};
 use tokio::time::timeout;
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(TCP_PING_TIMEOUT_MS);
 
-async fn destination(host: &str, port: u16) -> Option<SocketAddr> {
+async fn public_addresses(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     let (host, _) = validate_probe_host(host, false).ok()?;
-    let mut addresses = timeout(TCP_TIMEOUT, lookup_host((host.as_str(), port)))
+    let addresses: Vec<_> = timeout(TCP_TIMEOUT, lookup_host((host.as_str(), port)))
         .await
         .ok()?
-        .ok()?;
-    let first = addresses.next()?;
-    if !is_globally_routable_ip(first.ip(), false)
-        || addresses.any(|a| !is_globally_routable_ip(a.ip(), false))
-    {
-        return None;
-    }
-    Some(first)
+        .ok()?
+        .collect();
+    addresses
+        .iter()
+        .all(|a| is_globally_routable_ip(a.ip(), false))
+        .then_some(addresses)
+}
+
+async fn destination(host: &str, port: u16) -> Option<SocketAddr> {
+    public_addresses(host, port).await?.into_iter().next()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +100,7 @@ pub(super) struct DiagnosticsState {
     traces: tokio::sync::Mutex<HashMap<String, CachedTrace>>,
     bindings: tokio::sync::Mutex<HashMap<String, String>>,
     ports: tokio::sync::Mutex<HashMap<String, u16>>,
+    packet_loss_run: tokio::sync::Mutex<()>,
 }
 
 impl DiagnosticsState {
@@ -181,9 +190,13 @@ fn watch_route_changes() {
 
 #[cfg(windows)]
 mod win_direct {
-    use nodedeck_domain::constants::{TRACE_HOPS, TRACE_WAIT_MS};
+    use super::Echo;
+    use nodedeck_domain::constants::{
+        PACKET_LOSS_MAX_PUBLIC_SIZE, PACKET_LOSS_TIMEOUT_MS, PACKET_LOSS_TTL, TRACE_HOPS, TRACE_WAIT_MS,
+    };
     use nodedeck_domain::route_classify::RouteHop;
     use std::ffi::c_void;
+    use std::mem::size_of;
     use std::net::{IpAddr, Ipv4Addr};
     use std::os::windows::io::AsRawSocket;
 
@@ -255,6 +268,74 @@ mod win_direct {
             )
         };
         rc == 0
+    }
+
+    fn echo_status(status: u32, rtt: Option<u32>) -> Result<Echo, &'static str> {
+        const IP_PACKET_TOO_BIG: u32 = 11009;
+        const IP_REQ_TIMED_OUT: u32 = 11010;
+        match (status, rtt) {
+            (0, Some(ms)) => Ok(Echo::Reply(f64::from(ms))),
+            (IP_PACKET_TOO_BIG, _) => Ok(Echo::TooBig),
+            (IP_REQ_TIMED_OUT | 11002..=11005 | 11013 | 11014, _) => Ok(Echo::Lost),
+            _ => Err("本机 ICMP 发送失败，请检查物理网卡绑定与权限"),
+        }
+    }
+
+    /// Synchronous Win32 echo. LastError must be read before closing the ICMP handle.
+    pub(super) fn send_df_echo(src: Ipv4Addr, dst: Ipv4Addr, size: u16) -> Result<Echo, &'static str> {
+        const IP_FLAG_DF: u8 = 0x02;
+        static PAYLOAD: [u8; PACKET_LOSS_MAX_PUBLIC_SIZE as usize] =
+            [0x61; PACKET_LOSS_MAX_PUBLIC_SIZE as usize];
+        let payload = &PAYLOAD[..usize::from(size)];
+        let options = IpOptionInformation {
+            ttl: PACKET_LOSS_TTL,
+            tos: 0,
+            flags: IP_FLAG_DF,
+            options_size: 0,
+            options_data: std::ptr::null_mut(),
+        };
+        let reply_len = size_of::<IcmpEchoReply>() + payload.len() + 64;
+        let mut reply = vec![0_u64; reply_len.div_ceil(size_of::<u64>())];
+        let handle = unsafe { IcmpCreateFile() };
+        if handle.is_null() || handle as isize == -1 {
+            return Err("无法打开本机 ICMP 句柄");
+        }
+        // No event or APC is supplied. All aligned storage outlives this synchronous call.
+        let replies = unsafe {
+            IcmpSendEcho2Ex(
+                handle,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                u32::from_ne_bytes(src.octets()),
+                u32::from_ne_bytes(dst.octets()),
+                payload.as_ptr(),
+                size,
+                &options,
+                reply.as_mut_ptr().cast(),
+                reply_len as u32,
+                PACKET_LOSS_TIMEOUT_MS,
+            )
+        };
+        let (status, rtt) = if replies == 0 {
+            let code = std::io::Error::last_os_error().raw_os_error().unwrap_or_default();
+            (code as u32, None)
+        } else {
+            let response = unsafe { &*reply.as_ptr().cast::<IcmpEchoReply>() };
+            (response.status, Some(response.round_trip_time))
+        };
+        unsafe { IcmpCloseHandle(handle) };
+        echo_status(status, rtt)
+    }
+
+    #[test]
+    fn packet_too_big_in_reply_or_last_error_is_mtu_evidence() {
+        assert_eq!(echo_status(11009, None), Ok(Echo::TooBig));
+        assert_eq!(echo_status(11009, Some(0)), Ok(Echo::TooBig));
+        assert_eq!(echo_status(11010, None), Ok(Echo::Lost));
+        assert_eq!(echo_status(0, Some(25)), Ok(Echo::Reply(25.0)));
+        assert!(echo_status(0, None).is_err());
+        assert!(echo_status(5, None).is_err());
     }
 
     /// Trace real IPv4 outbound hops via physical source address without requiring admin privileges.
@@ -435,14 +516,22 @@ fn parse_route_source(ip: IpAddr, output: Option<&str>) -> LocalRoute {
 async fn local_route(state: &DiagnosticsState, ip: IpAddr) -> LocalRoute {
     #[cfg(windows)]
     watch_route_changes();
-    let mut routes = state.routes.lock().await;
-    let generation = ROUTE_GENERATION.load(Ordering::Acquire);
-    routes.retain(|_, cached| cached.is_current(generation));
-    if let Some(cached) = routes.get(&ip) {
-        return cached.route.clone();
-    }
+    let generation = {
+        let mut routes = state.routes.lock().await;
+        let generation = ROUTE_GENERATION.load(Ordering::Acquire);
+        routes.retain(|_, cached| cached.is_current(generation));
+        if let Some(cached) = routes.get(&ip) {
+            return cached.route.clone();
+        }
+        generation
+    };
+    // A cold route lookup can take seconds. Other nodes must be able to resolve concurrently.
     let route = parse_route_source(ip, route_output(ip).await.as_deref());
-    if !matches!(route, LocalRoute::Unknown) && ROUTE_GENERATION.load(Ordering::Acquire) == generation {
+    let mut routes = state.routes.lock().await;
+    if ROUTE_GENERATION.load(Ordering::Acquire) != generation {
+        return LocalRoute::Unknown;
+    }
+    if !matches!(route, LocalRoute::Unknown) {
         routes.insert(ip, CachedRoute { route: route.clone(), at: Instant::now(), generation });
     }
     route
@@ -542,6 +631,416 @@ async fn outbound_route(_state: &DiagnosticsState, dst: SocketAddr) -> RouteLeg 
         None,
         Some("本机去程追踪当前支持 Windows tracert".into()),
     )
+}
+
+#[derive(Debug, PartialEq)]
+enum Echo {
+    Reply(f64),
+    Lost,
+    TooBig,
+}
+
+fn parse_system_echo(output: &str, code: Option<i32>) -> Result<Echo, &'static str> {
+    static RTT: OnceLock<regex::Regex> = OnceLock::new();
+    let lower = output.to_ascii_lowercase();
+    if [
+        "message too long",
+        "frag needed",
+        "needs to be fragmented",
+        "packet too big",
+        "mtu=",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return Ok(Echo::TooBig);
+    }
+    if code.is_none_or(|status| status > 1) {
+        return Err("系统 ping 执行失败，请检查工具、权限及 DF 支持");
+    }
+    // Windows 的回复可能使用本地语言，保留 ASCII 运算符及单位即可读取 RTT。
+    let pattern = RTT
+        .get_or_init(|| regex::Regex::new(r"([=<])\s*(\d+(?:[.,]\d+)?)\s*ms\b").expect("ping reply RTT"));
+    if let Some(capture) = pattern.captures(&lower) {
+        if &capture[1] == "<" {
+            return Ok(Echo::Reply(0.5));
+        }
+        if let Ok(ms) = capture[2].replace(',', ".").parse::<f64>() {
+            return Ok(Echo::Reply(ms));
+        }
+    }
+    if code == Some(0) {
+        return Err("系统 ping 未返回可识别的逐包时延");
+    }
+    Ok(Echo::Lost)
+}
+
+async fn packet_echo(target: IpAddr, source: Option<Ipv4Addr>, size: u16) -> Result<Echo, &'static str> {
+    if size > PACKET_LOSS_MAX_PUBLIC_SIZE {
+        return Err("超出公网 ICMP 负载上限");
+    }
+    #[cfg(windows)]
+    if let IpAddr::V4(ip) = target {
+        return tokio::task::spawn_blocking(move || {
+            win_direct::send_df_echo(source.unwrap_or(Ipv4Addr::UNSPECIFIED), ip, size)
+        })
+        .await
+        .map_err(|_| "本机 ICMP 测量已中断")?;
+    }
+    #[cfg(not(windows))]
+    let _ = source;
+    let mut ping = tokio::process::Command::new(if cfg!(target_os = "macos") && target.is_ipv6() {
+        "ping6"
+    } else {
+        "ping"
+    });
+    #[cfg(windows)]
+    ping.creation_flags(nodedeck_domain::constants::CREATE_NO_WINDOW)
+        .args(["-6", "-n", "1", "-w", &PACKET_LOSS_TIMEOUT_MS.to_string(), "-l"]);
+    #[cfg(target_os = "macos")]
+    ping.args(["-n", "-c", "1", "-D", "-s"]);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    ping.args(["-n", "-c", "1", "-M", "do", "-s"]);
+    ping.arg(size.to_string())
+        .arg(target.to_string())
+        .env("LC_ALL", "C")
+        .kill_on_drop(true);
+    let limit = Duration::from_millis(u64::from(PACKET_LOSS_TIMEOUT_MS));
+    match timeout(limit, ping.output()).await {
+        Ok(Ok(output)) => {
+            let text = format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            parse_system_echo(&text, output.status.code())
+        }
+        Ok(Err(_)) => Err("无法启动系统 ping 工具"),
+        Err(_) => Ok(Echo::Lost),
+    }
+}
+
+impl DiagnosticsState {
+    async fn measure_local_packet_loss(
+        &self,
+        target_ip: IpAddr,
+        sizes: &[u16],
+        count: u8,
+    ) -> PacketLossLeg {
+        let generation = ROUTE_GENERATION.load(Ordering::Acquire);
+        let route = if target_ip.is_ipv4() {
+            local_route(self, target_ip).await
+        } else {
+            LocalRoute::Unknown
+        };
+        let (source, interface) = match route {
+            LocalRoute::Physical {
+                ip: IpAddr::V4(ip),
+                if_index: Some(index),
+                ..
+            } => (Some(ip), Some(format!("ifIndex {index}"))),
+            _ => (None, None),
+        };
+        let mut buckets = Vec::with_capacity(sizes.len());
+        let mut next_send = tokio::time::Instant::now();
+        for &size in sizes {
+            let mut sent = 0;
+            let mut samples = Vec::with_capacity(usize::from(count));
+            let mut mtu_blocked = false;
+            let mut error = None;
+            for _ in 0..count {
+                tokio::time::sleep_until(next_send).await;
+                next_send = tokio::time::Instant::now() + Duration::from_millis(PACKET_LOSS_INTERVAL_MS);
+                match packet_echo(target_ip, source, size).await {
+                    Ok(Echo::Reply(ms)) => samples.push(ms),
+                    Ok(Echo::TooBig) => mtu_blocked = true,
+                    Ok(Echo::Lost) => {}
+                    Err(message) => {
+                        error = Some(message.into());
+                        break;
+                    }
+                }
+                sent += 1;
+            }
+            buckets.push(summarize_packet_loss_samples(
+                size,
+                sent,
+                &samples,
+                mtu_blocked,
+                error,
+            ));
+        }
+        let verified = source.is_some()
+            && generation == ROUTE_GENERATION.load(Ordering::Acquire)
+            && buckets.iter().all(|bucket| bucket.error.is_none());
+        let note = (!verified).then(|| {
+            if source.is_none() {
+                "按系统路由测量，未验证物理网卡绕过 TUN。"
+            } else {
+                "测量期间路由变更或绑定失败，未验证物理网卡绕过 TUN。"
+            }
+            .into()
+        });
+        PacketLossLeg {
+            target: target_ip.to_string(),
+            interface,
+            bypass_verified: Some(verified),
+            buckets,
+            note,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemotePacketBucket {
+    size_bytes: u16,
+    sent: u8,
+    received: u8,
+    samples_ms: Vec<f64>,
+    mtu_blocked: bool,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RemotePacketLeg {
+    target: String,
+    interface: Option<String>,
+    buckets: Vec<RemotePacketBucket>,
+}
+
+#[derive(Deserialize)]
+struct RemotePacketReport {
+    inbound: Option<RemotePacketLeg>,
+    wireguard: Option<RemotePacketLeg>,
+}
+
+impl RemotePacketLeg {
+    fn summarize(self, sizes: &[u16], max_size: u16, count: u8) -> Result<PacketLossLeg, &'static str> {
+        if self.target.parse::<IpAddr>().is_err()
+            || self
+                .interface
+                .as_deref()
+                .is_some_and(|name| !valid_probe_interface(name))
+            || self.buckets.len() != sizes.len()
+        {
+            return Err("远端大小包链路格式无效");
+        }
+        let mut buckets = Vec::with_capacity(sizes.len());
+        for (raw, &size) in self.buckets.into_iter().zip(sizes) {
+            if raw.size_bytes != size
+                || size > max_size
+                || raw.sent > count
+                || (raw.sent != count && raw.error.is_none() && !raw.mtu_blocked)
+                || raw.received > raw.sent
+                || raw.samples_ms.len() > usize::from(raw.received)
+                || raw.samples_ms.iter().any(|ms| !ms.is_finite() || *ms < 0.0)
+            {
+                return Err("远端大小包收发统计无效");
+            }
+            let bucket =
+                summarize_packet_loss_samples(size, raw.sent, &raw.samples_ms, raw.mtu_blocked, raw.error)
+                    .with_received_count(raw.received);
+            buckets.push(bucket);
+        }
+        Ok(PacketLossLeg {
+            target: self.target,
+            interface: self.interface,
+            buckets,
+            ..Default::default()
+        })
+    }
+}
+
+async fn remote_packet_loss(
+    ssh: &PersistentSshClient,
+    target: Option<&SshTarget>,
+    cfg: &AppConfig,
+    carrier: Carrier,
+    count: u8,
+) -> Result<(Option<PacketLossLeg>, Option<PacketLossLeg>), &'static str> {
+    const UNSUPPORTED: &str = "Alpine 或无 Python 3 的节点不支持远端回程与 WG 压测。";
+    let target = target.ok_or(UNSUPPORTED)?;
+    let policy = &cfg.probe_policy;
+    let targets = resolve_effective_targets(policy, &target.node_id);
+    let host = targets
+        .get(carrier)
+        .as_ref()
+        .and_then(|entry| validate_probe_host(&entry.host, false).ok())
+        .map(|(host, _)| host);
+    let interface = policy.egress_interfaces.get(&target.node_id);
+    if interface.is_some_and(|name| !valid_probe_interface(name)) {
+        return Err("指定的回程出口网卡名称无效，已跳过远端压测。");
+    }
+    let params = json!({
+        "count": count,
+        "publicTarget": host,
+        "publicSizes": PACKET_LOSS_PUBLIC_SIZES,
+        "egressInterface": interface,
+        "includeWireguard": true,
+    });
+    let (value, _) = ssh
+        .call_target(target, "packet_loss_test", params, PACKET_LOSS_RPC_TIMEOUT_MS)
+        .await
+        .map_err(|err| match err.code.as_str() {
+            "NO_PYTHON3" => UNSUPPORTED,
+            "REMOTE_ERROR" => "远端拒绝压测，请检查公网目标解析、出口网卡与权限。",
+            _ => "远端大小包压测失败，请检查 SSH 会话与远端工具。",
+        })?;
+    let report: RemotePacketReport = serde_json::from_value(value).map_err(|_| "远端大小包响应格式无效")?;
+    if report.inbound.is_some() != host.is_some()
+        || report
+            .inbound
+            .as_ref()
+            .is_some_and(|leg| leg.interface.as_ref() != interface)
+        || report
+            .wireguard
+            .as_ref()
+            .is_some_and(|leg| leg.interface.is_none())
+    {
+        return Err("远端回程目标或出口绑定与请求不符");
+    }
+    let inbound = report
+        .inbound
+        .map(|leg| leg.summarize(PACKET_LOSS_PUBLIC_SIZES, PACKET_LOSS_MAX_PUBLIC_SIZE, count))
+        .transpose()?;
+    let wireguard = report
+        .wireguard
+        .map(|leg| leg.summarize(PACKET_LOSS_WG_SIZES, PACKET_LOSS_MAX_WG_SIZE, count))
+        .transpose()?;
+    Ok((inbound, wireguard))
+}
+
+fn is_pure_gateway(node: &ManagedNode, overview: &Value) -> bool {
+    if overview["singbox"]["installed"] != false || overview["singbox"]["active"] == true {
+        return false;
+    }
+    let tunnel = overview
+        .get("wgTunnel")
+        .filter(|value| !value.is_null())
+        .unwrap_or(&overview["network"]["wireguard"]);
+    tunnel["interface"].as_str().is_some_and(|name| !name.is_empty())
+        || tunnel["interfaces"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["name"].is_string()))
+        || node
+            .asset_details
+            .as_ref()
+            .and_then(|details| details["serviceName"].as_str())
+            .is_some_and(|name| name.to_ascii_lowercase().contains("wireguard"))
+}
+
+async fn packet_loss_row(
+    state: &DiagnosticsState,
+    ssh: &PersistentSshClient,
+    cfg: &AppConfig,
+    node: ManagedNode,
+    carrier: Carrier,
+    count: u8,
+) -> NodePacketLossRow {
+    let target = NodeDeckCore::resolve_vps_target(cfg, &node.id)
+        .ok()
+        .map(|(target, ..)| target);
+    let port = if let Some(target) = &target {
+        let binding = binding_key(target, cfg, &node.id);
+        state.bind(&node.id, &binding).await;
+        let configured = if node.is_primary {
+            cfg.service_port
+        } else {
+            node.service_port
+        };
+        state.service_port(&binding, configured).await
+    } else if node.service_port > 0 {
+        node.service_port
+    } else {
+        DEFAULT_SERVICE_PORT
+    };
+    let local = async {
+        let dst = public_addresses(&node.host, port)
+            .await?
+            .into_iter()
+            .min_by_key(SocketAddr::is_ipv6)?;
+        let leg = state
+            .measure_local_packet_loss(dst.ip(), PACKET_LOSS_PUBLIC_SIZES, count)
+            .await;
+        Some((dst.to_string(), leg))
+    };
+    let (outbound, remote) = tokio::join!(
+        local,
+        remote_packet_loss(ssh, target.as_ref(), cfg, carrier, count)
+    );
+    let mut row = NodePacketLossRow {
+        node_id: node.id,
+        node_name: node.name,
+        ..Default::default()
+    };
+    let mut issues = Vec::new();
+    if let Some((endpoint, leg)) = outbound {
+        row.endpoint = endpoint;
+        row.outbound = Some(leg);
+    } else {
+        issues.push("无法确认节点的公网业务地址，已跳过去程。");
+    }
+    match remote {
+        Ok((inbound, wireguard)) => {
+            if inbound.is_none() {
+                issues.push("该运营商未配置有效回程目标。");
+            }
+            row.inbound = inbound;
+            row.wireguard = wireguard;
+        }
+        Err(message) => issues.push(message),
+    }
+    row.error = (!issues.is_empty()).then(|| issues.join(" "));
+    row
+}
+
+pub(super) async fn run_fleet_packet_loss_test(
+    core: &NodeDeckCore,
+    carrier: Carrier,
+    count: u8,
+) -> Result<FleetPacketLossReport, CoreError> {
+    validate_packet_loss_count(count)?;
+    let _run = core
+        .diagnostics
+        .packet_loss_run
+        .try_lock()
+        .map_err(|_| CoreError::validation("大小包压测正在进行，请等待本轮完成"))?;
+    let cfg = Arc::new(load_config_async().await);
+    let cache = telemetry_store::load_telemetry_cache_async().await;
+    let mut tasks = tokio::task::JoinSet::new();
+    let limit = Arc::new(tokio::sync::Semaphore::new(MONITOR_CONCURRENCY));
+    for (index, node) in packet_loss_nodes(&cfg).into_iter().enumerate() {
+        let overview = cache
+            .nodes
+            .get(&node.id)
+            .and_then(|cached| cached.overview.as_ref());
+        if overview.is_some_and(|value| is_pure_gateway(&node, value)) {
+            continue;
+        }
+        let cfg = Arc::clone(&cfg);
+        let state = Arc::clone(&core.diagnostics);
+        let ssh = Arc::clone(&core.ssh);
+        let limit = Arc::clone(&limit);
+        tasks.spawn(async move {
+            let _permit = limit.acquire().await.expect("packet loss semaphore stays open");
+            (
+                index,
+                packet_loss_row(&state, &ssh, &cfg, node, carrier, count).await,
+            )
+        });
+    }
+    let mut rows = std::collections::BTreeMap::new();
+    while let Some(result) = tasks.join_next().await {
+        let (index, row) = result.map_err(|_| CoreError::validation("大小包压测任务已中断"))?;
+        rows.insert(index, row);
+    }
+    Ok(finalize_fleet_packet_loss_report(
+        carrier,
+        count,
+        telemetry_store::now_ms(),
+        rows.into_values().collect(),
+    ))
 }
 
 impl NodeDeckCore {
@@ -711,6 +1210,81 @@ impl NodeDeckCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packet_loss_system_ping_distinguishes_timeout_mtu_and_tool_errors() {
+        assert_eq!(
+            parse_system_echo("64 bytes: time=3.25 ms", Some(0)),
+            Ok(Echo::Reply(3.25))
+        );
+        assert_eq!(
+            parse_system_echo("来自 192.0.2.1 的回复: 时间<1ms", Some(0)),
+            Ok(Echo::Reply(0.5))
+        );
+        assert_eq!(
+            parse_system_echo("Message too long, mtu=1320", Some(2)),
+            Ok(Echo::TooBig)
+        );
+        assert_eq!(parse_system_echo("Request timed out.", Some(1)), Ok(Echo::Lost));
+        assert!(parse_system_echo("ping: invalid option", Some(2)).is_err());
+        assert!(parse_system_echo("", Some(0)).is_err());
+    }
+
+    #[test]
+    fn packet_loss_rpc_checks_payload_order_and_keeps_received_without_rtt() {
+        let leg = json!({
+            "target": "192.0.2.2", "interface": "wg.test",
+            "buckets": [
+                {"sizeBytes":56, "sent":10, "received":3, "samplesMs":[0.5, 1.5], "mtuBlocked":false},
+                {"sizeBytes":512, "sent":10, "received":0, "samplesMs":[], "mtuBlocked":false},
+                {"sizeBytes":1292, "sent":0, "received":0, "samplesMs":[], "mtuBlocked":true}
+            ]
+        });
+        let summarize = |value| {
+            serde_json::from_value::<RemotePacketLeg>(value)
+                .unwrap()
+                .summarize(PACKET_LOSS_WG_SIZES, PACKET_LOSS_MAX_WG_SIZE, 10)
+        };
+        let parsed = summarize(leg.clone()).unwrap();
+        let small = &parsed.buckets[0];
+        assert_eq!(
+            (small.received, small.loss_pct, small.avg_ms),
+            (3, 70.0, Some(1.0))
+        );
+        assert_eq!(parsed.buckets[1].loss_pct, 100.0);
+        assert!(parsed.buckets[2].mtu_blocked);
+        for (key, value) in [("sizeBytes", 1400), ("received", 11), ("sent", 20)] {
+            let mut invalid = leg.clone();
+            invalid["buckets"][2][key] = json!(value);
+            assert!(summarize(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn packet_loss_skips_pure_gateway_and_isolates_unsupported_remote_adapter() {
+        let cfg = nodedeck_domain::demo_data::demo_config();
+        let nat = packet_loss_nodes(&cfg)
+            .into_iter()
+            .find(|n| n.node_role == "nat")
+            .unwrap();
+        let mut snapshot = json!({"singbox": {"installed": false}, "wgTunnel": {"interface":"wg0"}});
+        assert!(is_pure_gateway(&nat, &snapshot));
+        snapshot["singbox"]["installed"] = json!(true);
+        assert!(!is_pure_gateway(&nat, &snapshot));
+        // Live validation rejects documentation IPs before DNS or ICMP. NAT has no Python RPC.
+        let row = packet_loss_row(
+            &DiagnosticsState::default(),
+            &PersistentSshClient::new(),
+            &cfg,
+            nat,
+            Carrier::Ct,
+            10,
+        )
+        .await;
+        assert!(row.inbound.is_none() && row.wireguard.is_none() && row.outbound.is_none());
+        let error = row.error.unwrap();
+        assert!(error.contains("Alpine") && error.contains("跳过去程"));
+    }
 
     #[test]
     fn successful_samples_survive_loss_and_use_even_median() {

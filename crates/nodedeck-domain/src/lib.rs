@@ -9,6 +9,7 @@ pub mod demo_data;
 pub mod format;
 pub mod model;
 pub mod node_pool;
+pub mod packet_loss;
 pub mod probe_policy;
 pub mod qr;
 pub mod route_classify;

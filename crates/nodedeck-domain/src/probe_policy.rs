@@ -307,6 +307,13 @@ pub fn validate_probe_target(
     }
 }
 
+/// 策略保存、按需压测和远端回执共用同一 Linux 网卡名称白名单。
+pub fn valid_probe_interface(interface: &str) -> bool {
+    interface.len() <= PROBE_INTERFACE_MAX_BYTES
+        && interface.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && interface.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// 校验整份 ProbePolicy（含目录大小、ID 唯一、跨运营商防错绑、节点覆盖有效性与基准延迟区间）。
 pub fn validate_probe_policy(
     policy: &ProbePolicy,
@@ -397,10 +404,7 @@ pub fn validate_probe_policy(
         if !valid_nodes.is_empty() && !valid_nodes.contains(nid.as_str()) {
             return Err(CoreError::validation(format!("探针出口引用了未知节点 ID: {nid}")));
         }
-        if interface.len() > PROBE_INTERFACE_MAX_BYTES
-            || !interface.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-            || !interface.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-        {
+        if !valid_probe_interface(interface) {
             return Err(CoreError::validation("探针出口网卡名称无效"));
         }
     }
