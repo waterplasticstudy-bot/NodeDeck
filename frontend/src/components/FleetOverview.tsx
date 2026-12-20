@@ -1,19 +1,25 @@
 import { memo, useEffect, useState } from "react"
-import { ArrowRight, Clock3, Database, Radar, RefreshCw, Rocket, Server, ShieldAlert } from "lucide-react"
-import { GlassButton, GlassCard, GlassDrawer, GlassEmptyState, GlassModal, GlassPill, GlassSegmentedBar, GlassProbeHeatStrip, GlassSegmented, GlassNoticeBanner, type Tone } from "./glass"
+import {
+  ArrowDown, ArrowRight, ArrowUp, ArrowUpDown, CalendarDays, Clock3, Cpu, Database, HardDrive,
+  MemoryStick, Radar, RefreshCw, Rocket, Server, ShieldAlert, Zap, type LucideIcon,
+} from "lucide-react"
+import {
+  GlassButton, GlassCard, GlassCarrierMetricCard, GlassDrawer, GlassEmptyState, GlassModal, GlassNoticeBanner,
+  GlassPill, GlassProbeHeatStrip, GlassSegmented, GlassSegmentedBar, GlassThinBar, type Tone,
+} from "./glass"
 import { LocalCachePanel } from "./LocalCachePanel"
-import { FleetLive, StorageBadge } from "./MonitorStatus"
+import { FleetLive, StorageBadge, fleetRateSummary, storageSummary } from "./MonitorStatus"
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp } from "../context/AppContext"
 import { useNodeFrame, useTelemetryCache } from "../context/nodeFrameStore"
 import { useFreshMemberNodes } from "../hooks/useMemberAudit"
 import { api } from "../services/api"
-import type { HopLatency, ManagedNode } from "../types/ipc"
-import { formatBytes, formatRelativeAge, formatRtt, formatTime, formatUptime, errorMessage, metrics, rttTone } from "../utils/format"
+import type { ExpiryMeta, HopLatency, ManagedNode, Overview, StorageHealth, TelemetrySample } from "../types/ipc"
+import { formatBytes, formatRate, formatRelativeAge, formatRtt, formatTime, formatUptime, errorMessage, metrics, rttTone } from "../utils/format"
 import { summarizeNodeRisk } from "../utils/sharing"
 import { isProbeNode } from "../utils/probePresentation"
 import { totalTraffic } from "../utils/overviewTraffic"
-import { isWireguardGateway, wireguardSummary } from "../utils/fleetPresentation"
+import { detectDistro, formatBandwidth, formatUptimeCompact, isWireguardGateway, wireguardSummary } from "../utils/fleetPresentation"
 import "./FleetOverview.css"
 const percentText = (value: number) => Number(value.toFixed(1)) + "%"
 
@@ -115,7 +121,93 @@ function ResourceBar({ name, value, text }: { name: string; value?: number; text
   </div>
 }
 
-const FleetRow = memo(function FleetRow({ item, busy, fresh }: { item: ManagedNode; busy: boolean; fresh: boolean }) {
+const distroIcons = {
+  debian: <path d="M15 22C6 22 2 15 3.5 8.8 4.7 3.8 9.1 1 14 2c5 1 8 5.8 6.4 10.2-1.3 3.7-5.6 5.5-9 3.7-2.9-1.6-3.5-5.5-.9-7.3 1.9-1.3 4.7-.6 4.9 1.8-1.1-1.6-3.4-1.5-4 .1-1.2 3.1 3.9 4.9 6 1.4 2.1-3.5-1-7.9-5.4-7.4C6.8 5 5 10.1 6.2 14.8A10 10 0 0 0 15 22Z" />,
+  ubuntu: <>
+    <circle cx="3.5" cy="12" r="2.4" /><circle cx="16.3" cy="4.6" r="2.4" /><circle cx="16.3" cy="19.4" r="2.4" />
+    <path d="M5.8 8.8a7 7 0 0 1 6.7-3.7M5.8 15.2a7 7 0 0 0 6.7 3.7M18 8.4a7 7 0 0 1 0 7.2"
+      fill="none" stroke="currentColor" strokeWidth="3.2" />
+  </>,
+  alpine: <path fillRule="evenodd" d="m12 1 10 5.5v11L12 23 2 17.5v-11ZM3 16h3l4-6 2 3 2-2.5 4 5.5h3l-7-9-2 2.5L10 7Z" />,
+  linux: <path fillRule="evenodd" d="M12 1c-3.6 0-5 3-5 7 0 3-4 6-4 10l2-1-2 4 6 1 1-1h4l1 1 6-1-2-4 2 1c0-4-4-7-4-10 0-4-1.4-7-5-7ZM9 7a1.2 1.7 0 1 0 2.4 0A1.2 1.7 0 1 0 9 7Zm3.6 0A1.2 1.7 0 1 0 15 7a1.2 1.7 0 1 0-2.4 0ZM9 10l3-1.6 3 1.6-3 1.6Zm0 1.5-2 5.8c1 3.6 9 3.6 10 0l-2-5.8-3 1.6Z" />,
+}
+
+function DistroBadge({ os }: { os?: string }) {
+  const distro = detectDistro(os)
+  return <svg className="fleet-distro" data-distro={distro} viewBox="0 0 24 24" fill="currentColor" role="img">
+    <title>{os || uiConfig.fleet.distroNames[distro]}</title>
+    {distroIcons[distro]}
+  </svg>
+}
+
+function CardResource({ icon: Icon, name, value, caption, warnAt = uiConfig.thresholds.resourceWarnPct }: {
+  icon: LucideIcon; name: string; value?: number; caption: string; warnAt?: number
+}) {
+  const known = value != null && Number.isFinite(value)
+  const tone = !known ? "neutral" : value >= uiConfig.thresholds.resourceDangerPct ? "danger"
+    : value >= warnAt ? "warn" : "good"
+  return <div className="fleet-card-resource">
+    <div><Icon aria-hidden="true" />{name}<b data-tone={tone}>{known ? percentText(value) : uiConfig.fleet.labels.missing}</b></div>
+    <GlassThinBar label={name} value={value} tone={tone} />
+    <small title={caption}>{caption}</small>
+  </div>
+}
+
+function TransferTile({ upLabel, downLabel, up, down, title }: {
+  upLabel: string; downLabel: string; up: string; down: string; title?: string
+}) {
+  return <div className="fleet-tile" title={title}>
+    <div><ArrowUp aria-hidden="true" />{upLabel}<b>{up}</b></div>
+    <div><ArrowDown aria-hidden="true" />{downLabel}<b>{down}</b></div>
+  </div>
+}
+
+function FleetTiles({ item, ov, samples, traffic, expiry }: {
+  item: ManagedNode; ov?: Overview | null; samples: TelemetrySample[]
+  traffic?: ReturnType<typeof totalTraffic>; expiry?: ExpiryMeta
+}) {
+  const labels = uiConfig.fleet.labels
+  const { rates, hint } = fleetRateSummary(samples, ov)
+  const monthly = traffic?.monthlyTx != null && traffic.monthlyRx != null
+  const bandwidth = item.portBandwidthMbps > 0 ? formatBandwidth(item.portBandwidthMbps) : item.region || labels.noBandwidth
+  const expiryTone = expiry?.urgent ? (expiry.tone === "red" ? "danger" : "warn") : undefined
+  return <div className="fleet-tiles">
+    <TransferTile title={hint} upLabel={labels.upload} downLabel={labels.download}
+      up={formatRate(rates.tx, true)} down={formatRate(rates.rx, true)} />
+    <TransferTile upLabel={monthly ? labels.monthlyTx : labels.totalTx} downLabel={monthly ? labels.monthlyRx : labels.totalRx}
+      up={formatBytes(traffic?.monthlyTx ?? ov?.network.txBytes)} down={formatBytes(traffic?.monthlyRx ?? ov?.network.rxBytes)} />
+    <div className="fleet-tile fleet-contract">
+      <div data-tone={expiryTone} title={labels.expiry}><CalendarDays aria-hidden="true" />{expiry?.text || labels.noExpiry}</div>
+      <div title={item.portBandwidthMbps > 0 ? labels.bandwidth : labels.region}><Zap aria-hidden="true" />{bandwidth}</div>
+    </div>
+  </div>
+}
+
+function GatewayCards({ item, wg, health }: {
+  item: ManagedNode; wg: ReturnType<typeof wireguardSummary>; health?: StorageHealth | null
+}) {
+  const labels = uiConfig.fleet.labels
+  const active = wg.ages.filter((age) => typeof age === "number" && age < uiConfig.fleet.handshakeFreshSec).length
+  const exit = [item.region, item.assetDetails?.ipv4 || item.host].filter(Boolean).join(" · ")
+  return <div className="fleet-card-pair fleet-gateway">
+    <div>
+      <strong>{labels.tunnelPeers}</strong>
+      <span><em>{labels.tunnel}</em><b>{wg.name || labels.missing}</b></span>
+      <span><em>{labels.peers}</em><b>{active} / {wg.ages.length}</b></span>
+      <span><em>{labels.handshake}</em><b>{wg.ageSec == null ? labels.missing : wg.ageSec + " " + labels.secondsAgo}</b></span>
+    </div>
+    <div>
+      <strong>{labels.gatewayStatus}</strong>
+      <span><em>{labels.gatewayMembers}</em></span>
+      <span><em>{labels.gatewayExit}</em><b>{exit || labels.missing}</b></span>
+      <span><em>{labels.history}</em><b>{storageSummary(health).label}</b></span>
+    </div>
+  </div>
+}
+
+const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode }: {
+  item: ManagedNode; busy: boolean; fresh: boolean; viewMode: "cards" | "list"
+}) {
   const { config, pool, frameStore, selectNode, openAudit, setOverviewMode, automatic, monitoring } = useApp()
   const frame = useNodeFrame(frameStore, item.id)
   const cached = frame.cached
@@ -128,33 +220,114 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh }: { item: ManagedNo
   const pill = frame.pill ?? cached?.probeSummary ?? null
   const probeEnabled = isProbeNode(config.probePolicy, item.id)
   const hasErr = Boolean(cached?.lastError)
-  const gateway = !hasErr && isWireguardGateway(item, ov)
+  const gateway = (viewMode === "cards" || !hasErr) && isWireguardGateway(item, ov)
   const wg = wireguardSummary(ov)
   const direct = frame.localLinkLatency
   const lastDirect = cached?.directHistory?.at(-1)
   const labels = uiConfig.fleet.labels
   const [checking, setChecking] = useState(false)
   const nodeMeta = pool.nodes.find((node) => node.id === item.id)
-  const statusTone: Tone = hasErr ? "danger" : !ov ? "neutral" : gateway || active ? "good" : "warn"
-  const statusText = hasErr
-    ? frame.failures >= uiConfig.monitoring.retrySec.length ? labels.reconnecting : labels.failed
-    : !ov ? labels.unchecked : gateway ? labels.gateway : active ? labels.online : labels.inactive
+  function nodeStatus(): [Tone, string] {
+    if (hasErr) {
+      const retrying = frame.failures >= uiConfig.monitoring.retrySec.length
+      return ["danger", retrying ? labels.reconnecting : labels.failed]
+    }
+    if (!ov) return ["neutral", labels.unchecked]
+    if (viewMode === "cards") {
+      const service = ov.singbox?.status ?? ov.service?.status
+      if (service === "offline") return ["danger", uiConfig.fleet.eventKinds.offline]
+      if (service === "failed" || service === "error") return ["danger", labels.serviceError]
+      if (gateway && !wg.present) return ["warn", labels.gatewayOffline]
+    }
+    if (gateway) return ["good", labels.gateway]
+    return active ? ["good", labels.online] : ["warn", labels.inactive]
+  }
+  const [statusTone, statusText] = nodeStatus()
   const membersText = gateway ? labels.gatewayMembers : sharing ? risk.label
     : ov?.light && !hasErr ? labels.lightMembers : labels.unknownMembers
   const cores = ov?.cpu?.cores || item.assetDetails?.cpuCores
   const loadValue = ov?.cpu?.load?.[0] ?? Number.parseFloat(ov?.system?.loadAvg || ov?.load || "")
-  const loadPercent = Number.isFinite(loadValue) && cores ? loadValue / cores * 100 : undefined
+  function openNode(mode: "detail" | "probe") {
+    selectNode(item.id)
+    setOverviewMode(mode)
+  }
   async function scanOne() {
     setChecking(true)
     try { await Promise.all([frameStore.poll(item.id, false, true), frameStore.link(item.id, true)]) }
     finally { setChecking(false) }
   }
+  const memberButton = <button type="button" className="fleet-risk-btn" onClick={() =>
+    openAudit(risk.firstUser ? { inspect: risk.firstUser, section: "members", tab: "ips" }
+      : { section: "members" }, item.id)}>
+    <GlassPill tone={gateway ? "good" : sharing ? risk.tone : "neutral"}>{membersText}</GlassPill>
+  </button>
+  const storageButton = <StorageBadge health={frame.storageHealth} manage={() => openAudit({ section: "maintenance" }, item.id)} />
+  const links = <>
+    <GlassPill title={direct?.directNote ?? (lastDirect ? formatTime(lastDirect.atMs) : undefined)}>
+      {labels.direct} {direct?.directNote ? labels.directUnverified : direct?.directBypassVerified
+        ? formatRtt(direct.tcpHandshakeMs) : lastDirect ? labels.cached + " " + formatRtt(lastDirect.ms) : labels.pending}
+    </GlassPill>
+    <GlassPill>{labels.tunnel} {formatRtt(wg.rttMs)}</GlassPill>
+  </>
+  const checkButton = <GlassButton variant="ghost" loading={checking} disabled={!item.host || busy || checking} onClick={() => void scanOne()}>
+    <RefreshCw size={14} />{labels.check}
+  </GlassButton>
+  if (viewMode === "cards") {
+    const os = ov?.os || ov?.system?.os || item.assetDetails?.os
+    const mappedRole = uiConfig.fleet.topologyRole(item.topologyRole)
+    const role = gateway && (!item.topologyRole || item.topologyRole === "standalone")
+      ? (item.groupName || labels.gateway)
+      : mappedRole || item.groupName
+        || (gateway ? labels.gateway : item.isPrimary ? labels.primary : item.nodeRole.toUpperCase())
+    const cpuCaption = [
+      cores ? cores + " " + labels.vcpuUnit : "",
+      Number.isFinite(loadValue) ? labels.load + " " + loadValue.toFixed(2) : "",
+    ].filter(Boolean).join(" · ")
+    const diskCaption = ov?.disk?.used != null && ov.disk.total != null
+      ? formatBytes(ov.disk.used) + " / " + formatBytes(ov.disk.total)
+      : os ? uiConfig.fleet.distroNames[detectDistro(os)] : labels.missing
+    const statusHint = cached?.updatedAtMs ? statusText + " · " + formatRelativeAge(cached.updatedAtMs) : statusText
+    return <GlassCard className="fleet-node fleet-wall-card" data-risk={risk.tone === "danger" ? "high" : undefined}>
+      <div className="fleet-card-head">
+        <div className="fleet-card-title">
+          <i className={statusTone === "good" ? "pulse" : "pill-dot"} data-tone={statusTone}
+            role="img" aria-label={statusText} title={statusHint} />
+          <button type="button" className="fleet-node-name" title={item.name} onClick={() => openNode("detail")}>
+            <strong>{item.name}</strong>
+          </button>
+          <DistroBadge os={os} />
+          <span className="fleet-flag" title={item.region}>{nodeMeta?.flag}</span>
+        </div>
+        <div className="fleet-card-tags">
+          <GlassPill>{labels.uptime} {formatUptimeCompact(ov?.uptimeSec ?? ov?.system?.uptimeSec)}</GlassPill>
+          <GlassPill>{labels.monthlyPrice(nodeMeta?.monthlyCost)}</GlassPill>
+          <GlassPill tone="accent"><span className="truncate" title={role}>{role}</span></GlassPill>
+        </div>
+        {cached?.lastError && <p className="fleet-err">{cached.lastError}</p>}
+      </div>
+      <div className="fleet-card-resources">
+        <CardResource icon={Cpu} name={labels.cpu} value={m?.cpu} caption={cpuCaption || labels.missing} />
+        <CardResource icon={MemoryStick} name={labels.memory} value={m?.mem}
+          caption={formatBytes(m?.memUsed) + " / " + formatBytes(m?.memTotal)} />
+        <CardResource icon={HardDrive} name={labels.disk} value={m?.disk} caption={diskCaption} />
+        <CardResource icon={ArrowUpDown} name={labels.traffic} value={traffic?.percent}
+          warnAt={uiConfig.thresholds.trafficWarnPct} caption={traffic?.caption ?? labels.pending} />
+      </div>
+      <FleetTiles item={item} ov={ov} samples={cached?.samples ?? []} traffic={traffic} expiry={nodeMeta?.expiry} />
+      {gateway ? <GatewayCards item={item} wg={wg} health={frame.storageHealth} />
+        : probeEnabled ? <button type="button" className="fleet-card-pair fleet-heat-action"
+          aria-label={item.name + " · " + labels.openProbe} onClick={() => openNode("probe")}>
+          <GlassCarrierMetricCard metric="latency" carriers={pill?.carriers} />
+          <GlassCarrierMetricCard metric="loss" carriers={pill?.carriers} />
+        </button> : <span className="fleet-no-probe">{labels.noProbe}</span>}
+      <div className="fleet-card-tools">{links}{memberButton}{storageButton}{checkButton}</div>
+    </GlassCard>
+  }
+
+  const loadPercent = Number.isFinite(loadValue) && cores ? loadValue / cores * 100 : undefined
   return <GlassCard className="fleet-node" data-risk={risk.tone === "danger" ? "high" : undefined}>
     <div className="fleet-node-head">
-      <button type="button" className="fleet-node-name" onClick={() => {
-        selectNode(item.id)
-        setOverviewMode("detail")
-      }}>
+      <button type="button" className="fleet-node-name" onClick={() => openNode("detail")}>
         <span className="fleet-flag" aria-hidden="true">{nodeMeta?.flag}</span>
         <strong title={item.name}>{item.name}</strong>
       </button>
@@ -167,16 +340,12 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh }: { item: ManagedNo
       {cached?.lastError && <p className="fleet-err">{cached.lastError}</p>}
     </div>
     <div className="fleet-node-health">
-      <GlassPill tone={statusTone} pulse={!hasErr && Boolean(gateway || active)} dot>{statusText}</GlassPill>
+      <GlassPill tone={statusTone} pulse={statusTone === "good"} dot>{statusText}</GlassPill>
       <span className="muted fleet-age"><Clock3 size={12} />
         {cached?.updatedAtMs ? formatRelativeAge(cached.updatedAtMs) : labels.pending}
       </span>
-      <button type="button" className="fleet-risk-btn" onClick={() =>
-        openAudit(risk.firstUser ? { inspect: risk.firstUser, section: "members", tab: "ips" }
-          : { section: "members" }, item.id)}>
-        <GlassPill tone={gateway ? "good" : sharing ? risk.tone : "neutral"}>{membersText}</GlassPill>
-      </button>
-      <StorageBadge health={frame.storageHealth} manage={() => openAudit({ section: "maintenance" }, item.id)} />
+      {memberButton}
+      {storageButton}
     </div>
     <div className="fleet-node-resources">
       <ResourceBar name={labels.cpu} value={m?.cpu} />
@@ -204,10 +373,7 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh }: { item: ManagedNo
         <strong>{labels.peerSummary}</strong>
         <span>{wg.name || labels.noPeers} · {labels.peers} {wg.ages.filter((age) => typeof age === "number" && age < uiConfig.fleet.handshakeFreshSec).length} / {wg.ages.length}</span>
         {wg.ageSec != null && <span>{labels.handshake} {wg.ageSec} {labels.secondsAgo}</span>}
-      </div> : probeEnabled ? <button type="button" className="fleet-heat-action" onClick={() => {
-        selectNode(item.id)
-        setOverviewMode("probe")
-      }}>
+      </div> : probeEnabled ? <button type="button" className="fleet-heat-action" onClick={() => openNode("probe")}>
         {(["ct", "cu", "cm"] as const).map((carrier) => {
           const sample = pill?.carriers[carrier]
           return <GlassProbeHeatStrip key={carrier} label={carrier.toUpperCase()} rttMs={sample?.rttAvg}
@@ -215,20 +381,12 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh }: { item: ManagedNo
         })}
       </button> : <span className="muted">{labels.noProbe}</span>}
     </div>
-    <div className="fleet-node-links">
-      <GlassPill title={direct?.directNote ?? (lastDirect ? formatTime(lastDirect.atMs) : undefined)}>
-        {labels.direct} {direct?.directNote ? labels.directUnverified : direct?.directBypassVerified
-          ? formatRtt(direct.tcpHandshakeMs) : lastDirect ? labels.cached + " " + formatRtt(lastDirect.ms) : labels.pending}
-      </GlassPill>
-      <GlassPill>{labels.tunnel} {formatRtt(wg.rttMs)}</GlassPill>
-    </div>
+    <div className="fleet-node-links">{links}</div>
     <div className="fleet-node-footer">
       <span>{labels.uptime} {formatUptime(ov?.uptimeSec ?? ov?.system?.uptimeSec)}</span>
       <span>{labels.expiry} {nodeMeta?.expiry.text || labels.noExpiry}</span>
       <span>{labels.monthlyCost} ¥{nodeMeta?.monthlyCost?.toFixed(2) ?? "—"}</span>
-      <GlassButton variant="ghost" loading={checking} disabled={!item.host || busy || checking} onClick={() => void scanOne()}>
-        <RefreshCw size={14} />{labels.check}
-      </GlassButton>
+      {checkButton}
     </div>
   </GlassCard>
 })
@@ -353,7 +511,7 @@ export function FleetOverview({
 
       {rows.length ? (
         <div className={"fleet-nodes fleet-nodes-" + fleetView}>
-          {nodes.map((item) => <FleetRow key={item.id} item={item} busy={Boolean(busy)} fresh={freshNodes.has(item.id)} />)}
+          {nodes.map((item) => <FleetRow key={item.id} item={item} viewMode={fleetView} busy={Boolean(busy)} fresh={freshNodes.has(item.id)} />)}
         </div>
       ) : (
         <GlassEmptyState

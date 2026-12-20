@@ -136,6 +136,7 @@ export const uiConfig = {
     rttWarnMs: 350, // 从此往返延迟起使用危险色
     trafficWarnPct: 80, // 流量达到此配额百分比时提示预警
     resourceWarnPct: 80, // CPU、内存或磁盘达到此占用百分比时提示偏高
+    resourceDangerPct: 100, // 资源耗尽或达到流量配额
   },
   mesh: {
     title: "隧道与内网", inspect: "只读体检", refresh: "重新体检", loading: "正在读取隧道状态…",
@@ -155,6 +156,13 @@ export const uiConfig = {
     rttThresholdsMs: [180, 250, 350],
     lossThresholdsPct: [1, 3, 5],
     handshakeFreshSec: 180,
+    carriersShort: { ct: "电信", cu: "联通", cm: "移动" },
+    distroNames: { debian: "Debian", ubuntu: "Ubuntu", alpine: "Alpine", linux: "Linux" },
+    topologyRole: (role: string) =>
+      role === "front" ? "前置"
+        : role === "landing" ? "落地"
+          : role === "standalone" ? "独立节点"
+            : role === "gateway" ? "纯网关" : role,
     labels: {
       cards: "卡片墙",
       list: "双视角列表",
@@ -167,12 +175,31 @@ export const uiConfig = {
       gateway: "WireGuard 网关",
       gatewayOffline: "WireGuard 未就绪",
       gatewayMembers: "纯网关 · 无成员",
+      gatewayStatus: "网关状态",
+      tunnelPeers: "隧道对端",
+      gatewayExit: "出口",
+      history: "历史存储",
       lightMembers: "轻采中（点击看成员）",
       unknownMembers: "状态未知",
       cpu: "CPU",
       memory: "内存",
       disk: "磁盘",
       load: "负载",
+      vcpuUnit: "vCPU",
+      traffic: "流量",
+      upload: "实时上行",
+      download: "实时下行",
+      monthlyTx: "本月上行",
+      monthlyRx: "本月下行",
+      totalTx: "累计上行",
+      totalRx: "累计下行",
+      bandwidth: "标称带宽",
+      region: "区域",
+      noBandwidth: "—",
+      monthlyPrice: (cost?: number) => "¥" + (cost == null ? "—" : Number(cost.toFixed(2))) + " / 月",
+      triCarrier: "三网",
+      openProbe: "查看三网探针",
+      missing: "—",
       direct: "本机 TCP",
       cached: "上次",
       directUnverified: "直连绕行未验证",
@@ -191,6 +218,7 @@ export const uiConfig = {
       noData: "暂无数据",
       online: "sing-box 运行中",
       inactive: "sing-box 未运行",
+      serviceError: "服务异常",
       reconnecting: "重连中",
       failed: "连接失败",
       unchecked: "尚未检测",

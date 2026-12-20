@@ -1,11 +1,38 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { uiConfig } from "../src/config/uiConfig.ts"
-import { heatLevel, recentHeatSlots, isWireguardGateway, latestFleetRates as readRates, wireguardSummary } from "../src/utils/fleetPresentation.ts"
+import {
+  detectDistro, formatBandwidth, formatUptimeCompact, heatLevel, recentHeatSlots,
+  isWireguardGateway, latestFleetRates as readRates, wireguardSummary,
+} from "../src/utils/fleetPresentation.ts"
 
 const latestFleetRates = (samples, overview) => readRates(samples, overview, uiConfig.fleet.maxRateGapMs)
 const node = { assetDetails: { serviceName: "" } }
 const overview = { network: { rxBytes: 0, txBytes: 0 }, singbox: { installed: false, active: false } }
+
+test("fleet OS badges recognize distro names regardless of version or case", () => {
+  assert.equal(detectDistro("Debian GNU/Linux 12 (bookworm)"), "debian")
+  assert.equal(detectDistro("UBUNTU 24.04 LTS"), "ubuntu")
+  assert.equal(detectDistro("alpine Linux 3.21 (LXC)"), "alpine")
+  for (const name of ["Rocky Linux", "", null, undefined]) assert.equal(detectDistro(name), "linux")
+})
+
+test("nominal bandwidth uses decimal Gbps and omits missing ports", () => {
+  assert.deepEqual([0, 100, 500, 1000, 2500].map(formatBandwidth),
+    ["—", "100 Mbps", "500 Mbps", "1 Gbps", "2.5 Gbps"])
+  for (const mbps of [-1, NaN, Infinity, null, undefined]) assert.equal(formatBandwidth(mbps), "—")
+})
+
+test("compact uptime shows the largest complete unit and preserves zero", () => {
+  assert.deepEqual([0, 59.8, 60, 3599, 3600, 18 * 3600, 86400, 5 * 86400 + 3599].map(formatUptimeCompact),
+    ["0 秒", "59 秒", "1 分钟", "59 分钟", "1 小时", "18 小时", "1 天", "5 天"])
+  for (const sec of [-1, NaN, Infinity, null, undefined]) assert.equal(formatUptimeCompact(sec), "—")
+})
+
+test("both fleet metrics follow the configured telecom, unicom, mobile order", () => {
+  assert.deepEqual(uiConfig.probeUi.carriers.map(({ value }) => [value, uiConfig.fleet.carriersShort[value]]),
+    [["ct", "电信"], ["cu", "联通"], ["cm", "移动"]])
+})
 
 test("pure WireGuard gateway detection requires an overview and accepts service metadata or interface evidence", () => {
   assert.equal(isWireguardGateway(node), false)

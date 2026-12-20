@@ -165,11 +165,33 @@
   --matrix-slot-radius: 2px;
   --matrix-label-width: 32px;
   --matrix-column-gap: 10px;
-  --fleet-card-min: 330px;
+  --fleet-card-min: 470px;
   --fleet-name-min: 150px;
   --fleet-status-min: 140px;
   --fleet-list-probe-min: 230px;
   --fleet-card-gap: 12px;
   --fleet-panel-gap: 8px;
   --fleet-header-icon: 20px;
+  --fleet-status-size: 8px;
+  --fleet-carrier-dot: 6px;
+  --fleet-tile-min: 134px;
+  --fleet-probe-min: 184px;
+  --fleet-tile-bg: color-mix(in srgb, var(--muted) 5%, var(--surface));
+  --fleet-tile-pad: 10px;
+  --fleet-inline-gap: 4px;
+  --fleet-pill-inset: 6px;
+  --fleet-tool-height: 28px;
+  --fleet-distro-debian: var(--danger-ink);
+  --fleet-distro-ubuntu: var(--warn-ink);
+  --fleet-distro-alpine: var(--chart-ct);
+  --fleet-distro-linux: var(--ink);
+  --thin-bar-height: 5px;
+  --thin-bar-radius: var(--pill-radius);
+}
+:root[data-theme="dark"] {
+  --fleet-tile-bg: color-mix(in srgb, var(--canvas-hi) 40%, var(--surface));
+  --fleet-distro-debian: var(--danger);
+  --fleet-distro-ubuntu: var(--matrix-orange);
+  --fleet-distro-alpine: var(--chart-ct);
+  --fleet-distro-linux: var(--ink);
 }

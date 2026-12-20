@@ -2,6 +2,29 @@ import type { JsonValue, ManagedNode, Overview, ProbeHeatSlot, TelemetrySample }
 
 type HeatLevel = "empty" | "good" | "yellow" | "orange" | "danger"
 
+export function detectDistro(os?: string | null) {
+  const name = os?.toLowerCase() ?? ""
+  if (name.includes("ubuntu")) return "ubuntu"
+  if (name.includes("alpine")) return "alpine"
+  if (name.includes("debian")) return "debian"
+  return "linux"
+}
+
+export function formatBandwidth(mbps?: number | null) {
+  if (mbps == null || !Number.isFinite(mbps) || mbps <= 0) return "—"
+  return mbps >= 1000 ? mbps / 1000 + " Gbps" : mbps + " Mbps"
+}
+
+export function formatUptimeCompact(sec?: number | null) {
+  if (sec == null || !Number.isFinite(sec) || sec < 0) return "—"
+  const minutes = Math.floor(sec / 60)
+  const hours = Math.floor(minutes / 60)
+  if (hours >= 24) return Math.floor(hours / 24) + " 天"
+  if (hours) return hours + " 小时"
+  if (minutes) return minutes + " 分钟"
+  return Math.floor(sec) + " 秒"
+}
+
 export function heatLevel(value: number | null | undefined, thresholds: readonly number[]): HeatLevel {
   if (value == null || !Number.isFinite(value)) return "empty"
   if (value <= thresholds[0]!) return "good"

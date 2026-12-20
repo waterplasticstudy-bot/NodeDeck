@@ -12,9 +12,14 @@ const guardLabels = {
   none: "未开历史",
 }
 
-export function StorageBadge({ health, manage }: { health?: StorageHealth | null; manage: () => void }) {
+export function storageSummary(health?: StorageHealth | null) {
   const guard = health?.guard ?? (health?.ledgerActive ? "v2_only" : "none")
   const label = health ? guardLabels[guard] : "等待检测"
+  return { guard, label }
+}
+
+export function StorageBadge({ health, manage }: { health?: StorageHealth | null; manage: () => void }) {
+  const { guard, label } = storageSummary(health)
   const detail = health ? [
     "v3 曲线 " + formatBytes(health.v3MetricsBytes),
     "v3 探针 " + formatBytes(health.v3ProbeBytes),
@@ -49,13 +54,10 @@ export function LinkPill({ link, name }: { link?: LocalLinkLatency; name: string
   )
 }
 
-export function FleetLive({ samples, overview, paused, sparkline }: {
-  samples: TelemetrySample[]; overview?: Overview | null; paused: boolean; sparkline: boolean
-}) {
+export function fleetRateSummary(samples: TelemetrySample[], overview?: Overview | null) {
   const recent = samples.slice(-uiConfig.timing.sparklinePoints)
     .flatMap((sample) => [...(sample.slotPoints ?? []), sample])
     .slice(-uiConfig.timing.sparklinePoints)
-  const points = recent.filter((s) => s.rx != null || s.tx != null).map((s) => (s.rx ?? 0) + (s.tx ?? 0))
   const rates = latestFleetRates(recent, overview, uiConfig.fleet.maxRateGapMs)
   const peak = (key: "rx" | "tx") => {
     const values = recent.flatMap((sample) => sample[key] == null ? [] : [sample[key]])
@@ -63,6 +65,14 @@ export function FleetLive({ samples, overview, paused, sparkline }: {
   }
   const span = recent.length ? formatTime(recent[0]!.time) + " – " + formatTime(recent.at(-1)!.time) : "等待采集"
   const hint = span + " · 峰值 ↓ " + peak("rx") + " / ↑ " + peak("tx")
+  return { recent, rates, hint }
+}
+
+export function FleetLive({ samples, overview, paused, sparkline }: {
+  samples: TelemetrySample[]; overview?: Overview | null; paused: boolean; sparkline: boolean
+}) {
+  const { recent, rates, hint } = fleetRateSummary(samples, overview)
+  const points = recent.filter((s) => s.rx != null || s.tx != null).map((s) => (s.rx ?? 0) + (s.tx ?? 0))
   return (
     <div className="fleet-live row-hit-top" tabIndex={0} aria-label={hint}>
       <div className="fleet-rates">
