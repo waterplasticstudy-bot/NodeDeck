@@ -1163,13 +1163,40 @@ class RevisionSevenRegressions(unittest.TestCase):
         self.assertTrue(flush)
         self.assertEqual((st["cycleKey"], st["rxBytes"], st["txBytes"]), ("2027-01-05", 0, 0))
 
+        # 冷启与切换账单日自动从 vnstat 按日无损回填历史流量（不归零）
+        seeder = Mock(side_effect=[(230_000, 240_000), (120_000, 130_000)])
+        seeded_st, _, _ = daemon.advance_cycle_traffic(
+            None, net(5000, 6000), ts(2026, 12, 20),
+            {"resetDay": 1, "tzOffsetMin": 480, "calibration": None, "configured": False},
+            vnstat_seeder=seeder,
+        )
+        self.assertEqual((seeded_st["seededFrom"], seeded_st["rxBytes"], seeded_st["txBytes"]), ("vnstat", 230_000, 240_000))
+        changed_st, _, flush = daemon.advance_cycle_traffic(
+            seeded_st, net(5500, 6500), ts(2026, 12, 20, 13),
+            {"resetDay": 5, "tzOffsetMin": 480, "calibration": None, "configured": True},
+            vnstat_seeder=seeder,
+        )
+        self.assertTrue(flush)
+        self.assertEqual((changed_st["cycleKey"], changed_st["configured"], changed_st["rxBytes"], changed_st["txBytes"]), ("2026-12-05", True, 120_000, 130_000))
+
     def test_remote_agent_cycle_traffic_live_delta_and_apply(self):
         v3 = self.root / "v3"
         v3.mkdir()
         now = int(time.time())
         cycle_start = self.ctx["_compute_cycle_key"](now, 5, 480)
+        # 未配置且零起步时若机器装有 vnstat，必须让位给 vnstat 不得覆写归零
+        (v3 / "cycle_traffic.json").write_text(json.dumps({
+            "version": 1, "cycleKey": cycle_start, "resetDay": 1, "tzOffsetMin": 480,
+            "configured": False, "seededFrom": "zero",
+            "iface": "eth0", "ifindex": 2, "rxBytes": 0, "txBytes": 0,
+            "lastRawRx": 500, "lastRawTx": 800, "lastCalibrationId": None, "calibratedAt": None, "updatedAt": now,
+        }), encoding="utf-8")
+        with patch.object(self.ctx["shutil"], "which", return_value="/usr/bin/vnstat"):
+            self.assertIsNone(self.ctx["get_cycle_traffic_monthly"]("eth0", 900, 1100))
+
         (v3 / "cycle_traffic.json").write_text(json.dumps({
             "version": 1, "cycleKey": cycle_start, "resetDay": 5, "tzOffsetMin": 480,
+            "configured": True, "seededFrom": "vnstat",
             "iface": "eth0", "ifindex": 2, "rxBytes": 10_000, "txBytes": 20_000,
             "lastRawRx": 500, "lastRawTx": 800, "lastCalibrationId": None, "calibratedAt": None, "updatedAt": now,
         }), encoding="utf-8")
@@ -1203,6 +1230,7 @@ class RevisionSevenRegressions(unittest.TestCase):
             cal = pol["calibration"]
             (v3 / "cycle_traffic.json").write_text(json.dumps({
                 "version": 1, "cycleKey": cycle_start, "resetDay": pol["resetDay"], "tzOffsetMin": pol["tzOffsetMin"],
+                "configured": True, "seededFrom": "calibration",
                 "iface": "eth0", "ifindex": 2, "rxBytes": cal["rxBytes"], "txBytes": cal["txBytes"],
                 "lastRawRx": 2000, "lastRawTx": 3000, "lastCalibrationId": cal["id"], "calibratedAt": now, "updatedAt": now,
             }), encoding="utf-8")

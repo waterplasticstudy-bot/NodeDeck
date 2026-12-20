@@ -97,8 +97,8 @@ test("fleet totals, groups and reset day derivation handle empty and mixed nodes
     ),
     [{ name: "线路机", count: 2 }, { name: "未分组", count: 1 }, { name: "家宽", count: 1 }],
   )
-  assert.equal(deriveResetDay(5, "2027-01-20"), 5)
-  assert.equal(deriveResetDay(0, "2027-01-20"), 20)
+  assert.equal(deriveResetDay(5, "2027-01-20", "2027-01-04"), 5)
+  assert.equal(deriveResetDay(0, "2027-01-20", "2027-01-04"), 4)
   assert.equal(deriveResetDay(null, "2027-01-04"), 4)
   assert.equal(deriveResetDay(null, ""), 1)
 })

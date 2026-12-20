@@ -77,7 +77,7 @@
 
 ## 4. 液体玻璃前端 `frontend/`（React 19 + TypeScript + Vite 6 + Lucide + xterm.js）
 
-总览详情与全部节点一览共用 `frontend/src/utils/overviewTraffic.ts` 的 `totalTraffic` 与 `frontend/src/utils/traffic.ts` 的 `summarizeOverviewTraffic`。Python 采集优先读取 v3 守护按账单日维护的 `v3/cycle_traffic.json`（叠加当前实时网卡未落盘增量，支持无 `vnstat`、抗重启与人工基线校准），旧守护或未部署 v3 时平滑回退 `get_vnstat_monthly`（同 SSH 会话/网卡/自然月共享 120 秒缓存）。月配额为 0 且存在月统计时显示 `∞`；缺少月统计时仅展示网卡累计量。回归入口为 `crates/nodedeck-core/tests/remote_agent_regressions.py` 与 `node --test frontend/tests/traffic.test.mjs`。
+总览详情与全部节点一览共用 `frontend/src/utils/overviewTraffic.ts` 的 `totalTraffic` 与 `frontend/src/utils/traffic.ts` 的 `summarizeOverviewTraffic`。Python 采集优先读取 v3 守护按账单日维护的 `v3/cycle_traffic.json`（冷启及切换账单日时自动按 `vnstat --json d` 从账期起始日无损回填历史流量并叠加实时未落盘增量；未配置且零起步时自动让位 `vnstat`，旧守护或无 `cycle_traffic.json` 平滑回退 `get_vnstat_monthly`）。账单重置日按 `trafficResetDay -> assetDetails.resetDate -> expiresAt -> 1` 推导。月配额为 0 且存在月统计时显示 `∞`；缺少月统计时仅展示网卡累计量。回归入口为 `crates/nodedeck-core/tests/remote_agent_regressions.py` 与 `node --test frontend/tests/traffic.test.mjs`。
 
 资产管理由 `views/AssetsView.tsx`、`components/MachineEditorModal.tsx` 和 `utils/assetDetails.ts` 共用可选的 `assetDetails`。资产卡展示配置、月配额、计费方向、到期倒计时与连接状态，隐藏本地保留的服务商历史快照。连接使用 host / publicIp，UDP 服务的 TCP 测试走 SSH。手动测试按主机与端口匹配，显示测试时间。领域层 `normalize_node_pool` 从配置扩展字段读取资料，`config_store` 在主机切换时一并转移。总览通过 `utils/traffic.ts` 对本地采样应用双向求和、仅出站或 `max_direction` 入出取大。配额单位 `quotaUnit: "GB"` 表示十进制，缺省沿用旧版二进制。回归入口为 `node --test frontend/tests/traffic.test.mjs` 和 `cargo test -p nodedeck-core --test asset_metadata`。
 

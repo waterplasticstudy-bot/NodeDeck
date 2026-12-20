@@ -66,7 +66,7 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
   const [calTxGb, setCalTxGb] = useState("")
   const [calRxGb, setCalRxGb] = useState("")
   const cycleText = uiConfig.assets.cycle
-  const effectiveResetDay = deriveResetDay(draft.trafficResetDay, draft.expiresAt)
+  const effectiveResetDay = deriveResetDay(draft.trafficResetDay, draft.expiresAt, draft.assetDetails?.resetDate)
   const canSyncRemoteCycle = Boolean(node && draft.publicIp.trim() && (node.isPrimary || draft.nodeRole === "vps"))
   const field = <K extends keyof NatNodeConfig>(key: K, value: NatNodeConfig[K]) =>
     setDraft((prev) => ({ ...prev, [key]: value }))
@@ -504,7 +504,7 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
             type="number"
             min={cycleText.minDay}
             max={cycleText.maxDay}
-            placeholder={cycleText.resetDayAuto(deriveResetDay(null, draft.expiresAt))}
+            placeholder={cycleText.resetDayAuto(deriveResetDay(null, draft.expiresAt, draft.assetDetails?.resetDate))}
             value={draft.trafficResetDay ?? ""}
             onChange={(e) => {
               const raw = e.target.value.trim()

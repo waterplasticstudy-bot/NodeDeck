@@ -662,6 +662,7 @@ def load_cycle_policy(path=None):
         "resetDay": CYCLE_DEFAULT_RESET_DAY,
         "tzOffsetMin": CYCLE_DEFAULT_TZ_OFFSET_MIN,
         "calibration": None,
+        "configured": False,
     }
     target = path or CYCLE_POLICY_PATH
     if not os.path.isfile(target) or os.path.islink(target):
@@ -673,6 +674,7 @@ def load_cycle_policy(path=None):
             raw = json.load(f)
         if not isinstance(raw, dict):
             return policy
+        policy["configured"] = True
         if raw.get("resetDay") is not None:
             policy["resetDay"] = _clamp_reset_day(raw.get("resetDay"))
         if raw.get("tzOffsetMin") is not None:
@@ -692,6 +694,45 @@ def load_cycle_policy(path=None):
     except Exception:
         pass
     return policy
+
+
+def seed_cycle_from_vnstat(iface, cycle_key):
+    """若机器已安装 vnstat，按日累加 cycle_key 起至今的历史流量，避免冷启或切账单日丢历史。"""
+    if not iface or not PROBE_INTERFACE_PATTERN.fullmatch(str(iface)) or not shutil.which("vnstat"):
+        return None
+    if not isinstance(cycle_key, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", cycle_key):
+        return None
+    try:
+        proc = subprocess.run(
+            ["vnstat", "-i", str(iface), "--json", "d"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return None
+        data = json.loads(proc.stdout)
+        days = data["interfaces"][0]["traffic"]["day"]
+        if not isinstance(days, list) or not days:
+            return None
+        sum_rx = 0
+        sum_tx = 0
+        matched = False
+        for entry in days:
+            d = entry.get("date") or {}
+            ymd = f"{int(d['year']):04d}-{int(d['month']):02d}-{int(d['day']):02d}"
+            if ymd >= cycle_key:
+                rx = int(entry.get("rx", 0) or 0)
+                tx = int(entry.get("tx", 0) or 0)
+                if rx >= 0 and tx >= 0:
+                    sum_rx += rx
+                    sum_tx += tx
+                    matched = True
+        if matched:
+            return sum_rx, sum_tx
+        return 0, 0
+    except Exception:
+        return None
 
 
 def load_cycle_traffic(path=None):
@@ -719,6 +760,8 @@ def load_cycle_traffic(path=None):
             "cycleKey": cycle_key,
             "resetDay": _clamp_reset_day(raw.get("resetDay")),
             "tzOffsetMin": _clamp_tz_offset(raw.get("tzOffsetMin")),
+            "configured": bool(raw.get("configured", False)),
+            "seededFrom": raw.get("seededFrom") if raw.get("seededFrom") in ("vnstat", "calibration", "zero") else "zero",
             "iface": raw.get("iface") if isinstance(raw.get("iface"), str) else None,
             "ifindex": int(raw.get("ifindex", 0) or 0),
             "rxBytes": rx,
@@ -733,15 +776,17 @@ def load_cycle_traffic(path=None):
         return None
 
 
-def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
+def advance_cycle_traffic(state, cur_net, now_sec, policy=None, vnstat_seeder=None):
     """纯状态推进函数：返回 (next_state, dirty, must_flush)。"""
     pol = policy if isinstance(policy, dict) else {
         "resetDay": CYCLE_DEFAULT_RESET_DAY,
         "tzOffsetMin": CYCLE_DEFAULT_TZ_OFFSET_MIN,
         "calibration": None,
+        "configured": False,
     }
     reset_day = _clamp_reset_day(pol.get("resetDay"))
     tz_offset = _clamp_tz_offset(pol.get("tzOffsetMin"))
+    configured = bool(pol.get("configured", False))
     now_i = max(0, int(now_sec))
     cycle_key = compute_cycle_key(now_i, reset_day, tz_offset)
 
@@ -750,18 +795,33 @@ def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
     cur_rx = int(cur_net["rxBytes"]) if isinstance(cur_net, dict) and isinstance(cur_net.get("rxBytes"), int) and cur_net["rxBytes"] >= 0 else None
     cur_tx = int(cur_net["txBytes"]) if isinstance(cur_net, dict) and isinstance(cur_net.get("txBytes"), int) and cur_net["txBytes"] >= 0 else None
 
+    def _try_seed(target_cycle):
+        if vnstat_seeder is None or not cur_iface:
+            return None
+        try:
+            res = vnstat_seeder(cur_iface, target_cycle)
+            if isinstance(res, tuple) and len(res) == 2 and res[0] >= 0 and res[1] >= 0:
+                return int(res[0]), int(res[1])
+        except Exception:
+            pass
+        return None
+
     must_flush = False
     dirty = False
-    if state is None:
+    fresh_init = state is None
+    if fresh_init:
+        seeded = _try_seed(cycle_key)
         nxt = {
             "version": 1,
             "cycleKey": cycle_key,
             "resetDay": reset_day,
             "tzOffsetMin": tz_offset,
+            "configured": configured,
+            "seededFrom": "vnstat" if seeded is not None else "zero",
             "iface": cur_iface,
             "ifindex": cur_ifindex,
-            "rxBytes": 0,
-            "txBytes": 0,
+            "rxBytes": seeded[0] if seeded is not None else 0,
+            "txBytes": seeded[1] if seeded is not None else 0,
             "lastRawRx": cur_rx,
             "lastRawTx": cur_tx,
             "lastCalibrationId": None,
@@ -772,6 +832,8 @@ def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
         dirty = True
     else:
         nxt = dict(state)
+        nxt.setdefault("configured", False)
+        nxt.setdefault("seededFrom", "zero")
 
     cal = pol.get("calibration")
     if (
@@ -783,6 +845,8 @@ def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
         nxt["cycleKey"] = cycle_key
         nxt["resetDay"] = reset_day
         nxt["tzOffsetMin"] = tz_offset
+        nxt["configured"] = configured
+        nxt["seededFrom"] = "calibration"
         nxt["rxBytes"] = int(cal["rxBytes"])
         nxt["txBytes"] = int(cal["txBytes"])
         nxt["lastCalibrationId"] = cal["id"]
@@ -795,23 +859,53 @@ def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
         nxt["updatedAt"] = now_i
         return nxt, True, True
 
-    reset_changed = nxt.get("resetDay") != reset_day or nxt.get("tzOffsetMin") != tz_offset
+    reset_changed = (
+        nxt.get("resetDay") != reset_day
+        or nxt.get("tzOffsetMin") != tz_offset
+        or bool(nxt.get("configured", False)) != configured
+    )
     if reset_changed:
         nxt["resetDay"] = reset_day
         nxt["tzOffsetMin"] = tz_offset
+        nxt["configured"] = configured
         must_flush = True
         dirty = True
 
     rolled = False
-    if cycle_key > str(nxt.get("cycleKey") or ""):
+    reseeded = False
+    if reset_changed and nxt.get("calibratedAt") is None:
+        # 首次下发或调整账单日时，若未经过人工校准，优先按新账期起点从 vnstat 无损回填历史流量
+        seeded = _try_seed(cycle_key)
+        if seeded is not None:
+            nxt["cycleKey"] = cycle_key
+            nxt["rxBytes"] = seeded[0]
+            nxt["txBytes"] = seeded[1]
+            nxt["seededFrom"] = "vnstat"
+            reseeded = True
+            must_flush = True
+            dirty = True
+    elif not fresh_init and nxt.get("seededFrom") == "zero" and nxt.get("calibratedAt") is None and not nxt.get("configured"):
+        # 自动修复升级前遗留的未配置零起步文件
+        seeded = _try_seed(cycle_key)
+        if seeded is not None and (seeded[0] > nxt.get("rxBytes", 0) or seeded[1] > nxt.get("txBytes", 0)):
+            nxt["cycleKey"] = cycle_key
+            nxt["rxBytes"] = seeded[0]
+            nxt["txBytes"] = seeded[1]
+            nxt["seededFrom"] = "vnstat"
+            reseeded = True
+            must_flush = True
+            dirty = True
+
+    if not reseeded and cycle_key > str(nxt.get("cycleKey") or ""):
         nxt["cycleKey"] = cycle_key
         nxt["rxBytes"] = 0
         nxt["txBytes"] = 0
         nxt["calibratedAt"] = None
+        nxt["seededFrom"] = "zero"
         rolled = True
         must_flush = True
         dirty = True
-    elif reset_changed and cycle_key != str(nxt.get("cycleKey") or ""):
+    elif not reseeded and reset_changed and cycle_key != str(nxt.get("cycleKey") or ""):
         nxt["cycleKey"] = cycle_key
         must_flush = True
         dirty = True
@@ -821,7 +915,7 @@ def advance_cycle_traffic(state, cur_net, now_sec, policy=None):
         if same_iface and nxt.get("lastRawRx") is not None and nxt.get("lastRawTx") is not None:
             drx = calc_cycle_delta(nxt["lastRawRx"], cur_rx)
             dtx = calc_cycle_delta(nxt["lastRawTx"], cur_tx)
-            if not rolled:
+            if not rolled and not reseeded:
                 nxt["rxBytes"] = int(nxt["rxBytes"]) + drx
                 nxt["txBytes"] = int(nxt["txBytes"]) + dtx
             if drx > 0 or dtx > 0 or cur_rx != nxt["lastRawRx"] or cur_tx != nxt["lastRawTx"]:
@@ -1469,7 +1563,7 @@ def daemon_loop():
     last_prune = time.monotonic()
     cycle_state = load_cycle_traffic()
     cycle_state, cycle_dirty, cycle_must_flush = advance_cycle_traffic(
-        cycle_state, prev_net, int(time.time()), load_cycle_policy()
+        cycle_state, prev_net, int(time.time()), load_cycle_policy(), vnstat_seeder=seed_cycle_from_vnstat
     )
     last_cycle_flush = time.monotonic()
     if cycle_must_flush and not bool(manifest.get("lowDiskGuard", False)):
@@ -1579,7 +1673,7 @@ def daemon_loop():
             prev_mono = tick_start
 
             cycle_state, tick_cycle_dirty, tick_cycle_flush = advance_cycle_traffic(
-                cycle_state, cur_net, now_sec, load_cycle_policy()
+                cycle_state, cur_net, now_sec, load_cycle_policy(), vnstat_seeder=seed_cycle_from_vnstat
             )
             cycle_dirty = cycle_dirty or tick_cycle_dirty
             if not low_disk and (

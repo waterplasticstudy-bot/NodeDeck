@@ -411,6 +411,11 @@ def get_cycle_traffic_monthly(iface, cur_rx=None, cur_tx=None):
             or not isinstance(tx, int) or isinstance(tx, bool) or tx < 0
         ):
             return None
+        configured = bool(raw.get("configured", False))
+        seeded_from = raw.get("seededFrom")
+        # 若既未配置自定义账单日、又未继承 vnstat 历史且机器装有 vnstat，则让位给 vnstat，绝不把已有月流量覆盖归零
+        if not configured and seeded_from not in ("vnstat", "calibration") and shutil.which("vnstat"):
+            return None
         reset_day = max(1, min(31, int(raw.get("resetDay", 1) or 1)))
         tz_offset = max(-720, min(840, int(raw.get("tzOffsetMin", CYCLE_DEFAULT_TZ_OFFSET_MIN) if raw.get("tzOffsetMin") is not None else CYCLE_DEFAULT_TZ_OFFSET_MIN)))
         expected = _compute_cycle_key(time.time(), reset_day, tz_offset)
@@ -4316,7 +4321,11 @@ def handle_cycle_traffic_apply(params):
                 if snapshot.get("lastCalibrationId") == req_id:
                     applied = True
                     break
-            elif snapshot.get("resetDay") == reset_day and snapshot.get("tzOffsetMin") == tz_offset:
+            elif (
+                snapshot.get("configured") is True
+                and snapshot.get("resetDay") == reset_day
+                and snapshot.get("tzOffsetMin") == tz_offset
+            ):
                 applied = True
                 break
         remaining = deadline - time.monotonic()

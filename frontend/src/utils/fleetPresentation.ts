@@ -81,14 +81,20 @@ export function latestFleetRates(samples: TelemetrySample[], overview: Overview 
   }
 }
 
-export function deriveResetDay(explicit?: number | null, expiresAt?: string | null) {
+export function deriveResetDay(
+  explicit?: number | null,
+  expiresAt?: string | null,
+  resetDate?: string | null,
+) {
   if (typeof explicit === "number" && Number.isInteger(explicit) && explicit >= 1 && explicit <= 31) {
     return explicit
   }
-  const trimmed = String(expiresAt ?? "").trim()
-  if (trimmed.length >= 10) {
-    const day = Number.parseInt(trimmed.slice(8, 10), 10)
-    if (Number.isInteger(day) && day >= 1 && day <= 31) return day
+  for (const candidate of [resetDate, expiresAt]) {
+    const trimmed = String(candidate ?? "").trim()
+    if (trimmed.length >= 10) {
+      const day = Number.parseInt(trimmed.slice(8, 10), 10)
+      if (Number.isInteger(day) && day >= 1 && day <= 31) return day
+    }
   }
   return 1
 }

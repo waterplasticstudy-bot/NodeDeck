@@ -162,18 +162,20 @@ pub struct ExpiryMeta {
     pub urgent: bool,
 }
 
-/// 从节点显式账单日或到期日推算有效每月账单重置日（1–31，缺省回退 1 号）
-pub fn derive_effective_reset_day(explicit: Option<u8>, expires_at: &str) -> u8 {
+/// 从节点显式账单日、资产重置日或到期日推算有效每月账单重置日（1–31，缺省回退 1 号）
+pub fn derive_effective_reset_day(explicit: Option<u8>, reset_date: Option<&str>, expires_at: &str) -> u8 {
     if let Some(day) = explicit {
         if (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(&day) {
             return day;
         }
     }
-    let trimmed = expires_at.trim();
-    if trimmed.len() >= 10 {
-        if let Ok(day) = trimmed[8..10].parse::<u8>() {
-            if (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(&day) {
-                return day;
+    for candidate in [reset_date.unwrap_or(""), expires_at] {
+        let trimmed = candidate.trim();
+        if trimmed.len() >= 10 {
+            if let Ok(day) = trimmed[8..10].parse::<u8>() {
+                if (TRAFFIC_RESET_DAY_MIN..=TRAFFIC_RESET_DAY_MAX).contains(&day) {
+                    return day;
+                }
             }
         }
     }
@@ -645,10 +647,10 @@ mod rule_description_tests {
         let auto = get_expiry_meta(&today, true);
         assert_eq!(auto.text, "今日到期 · 自动续费");
 
-        assert_eq!(derive_effective_reset_day(Some(15), "2027-01-05"), 15);
-        assert_eq!(derive_effective_reset_day(Some(0), "2027-01-05"), 5);
-        assert_eq!(derive_effective_reset_day(None, "2027-01-20"), 20);
-        assert_eq!(derive_effective_reset_day(None, ""), 1);
+        assert_eq!(derive_effective_reset_day(Some(15), Some("2027-01-04"), "2027-01-05"), 15);
+        assert_eq!(derive_effective_reset_day(Some(0), Some("2027-01-04"), "2027-01-05"), 4);
+        assert_eq!(derive_effective_reset_day(None, None, "2027-01-20"), 20);
+        assert_eq!(derive_effective_reset_day(None, Some(""), ""), 1);
     }
 
     #[test]
