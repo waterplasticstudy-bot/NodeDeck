@@ -87,7 +87,6 @@ pub struct ExportPresetConfig {
     pub custom_reject_domains: String,
     pub app_routes: Vec<AppRouteRuleConfig>,
     pub standalone_layout: String,
-    pub media_google_region_mode: String,
     pub mrs_mirror_id: String,
     pub include_cn_fallback_direct: Option<bool>,
     pub landing_access_mode: String,

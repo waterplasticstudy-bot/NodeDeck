@@ -262,7 +262,7 @@ pub fn validate_probe_target(
     allow_demo_doc_ips: bool,
 ) -> Result<ProbeTarget, CoreError> {
     if !PROBE_ALLOWED_TIMEOUTS_MS.contains(&target.timeout_ms) {
-        return Err(CoreError::validation("探测超时仅允许 500 / 800 / 1000 ms"));
+        return Err(CoreError::validation("探测超时仅允许 500 / 800 / 1000 / 2000 ms"));
     }
     let (norm_host, _) = validate_probe_host(&target.host, allow_demo_doc_ips)?;
     match target.proto {
@@ -487,13 +487,81 @@ pub fn resolve_comparison_targets(policy: &ProbePolicy, node_id: &str) -> Tri<Op
     })
 }
 
-/// Estimate both protocol schedules using the same conservative byte model.
+/// Use the same conservative family and byte model as the remote scheduler.
+fn target_probe_cost(target: &ProbeTarget) -> u64 {
+    match target.proto {
+        ProbeProto::Icmp => PROBE_ICMP_EST_BYTES,
+        ProbeProto::Tcping if target.host.parse::<std::net::Ipv4Addr>().is_ok() => {
+            PROBE_TCP_V4_EST_BYTES
+        }
+        ProbeProto::Tcping => PROBE_TCP_V6_EST_BYTES,
+    }
+}
+
+fn conservative_interval_ms(target: &ProbeTarget, cadence: ProbeCadenceMode) -> u64 {
+    if cadence == ProbeCadenceMode::HighFreq60s {
+        return PROBE_HIGH_FREQ_TCP_INTERVAL_MS;
+    }
+    match target.proto {
+        ProbeProto::Icmp => PROBE_ICMP_DEFAULT_INTERVAL_MS,
+        ProbeProto::Tcping if target.host.parse::<std::net::Ipv4Addr>().is_ok() => {
+            PROBE_TCP_V4_DEFAULT_INTERVAL_MS
+        }
+        ProbeProto::Tcping => PROBE_TCP_V6_DEFAULT_INTERVAL_MS,
+    }
+}
+
+fn policy_interval_scale(policy: &ProbePolicy, node_id: &str) -> f64 {
+    if policy.cadence_mode != ProbeCadenceMode::Budget20m {
+        return 1.0;
+    }
+    let planned = [
+        resolve_effective_targets(policy, node_id),
+        resolve_comparison_targets(policy, node_id),
+    ]
+    .iter()
+    .flat_map(|targets| {
+        Carrier::ALL
+            .iter()
+            .filter_map(|carrier| targets.get(*carrier).as_ref())
+    })
+    .map(|target| {
+        31.0 * 86_400_000.0 * target_probe_cost(target) as f64
+            / conservative_interval_ms(target, policy.cadence_mode) as f64
+    })
+    .sum::<f64>();
+    (planned / crate::constants::PROBE_ACTIVE_BUDGET_CAP_BYTES as f64).max(1.0)
+}
+
+/// The policy-wide schedule rounds up to UTC sample slots to stay within the active budget.
+pub fn effective_policy_interval_ms(
+    policy: &ProbePolicy,
+    node_id: &str,
+    target: &ProbeTarget,
+) -> u64 {
+    let interval = conservative_interval_ms(target, policy.cadence_mode) as f64
+        * policy_interval_scale(policy, node_id);
+    let slot_ms = crate::constants::TELEMETRY_SLOT_MS;
+    (interval / slot_ms as f64).ceil() as u64 * slot_ms
+}
+
+/// Return the actual planned traffic after schedule scaling, without masking an overspend.
 pub fn estimate_policy_monthly_probe_bytes(policy: &ProbePolicy, node_id: &str) -> u64 {
-    let planned = estimate_monthly_probe_bytes(&resolve_effective_targets(policy, node_id), policy.cadence_mode)
-        .saturating_add(estimate_monthly_probe_bytes(&resolve_comparison_targets(policy, node_id), policy.cadence_mode));
-    if policy.cadence_mode == ProbeCadenceMode::Budget20m {
-        planned.min(crate::constants::PROBE_ACTIVE_BUDGET_CAP_BYTES)
-    } else { planned }
+    [
+        resolve_effective_targets(policy, node_id),
+        resolve_comparison_targets(policy, node_id),
+    ]
+    .iter()
+    .flat_map(|targets| {
+        Carrier::ALL
+            .iter()
+            .filter_map(|carrier| targets.get(*carrier).as_ref())
+    })
+    .map(|target| {
+        let interval = effective_policy_interval_ms(policy, node_id, target);
+        (31 * 86_400_000 / interval).saturating_mul(target_probe_cost(target))
+    })
+    .sum()
 }
 
 /// Compare the effective endpoints for the complete node pool. Presentation,
@@ -759,5 +827,38 @@ mod tests {
             estimate_monthly_probe_bytes(&icmp, ProbeCadenceMode::Budget20m),
             17_141_760
         );
+    }
+
+    #[test]
+    fn dual_protocol_budget_uses_real_scaled_intervals() {
+        let mut policy = crate::demo_data::demo_probe_policy();
+        policy.dual_protocol = true;
+        for carrier in Carrier::ALL {
+            *policy.comparison_targets.get_mut(carrier) = Some(ProbeTarget {
+                host: "192.0.2.2".into(),
+                proto: ProbeProto::Icmp,
+                port: None,
+                timeout_ms: 2000,
+            });
+        }
+        let primary = resolve_effective_targets(&policy, "demo").ct.unwrap();
+        let secondary = policy.comparison_targets.ct.as_ref().unwrap();
+        assert_eq!(
+            effective_policy_interval_ms(&policy, "demo", &primary),
+            450_000
+        );
+        assert_eq!(
+            effective_policy_interval_ms(&policy, "demo", secondary),
+            120_000
+        );
+        let estimate = estimate_policy_monthly_probe_bytes(&policy, "demo");
+        assert_eq!(estimate, 17_713_152);
+        assert!(estimate < crate::constants::PROBE_ACTIVE_BUDGET_CAP_BYTES);
+        policy.cadence_mode = ProbeCadenceMode::HighFreq60s;
+        assert_eq!(
+            effective_policy_interval_ms(&policy, "demo", &primary),
+            60_000
+        );
+        assert!(estimate_policy_monthly_probe_bytes(&policy, "demo") > estimate);
     }
 }

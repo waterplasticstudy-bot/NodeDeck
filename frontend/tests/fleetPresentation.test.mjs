@@ -11,6 +11,7 @@ test("pure WireGuard gateway detection requires an overview and accepts service 
   assert.equal(isWireguardGateway(node), false)
   assert.equal(isWireguardGateway(node, overview), false)
   assert.equal(isWireguardGateway({ assetDetails: { serviceName: "WireGuard gateway" } }, overview), true)
+  assert.equal(isWireguardGateway({ assetDetails: { serviceName: "WireGuard gateway" } }, { ...overview, singbox: { installed: true, active: true } }), false)
   assert.equal(isWireguardGateway(node, { ...overview, wgTunnel: { interface: "wg0", peers: [] } }), true)
   assert.equal(isWireguardGateway(node, { ...overview, singbox: { installed: true }, wgTunnel: { interface: "wg0" } }), false)
 })

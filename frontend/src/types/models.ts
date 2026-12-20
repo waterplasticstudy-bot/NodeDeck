@@ -46,7 +46,6 @@ export interface ExportPresetConfig {
   customRejectDomains: string;
   appRoutes: AppRouteRuleConfig[];
   standaloneLayout: string;
-  mediaGoogleRegionMode: string;
   mrsMirrorId: string;
   includeCnFallbackDirect?: boolean | null;
   landingAccessMode: string;
@@ -341,7 +340,6 @@ export interface ExportOptions {
   standaloneLayout: string;
   landingAccessMode: string;
   allowGroupAirportSelect: boolean;
-  mediaGoogleRegionMode: string;
   mrsMirrorId: string;
   includeCnFallbackDirect: boolean;
   frontSubUrl: string;
@@ -581,6 +579,7 @@ export interface SingboxConfig {
 }
 
 export interface NodeUsersResult {
+  installed?: boolean;
   nodeId: string;
   nodeName: string;
   nodeRole: string;
@@ -611,6 +610,7 @@ export interface BidirectionalRouteTrace {
   carrier: Carrier;
   endpoint: string;
   outbound: RouteLeg;
+  outboundReused: boolean;
   inbound: RouteLeg;
 }
 
@@ -654,6 +654,8 @@ export interface MeshNode {
 }
 
 export interface LocalLinkLatency {
+  sshSamples: number;
+  tcpSamples: number;
   nodeId: string;
   directBypassVerified: boolean;
   directNote: string | null;
@@ -670,6 +672,7 @@ export interface PruneRemoteResult {
 }
 
 export interface Overview {
+  auditSnapshot?: AuditSnapshot | null;
   wgRttMs?: number | null;
   iface?: string;
   agentEpoch?: string;
@@ -1528,6 +1531,7 @@ export interface Failure {
 }
 
 export interface AgentCaps {
+  physicalInterfaces?: string[];
   updateAvailable: boolean;
   nodeId: string;
   bindingId: string;
@@ -1640,6 +1644,7 @@ export interface TrialRow {
 }
 
 export interface TrialResult {
+  error?: string;
   trialId: string;
   nodeId: string;
   clientRequestId: string;

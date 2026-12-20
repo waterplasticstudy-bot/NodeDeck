@@ -86,7 +86,10 @@ pub const HOP_PROBE_TIMEOUT_MS: u64 = 12_000;
 pub const TRACE_HOPS: usize = 24;
 pub const TRACE_WAIT_MS: u64 = 1_000;
 pub const TRACE_RPC_TIMEOUT_MS: u64 = 58_000;
-pub const TRACE_DEFAULT_EGRESS: &str = "eth0";
+/// Windows route selection and outbound trace lifetimes. Network changes invalidate both.
+pub const LOCAL_ROUTE_TTL_SEC: u64 = 60;
+pub const OUTBOUND_TRACE_TTL_SEC: u64 = 300;
+pub const LINK_SAMPLE_STAGGER_MS: u64 = 35;
 pub const MESH_RPC_TIMEOUT_MS: u64 = 25_000;
 pub const WG_EXPECTED_MTU: u32 = 1320;
 pub const WG_DF_PAYLOAD: u32 = WG_EXPECTED_MTU - 28;
@@ -587,6 +590,17 @@ pub const MONITOR_IDLE_MIN_SEC: u64 = 15;
 pub const MONITOR_IDLE_MAX_SEC: u64 = 120;
 /// 本机缓存单文件体积硬上限（4 MB），超限时自动按时间裁剪最旧采样点。
 pub const TELEMETRY_LOCAL_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Coalesce simultaneous overview, probe, and audit updates before writing.
+pub const TELEMETRY_FLUSH_MS: u64 = 350;
+/// Compressed, credential-free v3 mirrors share a process-wide disk budget.
+pub const V3_MIRROR_DIR: &str = "v3_mirror";
+pub const V3_MIRROR_MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub const V3_MIRROR_OVERLAP_SEC: u64 = 60;
+pub const V3_PAGE_MAX_ROWS: usize = 4096;
+pub const V3_PAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const V3_PAGE_GZIP_BYTES: usize = 120 * 1024;
+pub const LEGACY_PAGE_MAX_ROWS: usize = 512;
+pub const LEGACY_PAGE_MAX_BYTES: usize = 128 * 1024;
 /// 网卡相邻计数推算速率的最大有效时间差（秒）；跨长断档不推算失真平均速率。
 pub const TELEMETRY_MAX_RATE_DELTA_SEC: f64 = 120.0;
 /// 趋势曲线断档切段阈值（毫秒）；超过该间隔自动断线不画假直线，前后端共用。
@@ -656,7 +670,7 @@ pub const PROBE_ICMP_EST_BYTES: u64 = 128;
 pub const PROBE_DEFAULT_BASELINE_RTT_MS: u16 = 80;
 pub const PROBE_MIN_BASELINE_RTT_MS: u16 = 20;
 pub const PROBE_MAX_BASELINE_RTT_MS: u16 = 500;
-pub const PROBE_ALLOWED_TIMEOUTS_MS: &[u16] = &[500, 800, 1000];
+pub const PROBE_ALLOWED_TIMEOUTS_MS: &[u16] = &[500, 800, 1000, 2000];
 pub const PROBE_DEFAULT_ALLOWED_PORTS: &[u16] = &[80, 443];
 pub const PROBE_MAX_CATALOG_ENTRIES: usize = 32;
 pub const PROBE_TRIAL_ROUNDS: u8 = 5;
@@ -685,7 +699,8 @@ pub const TELEMETRY_READY_EVENT: &str = "nodedeck-telemetry-ready";
 /// v2.2 remote page cache bounds cover the complete seven-day 30-second stream.
 pub const TELEMETRY_REMOTE_MAX_PAGES: usize = 128;
 pub const TELEMETRY_REMOTE_METRIC_CAP: usize = 24_000;
-pub const TELEMETRY_REMOTE_PROBE_CAP: usize = 32_000;
+/// Three carriers with two 60s protocols over the complete seven-day window.
+pub const TELEMETRY_REMOTE_PROBE_CAP: usize = 7 * 24 * 60 * 3 * 2;
 pub const TELEMETRY_FRAME_CACHE_CAP: usize = 80;
 /// UTC slot stitching accepts a small server-clock lead and consecutive local samples.
 pub const TELEMETRY_REMOTE_FUTURE_MS: u64 = 5_000;
@@ -693,3 +708,21 @@ pub const TELEMETRY_LOCAL_STITCH_GAP_MS: u64 = 12_000;
 /// Legacy probe continuity is bounded independently of global sequence numbers.
 pub const PROBE_JITTER_MIN_WINDOW_MS: u64 = 120_000;
 pub const PROBE_JITTER_MAX_WINDOW_MS: u64 = 300_000;
+
+/// Automatic overwrite backup bound and supported device presets.
+pub const EXPORT_BACKUP_MAX_FILES: usize = 24;
+pub const EXPORT_DEVICE_PRESETS: &[&str] = &["universal", "desktop_ops", "desktop_daily", "mobile_cn"];
+/// Mobile captive portal checks and domestic push services bypass proxy DNS.
+pub const EXPORT_MOBILE_DIRECT_DOMAINS: &[&str] = &["captive.apple.com", "connectivitycheck.gstatic.com", "connectivitycheck.android.com", "connectivitycheck.platform.hicloud.com", "wifi.vivo.com.cn", "connect.rom.miui.com", "push.apple.com", "push.hicloud.com", "push.vivo.com.cn", "push.xiaomi.com", "push.oppo.com", "push.heytapmobi.com"];
+
+/// Standalone automatic selection and ordered failover group names.
+pub const GROUP_SELF_FAST: &str = "⚡ 自动测速";
+pub const GROUP_SELF_FALLBACK: &str = "🔄 故障转移";
+
+/// Minimum outgoing TCP sample count before computing host retransmission alerts.
+pub const PROBE_RETRANS_MIN_OUT_SEGS: u64 = 50;
+
+/// Inline private-network safety rules work before rule-provider files are fetched.
+pub const EXPORT_PRIVATE_CIDRS: &[&str] = &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+/// UI-to-generator marker for the configured front group.
+pub const EXPORT_CHAIN_FRONT_MARKER: &str = "__front__";

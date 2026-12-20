@@ -52,8 +52,24 @@ export const uiConfig = {
     defaultIndex: 1, // 进入日志页时选中上面列表中的第几项（从零开始）
   },
   exporter: {
+    devicePresets: [
+      { id: "universal", label: "通用终端" },
+      { id: "desktop_ops", label: "运维电脑" },
+      { id: "desktop_daily", label: "日常电脑" },
+      { id: "mobile_cn", label: "国内手机" },
+    ],
+    text: {
+      savedPlans: "已存方案", newPlan: "新方案", planName: "方案名称", savePlan: "保存方案", updatePlan: "更新方案", deletePlan: "删除方案",
+      noEngine: "节点尚未安装 sing-box", noInbound: "节点尚未配置入站",
+      device: "终端预设", alignMember: "全局成员一键对齐", chooseMember: "选择成员", gateways: "无客户端入站（纯网关）",
+      access: " 的接入方式", inheritAccess: "跟随方案接入", direct: "直连", chained: "链式", up: "上移", down: "下移", missingMember: "缺少成员 ",
+      batch: "批量多成员导出", filenameTemplate: "文件名模板", generateSave: "生成并保存", saved: "已保存", planSaved: "方案已保存", planDeleted: "方案已删除",
+      invalidFilename: "文件名支持中文、括号与空格，请避开路径、控制字符及 Windows 保留名称，以 ",
+      invalidTemplate: "文件名模板生成了无效名称", duplicateNames: "批量文件名重复", templateHelp: "使用 {member} 和 {device}，扩展名自动补全",
+    },
+    chainFrontMarker: "__front__", // 与领域层 EXPORT_CHAIN_FRONT_MARKER 同步
+    batchFilename: "{member}-{device}",
     baseName: "NodeDeck", // 自动生成文件名时的前缀，扩展名随形态变化
-    syncConcurrency: 4, // 同时读取协议的节点上限，限制 SSH 请求并发
   },
   assets: {
     profileIdMaxLength: 36, // 与本机隔离浏览器档案标识上限一致，防止保存后无法启动
@@ -149,6 +165,7 @@ export const uiConfig = {
       noEvents: "暂无健康事件",
       loadingEvents: "正在读取健康事件",
       gateway: "WireGuard 网关",
+      gatewayOffline: "WireGuard 未就绪",
       gatewayMembers: "纯网关 · 无成员",
       lightMembers: "轻采中（点击看成员）",
       unknownMembers: "状态未知",
@@ -193,13 +210,21 @@ export const uiConfig = {
     }
   },
   probeUi: {
+    followupMs: [2500, 6500], // 保存或部署后等待首轮探测结果
+    sampleCount: (count: number) => '（' + count + ' 次有效样本中位数）',
+    timeoutOptionsMs: [500, 800, 1000, 2000],
+    protocol: "对比协议", primaryProtocol: "策略主协议", recommended: "推荐", scoreUnit: " 分",
+    routeCacheMs: 300_000, routeReused: "复用五分钟内去程", trailingHops: "无响应",
+    handshakeDelta: "TCP − ICMP", overlayLegend: "实线 ICMP · 虚线 TCPing",
+    fleetTrial: "全探测节点测速 (3s)", deltaRtt: "Δ延迟", deltaJitter: "Δ抖动", deltaLoss: "Δ丢包",
+    egressInterface: "探测出口网卡", systemRoute: "系统路由", replaceOverrides: "覆盖所选节点独立目标",
     subviews: [{value:"single",label:"单机详情"},{value:"compare",label:"三线对比"},{value:"route",label:"双向路由"}] as const,
     protocolViews: [{value:"icmp",label:"ICMP"},{value:"tcping",label:"TCPing"},{value:"both",label:"双协议对照"}] as const,
     carriers: [{value:"ct",label:"中国电信"},{value:"cu",label:"中国联通"},{value:"cm",label:"中国移动"}] as const,
     colors: ["--chart-ct", "--chart-cu", "--chart-cm", "--accent", "--aqua", "--series-2"],
     windows: [{value:"15m",label:"实时"},{value:"1h",label:"1小时"},{value:"6h",label:"6小时"},{value:"1d",label:"1天"},{value:"7d",label:"7天"}] as const,
     compareTitle: "三线回程 RTT 对比", compareAria: "所选运营商的多节点回程延迟对比", loading: "正在读取探针历史…",
-    empty: "当前没有参与探测的节点", refresh: "刷新对比", average: "均值", p95: "P95", jitter: "抖动", loss: "丢包", retrans: "重传",
+    empty: "当前没有参与探测的节点", refresh: "刷新对比", average: "均值", p95: "P95", jitter: "抖动", loss: "丢包", retrans: "主机全局 TCP 重传",
     local: "本机直连去程 (TCP)", current: "当前线路机", tunnel: "WireGuard 落地隧道", localPending: "直连尚未验证", tunnelPending: "等待隧道采样",
     routeStart: "开始双向路由体检", routeCopy: "复制线路机 IP:端口", copied: "线路机地址已复制", routePending: "手动发起后显示本机去程与线路机回程路径", routeForward: "去程 · 本机到线路机", routeReverse: "回程 · 线路机到运营商", unknownHop: "无响应", routeAria: "双向路由运营商",
     dualToggle: "启用 ICMP + TCPing 双协议同测", dualHint: "双协议策略与频率由全局统一管理", presetLabel: "三网回程预设（6 大区 × 双协议）",

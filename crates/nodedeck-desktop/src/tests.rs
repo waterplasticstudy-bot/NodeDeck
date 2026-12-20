@@ -208,6 +208,15 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         );
         assert!(saved.as_str().unwrap().starts_with(DEMO_DATA_DIR));
     }
+    let presets = call("save_export_presets", json!({"presets":[{"id":"demo-export", "name":"手机方案", "devicePreset":"mobile_cn", "futureField":true}]}));
+    assert_eq!(presets["exportPresets"][0]["name"], "手机方案");
+    assert_eq!(presets["exportPresets"][0]["futureField"], true);
+    let batch = call("save_export_batch", json!({"items":[
+        {"filename":"自用电脑(含运维).yaml", "nodes":[{"proto":"socks","host":"192.0.2.1","port":1080}],"options":{"format":"standalone_yaml"}},
+        {"filename":"CON.yaml", "nodes":[{"proto":"socks","host":"192.0.2.1","port":1080}],"options":{"format":"standalone_yaml"}}
+    ]}));
+    assert!(batch[0]["path"].as_str().unwrap().starts_with(DEMO_DATA_DIR));
+    assert!(batch[1]["error"].is_string());
     call("open_exports_dir", empty.clone());
 
     let nat = &cfg["natNodes"][1]["id"];
@@ -280,6 +289,21 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         }),
     );
     assert_eq!(trial["rows"].as_array().unwrap().len(), 1);
+    let trials = call("run_probe_trial_fleet", json!({"request": {
+        "nodeId": MAIN_VPS_NODE_ID, "bindingId": "bind-vps_main",
+        "expectedRevision": saved_targets["savedRevision"], "clientRequestId": "trial-fleet",
+        "candidates": {"ct":{"host":"192.0.2.111","proto":"tcping","port":443,"timeoutMs":2000},"cu":null,"cm":null}
+    }}));
+    let results = trials.as_array().unwrap();
+    assert!(results.len() > 1);
+    assert!(results.iter().all(|r| r["rows"].as_array().is_some_and(|rows| rows.len() == 1)));
+    assert!(targets["caps"]["physicalInterfaces"].is_array());
+    let light_config = call("fetch_singbox_config", json!({"nodeId": MAIN_VPS_NODE_ID, "includeRaw": false}));
+    assert_eq!(light_config["rawJson"], "");
+    let latency = call("get_local_link_latency", json!({"nodeId": MAIN_VPS_NODE_ID, "forceRefresh":true,"includeTcp":true}));
+    assert_eq!(latency["tcpSamples"], 3);
+    let reuse = call("run_bidirectional_route_trace", json!({"nodeId":MAIN_VPS_NODE_ID,"carrier":"cu","skipLocalOutbound":true}));
+    assert!(reuse["outbound"]["hops"].is_array());
     let cancelled = call("cancel_probe_trial", json!({"clientRequestId":"trial-1"}));
     assert_eq!(cancelled["accepted"], true);
     let plan = call(
@@ -560,4 +584,27 @@ fn mode_switch_keeps_live_and_memory_snapshots_separate() {
     assert_eq!(restored["name"], "isolated");
     assert_eq!(restored["extension"], 42);
     assert_eq!(restored["providerAccounts"][0]["id"], "offline");
+}
+
+
+#[test]
+fn overview_reuses_processed_audit_and_light_poll_avoids_sampling() {
+    let app = mock_builder()
+        .manage(DesktopState::new(true))
+        .invoke_handler(commands::handler())
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, MAIN_WINDOW, Default::default())
+        .build()
+        .unwrap();
+    let full = invoke(&window, "fetch_overview", json!({"nodeId":MAIN_VPS_NODE_ID})).unwrap();
+    let audit = &full["auditSnapshot"];
+    assert!(audit["rates"]["users"].is_object());
+    assert!(audit["recent"].is_array());
+    assert!(audit["memberSharing"].is_object());
+    assert!(!audit["connections"].as_array().unwrap().is_empty());
+    let light = invoke(&window, "fetch_overview", json!({"nodeId":MAIN_VPS_NODE_ID,"light":true})).unwrap();
+    assert!(light["auditSnapshot"].is_null());
+    let standalone = invoke(&window, "fetch_audit", json!({"nodeId":MAIN_VPS_NODE_ID})).unwrap();
+    assert!(standalone["uploadTotal"].as_u64().unwrap() > audit["uploadTotal"].as_u64().unwrap());
 }

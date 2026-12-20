@@ -35,6 +35,7 @@ import {
 import AccountEditorModal from "../components/AccountEditorModal"
 import MachineEditorModal from "../components/MachineEditorModal"
 import "./assets.css"
+import { endpointNodeId } from "./exportWorkflow"
 
 const money = (amount: number) =>
   new Intl.NumberFormat("zh-CN", { style: "currency", currency: "CNY", maximumFractionDigits: 2 }).format(amount)
@@ -45,14 +46,13 @@ const billing: Record<string, string> = {
   onetime: "按量 / 不限时",
 }
 function references(config: AppConfig, id: string) {
-  const prefix = id + "::"
   return config.exportPresets
     .filter((preset) =>
       [
         ...preset.nodeKeys,
         ...preset.frontNodeKeys,
         ...preset.appRoutes.flatMap((route) => route.landingKeys),
-      ].some((key) => key === id || key.startsWith(prefix)),
+      ].some((key) => endpointNodeId(key) === id),
     )
     .map((preset) => preset.name || preset.id || "未命名方案")
 }

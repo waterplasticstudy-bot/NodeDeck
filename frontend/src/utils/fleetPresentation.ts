@@ -37,9 +37,8 @@ export function wireguardSummary(overview?: Overview | null) {
 }
 
 export function isWireguardGateway(node: ManagedNode, overview?: Overview | null) {
-  if (!overview) return false
-  return /wireguard/i.test(node.assetDetails?.serviceName ?? "") ||
-    (overview.singbox?.installed === false && wireguardSummary(overview).present)
+  if (!overview || overview.singbox?.installed || overview.singbox?.active) return false
+  return /wireguard/i.test(node.assetDetails?.serviceName ?? "") || wireguardSummary(overview).present
 }
 
 export function latestFleetRates(samples: TelemetrySample[], overview: Overview | null | undefined, maxGapMs: number) {

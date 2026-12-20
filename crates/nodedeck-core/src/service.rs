@@ -24,7 +24,7 @@ use crate::ssh_client::{
     launch_ssh_key_wizard, probe_ssh_target_quick_fill, PersistentSshClient, SshTarget,
 };
 use crate::telemetry_store::{
-    cache_generation, clear_telemetry_cache_async, load_telemetry_cache_async, merge_samples,
+    cache_generation, load_telemetry_cache_async, merge_samples,
     prune_orphan_nodes, update_storage_health,
     now_ms, record_overview_error, record_overview_snapshot, TelemetryCacheSnapshot,
     TelemetrySample,
@@ -80,6 +80,8 @@ fn ensure_antichina_supported(cfg: &AppConfig, node_id: &str) -> Result<(), Core
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeUsersScanResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installed: Option<bool>,
     pub node_id: String,
     pub node_name: String,
     pub node_role: String,
@@ -94,17 +96,18 @@ pub fn scan_nodes(cfg: &AppConfig) -> Vec<NodeUsersScanResult> {
     let mut nodes = vec![NodeUsersScanResult {
         node_id: MAIN_VPS_NODE_ID.into(), node_name: cfg.name.clone(),
         node_role: "vps".into(), host: cfg.host.clone(), is_primary: true,
-        ok: false, error: None, inbounds: Vec::new(),
+        installed: None, ok: false, error: None, inbounds: Vec::new(),
     }];
     nodes.extend(cfg.nat_nodes.iter().map(|node| NodeUsersScanResult {
         node_id: node.id.clone(), node_name: node.name.clone(),
         node_role: node.node_role.clone(), host: node.public_ip.clone(), is_primary: false,
-        ok: false, error: None, inbounds: Vec::new(),
+        installed: None, ok: false, error: None, inbounds: Vec::new(),
     }));
     nodes
 }
 
 pub fn finish_node_scan(mut node: NodeUsersScanResult, result: Result<Value, CoreError>) -> NodeUsersScanResult {
+    node.installed = result.as_ref().ok().and_then(|value| value["installed"].as_bool());
     match result {
         Ok(value) if value.get("installed").and_then(Value::as_bool) == Some(false) => {
             node.error = Some("节点尚未安装 sing-box 或配置文件不存在".into());
@@ -301,6 +304,10 @@ pub struct LocalLinkLatency {
     pub direct_bypass_verified: bool,
     pub direct_note: Option<String>,
     pub measured_at_sec: Option<u64>,
+    #[serde(default)]
+    pub ssh_samples: u8,
+    #[serde(default)]
+    pub tcp_samples: u8,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -324,6 +331,7 @@ pub struct NodeDeckCore {
     pub probe: Arc<ProbeService>,
     overview: Arc<OverviewPipeline>,
     maintenance: OnceLock<tokio::task::AbortHandle>,
+    diagnostics: Arc<diagnostics::DiagnosticsState>,
 }
 
 impl Default for NodeDeckCore {
@@ -344,6 +352,7 @@ impl NodeDeckCore {
             probe,
             overview: Arc::new(OverviewPipeline::default()),
             maintenance: OnceLock::new(),
+            diagnostics: Arc::new(diagnostics::DiagnosticsState::default()),
         }
     }
 
@@ -875,24 +884,44 @@ impl NodeDeckCore {
 
     // ---------- sing-box 引擎、协议与用户 ----------
     pub async fn get_singbox_config(&self, node_id: &str) -> Result<Value, CoreError> {
-        let cfg = load_config_async().await;
-        Self::fetch_node_config(&self.ssh, &cfg, node_id).await
+        self.get_singbox_config_with_options(node_id, true).await
     }
 
-    async fn fetch_node_config(ssh: &PersistentSshClient, cfg: &AppConfig, node_id: &str) -> Result<Value, CoreError> {
-        if node_id != MAIN_VPS_NODE_ID && cfg.nat_nodes.iter().any(|n| n.id == node_id && n.node_role != "vps") {
-            let n = Self::find_nat_node(cfg, node_id)?;
-            return fetch_alpine_config(n, &cfg.key_path).await;
-        }
-        let (target, ..) = Self::resolve_vps_target(cfg, node_id)?;
-        match ssh.call_target(&target, "sb_config", json!({}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
-            Ok((v, _)) => Ok(v),
-            Err(e) if e.code == "NO_PYTHON3" => {
-                let n = Self::vps_as_nat_view(cfg, node_id)?;
-                fetch_alpine_config(&n, &cfg.key_path).await
+    pub async fn get_singbox_config_with_options(&self, node_id: &str, include_raw: bool) -> Result<Value, CoreError> {
+        let cfg = load_config_async().await;
+        Self::fetch_node_config(&self.ssh, &self.diagnostics, &cfg, node_id, include_raw).await
+    }
+
+    async fn fetch_node_config(
+        ssh: &PersistentSshClient,
+        diagnostics: &diagnostics::DiagnosticsState,
+        cfg: &AppConfig,
+        node_id: &str,
+        include_raw: bool,
+    ) -> Result<Value, CoreError> {
+        let mut value = if node_id != MAIN_VPS_NODE_ID && cfg.nat_nodes.iter().any(|node| node.id == node_id && node.node_role != "vps") {
+            let node = Self::find_nat_node(cfg, node_id)?;
+            fetch_alpine_config(node, &cfg.key_path).await?
+        } else {
+            let (target, ..) = Self::resolve_vps_target(cfg, node_id)?;
+            match ssh.call_target(&target, "sb_config", json!({"includeRaw":include_raw}), SSH_DEFAULT_CALL_TIMEOUT_MS).await {
+                Ok((value, _)) => value,
+                Err(error) if error.code == "NO_PYTHON3" => {
+                    let node = Self::vps_as_nat_view(cfg, node_id)?;
+                    fetch_alpine_config(&node, &cfg.key_path).await?
+                }
+                Err(error) => return Err(error),
             }
-            Err(e) => Err(e),
+        };
+        if !include_raw {
+            value["rawJson"] = json!("");
         }
+        if let Ok((target, ..)) = Self::resolve_vps_target(cfg, node_id) {
+            let binding = diagnostics::binding_key(&target, cfg, node_id);
+            diagnostics.bind(node_id, &binding).await;
+            diagnostics.remember_port(&binding, &value).await;
+        }
+        Ok(value)
     }
 
     pub async fn mutate_node_inbound(&self, node_id: &str, req: InboundMutateInput) -> Result<Value, CoreError> {
@@ -997,10 +1026,14 @@ impl NodeDeckCore {
         let cfg = Arc::new(load_config_async().await);
         let nodes = scan_nodes(&cfg);
         let ssh = self.ssh.clone();
+        let diagnostics = self.diagnostics.clone();
         Ok(scan_nodes_with(nodes, move |node_id| {
             let cfg = cfg.clone();
             let ssh = ssh.clone();
-            async move { Self::fetch_node_config(&ssh, &cfg, &node_id).await }
+            let diagnostics = diagnostics.clone();
+            async move {
+                Self::fetch_node_config(&ssh, &diagnostics, &cfg, &node_id, false).await
+            }
         }).await)
     }
 
@@ -1095,37 +1128,47 @@ impl NodeDeckCore {
     pub async fn get_local_link_latency(
         &self, node_id: &str, include_tcp: Option<bool>,
     ) -> Result<LocalLinkLatency, CoreError> {
+        self.get_local_link_latency_with_options(node_id, include_tcp, false).await
+    }
+
+    pub async fn get_local_link_latency_with_options(
+        &self, node_id: &str, include_tcp: Option<bool>, force_refresh: bool,
+    ) -> Result<LocalLinkLatency, CoreError> {
         let cfg = load_config_async().await;
         let node = Self::vps_as_nat_view(&cfg, node_id)?;
+        let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
+        let binding = diagnostics::binding_key(&target, &cfg, node_id);
+        self.diagnostics.bind(node_id, &binding).await;
+        if force_refresh { self.diagnostics.invalidate().await; }
         let ssh = async {
-            let (target, ..) = Self::resolve_vps_target(&cfg, node_id).ok()?;
-            let mut samples = [0_u64; HOP_PROBE_SAMPLE_COUNT as usize];
-            for sample in &mut samples {
-                *sample = self.ssh.ping_active(&target, SSH_DEFAULT_CALL_TIMEOUT_MS).await?;
-            }
-            samples.sort_unstable();
-            Some(samples[samples.len() / 2] as f64)
+            let target = &target;
+            let sample = |index| async move {
+                tokio::time::sleep(Duration::from_millis(nodedeck_domain::constants::LINK_SAMPLE_STAGGER_MS * index)).await;
+                self.ssh.ping_active(target, SSH_DEFAULT_CALL_TIMEOUT_MS).await.map(|value| value as f64)
+            };
+            let (first, second, third) = tokio::join!(sample(0), sample(1), sample(2));
+            diagnostics::successful_median([first, second, third])
         };
         let generation = cache_generation();
         let tcp = async {
             if !include_tcp.unwrap_or(cfg.monitoring.tcp_handshake_probe) {
-                return (None, None);
+                return (None, None, 0);
             }
-            let port = if node.service_port == 0 { DEFAULT_SERVICE_PORT } else { node.service_port };
-            match diagnostics::direct_latency(&node.public_ip, port).await {
-                Ok(ms) => {
+            let port = self.diagnostics.service_port(&binding, node.service_port).await;
+            match diagnostics::direct_latency(&self.diagnostics, &node.public_ip, port).await {
+                Ok((ms, samples)) => {
                     let id = node_id.to_owned();
                     let _ = tokio::task::spawn_blocking(move || {
                         crate::telemetry_store::record_direct_latency(&id, ms, generation);
                     }).await;
-                    (Some(ms), None)
+                    (Some(ms), None, samples)
                 }
-                Err(note) => (None, Some(note.to_owned())),
+                Err(note) => (None, Some(note.to_owned()), 0),
             }
         };
-        let (ssh_rtt_ms, (tcp_handshake_ms, direct_note)) = tokio::join!(ssh, tcp);
+        let ((ssh_rtt_ms, ssh_samples), (tcp_handshake_ms, direct_note, tcp_samples)) = tokio::join!(ssh, tcp);
         Ok(LocalLinkLatency {
-            node_id: node_id.into(), ssh_rtt_ms, tcp_handshake_ms,
+            node_id: node_id.into(), ssh_rtt_ms, tcp_handshake_ms, ssh_samples, tcp_samples,
             direct_bypass_verified: tcp_handshake_ms.is_some(), direct_note,
             measured_at_sec: Some(now_ms() / 1000),
         })
@@ -1423,20 +1466,16 @@ impl NodeDeckCore {
 
     // ---------- 导出文件落盘 ----------
     pub fn save_export_file(&self, filename: &str, content: &str) -> Result<PathBuf, CoreError> {
-        let safe_name: String = filename
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .collect();
-        if safe_name.is_empty() || safe_name.contains("..") {
-            return Err(CoreError::validation("导出文件名无效"));
-        }
-        let dir = exports_root_dir();
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| CoreError::new("IO_ERR", format!("创建导出目录失败: {e}"), None))?;
-        let path = dir.join(safe_name);
-        std::fs::write(&path, content.as_bytes())
-            .map_err(|e| CoreError::new("IO_ERR", format!("写入导出文件失败: {e}"), None))?;
-        Ok(path)
+        save_export_in(&exports_root_dir(), filename, content)
+    }
+
+    pub fn save_export_batch(
+        &self,
+        items: Vec<nodedeck_domain::client_export::ExportBatchItem>,
+    ) -> Result<Vec<nodedeck_domain::client_export::ExportBatchResult>, CoreError> {
+        Ok(nodedeck_domain::client_export::save_export_batch(items, |name, content| {
+            self.save_export_file(name, content)
+        }))
     }
 
     pub fn open_export_folder(&self) -> Result<(), CoreError> {
@@ -1464,6 +1503,10 @@ impl NodeDeckCore {
 
     pub async fn save_probe_targets(&self, req: SaveTargetsInput) -> Result<SaveTargetsResult, CoreError> {
         self.probe.save_probe_targets(req).await
+    }
+
+    pub async fn run_probe_trial_fleet(&self, req: TrialInput) -> Result<Vec<TrialResult>, CoreError> {
+        self.probe.run_probe_trial_fleet(req).await
     }
 
     pub async fn run_probe_now(&self, req: TrialInput) -> Result<TrialResult, CoreError> {
@@ -1520,10 +1563,82 @@ impl NodeDeckCore {
     }
 }
 
+fn prune_export_backups(backup: &std::path::Path, latest: &std::path::Path) -> std::io::Result<()> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(backup)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() || entry.path() == latest {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some((when, rest)) = name.to_str().and_then(|name| name.split_once('-')) else { continue };
+        let (Ok(when), Some(id)) = (when.parse::<u64>(), rest.get(..36)) else { continue };
+        if rest.as_bytes().get(36) == Some(&b'-') && uuid::Uuid::parse_str(id).is_ok() {
+            files.push((when, entry.path()));
+        }
+    }
+    files.sort_unstable();
+    let remove = (files.len() + 1).saturating_sub(nodedeck_domain::constants::EXPORT_BACKUP_MAX_FILES);
+    for (_, path) in files.into_iter().take(remove) {
+        std::fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn save_export_in(dir: &std::path::Path, filename: &str, content: &str) -> Result<PathBuf, CoreError> {
+    nodedeck_domain::client_export::validate_export_filename(filename)?;
+    static EXPORT_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = EXPORT_WRITE_LOCK.lock()
+        .map_err(|_| CoreError::new("IO_ERR", "导出写入锁不可用", None))?;
+    let io_error = |error: std::io::Error| CoreError::new("IO_ERR", format!("写入导出文件失败: {error}"), None);
+    std::fs::create_dir_all(dir).map_err(io_error)?;
+    let path = dir.join(filename);
+    let backup = dir.join("_backup_auto");
+    let previous = if path.try_exists().map_err(io_error)? {
+        std::fs::create_dir_all(&backup).map_err(io_error)?;
+        let copy = backup.join(format!("{}-{}-{filename}", now_ms(), uuid::Uuid::new_v4()));
+        std::fs::copy(&path, &copy).map_err(io_error)?;
+        Some(copy)
+    } else {
+        None
+    };
+    let temporary = dir.join(format!(".export-{}.tmp", uuid::Uuid::new_v4()));
+    let result = std::fs::write(&temporary, content).and_then(|_| std::fs::rename(&temporary, &path));
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io_error(error));
+    }
+    if let Some(latest) = previous {
+        prune_export_backups(&backup, &latest)
+            .map_err(|error| CoreError::new("IO_ERR", format!("文件已保存，清理旧备份失败: {error}"), None))?;
+    }
+    Ok(path)
+}
+
 #[cfg(test)]
 mod node_scan_tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn automatic_backups_preserve_unrelated_files_and_cap_owned_history() {
+        let root = std::env::temp_dir().join(format!("nd-batch-{}", uuid::Uuid::new_v4()));
+        let backups = root.join("_backup_auto");
+        std::fs::create_dir_all(&backups).unwrap();
+        let note = backups.join("keep.txt");
+        std::fs::write(&note, "fixture").unwrap();
+        let limit = nodedeck_domain::constants::EXPORT_BACKUP_MAX_FILES;
+        for sequence in 0..=limit + 2 {
+            save_export_in(&root, "手机 (测试).yaml", &sequence.to_string()).unwrap();
+        }
+        let copies: Vec<_> = std::fs::read_dir(&backups).unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap()).collect();
+        assert_eq!(copies.len(), limit + 1);
+        assert!(copies.contains(&"fixture".to_owned()));
+        assert!(copies.contains(&(limit + 1).to_string()));
+        assert_eq!(std::fs::read_to_string(root.join("手机 (测试).yaml")).unwrap(), (limit + 2).to_string());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn node_scan_reports_missing_install_empty_config_and_failure() {

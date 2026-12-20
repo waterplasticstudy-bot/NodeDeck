@@ -2,8 +2,9 @@
 use super::{load_config_async, NodeDeckCore};
 use crate::telemetry_store::{self, HealthEvent};
 use nodedeck_domain::constants::{
-    DEFAULT_SERVICE_PORT, HOP_PROBE_SAMPLE_COUNT, MESH_RPC_TIMEOUT_MS, MONITOR_CONCURRENCY,
-    TCP_PING_TIMEOUT_MS, TRACE_DEFAULT_EGRESS, TRACE_RPC_TIMEOUT_MS, WG_DF_PAYLOAD,
+    DEFAULT_SERVICE_PORT, MESH_RPC_TIMEOUT_MS, MONITOR_CONCURRENCY,
+    TCP_PING_TIMEOUT_MS, TRACE_RPC_TIMEOUT_MS, WG_DF_PAYLOAD,
+    LOCAL_ROUTE_TTL_SEC, OUTBOUND_TRACE_TTL_SEC, LINK_SAMPLE_STAGGER_MS,
 };
 use nodedeck_domain::model::{Carrier, CoreError};
 use nodedeck_domain::probe_policy::{
@@ -13,7 +14,11 @@ use nodedeck_domain::route_classify::{
     classify_route, correlate_mesh, BidirectionalRouteTrace, MeshNode, RouteLeg,
 };
 use serde_json::json;
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(windows)]
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tokio::net::{lookup_host, TcpSocket};
 use tokio::time::timeout;
@@ -35,7 +40,7 @@ async fn destination(host: &str, port: u16) -> Option<SocketAddr> {
     Some(first)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 enum LocalRoute {
     Physical {
         ip: IpAddr,
@@ -44,6 +49,134 @@ enum LocalRoute {
     },
     Tunnel,
     Unknown,
+}
+
+static ROUTE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+struct CachedRoute {
+    route: LocalRoute,
+    at: Instant,
+    generation: u64,
+}
+
+impl CachedRoute {
+    fn is_current(&self, generation: u64) -> bool {
+        self.at.elapsed() < Duration::from_secs(LOCAL_ROUTE_TTL_SEC)
+            && self.generation == generation
+    }
+}
+
+struct CachedTrace {
+    binding: String,
+    endpoint: String,
+    leg: RouteLeg,
+    at: Instant,
+    generation: u64,
+}
+
+impl CachedTrace {
+    fn matches(&self, binding: &str, endpoint: &str, generation: u64) -> bool {
+        self.binding == binding && self.endpoint == endpoint && self.generation == generation
+            && self.at.elapsed() < Duration::from_secs(OUTBOUND_TRACE_TTL_SEC)
+    }
+}
+
+pub(super) fn binding_key(target: &crate::ssh_client::SshTarget, cfg: &nodedeck_domain::model::AppConfig, node_id: &str) -> String {
+    format!("{}|{}|{}|{}", target.host, target.ssh_port, target.user,
+        cfg.monitoring.binding_ids.get(node_id).map_or("", String::as_str))
+}
+
+#[derive(Default)]
+pub(super) struct DiagnosticsState {
+    routes: tokio::sync::Mutex<HashMap<IpAddr, CachedRoute>>,
+    traces: tokio::sync::Mutex<HashMap<String, CachedTrace>>,
+    bindings: tokio::sync::Mutex<HashMap<String, String>>,
+    ports: tokio::sync::Mutex<HashMap<String, u16>>,
+}
+
+impl DiagnosticsState {
+    pub(super) async fn bind(&self, node: &str, binding: &str) {
+        let previous = self.bindings.lock().await.insert(node.into(), binding.into());
+        if let Some(previous) = previous.filter(|previous| previous != binding) {
+            self.ports.lock().await.remove(&previous);
+            self.invalidate().await;
+        }
+    }
+
+    pub(super) async fn invalidate(&self) {
+        ROUTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        self.routes.lock().await.clear();
+        self.traces.lock().await.clear();
+    }
+
+    pub(super) async fn remember_port(&self, binding: &str, value: &serde_json::Value) {
+        let mut ports = self.ports.lock().await;
+        if let Some(port) = first_tcp_port(value) {
+            ports.insert(binding.into(), port);
+        } else {
+            ports.remove(binding);
+        }
+    }
+
+    pub(super) async fn service_port(&self, binding: &str, configured: u16) -> u16 {
+        if configured != 0 { return configured; }
+        self.ports.lock().await.get(binding).copied().unwrap_or(DEFAULT_SERVICE_PORT)
+    }
+}
+
+pub(super) fn first_tcp_port(value: &serde_json::Value) -> Option<u16> {
+    value.get("inbounds")?.as_array()?.iter().find_map(|inbound| {
+        let protocol = inbound.get("type")?.as_str()?;
+        let supports_tcp = nodedeck_domain::constants::protocol_spec(protocol)
+            .is_some_and(|spec| matches!(spec.transport, "tcp" | "tcp_udp"));
+        if !supports_tcp || inbound.get("network").and_then(serde_json::Value::as_str) == Some("udp") {
+            return None;
+        }
+        inbound.get("listenPort").or_else(|| inbound.get("listen_port"))
+            .and_then(serde_json::Value::as_u64).and_then(|port| u16::try_from(port).ok())
+            .filter(|port| *port != 0)
+    })
+}
+
+pub(super) fn successful_median(samples: impl IntoIterator<Item = Option<f64>>) -> (Option<f64>, u8) {
+    let mut samples: Vec<_> = samples.into_iter().flatten()
+        .filter(|value| value.is_finite() && *value >= 0.0).collect();
+    samples.sort_by(f64::total_cmp);
+    let count = samples.len() as u8;
+    let median = match samples.len() {
+        0 => None,
+        len if len % 2 == 0 => Some((samples[len / 2 - 1] + samples[len / 2]) / 2.0),
+        len => Some(samples[len / 2]),
+    };
+    (median, count)
+}
+
+#[cfg(windows)]
+fn watch_route_changes() {
+    use std::ffi::c_void;
+    type Callback = unsafe extern "system" fn(*mut c_void, *const c_void, u32);
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn NotifyRouteChange2(family: u16, callback: Callback, context: *mut c_void,
+            initial: u8, handle: *mut *mut c_void) -> u32;
+        fn NotifyUnicastIpAddressChange(family: u16, callback: Callback, context: *mut c_void,
+            initial: u8, handle: *mut *mut c_void) -> u32;
+    }
+    unsafe extern "system" fn changed(_: *mut c_void, _: *const c_void, _: u32) {
+        ROUTE_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+    // Notifications remain registered for the process lifetime. The callback has no borrowed data.
+    static HANDLES: OnceLock<Vec<usize>> = OnceLock::new();
+    HANDLES.get_or_init(|| {
+        let mut handles = Vec::new();
+        for register in [NotifyRouteChange2, NotifyUnicastIpAddressChange] {
+            let mut handle = std::ptr::null_mut();
+            if unsafe { register(0, changed, std::ptr::null_mut(), 0, &mut handle) } == 0 {
+                handles.push(handle as usize);
+            }
+        }
+        handles
+    });
 }
 
 #[cfg(windows)]
@@ -133,7 +266,9 @@ mod win_direct {
         let src_u32 = u32::from_ne_bytes(src.octets());
         let dst_u32 = u32::from_ne_bytes(dst.octets());
         let payload = b"nodedeck-trace12";
-        let mut reply_buf = [0u8; 1024];
+        #[repr(C, align(8))]
+        struct AlignedReplyBuf([u8; 1024]);
+        let mut reply_buf = AlignedReplyBuf([0u8; 1024]);
         let mut hops = Vec::with_capacity(TRACE_HOPS);
         let mut trailing_silent = 0usize;
         let wait_ms = (TRACE_WAIT_MS.min(1200)) as u32;
@@ -157,13 +292,13 @@ mod win_direct {
                     payload.as_ptr(),
                     payload.len() as u16,
                     &opt,
-                    reply_buf.as_mut_ptr(),
-                    reply_buf.len() as u32,
+                    reply_buf.0.as_mut_ptr(),
+                    reply_buf.0.len() as u32,
                     wait_ms,
                 )
             };
             if count > 0 {
-                let rep = unsafe { &*(reply_buf.as_ptr() as *const IcmpEchoReply) };
+                let rep = unsafe { &*(reply_buf.0.as_ptr() as *const IcmpEchoReply) };
                 let hop_v4 = Ipv4Addr::from(rep.address.to_ne_bytes());
                 let rtt = f64::from(rep.round_trip_time);
                 hops.push(RouteHop {
@@ -297,31 +432,33 @@ fn parse_route_source(ip: IpAddr, output: Option<&str>) -> LocalRoute {
     })
 }
 
-async fn local_route(ip: IpAddr) -> LocalRoute {
-    parse_route_source(ip, route_output(ip).await.as_deref())
+async fn local_route(state: &DiagnosticsState, ip: IpAddr) -> LocalRoute {
+    #[cfg(windows)]
+    watch_route_changes();
+    let mut routes = state.routes.lock().await;
+    let generation = ROUTE_GENERATION.load(Ordering::Acquire);
+    routes.retain(|_, cached| cached.is_current(generation));
+    if let Some(cached) = routes.get(&ip) {
+        return cached.route.clone();
+    }
+    let route = parse_route_source(ip, route_output(ip).await.as_deref());
+    if !matches!(route, LocalRoute::Unknown) && ROUTE_GENERATION.load(Ordering::Acquire) == generation {
+        routes.insert(ip, CachedRoute { route: route.clone(), at: Instant::now(), generation });
+    }
+    route
 }
 
-pub(super) async fn direct_latency(host: &str, port: u16) -> Result<f64, &'static str> {
-    let dst = destination(host, port)
-        .await
-        .ok_or("业务端点未解析为可验证的公网地址")?;
-    let (source, if_index, bypassed_tun) = match local_route(dst.ip()).await {
-        LocalRoute::Physical {
-            ip,
-            if_index,
-            bypassed_tun,
-        } => (ip, if_index, bypassed_tun),
+pub(super) async fn direct_latency(state: &DiagnosticsState, host: &str, port: u16) -> Result<(f64, u8), &'static str> {
+    let dst = destination(host, port).await.ok_or("业务端点未解析为可验证的公网地址")?;
+    let (source, if_index, bypassed_tun) = match local_route(state, dst.ip()).await {
+        LocalRoute::Physical { ip, if_index, bypassed_tun } => (ip, if_index, bypassed_tun),
         LocalRoute::Tunnel => return Err("系统路由使用虚拟网卡，无法验证直连"),
         LocalRoute::Unknown => return Err("无法核实物理网卡与系统路由，直连待核"),
     };
-    let mut samples = [0.0; HOP_PROBE_SAMPLE_COUNT as usize];
-    for sample in &mut samples {
-        let socket = if source.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
-        }
-        .map_err(|_| "无法创建 TCP 套接字")?;
+    let sample = |index| async move {
+        tokio::time::sleep(Duration::from_millis(LINK_SAMPLE_STAGGER_MS * index)).await;
+        let socket = if source.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }
+            .map_err(|_| "无法创建 TCP 套接字")?;
         #[cfg(windows)]
         if let Some(idx) = if_index.filter(|_| source.is_ipv4()) {
             if !win_direct::bind_unicast_if(&socket, idx) && bypassed_tun {
@@ -330,29 +467,29 @@ pub(super) async fn direct_latency(host: &str, port: u16) -> Result<f64, &'stati
         }
         #[cfg(not(windows))]
         let _ = (if_index, bypassed_tun);
-        socket
-            .bind(SocketAddr::new(source, 0))
-            .map_err(|_| "无法绑定物理网卡地址")?;
+        socket.bind(SocketAddr::new(source, 0)).map_err(|_| "无法绑定物理网卡地址")?;
         let start = Instant::now();
-        let stream = timeout(TCP_TIMEOUT, socket.connect(dst))
-            .await
+        let stream = timeout(TCP_TIMEOUT, socket.connect(dst)).await
             .map_err(|_| "物理网卡直连业务端口超时")?
             .map_err(|_| "业务端口握手失败")?;
-        *sample = start.elapsed().as_secs_f64() * 1000.0;
-        if stream.local_addr().map(|a| a.ip()).ok() != Some(source) {
+        if stream.local_addr().map(|address| address.ip()).ok() != Some(source) {
             return Err("握手源地址与物理网卡不一致");
         }
-    }
-    samples.sort_by(f64::total_cmp);
-    Ok(samples[samples.len() / 2])
+        Ok(start.elapsed().as_secs_f64() * 1000.0)
+    };
+    let (first, second, third) = tokio::join!(sample(0), sample(1), sample(2));
+    let failure = [first, second, third].into_iter().find_map(Result::err);
+    if failure.is_some() { state.invalidate().await; }
+    let (median, count) = successful_median([first.ok(), second.ok(), third.ok()]);
+    median.map(|median| (median, count)).ok_or(failure.unwrap_or("业务端口握手失败"))
 }
 
 #[cfg(windows)]
-async fn outbound_route(dst: SocketAddr) -> RouteLeg {
+async fn outbound_route(state: &DiagnosticsState, dst: SocketAddr) -> RouteLeg {
     use nodedeck_domain::constants::{TRACE_HOPS, TRACE_WAIT_MS};
     use nodedeck_domain::route_classify::parse_tracert;
     let target = dst.ip().to_string();
-    let route = local_route(dst.ip()).await;
+    let route = local_route(state, dst.ip()).await;
     if let (
         LocalRoute::Physical {
             ip: IpAddr::V4(src_v4),
@@ -398,7 +535,7 @@ async fn outbound_route(dst: SocketAddr) -> RouteLeg {
 }
 
 #[cfg(not(windows))]
-async fn outbound_route(dst: SocketAddr) -> RouteLeg {
+async fn outbound_route(_state: &DiagnosticsState, dst: SocketAddr) -> RouteLeg {
     classify_route(
         dst.ip().to_string(),
         vec![],
@@ -412,15 +549,14 @@ impl NodeDeckCore {
         &self,
         node_id: &str,
         carrier: Carrier,
+        skip_local_outbound: bool,
     ) -> Result<BidirectionalRouteTrace, CoreError> {
         let cfg = load_config_async().await;
         let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
         let node = Self::vps_as_nat_view(&cfg, node_id)?;
-        let port = if node.service_port == 0 {
-            DEFAULT_SERVICE_PORT
-        } else {
-            node.service_port
-        };
+        let binding = binding_key(&target, &cfg, node_id);
+        self.diagnostics.bind(node_id, &binding).await;
+        let port = self.diagnostics.service_port(&binding, node.service_port).await;
         let policy = &cfg.probe_policy;
         let targets = resolve_effective_targets(policy, node_id);
         let remote = targets
@@ -430,11 +566,32 @@ impl NodeDeckCore {
         let (host, _) = validate_probe_host(&remote.host, false)?;
         let interface = policy
             .egress_interfaces
-            .get(node_id)
-            .map_or(TRACE_DEFAULT_EGRESS, String::as_str);
+            .get(node_id).map(String::as_str);
         let local = async {
             match destination(&node.public_ip, port).await {
-                Some(dst) => (dst.to_string(), outbound_route(dst).await),
+                Some(dst) => {
+                    let endpoint = dst.to_string();
+                    let generation = ROUTE_GENERATION.load(Ordering::Acquire);
+                    if skip_local_outbound {
+                        let traces = self.diagnostics.traces.lock().await;
+                        if let Some(cached) = traces.get(node_id).filter(|cached| {
+                            cached.matches(&binding, &endpoint, generation)
+                        }) {
+                            return (endpoint, cached.leg.clone(), true);
+                        }
+                    }
+                    let leg = outbound_route(&self.diagnostics, dst).await;
+                    if leg.hops.iter().any(|hop| hop.ip.is_some()) {
+                        let mut traces = self.diagnostics.traces.lock().await;
+                        traces.retain(|_, cached| cached.at.elapsed() < Duration::from_secs(OUTBOUND_TRACE_TTL_SEC)
+                            && cached.generation == generation);
+                        traces.insert(node_id.into(), CachedTrace {
+                            binding: binding.clone(), endpoint: endpoint.clone(), leg: leg.clone(),
+                            at: Instant::now(), generation,
+                        });
+                    }
+                    (endpoint, leg, false)
+                },
                 None => (
                     String::new(),
                     classify_route(
@@ -443,15 +600,19 @@ impl NodeDeckCore {
                         None,
                         Some("无法确认公网业务地址，已跳过去程".into()),
                     ),
+                    false,
                 ),
             }
         };
-        let params = json!({"host": host, "egressInterface": interface});
-        let ((endpoint, outbound), response) = tokio::join!(
+        let params = json!({"host": host, "proto": remote.proto, "port": remote.port, "egressInterface": interface});
+        let ((endpoint, outbound, outbound_reused), response) = tokio::join!(
             local,
             self.ssh
                 .call_target(&target, "route_trace", params, TRACE_RPC_TIMEOUT_MS)
         );
+        let actual_interface = response.as_ref().ok()
+            .and_then(|(value, _)| value["egressInterface"].as_str())
+            .filter(|name| crate::v3_mirror::valid_iface(name)).or(interface).unwrap_or("系统路由").to_owned();
         let (hops, note) = match response {
             Ok((mut value, _)) => match serde_json::from_value(value["hops"].take()) {
                 Ok(rows) => (rows, value["note"].as_str().map(str::to_owned)),
@@ -462,12 +623,13 @@ impl NodeDeckCore {
                 Some("回程检测不可用，请检查 SSH 会话与远端工具".into()),
             ),
         };
-        let inbound = classify_route(format!("{interface} → {host}"), hops, None, note);
+        let inbound = classify_route(format!("{actual_interface} → {host}"), hops, None, note);
         Ok(BidirectionalRouteTrace {
             node_id: node_id.into(),
             carrier,
             endpoint,
             outbound,
+            outbound_reused,
             inbound,
         })
     }
@@ -549,6 +711,66 @@ impl NodeDeckCore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_samples_survive_loss_and_use_even_median() {
+        assert_eq!(successful_median([None, Some(18.0), Some(10.0)]), (Some(14.0), 2));
+        assert_eq!(successful_median([None, Some(18.0), None]), (Some(18.0), 1));
+        assert_eq!(successful_median([Some(f64::NAN), None, Some(-1.0)]), (None, 0));
+        assert_eq!(successful_median([Some(30.0), Some(10.0), Some(20.0)]), (Some(20.0), 3));
+    }
+
+    #[test]
+    fn physical_route_and_trace_expire_and_reject_different_bindings() {
+        let mut route = CachedRoute { route: LocalRoute::Tunnel, at: Instant::now(), generation: 7 };
+        assert!(route.is_current(7));
+        assert!(!route.is_current(8));
+        route.at = Instant::now() - Duration::from_secs(LOCAL_ROUTE_TTL_SEC);
+        assert!(!route.is_current(7));
+        let mut trace = CachedTrace { binding: "node-a".into(), endpoint: "192.0.2.1:443".into(),
+            leg: classify_route("192.0.2.1".into(), Vec::new(), None, None),
+            at: Instant::now(), generation: 7 };
+        assert!(trace.matches("node-a", "192.0.2.1:443", 7));
+        assert!(!trace.matches("node-b", "192.0.2.1:443", 7));
+        assert!(!trace.matches("node-a", "192.0.2.2:443", 7));
+        assert!(!trace.matches("node-a", "192.0.2.1:443", 8));
+        trace.at = Instant::now() - Duration::from_secs(OUTBOUND_TRACE_TTL_SEC);
+        assert!(!trace.matches("node-a", "192.0.2.1:443", 7));
+    }
+
+    #[tokio::test]
+    async fn service_port_uses_tcp_config_and_respects_explicit_port() {
+        let state = DiagnosticsState::default();
+        let value = json!({"inbounds":[
+            {"type":"hysteria2","listenPort":443},
+            {"type":"tuic","listenPort":444},
+            {"type":"vless","listenPort":8444},
+            {"type":"trojan","listenPort":8445}]});
+        state.remember_port("binding-a", &value).await;
+        assert_eq!(state.service_port("binding-a", 0).await, 8444);
+        assert_eq!(state.service_port("binding-a", 443).await, 443);
+        assert_eq!(state.service_port("binding-b", 0).await, DEFAULT_SERVICE_PORT);
+        state.remember_port("binding-a", &json!({"inbounds":[]})).await;
+        assert_eq!(state.service_port("binding-a", 0).await, DEFAULT_SERVICE_PORT);
+        assert_eq!(first_tcp_port(&json!({"inbounds":[{"type":"vless","listenPort":65536}]})), None);
+    }
+
+    #[tokio::test]
+    async fn changed_binding_clears_routes_ports_and_outbound_trace() {
+        let state = DiagnosticsState::default();
+        state.bind("node", "first").await;
+        state.ports.lock().await.insert("first".into(), 443);
+        state.routes.lock().await.insert(IpAddr::from([192, 0, 2, 1]), CachedRoute {
+            route: LocalRoute::Tunnel, at: Instant::now(),
+            generation: ROUTE_GENERATION.load(Ordering::Acquire),
+        });
+        state.bind("node", "first").await;
+        assert_eq!(state.routes.lock().await.len(), 1);
+        state.bind("node", "second").await;
+        assert!(state.routes.lock().await.is_empty());
+        assert!(state.ports.lock().await.is_empty());
+        assert!(state.traces.lock().await.is_empty());
+    }
 
     #[test]
     fn unverified_adapter_output_cannot_become_a_direct_measurement() {

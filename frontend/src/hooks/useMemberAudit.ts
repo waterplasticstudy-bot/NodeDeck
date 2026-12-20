@@ -6,6 +6,7 @@ import { api } from "../services/api"
 import { formatTime } from "../utils/format"
 import { buildMemberModels, summarizeMembers } from "../utils/members"
 import { useRateHistory } from "./useRateHistory"
+import { useNodeFrame } from "../context/nodeFrameStore"
 
 function memberExpiryMs(sampledAt: number, intervalSec: number) {
   return sampledAt + (intervalSec || uiConfig.monitoring.defaultIdleSec) * uiConfig.monitoring.stalePeriods * 1000
@@ -39,14 +40,23 @@ export function useFreshMemberNodes(cache: TelemetryCacheSnapshot) {
   return freshNodes
 }
 
-export function useMemberAudit(nodeId: string, paused = false) {
-  const { config, activeInterval, frameStore } = useApp()
+export function useMemberAudit(nodeId: string, paused = false, preferOverview = false) {
+  const { config, activeInterval, frameStore, nodes } = useApp()
+  const node = nodes.find((item) => item.id === nodeId)
+  const bindingKey = JSON.stringify([nodeId, node?.host, node?.sshPort, node?.sshUser, node?.sshKeyPath])
+  const frame = useNodeFrame(frameStore, nodeId)
+  const overviewAudit = preferOverview ? frame.cached?.overview?.auditSnapshot : undefined
+  const overviewFresh = Boolean(overviewAudit?.connections && frame.cached?.memberSampledAtMs &&
+    Date.now() < memberExpiryMs(frame.cached.memberSampledAtMs, activeInterval))
   const resource = useResource(async () => {
+    if (overviewFresh && overviewAudit) return { ...overviewAudit, receivedAt: frame.cached!.memberSampledAtMs!, nodeId }
     const snapshot = await api.fetchAudit({ nodeId })
     return { ...snapshot, receivedAt: Date.now(), nodeId }
-  }, [nodeId], { enabled: Boolean(nodeId), paused })
-  const { error } = resource
-  const data = resource.data?.nodeId === nodeId ? resource.data : undefined
+  }, [bindingKey], { enabled: Boolean(nodeId) && (!preferOverview || !!frame.cached?.overview), paused, cacheKey: "audit:" + bindingKey })
+  const error = overviewFresh ? "" : resource.error
+  const data = overviewFresh && overviewAudit
+    ? { ...overviewAudit, receivedAt: frame.cached!.memberSampledAtMs!, nodeId }
+    : resource.data?.nodeId === nodeId ? resource.data : undefined
   const [previous, setPrevious] = useState({ nodeId, time: 0 })
   const valid = data && data.enabled !== false && data.apiError == null
   useEffect(() => {

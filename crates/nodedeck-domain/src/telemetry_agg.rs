@@ -1157,7 +1157,7 @@ pub enum ProbeState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AttemptOutcome {
     Ok,
     /// `time<1ms` 等低分辨率成功：计成功与 recv，不伪造 0ms RTT
@@ -1176,7 +1176,7 @@ pub enum AttemptOutcome {
 }
 
 /// 单次三网主动探测试次事实输入
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProbeAttempt {
     pub carrier: Carrier,
     pub t_ms: u64,
@@ -1195,7 +1195,7 @@ pub struct ProbeAttempt {
 }
 
 /// 单段 Linux 内核 SNMP TCP 重传 + `/proc/net/dev` 网卡丢弃有效区间
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KernelInterval {
     pub t_ms: u64,
     pub width_ms: u64,
@@ -1934,21 +1934,7 @@ fn aggregate_single_protocol(
             }
             // 原生区间异常事件（正交于桶均值与 LTTB）
             if let (Some(out_s), Some(ret_s)) = (ki.out_segs, ki.retrans_segs) {
-                if out_s == 0 && ret_s > 0 {
-                    events.push(ProbeEvent {
-                        from: ki.t_ms,
-                        to: ki.t_ms + ki.width_ms,
-                        track: "tcp".into(),
-                        kind: "retransWithoutBase".into(),
-                        pct: None,
-                        num: ret_s.to_string(),
-                        den: "0".into(),
-                        count: 1,
-                        severity: "warn".into(),
-                        break_line: false,
-                        version: "kernel".into(),
-                    });
-                } else if out_s > 0 && ret_s > 0 {
+                if out_s >= crate::constants::PROBE_RETRANS_MIN_OUT_SEGS && ret_s > 0 {
                     let pct = round2(ret_s as f64 * 100.0 / out_s as f64);
                     if pct > thresholds.retrans_warn {
                         let sev = if pct > thresholds.retrans_danger {
@@ -2294,7 +2280,7 @@ fn aggregate_kernel_bucket(list: &[&KernelInterval]) -> KernelBucket {
     let mut has_nic = false;
 
     for ki in list {
-        if let (Some(o), Some(r)) = (ki.out_segs, ki.retrans_segs) {
+        if let (Some(o), Some(r)) = (ki.out_segs.filter(|&o| o >= crate::constants::PROBE_RETRANS_MIN_OUT_SEGS), ki.retrans_segs) {
             has_tcp = true;
             tcp_num += u128::from(r);
             tcp_den += u128::from(o);
@@ -2302,11 +2288,9 @@ fn aggregate_kernel_bucket(list: &[&KernelInterval]) -> KernelBucket {
             if r > 0 {
                 tcp_events += 1;
             }
-            if o > 0 {
-                let pct = round2(r as f64 * 100.0 / o as f64);
-                if tcp_peak.is_none_or(|(cur, _)| pct > cur) {
-                    tcp_peak = Some((pct, ki.t_ms));
-                }
+            let pct = round2(r as f64 * 100.0 / o as f64);
+            if tcp_peak.is_none_or(|(cur, _)| pct > cur) {
+                tcp_peak = Some((pct, ki.t_ms));
             }
         }
         if let (Some(p), Some(d)) = (ki.rx_packets, ki.rx_drops) {
@@ -2418,6 +2402,8 @@ pub struct AgentCaps {
     pub transport: String,
     pub supervisor: String,
     pub methods: Vec<ProbeProto>,
+    #[serde(default)]
+    pub physical_interfaces: Vec<String>,
     pub features: Vec<String>,
     pub limitations: Vec<String>,
     pub last_heartbeat_at_ms: Option<u64>,
@@ -2553,6 +2539,8 @@ pub struct TrialResult {
     pub rounds: u8,
     pub rows: Vec<TrialRow>,
     pub partial: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3069,5 +3057,46 @@ mod tests {
         assert_eq!(pf.buckets[0].tx_drop_pct, Some(0.0));
         assert_eq!(pf.buckets[0].nic_drop_pct, Some(0.5));
         assert!(pf.events.iter().any(|e| e.kind == "retrans" && e.severity == "danger" && e.pct == Some(3.5)));
+    }    #[test]
+    fn retransmission_alert_requires_fifty_sent_segments() {
+        let spec = bucket_spec(WindowId::M15, 1_800_000_900_000);
+        for (sent, expected) in [(0, false), (1, false), (49, false), (50, true)] {
+            let kernel = KernelInterval {
+                t_ms: spec.start_ms,
+                width_ms: 30_000,
+                covered_ms: 30_000,
+                out_segs: Some(sent),
+                retrans_segs: Some(5),
+                rx_packets: None,
+                rx_drops: None,
+                tx_packets: None,
+                tx_drops: None,
+            };
+            let frame = aggregate_probes(
+                &[],
+                &[kernel],
+                &spec,
+                &ProbePolicy::default(),
+                "demo",
+                "binding",
+                "request",
+                "frame",
+                500,
+                DataSource::Remote,
+                &[],
+                None,
+                false,
+                vec![],
+                None,
+            );
+            assert_eq!(
+                frame.events.iter().any(|event| event.track == "tcp"),
+                expected
+            );
+            assert_eq!(frame.tcp_current_pct.is_some(), expected);
+            let caps = crate::demo_data::demo_agent_caps("demo", true, "rev-0", spec.start_ms);
+            let pill = build_fleet_pill("demo", "binding", &frame, caps, None);
+            assert_eq!(pill.tcp_retrans_pct.is_some(), expected);
+        }
     }
 }

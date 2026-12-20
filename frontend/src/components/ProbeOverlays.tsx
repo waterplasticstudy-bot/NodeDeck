@@ -37,26 +37,12 @@ import type {
 import { errorMessage, formatBytes } from "../utils/format"
 import {
   comparisonDraft, demoPresetRegions, draftTarget, hasProbeOverride, isProbeNode, matchPresetFromDraft,
-  presetDraft, probeCadenceText, probeSavePolicy, snapshotToDraft, type DraftMap, type ProbeScope,
+  plannedProbeSchedule, presetDraft, probeSavePolicy, snapshotToDraft, type DraftMap, type ProbeScope,
 } from "../utils/probePresentation"
 
 const CARRIERS = uiConfig.probeUi.carriers.map(({ value, label }) => ({
   id: value, short: value.toUpperCase(), label, colorVar: "--chart-" + value,
 }))
-
-function estimateMonthlyBytes(draft: DraftMap, cadence: ProbeCadenceMode): number {
-  const budget = uiConfig.probeUi.budget
-  const monthMs = budget.periodDays * 86_400 * 1000
-  let total = 0
-  for (const { id } of CARRIERS) {
-    const row = draft[id]
-    if (!row.enabled || !row.host.trim()) continue
-    const rule = row.proto === "icmp" ? budget.icmp : row.host.includes(":") ? budget.tcp6 : budget.tcp4
-    const interval = cadence === "highFreq60s" ? budget.fastIntervalMs : rule.intervalMs
-    total += Math.floor(monthMs / interval) * rule.bytes
-  }
-  return total
-}
 
 function validateHostDraft(host: string): string | null {
   const h = host.trim()
@@ -107,6 +93,8 @@ export function GlassProbeTargetDrawer({
   const [globalComparison, setComparison] = useState<DraftMap>()
   const [scope, setScope] = useState<ProbeScope>("global")
   const [followGlobal, setFollowGlobal] = useState(false)
+  const [replaceOverrides, setReplaceOverrides] = useState(false)
+  const [egressInterface, setEgressInterface] = useState("")
   const dualProtocol = scope === "global" ? globalDual : Boolean(snapshot?.policy.dualProtocol)
   const comparison = useMemo(() => {
     if (!snapshot || !globalComparison) return undefined
@@ -130,6 +118,12 @@ export function GlassProbeTargetDrawer({
   const [trialLoading, setTrialLoading] = useState(false)
   const [trialReqId, setTrialReqId] = useState<string | null>(null)
   const [trialResult, setTrialResult] = useState<TrialResult>()
+  const [fleetTrials, setFleetTrials] = useState<TrialResult[]>([])
+  // Results belong to one target set. Switching scope or editing a target invalidates both trials.
+  useEffect(() => {
+    setTrialResult(undefined)
+    setFleetTrials([])
+  }, [open, node.id, draft, globalComparison, scope, dualProtocol, egressInterface])
   const [saving, setSaving] = useState(false)
   const drawerSession = useRef(0)
   useLayoutEffect(() => {
@@ -143,7 +137,6 @@ export function GlassProbeTargetDrawer({
   function setDraft(change: React.SetStateAction<DraftMap>) {
     setCurrentDraft(change)
     setFollowGlobal(false)
-    setTrialResult(undefined)
   }
 
   function changeScope(next: ProbeScope) {
@@ -155,7 +148,6 @@ export function GlassProbeTargetDrawer({
     setCurrentDraft(restored.draft)
     setPreferredProto(restored.preferredProto)
     setFollowGlobal(saved?.followGlobal ?? false)
-    setTrialResult(undefined)
   }
 
   function inheritTargets() {
@@ -164,7 +156,6 @@ export function GlassProbeTargetDrawer({
     setCurrentDraft(inherited.draft)
     setPreferredProto(inherited.preferredProto)
     setFollowGlobal(true)
-    setTrialResult(undefined)
   }
 
   const restoreSnapshot = useCallback((snap: TargetSnapshot) => {
@@ -172,14 +163,15 @@ export function GlassProbeTargetDrawer({
     setFollowGlobal(false)
     const restored = snapshotToDraft(snap, regions)
     setSnapshot(snap)
+    setReplaceOverrides(false)
     setCurrentDraft(restored.draft)
     setPreferredProto(restored.preferredProto)
     setScope(restored.scoped ? "node" : "global")
+    setEgressInterface(snap.policy.egressInterfaces?.[node.id] ?? "")
     setCadence(snap.policy.cadenceMode ?? "budget20m")
     setDualProtocol(snap.policy.dualProtocol ?? false)
     setComparison(comparisonDraft(snap, regions, snapshotToDraft(snap, regions, "global").draft))
-    setTrialResult(undefined)
-  }, [regions])
+  }, [regions, node.id])
 
   useEffect(() => {
     if (!open) return
@@ -187,7 +179,6 @@ export function GlassProbeTargetDrawer({
     setLoading(true)
     setSnapshot(undefined)
     setLoadErr("")
-    setTrialResult(undefined)
     api
       .getProbeTargets({ nodeId: node.id, refresh: true })
       .then((snap) => {
@@ -235,7 +226,8 @@ export function GlassProbeTargetDrawer({
   }, [draft, dualProtocol, comparison])
 
   const currentCadence = scope === "node" && snapshot ? snapshot.policy.cadenceMode : cadence
-  const estBytes = estimateMonthlyBytes(draft, currentCadence) + (dualProtocol && comparison ? estimateMonthlyBytes(comparison, currentCadence) : 0)
+  const schedule = plannedProbeSchedule([draft, ...(dualProtocol && comparison ? [comparison] : [])], currentCadence, uiConfig)
+  const estBytes = schedule.bytes
   const editingDisabled = !snapshot || loading || saving || trialLoading
   const hasValidationErr = Object.keys(validationErrors).length > 0
   const needsUpgrade = snapshot != null && snapshot.caps.status !== "ready"
@@ -259,7 +251,6 @@ export function GlassProbeTargetDrawer({
         cm: { ...draft.cm, proto },
       })
     }
-    setTrialResult(undefined)
   }
 
   /** 若用户从 itdog 等工具粘贴了 `IP:端口` 或 `域名:端口`，自动拆分到右侧端口框并切为 TCPing。 */
@@ -291,15 +282,16 @@ export function GlassProbeTargetDrawer({
     return { ct: mk("ct"), cu: mk("cu"), cm: mk("cm") }
   }
 
-  async function handleRunTrial() {
+  async function handleRunTrial(fleet = false) {
     if (!snapshot || hasValidationErr) return
     const reqId = `trial-${Date.now()}`
     const session = drawerSession.current
     setTrialReqId(reqId)
     setTrialLoading(true)
     setTrialResult(undefined)
+    setFleetTrials([])
     try {
-      const res = await api.runProbeNow({
+      const request = {
         request: {
           nodeId: node.id,
           bindingId: snapshot.caps.bindingId,
@@ -307,8 +299,14 @@ export function GlassProbeTargetDrawer({
           clientRequestId: reqId,
           candidates: buildCandidates(),
         },
-      })
-      if (session === drawerSession.current) setTrialResult(res)
+      }
+      if (fleet) {
+        const results = await api.runProbeTrialFleet(request)
+        if (session === drawerSession.current) setFleetTrials(results)
+      } else {
+        const res = await api.runProbeNow(request)
+        if (session === drawerSession.current) setTrialResult(res)
+      }
     } catch (err) {
       if (session === drawerSession.current) toast(errorMessage(err), "danger")
     } finally {
@@ -333,7 +331,10 @@ export function GlassProbeTargetDrawer({
     setSaving(true)
     try {
       const nextPolicy = probeSavePolicy(snapshot, scope, draft, regions, cadence, followGlobal, applyIds,
-        comparison ? { enabled: dualProtocol, draft: comparison } : undefined)
+        comparison ? { enabled: dualProtocol, draft: comparison } : undefined, replaceOverrides)
+      nextPolicy.egressInterfaces = { ...nextPolicy.egressInterfaces }
+      if (egressInterface) nextPolicy.egressInterfaces[node.id] = egressInterface
+      else delete nextPolicy.egressInterfaces[node.id]
       const res = await saveProbeTargets({
         nodeId: node.id,
         expectedRevision: snapshot.policy.revision,
@@ -388,6 +389,8 @@ export function GlassProbeTargetDrawer({
               <Play size={14} />
               立即测速 (3s)
             </GlassButton>
+            <GlassButton disabled={!snapshot || editingDisabled || hasValidationErr || needsUpgrade}
+              loading={trialLoading} onClick={() => void handleRunTrial(true)}>{uiConfig.probeUi.fleetTrial}</GlassButton>
             <GlassButton
               variant="primary"
               disabled={editingDisabled || hasValidationErr || !applyIds.length}
@@ -430,7 +433,9 @@ export function GlassProbeTargetDrawer({
           </div>
           {snapshot && scope === "global" && (
             <div className="probe-budget-hint muted" role="status">
-              应用到 {applyIds.length} 台探测节点{overrideCount > 0 && `，将替换其中 ${overrideCount} 台的独立目标`}
+              应用到 {applyIds.length} 台探测节点{overrideCount > 0 && `，其中 ${overrideCount} 台有独立目标`}
+              <label className="row"><input type="checkbox" checked={replaceOverrides}
+                onChange={(event) => setReplaceOverrides(event.target.checked)} />{uiConfig.probeUi.replaceOverrides}</label>
             </div>
           )}
           {snapshot && scope === "node" && (
@@ -442,8 +447,13 @@ export function GlassProbeTargetDrawer({
             </div>
           )}
           <div className="row between">
-            <span className="muted">当前节点探测出口</span>
-            <span className="mono">{snapshot ? snapshot.policy.egressInterfaces?.[node.id] || "系统路由" : "加载中"}</span>
+            <span className="muted">{uiConfig.probeUi.egressInterface}</span>
+            <select aria-label={uiConfig.probeUi.egressInterface} value={egressInterface}
+              onChange={(event) => setEgressInterface(event.target.value)}>
+              <option value="">{uiConfig.probeUi.systemRoute}</option>
+              {[...new Set([...(snapshot?.caps.physicalInterfaces ?? []), ...(egressInterface ? [egressInterface] : [])])]
+                .map((iface) => <option key={iface} value={iface}>{iface}</option>)}
+            </select>
           </div>
           <div className="row between">
             <span className="muted">{scope === "node" ? "频率跟随全局" : "全局采样频率"}</span>
@@ -460,8 +470,7 @@ export function GlassProbeTargetDrawer({
           </div>
           <div className="row between probe-budget-hint">
             <span className="muted">
-              {probeCadenceText(draft, currentCadence)}
-              {dualProtocol && comparison && " · " + probeCadenceText(comparison, currentCadence)}
+              {schedule.labels}
             </span>
             <GlassPill tone={estBytes <= constants.probeMonthlyBudgetBytes ? "good" : "warn"}>
               {uiConfig.probeUi.proposedSchedule} {formatBytes(estBytes)} / {uiConfig.probeUi.budget.periodDays}天
@@ -469,7 +478,7 @@ export function GlassProbeTargetDrawer({
           </div>
           <label className="row probe-enable-toggle">
             <input type="checkbox" checked={dualProtocol} disabled={editingDisabled || scope === "node"}
-              onChange={(event) => { setDualProtocol(event.target.checked); setTrialResult(undefined) }} />
+              onChange={(event) => { setDualProtocol(event.target.checked) }} />
             {uiConfig.probeUi.dualToggle}
           </label>
           <p className="muted">{uiConfig.probeUi.dualHint}
@@ -609,9 +618,8 @@ export function GlassProbeTargetDrawer({
                           }))
                         }
                       >
-                        <option value={500}>500ms</option>
-                        <option value={800}>800ms</option>
-                        <option value={1000}>1000ms</option>
+                        {uiConfig.probeUi.timeoutOptionsMs.map((value) =>
+                          <option key={value} value={value}>{value}ms</option>)}
                       </select>
                     </div>
                     {err && <p className="probe-inline-err">{err}</p>}
@@ -623,17 +631,18 @@ export function GlassProbeTargetDrawer({
         </div>
 
         {/* 3 秒即时对比测速结果区 */}
-        {trialResult && (
-          <div className="subcard stack probe-trial-panel">
+        {(trialResult ? [trialResult] : fleetTrials).map((trialResult) => (
+          <div className="subcard stack probe-trial-panel" key={trialResult.nodeId}>
             <div className="row between">
               <strong className="row">
                 <Sparkles size={14} />
-                即时测速 vs 24h 基线对比
+                {nodes.find((item) => item.id === trialResult.nodeId)?.name} · 即时测速 vs 24h 基线对比
               </strong>
               <GlassPill tone={trialResult.partial ? "warn" : "good"}>
                 {trialResult.partial ? "3s 截止 · 部分完成" : `${trialResult.rounds} 轮完成`}
               </GlassPill>
             </div>
+            {trialResult.error && <p className="muted" role="status">{trialResult.error}</p>}
             <div className="stack probe-trial-rows">
               {trialResult.rows.map((r) => {
                 const meta = recommendationMeta(r.recommendation)
@@ -664,7 +673,9 @@ export function GlassProbeTargetDrawer({
                       {r.baseline?.rttAvg != null && (
                         <span className="muted mono">旧 {Math.round(r.baseline.rttAvg)}ms</span>
                       )}
-                      {deltaSign && <GlassPill tone={deltaTone}>Δ {deltaSign}</GlassPill>}
+                      <GlassPill tone={deltaTone}>{uiConfig.probeUi.deltaRtt} {deltaSign || "—"}</GlassPill>
+                      <GlassPill>{uiConfig.probeUi.deltaJitter} {r.deltaJitterMs == null ? "—" : r.deltaJitterMs.toFixed(1) + "ms"}</GlassPill>
+                      <GlassPill>{uiConfig.probeUi.deltaLoss} {r.deltaLossPp == null ? "—" : r.deltaLossPp.toFixed(1) + "%"}</GlassPill>
                       <GlassPill tone={meta.tone}>{meta.label}</GlassPill>
                     </div>
                   </div>
@@ -672,7 +683,7 @@ export function GlassProbeTargetDrawer({
               })}
             </div>
           </div>
-        )}
+        ))}
       </div>
     </GlassDrawer>
   )
@@ -709,8 +720,11 @@ export function AgentDeployModal({
   const [deploying, setDeploying] = useState(false)
 
   const nameById = useMemo(() => new Map(nodes.map((n) => [n.id, n.name])), [nodes])
+  const planGen = useRef(0)
+  const initialKey = JSON.stringify(initialNodeIds ?? [])
 
   async function loadPlan() {
+    const gen = ++planGen.current
     setLoadingPlan(true)
     setPlanErr("")
     try {
@@ -718,19 +732,21 @@ export function AgentDeployModal({
         ? initialNodeIds
         : nodes.filter((n) => Boolean(n.host)).map((n) => n.id)
       const p = await api.planAgentDeploy({ nodeIds: targetIds, telemetryOnly: true })
+      if (gen !== planGen.current) return
       setPlan(p)
       setSelectedIds(p.rows.filter((r) => r.eligible && r.action !== "skip").map((r) => r.nodeId))
     } catch (err) {
-      setPlanErr(errorMessage(err))
+      if (gen === planGen.current) setPlanErr(errorMessage(err))
     } finally {
-      setLoadingPlan(false)
+      if (gen === planGen.current) setLoadingPlan(false)
     }
   }
 
   useEffect(() => {
     if (!open || activeJob) return
     void loadPlan()
-  }, [open])
+    return () => { planGen.current++ }
+  }, [open, initialKey])
 
   // 订阅实时部署进度事件并在终态前同步快照
   useEffect(() => {

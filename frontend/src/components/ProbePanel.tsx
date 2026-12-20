@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react"
 import { ArrowRight, Copy, RefreshCw, Route } from "lucide-react"
 import { uiConfig } from "../config/uiConfig"
-import { useApp } from "../context/AppContext"
+import { useApp, useResource } from "../context/AppContext"
 import { useNodeFrame } from "../context/nodeFrameStore"
 import { api } from "../services/api"
-import type { Carrier, ManagedNode, ProbeFrame, WindowId } from "../types/ipc"
+import type { Carrier, ManagedNode, ProbeProto, WindowId } from "../types/ipc"
 import { errorMessage, formatRtt } from "../utils/format"
-import { isProbeNode } from "../utils/probePresentation"
+import { collapseTrailingHops, isProbeNode, protocolFrame, recommendedLines } from "../utils/probePresentation"
 import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill, GlassSegmented } from "./glass"
 import { GlassProbeComparisonChart } from "./glass/Charts"
 import "./probe-panel.css"
@@ -33,35 +33,36 @@ function LinkStages({ node }: { node: ManagedNode }) {
 function ProbeComparison({ windowId, onWindowChange }: { windowId: WindowId; onWindowChange: (window: WindowId) => void }) {
   const { nodes, config, frameStore, automatic, windowVisible } = useApp()
   const [carrier, setCarrier] = useState<Carrier>("ct")
-  const [rows, setRows] = useState<{ node: ManagedNode; frame: ProbeFrame }[]>([])
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState("")
-  const generation = useRef(0)
+  const [proto, setProto] = useState<ProbeProto | "primary">("primary")
   const text = uiConfig.probeUi
   const ids = nodes.filter((node) => node.host && isProbeNode(config.probePolicy, node.id))
   const nodeKey = JSON.stringify([config.probePolicy.revision, ids.map((node) => [node.id, node.name, node.host, node.servicePort])])
-  const refresh = useCallback(async () => {
-    const current = ++generation.current
-    setLoading(true)
-    setError("")
-    const links = frameStore.links(ids.map((node) => node.id), () => current !== generation.current)
-    const results = await Promise.allSettled(ids.map(async (node) => {
-      const frame = await api.fetchProbeHistory({ query: { nodeId: node.id, window: windowId, mode: "sync",
-        plotWidthPx: uiConfig.probeUi.comparePlotWidth, requestId: `compare-${current}-${node.id}` } })
-      return { node, frame }
+  const subscribe = useCallback((listener: () => void) => {
+    const stops = ids.map(node => frameStore.subscribe(node.id, listener))
+    return () => stops.forEach(stop => stop())
+  }, [frameStore, nodeKey])
+  useSyncExternalStore(subscribe, () => ids.map(node => frameStore.get(node.id).version).join(","))
+  const { loading, error, reload: refresh } = useResource(async () => {
+    await Promise.all(ids.map(async (node) => {
+      if (!frameStore.get(node.id).probe[windowId]) {
+        await frameStore.history(node.id, windowId, "probe", "cacheOnly", text.comparePlotWidth)
+      }
+      const entry = frameStore.get(node.id).probe[windowId]
+      if (!entry || Date.now() - entry.syncedAt >= uiConfig.monitoring.probeSyncMs) {
+        await frameStore.history(node.id, windowId, "probe", "sync", text.comparePlotWidth)
+      }
     }))
-    await links
-    if (generation.current !== current) return
-    setRows(results.flatMap((result) => result.status === "fulfilled" && result.value ? [result.value] : []))
-    const failure = results.find((result) => result.status === "rejected")
-    if (failure?.status === "rejected") setError(errorMessage(failure.reason))
-    setLoading(false)
-  }, [nodeKey, windowId, frameStore])
-  useEffect(() => {
-    setRows([])
-    void refresh()
-    return () => { generation.current++ }
-  }, [refresh])
+    await frameStore.links(ids.filter((node) => !frameStore.get(node.id).localLinkLatency).map((node) => node.id))
+  }, [nodeKey, windowId], { localOnly: true, cacheKey: "comparison:" + nodeKey + windowId })
+  const lastWindow = useRef(windowId)
+  const rowsFor = (window: WindowId) => ids.flatMap((node) => {
+    const frame = frameStore.get(node.id).probe[window]?.frame
+    return frame ? [{ node, frame: proto === "primary" ? frame : protocolFrame(frame, proto) }] : []
+  })
+  const current = rowsFor(windowId)
+  const rows = current.length ? current : rowsFor(lastWindow.current)
+  useEffect(() => { if (current.length) lastWindow.current = windowId }, [windowId, current.length])
+  const recommended = recommendedLines(rows)
   useEffect(() => {
     if (!automatic || !windowVisible || loading) return
     const timer = window.setTimeout(() => void refresh(), uiConfig.monitoring.probeSyncMs)
@@ -71,10 +72,25 @@ function ProbeComparison({ windowId, onWindowChange }: { windowId: WindowId; onW
     <div className="toolbar between">
       <GlassSegmented<Carrier> aria-label={text.routeAria} value={carrier} onChange={setCarrier} options={text.carriers} />
       <GlassSegmented<WindowId> aria-label={text.compareTitle} value={windowId} onChange={onWindowChange} options={text.windows} />
+      <GlassSegmented<ProbeProto | "primary"> aria-label={text.protocol} value={proto} onChange={setProto}
+        options={[{ value: "primary", label: text.primaryProtocol }, ...text.protocolViews.filter((item) => item.value !== "both") as {value: ProbeProto; label: string}[]]} />
       <GlassButton loading={loading} onClick={() => void refresh()}><RefreshCw size={14} />{text.refresh}</GlassButton>
     </div>
     {error && <GlassNoticeBanner message={error} onRetry={() => void refresh()} />}
     {rows.length ? <>
+      <GlassCard className="probe-matrix-scroll"><table className="probe-matrix">
+        <thead><tr><th>{text.current}</th>{text.carriers.map((item) => <th key={item.value}>{item.label}</th>)}<th>{text.local}</th><th>{text.tunnel}</th></tr></thead>
+        <tbody>{rows.map(({ node, frame }) => <tr key={node.id}><th>{node.name}</th>
+          {text.carriers.map(({ value, label }) => <td key={value} data-label={label} data-best={recommended[value] === node.id || undefined}>
+            {formatRtt(frame.carriers[value].sample?.rttAvg)}
+            {recommended[value] === node.id && <small>{text.recommended}</small>}
+            <small>{frame.carriers[value].score == null ? "—" : `${frame.carriers[value].score}${text.scoreUnit}`}</small>
+          </td>)}
+          <td data-label={text.local}>{frameStore.get(node.id).localLinkLatency?.directBypassVerified
+            ? formatRtt(frameStore.get(node.id).localLinkLatency?.tcpHandshakeMs) : text.localPending}</td>
+          <td data-label={text.tunnel}>{formatRtt(frameStore.get(node.id).cached?.overview?.wgRttMs)}</td>
+        </tr>)}</tbody>
+      </table></GlassCard>
       <GlassProbeComparisonChart rows={rows} carrier={carrier} />
       <div className="probe-comparison-cards">
         {rows.map(({ node, frame }) => {
@@ -98,28 +114,35 @@ function ProbeComparison({ windowId, onWindowChange }: { windowId: WindowId; onW
 }
 
 function RouteTrace({ node }: { node: ManagedNode }) {
-  const { toast } = useApp()
+  const { toast, viewCache } = useApp()
   const text = uiConfig.probeUi
   const [carrier, setCarrier] = useState<Carrier>("ct")
   const [result, setResult] = useState<TraceResult>()
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState("")
   const generation = useRef(0)
+  const cacheKey = "route:" + JSON.stringify([node.id, node.host, node.sshPort, carrier])
   useEffect(() => {
     generation.current++
-    setResult(undefined)
+    setResult(viewCache.get<TraceResult>(cacheKey).data)
     setLoading(false)
     setError("")
     return () => { generation.current++ }
-  }, [node.id, carrier])
+  }, [cacheKey, viewCache])
   async function trace() {
     const current = ++generation.current
     setLoading(true)
-    setResult(undefined)
     setError("")
     try {
-      const response = await api.runBidirectionalRouteTrace({ nodeId: node.id, carrier })
-      if (generation.current === current) setResult(response)
+      const outboundKey = "route-outbound:" + JSON.stringify([node.id, node.host, node.sshPort])
+      const outbound = viewCache.get<TraceResult["outbound"]>(outboundKey)
+      const reuse = !!outbound.data && Date.now() - outbound.updatedAt < text.routeCacheMs
+      const response = await api.runBidirectionalRouteTrace({ nodeId: node.id, carrier, skipLocalOutbound: reuse })
+      if (generation.current === current) {
+        setResult(response)
+        viewCache.set(cacheKey, response)
+        if (!response.outboundReused) viewCache.set(outboundKey, response.outbound)
+      }
     } catch (err) {
       if (generation.current === current) setError(errorMessage(err))
     } finally {
@@ -146,12 +169,16 @@ function RouteTrace({ node }: { node: ManagedNode }) {
         {side === result.outbound && <GlassPill tone={side.tunDetected === false ? "good" : "warn"}>
           {side.tunDetected == null ? text.routeUnknown : side.tunDetected ? text.tun : text.physical}
         </GlassPill>}
+        {side === result.outbound && result.outboundReused && <GlassPill>{text.routeReused}</GlassPill>}
         {side.note && <p className="muted">{side.note}</p>}
         <ol className="probe-route-hops">
-          {side.hops.map((hop) => <li key={hop.hop}>
+          {collapseTrailingHops(side.hops).hops.map((hop) => <li key={hop.hop}>
             <b>{hop.hop}</b><span><code>{hop.ip ?? text.unknownHop}</code>{hop.label && <small>{hop.label}</small>}</span>
             <span>{formatRtt(hop.rttMs)}</span>
           </li>)}
+          {collapseTrailingHops(side.hops).trailing && <li className="muted">
+            {collapseTrailingHops(side.hops).trailing!.from}–{collapseTrailingHops(side.hops).trailing!.to} {text.trailingHops}
+          </li>}
         </ol>
       </GlassCard>)}
     </div> : <GlassEmptyState title={text.routePending} icon={Route} />}

@@ -36,7 +36,8 @@ import SetupWizardModal from "../components/SetupWizardModal"
 import RemotePanelModal from "../components/RemotePanelModal"
 import { accents, uiConfig } from "../config/uiConfig"
 import { errorMessage } from "../utils/format"
-import { RefreshContext } from "./resources"
+import { RefreshContext, ViewCacheContext } from "./resources"
+import { ViewCache } from "./viewCache"
 import { NodeFrameStore, useNodeFrame } from "./nodeFrameStore"
 export { useResource } from "./resources"
 
@@ -69,11 +70,10 @@ interface Session {
 }
 
 async function loadSession(preferences?: Preferences): Promise<Session> {
-  const [meta, constants, saved, telemetryCache] = await Promise.all([
+  const [meta, constants, saved] = await Promise.all([
     api.getAppMeta(),
     api.domainGetConstants(),
     api.loadConfig(),
-    api.loadTelemetryCache().catch(() => ({ generation: 0, version: 2, updatedAtMs: 0, cacheBytes: 0, nodes: {} })),
   ])
   const pool = await api.domainNormalizePool({ config: saved })
   const config = { ...saved, ...preferences }
@@ -81,7 +81,7 @@ async function loadSession(preferences?: Preferences): Promise<Session> {
     config.pollIntervalSec =
       uiConfig.timing.pollIntervalOptionsSec.find((sec) => sec === constants.defaultConfig.pollIntervalSec) ?? 0
   }
-  return { meta, constants, config, pool, telemetryCache }
+  return { meta, constants, config, pool, telemetryCache: { generation: 0, version: 2, updatedAtMs: 0, cacheBytes: 0, nodes: {} } }
 }
 
 function appearance(config: AppConfig): Preferences {
@@ -239,6 +239,20 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     }
   }
   const [frameStore] = useState(() => new NodeFrameStore(session.telemetryCache))
+  const [viewCache] = useState(() => new ViewCache())
+  useEffect(() => { void frameStore.reload(true).catch(() => undefined) }, [frameStore])
+  const bindingKeys = new Map(nodes.map((item) => [item.id,
+    JSON.stringify([item.host, item.sshPort, item.sshUser, item.sshKeyPath])]))
+  const previousBindings = useRef(bindingKeys)
+  const bindingsKey = JSON.stringify([...bindingKeys])
+  useEffect(() => {
+    const changed = [...previousBindings.current].filter(([id, key]) => bindingKeys.get(id) !== key)
+    if (changed.length) {
+      viewCache.clear()
+      changed.forEach(([id]) => frameStore.forgetBinding(id))
+    }
+    previousBindings.current = bindingKeys
+  }, [bindingsKey, frameStore, viewCache])
   const [overviewMode, setOverviewMode] = useState<"detail" | "fleet" | "probe" | "mesh">("detail")
   const monitoring = config.monitoring ?? constants.defaultConfig.monitoring
   const fleet = page === "overview" && overviewMode === "fleet"
@@ -264,9 +278,10 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   const [cleared, setCleared] = useState<{ target: string | null; at: number }>()
   const clearTelemetryCache = useCallback(async (target: string | null = null) => {
     const result = await frameStore.clear(target, nodes.map((item) => item.id))
+    viewCache.clear()
     setCleared({ target, at: Date.now() })
     return result
-  }, [frameStore, nodes])
+  }, [frameStore, nodes, viewCache])
 
   const subscription = useRef(0)
   useEffect(() => {
@@ -275,13 +290,15 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     void api.setTelemetrySubscription({ nodeId: nodeId ?? null, page: target, generation }).catch(() => undefined)
   }, [page, overviewMode, nodeId])
 
+  const activeOverviewMode = useRef(overviewMode)
+  activeOverviewMode.current = overviewMode
   // Active polling is independent of idle work. Manual refresh bypasses C1.
   useLayoutEffect(() => {
     if (!node?.host || !nodeId || switching || !windowVisible) return
     frameStore.focus(nodeId)
     const read = (force: boolean) => frameStore.poll(nodeId, false, force)
     const manual = async (force: boolean) => {
-      if (force) await read(true)
+      if (force) await Promise.all([read(true), frameStore.link(nodeId, activeOverviewMode.current === "probe" ? true : undefined, true)])
     }
     readers.add(manual)
     const first = window.setTimeout(() => void read(false), limits.switchDebounceMs)
@@ -457,6 +474,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   }
   const clearAuditIntent = useCallback(() => setAuditIntent(undefined), [])
   const clearUsersSearchPrefill = useCallback(() => setUsersSearchPrefill(""), [])
+  const clearExportTarget = useCallback(() => setExportTarget(undefined), [])
   function openExporter(nodeId: string, tag: string, publicKey?: string) {
     setExportTarget({ nodeId, tag, publicKey })
     navigate("exporter")
@@ -470,6 +488,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     setShare({ node, inbound, user, tab })
   }
   return {
+    viewCache,
     meta,
     config,
     saveMemberConfig,
@@ -480,6 +499,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     reloadConfig,
     changePrimary,
     exportTarget,
+    clearExportTarget,
     openExporter,
     nodes,
     node,
@@ -573,7 +593,7 @@ interface SessionProps {
 function ActiveSession({ session, switchMode, children }: SessionProps) {
   const { overlays, ...state } = useSessionState(session, switchMode)
   return (
-    <AppContext.Provider value={state}>
+    <ViewCacheContext.Provider value={state.viewCache}><AppContext.Provider value={state}>
       {children}
       {overlays}
       {state.switching && (
@@ -582,7 +602,7 @@ function ActiveSession({ session, switchMode, children }: SessionProps) {
           正在切换模式…
         </div>
       )}
-    </AppContext.Provider>
+    </AppContext.Provider></ViewCacheContext.Provider>
   )
 }
 

@@ -187,7 +187,7 @@ mod tests {
             let mut tail = content.as_str();
             for expected in [
                 "IP-CIDR,192.0.2.1/32,DIRECT,no-resolve",
-                "IP-CIDR,198.51.100.10/32,🔧 运维通道,no-resolve",
+                "IP-CIDR,198.51.100.10/32,DIRECT,no-resolve",
                 "RULE-SET,private_domain,DIRECT",
                 "RULE-SET,private_ip,DIRECT,no-resolve",
                 "deny.example.com,REJECT",

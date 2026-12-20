@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react"
+import { useContext, useEffect, useMemo, useState } from "react"
 import {
   Braces,
   CheckCheck,
@@ -12,8 +12,9 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from "lucide-react"
-import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill } from "../components/glass"
+import { GlassButton, GlassCard, GlassDrawer, GlassEmptyState, GlassNoticeBanner, GlassPill } from "../components/glass"
 import { useAction, useApp } from "../context/AppContext"
+import { ViewCacheContext } from "../context/resources"
 import { uiConfig } from "../config/uiConfig"
 import type { ExportOptions, ManagedNode, ScenarioTemplate } from "../types/ipc"
 import { api } from "../services/api"
@@ -30,7 +31,10 @@ import {
   type Picked,
   type Selection,
 } from "./exportDraft"
+import { alignMember, moveSelection, optionsFromPreset, presetFromDraft, selectionFromPreset, validExportFilename } from "./exportWorkflow"
 import "./exporter.css"
+
+const text = uiConfig.exporter.text
 
 function suffix(format: ExportOptions["format"]) {
   return format === "bettbox_js" ? ".js" : ".yaml"
@@ -40,10 +44,12 @@ function EndpointPicker({
   entry,
   choice,
   change,
+  move,
 }: {
   entry: Endpoint
   choice?: Picked
   change: (value?: Picked) => void
+  move: (direction: number) => void
 }) {
   const { node, inbound, label } = entry
   const keyRequired = usesReality(inbound) && !inboundPublicKey(node, inbound)
@@ -82,6 +88,25 @@ function EndpointPicker({
           </select>
         )}
       </div>
+      {choice && <div className="toolbar">
+        {choice.role === "landing" && (
+          <select
+            aria-label={label + text.access}
+            value={choice.access ?? "inherit"}
+            onChange={event => change({
+              ...choice,
+              access: event.target.value === "inherit" ? undefined : event.target.value as "direct" | "chained",
+            })}
+          >
+            <option value="inherit">{text.inheritAccess}</option>
+            <option value="direct">{text.direct}</option>
+            <option value="chained">{text.chained}</option>
+          </select>
+        )}
+        <GlassButton aria-label={label + " " + text.up} onClick={() => move(-1)}>{text.up}</GlassButton>
+        <GlassButton aria-label={label + " " + text.down} onClick={() => move(1)}>{text.down}</GlassButton>
+        {choice.member && !inbound.usersDetail.some(user => memberId(user) === choice.member && user.enabled !== false) && <span className="warning">{text.missingMember}{choice.member}</span>}
+      </div>}
       {choice && keyRequired && (
         <label className="form-field">
           当前入站的 Reality 公钥
@@ -114,14 +139,30 @@ export default function ExporterView() {
 }
 
 function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
-  const { node, constants, config, exportTarget, navigate, toast, meta } = useApp()
+  const { node, constants, config, exportTarget, clearExportTarget, navigate, toast, meta, reloadConfig } = useApp()
   const { busy, run } = useAction()
-  const { results, syncing, sync } = useProtocols(sources)
-  const [options, setOptions] = useState(constants.defaultExportOptions)
-  const [filename, setFilename] = useState(uiConfig.exporter.baseName + suffix(options.format))
-  const [selected, setSelected] = useState<Selection>()
+  const { results, syncing, refreshing, sync } = useProtocols(sources)
+  const viewCache = useContext(ViewCacheContext)
+  const remembered = viewCache?.get<{ options: ExportOptions; filename: string; selected?: Selection }>("export-draft").data
+  const [options, setOptions] = useState(remembered?.options ?? constants.defaultExportOptions)
+  const [filename, setFilename] = useState(remembered?.filename ?? uiConfig.exporter.baseName + suffix(options.format))
+  const [selected, setSelected] = useState<Selection | undefined>(remembered?.selected)
+  useEffect(() => { viewCache?.set("export-draft", { options, filename, selected }) }, [viewCache, options, filename, selected])
+  const [presetId, setPresetId] = useState("")
+  const [presetName, setPresetName] = useState("")
+  const [batchOpen, setBatchOpen] = useState(false)
+  const [batchMembers, setBatchMembers] = useState<string[]>([])
+  const [batchTemplate, setBatchTemplate] = useState(uiConfig.exporter.batchFilename)
+  const [batchResults, setBatchResults] = useState<{ filename: string; path?: string; error?: string }[]>([])
   const [initialNode] = useState(node?.id)
   const entries = useMemo(() => sources.flatMap((item) => results.get(item.id)?.entries ?? []), [results, sources])
+  useEffect(() => {
+    if (!exportTarget) return
+    const matched = entries.find((entry) => entry.node.id === exportTarget.nodeId && entry.inbound.tag === exportTarget.tag)
+    if (!matched) return
+    setSelected({ [matched.id]: { ...initialChoice(matched), publicKey: exportTarget.publicKey } })
+    clearExportTarget()
+  }, [exportTarget, entries, clearExportTarget])
   const failures = Array.from(results.values()).flatMap((item) => (item.error ? [item.error] : []))
   const choices = useMemo<Selection>(() => {
     if (selected) return selected
@@ -130,7 +171,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
       : (entries.find((entry) => entry.node.id === initialNode && ready(entry)) ?? entries.find(ready))
     return first ? { [first.id]: { ...initialChoice(first), publicKey: exportTarget?.publicKey } } : {}
   }, [selected, entries, initialNode, exportTarget])
-  const stale = Object.keys(choices).filter((id) => !entries.some((entry) => entry.id === id))
+  const stale = syncing ? [] : Object.keys(choices).filter((id) => !entries.some((entry) => entry.id === id))
   const draft = useMemo(
     () =>
       syncing
@@ -143,16 +184,41 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           ),
     [syncing, entries, choices, options, sources],
   )
-  const { preview, error, retry } = usePreview(draft)
+  const { preview, previousPreview, error, retry } = usePreview(draft)
   const { format } = options
   const standalone = format === "standalone_yaml"
   const hybrid = format === "all_platform_yaml"
   const subscriptions = config.providerAccounts.filter((item) => item.subscriptionUrl)
-  const validFilename =
-    /^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(filename) &&
-    !filename.includes("..") &&
-    filename.endsWith(suffix(format))
+  const validFilename = validExportFilename(filename, suffix(format))
   const warnings = preview ? [...preview.validation.warnings, ...(preview.lint?.warnings ?? [])] : []
+  const members = [...new Set(entries.flatMap(entry => entry.inbound.usersDetail.filter(user => user.enabled !== false).map(memberId)).filter(Boolean))]
+  const gateways = Array.from(results.values()).flatMap(item => item.gateway ? [item.gateway] : [])
+  async function savePreset(remove = false) {
+    if (!remove && !presetName.trim()) return
+    const id = presetId || crypto.randomUUID()
+    const presets = config.exportPresets.filter(item => item.id !== id)
+    if (!remove) presets.push({ ...config.exportPresets.find(item => item.id === id), ...presetFromDraft(id, presetName.trim(), filename, options, choices) })
+    await api.saveExportPresets({ presets })
+    await reloadConfig()
+    setPresetId(remove ? "" : id)
+    if (remove) setPresetName("")
+    toast(remove ? text.planDeleted : text.planSaved)
+  }
+  async function exportBatch() {
+    const invalid: typeof batchResults = []
+    const items = batchMembers.flatMap(member => {
+      const current = createDraft(entries, alignMember(choices, member), options, sources.map(item => item.host))
+      const name = batchTemplate.replaceAll("{member}", member).replaceAll("{device}", options.devicePreset) + suffix(format)
+      if (!current.request || !validExportFilename(name, suffix(format))) {
+        invalid.push({ filename: name, error: current.problem || text.invalidTemplate })
+        return []
+      }
+      return [{ filename: name, ...current.request }]
+    })
+    if (new Set(items.map(item => item.filename.toLowerCase())).size !== items.length) throw new Error(text.duplicateNames)
+    setBatchResults([...invalid, ...await api.saveExportBatch({ items })])
+  }
+
   function update(patch: Partial<ExportOptions>) {
     if (patch.format && patch.format !== format)
       setFilename(
@@ -215,14 +281,24 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
   }
   return (
     <div className="fill-view exporter">
+      <div className="toolbar export-presets">
+        <label>{text.savedPlans}<select value={presetId} onChange={event => {
+          const preset = config.exportPresets.find(item => item.id === event.target.value)
+          setPresetId(event.target.value)
+          if (preset) { setPresetName(preset.name); setFilename(preset.filename); setOptions(optionsFromPreset(preset, constants.defaultExportOptions)); setSelected(selectionFromPreset(preset, entries)) }
+        }}><option value="">{text.newPlan}</option>{config.exportPresets.map(preset => <option key={preset.id} value={preset.id}>{preset.name}</option>)}</select></label>
+        <label>{text.planName}<input value={presetName} onChange={event => setPresetName(event.target.value)} /></label>
+        <GlassButton disabled={!presetName.trim() || !!busy} onClick={() => void run("preset", () => savePreset())}>{presetId ? text.updatePlan : text.savePlan}</GlassButton>
+        <GlassButton disabled={!presetId || !!busy} onClick={() => void run("preset", () => savePreset(true))}>{text.deletePlan}</GlassButton>
+      </div>
       <div className="toolbar export-templates">
         <GlassButton
           variant="primary"
-          loading={syncing}
+          loading={refreshing}
           disabled={!sources.length}
           onClick={() => {
             setSelected(choices)
-            void sync(true)
+            void sync()
           }}
         >
           <RefreshCw size={15} />
@@ -246,7 +322,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
         ))}
       </div>
       {!syncing && failures.length > 0 && (
-        <GlassNoticeBanner message={"部分节点未就绪 · " + failures.join("；")} onRetry={() => void sync(false)} />
+        <GlassNoticeBanner message={"部分节点未就绪 · " + failures.join("；")} onRetry={() => void sync()} />
       )}
       <div className="export-columns">
         <GlassCard className="stack export-options">
@@ -269,6 +345,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
                 <option value="bettbox_js">Bettbox 覆写 · .js</option>
               </select>
             </label>
+            <label>{text.device}<select value={options.devicePreset} onChange={event => update({ devicePreset: event.target.value })}>{uiConfig.exporter.devicePresets.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}</select></label>
             {standalone ? (
               <label>
                 布局
@@ -281,19 +358,18 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
                   <option value="dual_landing">双落地分流</option>
                 </select>
               </label>
-            ) : (
+            ) : null}
               <label>
                 落地接入
                 <select
                   value={options.landingAccessMode}
                   onChange={(event) => update({ landingAccessMode: event.target.value })}
                 >
-                  <option value="direct">直连</option>
-                  <option value="chained">链式</option>
+                  <option value="direct">{text.direct}</option>
+                  <option value="chained">{text.chained}</option>
                   <option value="direct_with_chain_backup">直连 + 链式备用</option>
                 </select>
               </label>
-            )}
             <label>
               规则集镜像
               <select
@@ -389,13 +465,16 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
               移除失效项
             </GlassButton>
           )}
+          <label>{text.alignMember}<select value="" onChange={event => { if (event.target.value) setSelected(alignMember(choices, event.target.value)) }}><option value="">{text.chooseMember}</option>{members.map(member => <option key={member}>{member}</option>)}</select></label>
+          {!!gateways.length && <details><summary>{text.gateways} · {gateways.length}</summary>{gateways.join(" · ")}</details>}
           <div className="export-list">
-            {entries.map((entry) => (
+            {[...Object.keys(choices).flatMap(id => entries.find(entry => entry.id === id) ?? []), ...entries.filter(entry => !choices[entry.id])].map((entry) => (
               <EndpointPicker
                 key={entry.id}
                 entry={entry}
                 choice={choices[entry.id]}
                 change={(value) => changeEntry(entry.id, value)}
+                move={direction => setSelected(moveSelection(choices, entry.id, direction))}
               />
             ))}
           </div>
@@ -464,10 +543,11 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           {!validFilename && (
             <GlassNoticeBanner
               tone="warn"
-              message={"请使用字母、数字、短横线或下划线命名，以 " + suffix(format) + " 结尾"}
+              message={text.invalidFilename + suffix(format) + " 结尾"}
             />
           )}
           <div className="toolbar export-actions">
+            <GlassButton disabled={!Object.keys(choices).length} onClick={() => { setBatchOpen(true); setBatchResults([]) }}>{text.batch}</GlassButton>
             <GlassButton
               variant="primary"
               disabled={!preview || !!busy}
@@ -509,14 +589,14 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           {warnings.map((warning) => (
             <GlassNoticeBanner key={warning} message={warning} tone="warn" />
           ))}
-          {preview ? (
+          {preview || previousPreview ? (
             <textarea
               className="export-code"
               aria-label="成品预览"
               spellCheck={false}
               readOnly
               wrap="off"
-              value={preview.content}
+              value={(preview ?? previousPreview)!.content}
             />
           ) : (
             <div className="export-code export-idle">
@@ -528,6 +608,15 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           )}
         </GlassCard>
       </div>
+      <GlassDrawer mode="sheet" open={batchOpen} title={text.batch} onClose={() => setBatchOpen(false)}>
+        <div className="stack">
+          <label>{text.filenameTemplate}<input value={batchTemplate} onChange={event => setBatchTemplate(event.target.value)} /><span className="muted">{text.templateHelp}</span></label>
+          <label>{text.device}<select value={options.devicePreset} onChange={event => update({ devicePreset: event.target.value })}>{uiConfig.exporter.devicePresets.map(preset => <option key={preset.id} value={preset.id}>{preset.label}</option>)}</select></label>
+          {members.map(member => <label className="check-row" key={member}><input type="checkbox" checked={batchMembers.includes(member)} onChange={event => setBatchMembers(previous => event.target.checked ? [...previous, member] : previous.filter(item => item !== member))} />{member}</label>)}
+          <GlassButton disabled={!batchMembers.length || !!busy} loading={busy === "batch"} onClick={() => void run("batch", exportBatch)}>{text.generateSave}</GlassButton>
+          {batchResults.map((result, index) => <GlassNoticeBanner key={`${result.filename}-${index}`} tone={result.error ? "danger" : "good"} message={result.filename + " · " + (result.error || text.saved)} />)}
+        </div>
+      </GlassDrawer>
     </div>
   )
 }

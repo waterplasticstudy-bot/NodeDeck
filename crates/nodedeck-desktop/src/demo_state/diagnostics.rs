@@ -23,6 +23,7 @@ impl DemoState {
         &self,
         node_id: &str,
         carrier: Carrier,
+        skip_local_outbound: bool,
     ) -> Result<BidirectionalRouteTrace, CoreError> {
         let node = self.node_info(node_id)?;
         let targets = resolve_effective_targets(&self.config.probe_policy, node_id);
@@ -66,6 +67,7 @@ impl DemoState {
             carrier,
             endpoint: SocketAddr::new(dst, node.service_port).to_string(),
             outbound,
+            outbound_reused: skip_local_outbound,
             inbound,
         })
     }

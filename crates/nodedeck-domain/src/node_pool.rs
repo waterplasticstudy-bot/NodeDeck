@@ -280,15 +280,20 @@ pub fn find_presets_referencing_node(cfg: &AppConfig, node_id: &str) -> Vec<Stri
     if node_id.is_empty() {
         return Vec::new();
     }
-    let prefix = format!("{node_id}::");
+    let references = |key: &str| {
+        key == node_id || key.strip_prefix(node_id).is_some_and(|suffix| suffix.starts_with("::"))
+            || serde_json::from_str::<Vec<serde_json::Value>>(key).ok()
+                .and_then(|parts| parts.first().and_then(serde_json::Value::as_str).map(str::to_owned))
+                .is_some_and(|id| id == node_id)
+    };
     cfg.export_presets
         .iter()
         .filter(|p| {
-            p.node_keys.iter().any(|k| k.starts_with(&prefix))
-                || p.front_node_keys.iter().any(|k| k.starts_with(&prefix))
+            p.node_keys.iter().any(|k| references(k))
+                || p.front_node_keys.iter().any(|k| references(k))
                 || p.app_routes
                     .iter()
-                    .any(|r| r.landing_keys.iter().any(|k| k.starts_with(&prefix)))
+                    .any(|r| r.landing_keys.iter().any(|k| references(k)))
         })
         .map(|p| {
             if !p.name.is_empty() {

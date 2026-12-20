@@ -258,7 +258,15 @@
 .probe-storage-items b { color: var(--ink); font-weight: 600; }
 
 /* 目标配置抽屉与 3 秒测速对照表 */
-.probe-drawer-footer { width: 100%; gap: 8px; }
+.probe-drawer-footer {
+  display: grid;
+  width: 100%;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: calc(var(--gap) / 2);
+}
+.probe-drawer-footer > .row { display: contents; }
+.probe-drawer-footer .glass-btn { white-space: normal; min-width: 0; padding-inline: calc(var(--gap) / 2); }
+.probe-trial-panel .row { min-width: 0; flex-wrap: wrap; overflow-wrap: anywhere; }
 .probe-drawer-body { gap: 14px; }
 .probe-drawer-controls { gap: 10px; }
 .probe-budget-hint { font-size: var(--fs-caption); gap: 8px; flex-wrap: wrap; }

@@ -23,7 +23,7 @@ const steps = [
 ]
 
 export default function SetupWizardModal({ onClose }: { onClose: () => void }) {
-  const { node, meta, constants, reloadConfig, refresh, openExporter, confirm, toast } = useApp()
+  const { node, meta, constants, reloadConfig, refresh, openExporter, confirm, toast, viewCache } = useApp()
   const protocols = constants.protocols.filter((item) => item.id !== "wireguard")
   const [draft, setDraft] = useState(() => newProtocolDraft(protocols[0]!))
   const protocol = protocols.find((item) => item.id === draft.proto)!
@@ -98,6 +98,7 @@ export default function SetupWizardModal({ onClose }: { onClose: () => void }) {
     if (!inbound) throw new Error("入站已提交，暂未读到匹配的配置，请重试读取")
     applied.current = true
     setCreated(inbound)
+    viewCache.invalidatePrefix("protocols:")
     const saved = await reloadConfig()
     const pool = await api.domainNormalizePool({ config: saved })
     const latestNode = pool.nodes.find((item) => item.id === node.id) ?? node

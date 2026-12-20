@@ -34,6 +34,7 @@ import { Appearance, DemoSwitch, intervals } from "./components/Appearance"
 import { uiConfig } from "./config/uiConfig"
 import { errorMessage, formatRtt, formatTime, formatUptime, rttTone } from "./utils/format"
 import OverviewView from "./views/OverviewView"
+import { isWireguardGateway, wireguardSummary } from "./utils/fleetPresentation"
 import MihomoView from "./views/MihomoView"
 import SingboxView from "./views/SingboxView"
 import AuditView from "./views/AuditView"
@@ -98,6 +99,7 @@ function Navigation({ onMenu }: { onMenu: () => void }) {
   const overview = useOverview()
   const [tip, setTip] = useState<{ title: string; top: number }>()
   const active = overview.data?.singbox?.active ?? overview.data?.service?.status === "active"
+  const gateway = Boolean(node && isWireguardGateway(node, overview.data))
   function entry(id: Page, dock = false) {
     const { title, short, icon: Icon } = pages[id]
     function showTip(button: HTMLButtonElement) {
@@ -123,7 +125,7 @@ function Navigation({ onMenu }: { onMenu: () => void }) {
       >
         <Icon size={dock ? 20 : 18} />
         <span>{dock ? short : title}</span>
-        {!dock && id === "singbox" && overview.data && (
+        {!dock && id === "singbox" && overview.data && !gateway && (
           <i className="nav-status" data-tone={active && !overview.error ? "good" : "warn"} />
         )}
         {!dock && id === "overview" && (overview.error || overview.data) && (
@@ -310,6 +312,8 @@ function Header() {
   const overview = useOverview()
   const data = overview.data
   const active = data?.singbox?.active ?? data?.service?.status === "active"
+  const gateway = Boolean(node && isWireguardGateway(node, data))
+  const gatewayUp = gateway && wireguardSummary(data).present
   const rtt = data?.rpcMs ?? data?.sshLatencyMs ?? data?.rttMs
   return (
     <header className="page-head">
@@ -341,8 +345,8 @@ function Header() {
           <b className="truncate">{node?.name || "待选择节点"}</b>
         </span>
         <GlassPill
-          tone={overview.error ? "warn" : !data ? "neutral" : active ? "good" : "danger"}
-          pulse={!!active && !overview.error}
+          tone={overview.error ? "warn" : !data ? "neutral" : active || gatewayUp ? "good" : gateway ? "warn" : "danger"}
+          pulse={!!(active || gatewayUp) && !overview.error}
         >
           {overview.error
             ? "状态待更新"
@@ -350,9 +354,13 @@ function Header() {
               ? overview.loading
                 ? "正在连接"
                 : "未连接"
-              : active
-                ? "sing-box 运行中"
-                : "sing-box 已停止"}
+              : gateway
+                ? gatewayUp
+                  ? uiConfig.fleet.labels.gateway
+                  : uiConfig.fleet.labels.gatewayOffline
+                : active
+                  ? "sing-box 运行中"
+                  : "sing-box 已停止"}
         </GlassPill>
         <span className="row status-rtt" data-tone={rttTone(rtt)}>
           <Signal size={15} />

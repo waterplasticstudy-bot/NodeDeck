@@ -25,7 +25,8 @@ import {
   GlassPill,
   GlassSegmented,
 } from "../components/glass"
-import { useAction, useApp, useResource } from "../context/AppContext"
+import { useAction, useApp } from "../context/AppContext"
+import { useProtocolScan } from "../hooks/useProtocolScan"
 import { api } from "../services/api"
 import {
   assertOperationOk,
@@ -36,7 +37,7 @@ import {
 import type { InboundUser, JsonValue, NodeUsersResult, SingboxInbound } from "../types/ipc"
 import { useFreshMemberNodes } from "../hooks/useMemberAudit"
 import { memberPresence } from "../utils/members"
-import { errorMessage, formatBytes, formatTime } from "../utils/format"
+import { formatBytes, formatTime } from "../utils/format"
 import "./users.css"
 
 type Role = "all" | "vps" | "nat"
@@ -75,9 +76,7 @@ export default function UsersView() {
   const telemetryCache = useTelemetryCache(frameStore)
   const freshNodes = useFreshMemberNodes(telemetryCache)
   const { busy, run } = useAction()
-  const { data, error, loading, reload, setData } = useResource(() => api.scanAllNodesUsers(), [], {
-    paused: !!busy,
-  })
+  const { data, error, loading, reload, reloadNode } = useProtocolScan(!!busy)
   const [role, setRole] = useState<Role>("all")
   const [search, setSearch] = useState(usersSearchPrefill)
   const [targetKey, setTargetKey] = useState("")
@@ -130,26 +129,7 @@ export default function UsersView() {
   )
 
   async function retryNode(row: NodeUsersResult) {
-    await run(`retry-${row.nodeId}`, async () => {
-      try {
-        const config = await api.fetchSingboxConfig({ nodeId: row.nodeId })
-        const next = {
-          ...row,
-          ok: config.installed && config.inbounds.length > 0,
-          error: !config.installed
-            ? "节点尚未安装 sing-box"
-            : config.inbounds.length === 0
-              ? "节点尚未配置入站"
-              : null,
-          inbounds: config.inbounds,
-        }
-        setData((current) => current?.map((item) => (item.nodeId === row.nodeId ? next : item)))
-      } catch (reason) {
-        setData((current) =>
-          current?.map((item) => (item.nodeId === row.nodeId ? { ...item, error: errorMessage(reason) } : item)),
-        )
-      }
-    })
+    await run("retry-" + row.nodeId, () => reloadNode(row))
   }
 
   async function addMember() {
@@ -182,7 +162,7 @@ export default function UsersView() {
         assertOperationOk(result)
         setMemberName("")
         setCredential("")
-        await reload()
+        await reloadNode(target.row)
         return result
       },
       "成员已添加",
@@ -225,7 +205,7 @@ export default function UsersView() {
           },
           op,
         )
-        await reload()
+        await reloadNode(row)
         return result
       },
       `成员已${verb}`,

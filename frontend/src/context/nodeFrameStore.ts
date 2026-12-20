@@ -60,6 +60,7 @@ function appendSample(previous: TelemetrySample[], data: Overview, time: number)
 export class NodeFrameStore {
   private readonly entries = new Map<string, NodeFrame>()
   private readonly listeners = new Map<string, Set<Listener>>()
+  private readonly histories = new Map<string, { sync: boolean; promise: Promise<void> }>()
   private readonly requests = new Map<string, number>()
   private readonly lru = new Set<string>()
   private serial = 0
@@ -133,7 +134,7 @@ export class NodeFrameStore {
     const keepMembers = data.light && !data.memberLive && prev?.memberSampledAtMs
     const cached: CachedNodeTelemetry = {
       ...prev, nodeId: id, updatedAtMs: time, lastError: null, lastErrorAtMs: null,
-      overview: keepMembers ? { ...data, memberLive: prev.overview?.memberLive } : data,
+      overview: keepMembers ? { ...data, memberLive: prev.overview?.memberLive, auditSnapshot: prev.overview?.auditSnapshot } : data,
       sharing: keepMembers ? prev.sharing : data.sharingSummary,
       memberSampledAtMs: keepMembers ? prev.memberSampledAtMs : data.memberLive ? time : null,
       samples: appendSample(prev?.samples ?? [], data, time),
@@ -206,6 +207,23 @@ export class NodeFrameStore {
   }
 
   async history(id: string, window: WindowId, kind: Kind, mode: "cacheOnly" | "sync" | "reproject", width: number) {
+    const key = JSON.stringify([id, kind, window])
+    const pending = this.histories.get(key)
+    if (pending?.sync || (pending && mode !== "sync")) return pending.promise
+    const generation = this.cacheGeneration
+    const promise = (async () => {
+      if (pending) await pending.promise
+      if (generation === this.cacheGeneration) await this.readHistory(id, window, kind, mode, width)
+    })()
+    this.histories.set(key, { sync: mode === "sync", promise })
+    try {
+      await promise
+    } finally {
+      if (this.histories.get(key)?.promise === promise) this.histories.delete(key)
+    }
+  }
+
+  private async readHistory(id: string, window: WindowId, kind: Kind, mode: "cacheOnly" | "sync" | "reproject", width: number) {
     const current = this.get(id)
     const channel = kind + window
     const entry = current[kind][window]
@@ -240,10 +258,10 @@ export class NodeFrameStore {
     }
   }
 
-  async link(id: string, includeTcp?: boolean) {
+  async link(id: string, includeTcp?: boolean, forceRefresh = false) {
     const token = this.ticket(id, "link")
     try {
-      const link = await api.getLocalLinkLatency({ nodeId: id, includeTcp })
+      const link = await api.getLocalLinkLatency({ nodeId: id, includeTcp, forceRefresh })
       if (token.valid() && link.nodeId === id) this.update(id, { localLinkLatency: link })
     } catch {
       if (token.valid()) this.update(id, { localLinkLatency: undefined })
@@ -262,10 +280,11 @@ export class NodeFrameStore {
     } catch { /* Preserve the last good summary. */ }
   }
 
-  async reload() {
+  async reload(bootstrap = false) {
     const token = this.ticket("", "disk")
     const fresh = await api.loadTelemetryCache()
-    if (token.valid() && fresh.generation === this.remoteGeneration) {
+    if (token.valid() && (fresh.generation === this.remoteGeneration || bootstrap)) {
+      this.remoteGeneration = fresh.generation
       const nodes = { ...this.snapshot.nodes }
       for (const [id, cached] of Object.entries(fresh.nodes)) {
         const old = this.get(id)
@@ -274,13 +293,14 @@ export class NodeFrameStore {
           this.update(id, { cached, storageHealth: cached.storageHealth ?? old.storageHealth })
         }
       }
-      this.publish({ ...this.snapshot, nodes, cacheBytes: fresh.cacheBytes })
+      this.publish({ ...this.snapshot, generation: fresh.generation, nodes, cacheBytes: fresh.cacheBytes })
     }
     return fresh
   }
 
   invalidate(id: string, health?: StorageHealth | null) {
     this.cacheGeneration++
+    this.histories.clear()
     this.polling.clear()
     for (const key of this.entries.keys()) {
       if (this.get(key).syncing || this.get(key).loading) this.update(key, { syncing: undefined, loading: false })
@@ -296,11 +316,22 @@ export class NodeFrameStore {
     if (cached) this.publish({ ...this.snapshot, nodes: { ...this.snapshot.nodes, [id]: cached } })
   }
 
+  forgetBinding(id: string) {
+    this.invalidate(id)
+    this.entries.delete(id)
+    this.lru.delete(id)
+    const nodes = { ...this.snapshot.nodes }
+    delete nodes[id]
+    this.publish({ ...this.snapshot, nodes })
+    this.listeners.get(id)?.forEach((listener) => listener())
+  }
+
   async clear(target: string | null, ids: string[]) {
     const result = await api.clearTelemetryCache({ nodeId: target })
     if (result.generation < this.remoteGeneration) return result
     this.remoteGeneration = result.generation
     this.cacheGeneration++
+    this.histories.clear()
     this.polling.clear()
     for (const id of new Set([...this.entries.keys(), ...ids])) {
       const old = this.get(id)

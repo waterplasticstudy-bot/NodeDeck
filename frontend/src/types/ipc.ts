@@ -113,11 +113,11 @@ export interface IpcCommands {
   fetch_subscription_snapshot: Command<{ subUrl: string; useProxy: boolean }, Subscription>
   fetch_overview: Command<{ nodeId: string; light?: boolean; force?: boolean }, M.Overview>
   set_monitoring_config: Command<{ monitoring: M.MonitoringConfig }, M.AppConfig>
-  run_bidirectional_route_trace: Command<{ nodeId: string; carrier: M.Carrier }, M.BidirectionalRouteTrace>
+  run_bidirectional_route_trace: Command<{ nodeId: string; carrier: M.Carrier; skipLocalOutbound?: boolean }, M.BidirectionalRouteTrace>
   inspect_wireguard_mesh: Command<{ testNodeId?: string }, M.MeshNode[]>
   get_health_events: Command<void, M.HealthEvent[]>
   clear_health_events: Command<void, void>
-  get_local_link_latency: Command<{ nodeId: string; includeTcp?: boolean }, M.LocalLinkLatency>
+  get_local_link_latency: Command<{ nodeId: string; includeTcp?: boolean; forceRefresh?: boolean }, M.LocalLinkLatency>
   prune_remote_history: Command<{ nodeId: string; scope: "metrics" | "probes" | "all" }, M.PruneRemoteResult>
   load_telemetry_cache: Command<void, M.TelemetryCacheSnapshot>
   clear_telemetry_cache: Command<{ nodeId?: string | null }, M.TelemetryCacheSnapshot>
@@ -129,6 +129,7 @@ export interface IpcCommands {
   get_probe_targets: Command<{ nodeId: string; refresh: boolean }, M.TargetSnapshot>
   save_probe_targets: Command<{ request: M.SaveTargetsInput }, M.SaveTargetsResult>
   run_probe_now: Command<{ request: M.TrialInput }, M.TrialResult>
+  run_probe_trial_fleet: Command<{ request: M.TrialInput }, M.TrialResult[]>
   cancel_probe_trial: Command<{ clientRequestId: string }, { accepted: boolean }>
   plan_agent_deploy: Command<{ nodeIds: string[]; telemetryOnly: boolean }, M.DeployPlan>
   deploy_agents_v3: Command<{ request: M.DeployInput }, M.DeployJob>
@@ -140,7 +141,7 @@ export interface IpcCommands {
   fetch_nat_exits: Command<{ nodeId: string }, M.NatExits>
   switch_nat_exit: Command<{ nodeId: string; code: string }, M.NatExits>
   test_nat_exit_latency: Command<{ nodeId: string }, M.NatLatencyResult>
-  fetch_singbox_config: Command<{ nodeId: string }, M.SingboxConfig>
+  fetch_singbox_config: Command<{ nodeId: string; includeRaw?: boolean }, M.SingboxConfig>
   mutate_inbound: Command<{ nodeId: string; request: M.InboundMutateInput }, M.OperationResult>
   service_action: Command<{ nodeId: string; action: ServiceAction }, M.OperationResult>
   toggle_antichina: Command<{ nodeId: string; enable: boolean }, M.OperationResult & { antichina: boolean }>
@@ -163,6 +164,8 @@ export interface IpcCommands {
   tcp_ping_node: Command<{ host: string; port: number }, M.TcpPingResult>
   probe_ssh_quick_fill: Command<{ target: M.SshTarget }, M.SshQuickFillResult>
   launch_ssh_key_wizard: Command<{ target: M.SshTarget }, M.SshWizardResult>
+  save_export_presets: Command<{ presets: M.ExportPresetConfig[] }, M.AppConfig>
+  save_export_batch: Command<{ items: { filename: string; nodes: M.ExportNodeCtx[]; options: M.ExportOptions }[] }, { filename: string; path?: string; error?: string }[]>
   save_export_file: Command<{ filename: string; content: string }, string>
   open_exports_dir: Command<void, void>
   preflight_machine: Command<{ nodeId: string }, M.PreflightReport>

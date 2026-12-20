@@ -35,8 +35,8 @@ export function LinkPill({ link, name }: { link?: LocalLinkLatency; name: string
   if (!link || (link.sshRttMs == null && link.tcpHandshakeMs == null)) return null
   const info = [
     "本机 ⇄ " + name,
-    link.sshRttMs != null && "SSH 往返 " + formatRtt(link.sshRttMs) + "（3 次中位数）",
-    link.tcpHandshakeMs != null && "TCP 握手 " + formatRtt(link.tcpHandshakeMs) + "（3 次中位数）",
+    link.sshRttMs != null && "SSH 往返 " + formatRtt(link.sshRttMs) + uiConfig.probeUi.sampleCount(link.sshSamples),
+    link.tcpHandshakeMs != null && "TCP 握手 " + formatRtt(link.tcpHandshakeMs) + uiConfig.probeUi.sampleCount(link.tcpSamples),
     link.measuredAtSec && "采样于 " + formatTime(link.measuredAtSec * 1000),
     "本机到节点的接入延迟，三网曲线显示节点出向回程。",
   ].filter(Boolean).join("\n")

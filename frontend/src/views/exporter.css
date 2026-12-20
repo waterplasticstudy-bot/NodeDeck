@@ -25,3 +25,8 @@
 :root:not([data-split]) .fill-view.exporter { flex: none; }
 :root:not([data-split]) .export-code { flex: none; height: 56dvh; }
 :root[data-layout="mobile"] .export-templates button { font-size: 11px; }
+
+.export-presets { gap: var(--gap); align-items: end; }
+.export-presets label { display: grid; gap: calc(var(--gap) / 2); min-width: 0; flex: 1; }
+.export-presets input, .export-presets select { width: 100%; min-width: 0; }
+.exporter .warning { color: var(--warn-ink); overflow-wrap: anywhere; }

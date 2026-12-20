@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react"
 import { ArrowRight, Network, RefreshCw, ShieldCheck } from "lucide-react"
-import { useApp } from "../context/AppContext"
+import { useApp, useResource } from "../context/AppContext"
 import { uiConfig } from "../config/uiConfig"
 import { api } from "../services/api"
 import type { MeshBinding, MeshNode } from "../types/ipc"
@@ -76,7 +76,11 @@ function MeshCard({ row, names, testing, inspect }: {
 
 export function WireGuardPanel() {
   const { nodes } = useApp()
-  const [rows, setRows] = useState<MeshNode[]>([])
+  const nodeKey = JSON.stringify(nodes.map((node) => [node.id, node.host, node.sshPort]))
+  const resource = useResource(() => api.inspectWireguardMesh({}), [nodeKey], {
+    localOnly: true, cacheKey: "wireguard:" + nodeKey, staleMs: uiConfig.monitoring.remoteSyncMs,
+  })
+  const rows = resource.data ?? []
   const [testing, setTesting] = useState<string | null>(null)
   const [error, setError] = useState("")
   const generation = useRef(0)
@@ -87,29 +91,24 @@ export function WireGuardPanel() {
     setError("")
     try {
       const results = await api.inspectWireguardMesh({ testNodeId })
-      if (generation.current === current) setRows(results)
+      if (generation.current === current) resource.setData(results)
     } catch (err) {
       if (generation.current === current) setError(errorMessage(err))
     } finally {
       if (generation.current === current) setTesting(null)
     }
-  }, [])
-  const nodeKey = JSON.stringify(nodes.map((node) => [node.id, node.host, node.sshPort]))
-  useEffect(() => {
-    setRows([])
-    void inspect()
-    return () => { generation.current++ }
-  }, [inspect, nodeKey])
+  }, [resource.setData])
+  useEffect(() => () => { generation.current++ }, [nodeKey])
 
   return <div className="stack mesh-panel">
     <div className="toolbar between">
       <h2 className="row"><ShieldCheck size={18} />{text.inspect}</h2>
-      <GlassButton loading={testing === ""} disabled={testing !== null} onClick={() => void inspect()}>
+      <GlassButton loading={testing === "" || resource.loading} disabled={testing !== null || resource.loading} onClick={() => void inspect()}>
         <RefreshCw size={15} />{text.refresh}
       </GlassButton>
     </div>
-    {error && <GlassNoticeBanner message={error} onRetry={() => void inspect()} />}
-    {!rows.length && !error && <GlassEmptyState icon={Network} title={testing === null ? text.empty : text.loading} />}
+    {(error || resource.error) && <GlassNoticeBanner message={error || resource.error} onRetry={() => void inspect()} />}
+    {!rows.length && !error && <GlassEmptyState icon={Network} title={testing === null && !resource.loading ? text.empty : text.loading} />}
     <div className="mesh-nodes">
       {rows.map((row) => <MeshCard key={row.nodeId} row={row} names={names} testing={testing} inspect={inspect} />)}
     </div>

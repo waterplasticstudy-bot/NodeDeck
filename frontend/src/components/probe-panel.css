@@ -1,4 +1,10 @@
 .probe-panel { min-width: 0; }
+.probe-matrix-scroll { min-width: 0; }
+.probe-matrix { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
+.probe-matrix th, .probe-matrix td { overflow-wrap: anywhere; padding: calc(var(--gap) * .65); text-align: left; border-bottom: 1px solid var(--line); }
+.probe-matrix small { display: block; color: var(--muted); }
+.probe-matrix [data-best] { color: var(--good); background: var(--panel); }
+.probe-matrix [data-best] small { color: var(--good); }
 .probe-link-stages { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
 .probe-link-stages > div { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
 .probe-link-stages > svg { flex: none; color: var(--muted); }
@@ -19,3 +25,19 @@
 .probe-route-hops li > span:first-of-type { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .probe-route-hops small { display: block; color: var(--muted); }
 .probe-route-hops code { white-space: normal; }
+
+:root[data-layout="mobile"] .probe-matrix thead { display: none; }
+:root[data-layout="mobile"] .probe-matrix,
+:root[data-layout="mobile"] .probe-matrix tbody { display: block; }
+:root[data-layout="mobile"] .probe-matrix tr {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: calc(var(--gap) / 2);
+}
+:root[data-layout="mobile"] .probe-matrix th { grid-column: 1 / -1; }
+:root[data-layout="mobile"] .probe-matrix td::before {
+  display: block;
+  content: attr(data-label);
+  color: var(--muted);
+  font-size: var(--fs-caption);
+}

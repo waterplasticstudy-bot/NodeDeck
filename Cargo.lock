@@ -2092,6 +2092,7 @@ name = "nodedeck-core"
 version = "2.2.1"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "nodedeck-domain",
  "open",
  "portable-pty",

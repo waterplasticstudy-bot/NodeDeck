@@ -319,6 +319,12 @@ impl DemoState {
         Ok(self.config.clone())
     }
 
+    pub fn get_local_link_latency_with_options(
+        &self, node_id: &str, include_tcp: Option<bool>, _force_refresh: bool,
+    ) -> Result<LocalLinkLatency, CoreError> {
+        self.get_local_link_latency(node_id, include_tcp)
+    }
+
     pub fn get_local_link_latency(
         &self,
         node_id: &str,
@@ -328,6 +334,10 @@ impl DemoState {
         Ok(LocalLinkLatency {
             node_id: node_id.into(),
             ssh_rtt_ms: Some(DEMO_LATENCY_MS as f64),
+            ssh_samples: nodedeck_domain::constants::HOP_PROBE_SAMPLE_COUNT,
+            tcp_samples: if include_tcp.unwrap_or(self.config.monitoring.tcp_handshake_probe) {
+                nodedeck_domain::constants::HOP_PROBE_SAMPLE_COUNT
+            } else { 0 },
             direct_bypass_verified: include_tcp.unwrap_or(self.config.monitoring.tcp_handshake_probe),
             direct_note: None,
             tcp_handshake_ms: include_tcp
@@ -617,6 +627,12 @@ impl DemoState {
             "city":"Demo city","org":"Example Network","isp":"Example ISP","timezone":"UTC",
             "postal":"","loc":"0,0","hosting":true,"proxy":false,"mobile":false,"demo":true}),
         )
+    }
+
+    pub fn get_singbox_config_with_options(&self, node_id: &str, include_raw: bool) -> Result<Value, CoreError> {
+        let mut config = self.get_singbox_config(node_id)?;
+        if !include_raw { config["rawJson"] = json!(""); }
+        Ok(config)
     }
 
     pub fn get_singbox_config(&self, node_id: &str) -> Result<Value, CoreError> {
@@ -1255,6 +1271,17 @@ impl DemoState {
         })
     }
 
+    pub fn run_probe_trial_fleet(&self, request: TrialInput) -> Result<Vec<TrialResult>, CoreError> {
+        normalize_node_pool(&self.config).into_iter()
+            .filter(|node| self.config.probe_policy.includes_node(&node.id))
+            .enumerate().map(|(index, node)| self.run_probe_now(TrialInput {
+                binding_id: format!("bind-{}", node.id),
+                node_id: node.id,
+                client_request_id: format!("{}:{index}", request.client_request_id),
+                ..request.clone()
+            })).collect()
+    }
+
     pub fn run_probe_now(&self, req: TrialInput) -> Result<TrialResult, CoreError> {
         self.node_info(&req.node_id)?;
         let started = now_ms();
@@ -1353,6 +1380,7 @@ impl DemoState {
             return Err(CoreError::validation("请至少勾选一个待测运营商候选目标"));
         }
         Ok(TrialResult {
+            error: None,
             trial_id: format!("demo-trial-{}", &Uuid::new_v4().simple().to_string()[..8]),
             node_id: req.node_id,
             client_request_id: req.client_request_id,

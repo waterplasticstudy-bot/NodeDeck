@@ -19,8 +19,7 @@ use nodedeck_core::{
 };
 use nodedeck_domain::{
     client_export::{
-        build_all_platform_yaml, build_bettbox_universal_js, build_standalone_yaml,
-        lint_generated_export, validate_export_draft, ExportNodeCtx, ExportOptions,
+        build_export_preview, ExportNodeCtx, ExportOptions,
         EXPORT_SCENARIO_TEMPLATES,
     },
     constants::*,
@@ -165,27 +164,7 @@ fn domain_build_export_preview(
     nodes: Vec<ExportNodeCtx>,
     options: ExportOptions,
 ) -> IpcResult<ExportPreview> {
-    let validation = validate_export_draft(&nodes, &options);
-    let render = match options.format.as_str() {
-        "all_platform_yaml" => build_all_platform_yaml,
-        "standalone_yaml" => build_standalone_yaml,
-        "bettbox_js" => build_bettbox_universal_js,
-        _ => return Err(CoreError::validation("不支持的导出格式")),
-    };
-    let content = if validation.ok {
-        render(&nodes, &options)
-    } else {
-        String::new()
-    };
-    let lint = validation
-        .ok
-        .then(|| lint_generated_export(&content, &options.format));
-    Ok(ExportPreview {
-        size_bytes: content.len(),
-        content,
-        validation,
-        lint,
-    })
+    build_export_preview(&nodes, &options)
 }
 
 #[tauri::command]
@@ -323,6 +302,17 @@ async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView
         Backend::Demo(demo) => demo.lock().await.get_audit(&node_id)?,
         Backend::Live(core) => core.get_audit(&node_id).await?,
     };
+    sample_audit(&session, &node_id, raw, &cfg, is_demo, generation).await
+}
+
+async fn sample_audit(
+    session: &crate::state::Session,
+    node_id: &str,
+    raw: Value,
+    cfg: &AppConfig,
+    is_demo: bool,
+    generation: Option<u64>,
+) -> IpcResult<AuditView> {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -332,12 +322,12 @@ async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView
     let available = raw["enabled"] != false && raw["apiError"].is_null();
     let view = if available {
         let mut tracker = session.audit.lock().await;
-        AuditView::sample(&mut tracker, &node_id, raw, now, &cfg, is_demo)?
+        AuditView::sample(&mut tracker, node_id, raw, now, cfg, is_demo)?
     } else {
-        AuditView::sample(&mut Default::default(), &node_id, raw, now, &cfg, is_demo)?
+        AuditView::sample(&mut Default::default(), node_id, raw, now, cfg, is_demo)?
     };
     if let Some(generation) = generation.filter(|_| available) {
-        let nid = node_id.clone();
+        let nid = node_id.to_owned();
         let summary = view.sharing_summary.clone();
         let sh = view.details.get("storageHealth").cloned();
         let _ = tokio::task::spawn_blocking(move || {
@@ -373,10 +363,30 @@ async fn fetch_overview(
     light: Option<bool>,
     force: Option<bool>,
 ) -> IpcResult<Overview> {
-    decode(dispatch!(
-        state,
-        get_overview_with_options(&node_id, light.unwrap_or(false), force.unwrap_or(false))
-    )?)
+    let session = state.session.read().await;
+    let is_demo = session.is_demo();
+    let cfg = session.config().await;
+    let light = light.unwrap_or(false);
+    let mut overview = match &session.backend {
+        Backend::Demo(demo) => {
+            let mut demo = demo.lock().await;
+            let mut overview = demo.get_overview_with_options(&node_id, light, force.unwrap_or(false))?;
+            if !light {
+                overview["auditSnapshot"] = demo.get_audit(&node_id)?;
+            }
+            overview
+        }
+        Backend::Live(core) => core.get_overview_with_options(&node_id, light, force.unwrap_or(false)).await?,
+    };
+    if let Some(raw) = overview.as_object_mut().and_then(|value| value.remove("auditSnapshot")) {
+        if raw.is_object() {
+            let generation = (!is_demo).then(nodedeck_core::telemetry_store::cache_generation);
+            let view = sample_audit(&session, &node_id, raw, &cfg, is_demo, generation).await?;
+            overview["auditSnapshot"] = serde_json::to_value(view)
+                .map_err(|error| CoreError::new("AUDIT_RESPONSE", error.to_string(), None))?;
+        }
+    }
+    decode(overview)
 }
 
 #[tauri::command]
@@ -392,13 +402,14 @@ async fn get_local_link_latency(
     state: Desktop<'_>,
     node_id: String,
     include_tcp: Option<bool>,
+    force_refresh: Option<bool>,
 ) -> IpcResult<LocalLinkLatency> {
-    dispatch!(state, get_local_link_latency(&node_id, include_tcp))
+    dispatch!(state, get_local_link_latency_with_options(&node_id, include_tcp, force_refresh.unwrap_or_default()))
 }
 
 #[tauri::command]
-async fn run_bidirectional_route_trace(state: Desktop<'_>, node_id: String, carrier: Carrier) -> IpcResult<BidirectionalRouteTrace> {
-    dispatch!(state, run_bidirectional_route_trace(&node_id, carrier))
+async fn run_bidirectional_route_trace(state: Desktop<'_>, node_id: String, carrier: Carrier, skip_local_outbound: Option<bool>) -> IpcResult<BidirectionalRouteTrace> {
+    dispatch!(state, run_bidirectional_route_trace(&node_id, carrier, skip_local_outbound.unwrap_or_default()))
 }
 
 #[tauri::command]
@@ -473,8 +484,8 @@ async fn test_nat_exit_latency(state: Desktop<'_>, node_id: String) -> IpcResult
 }
 
 #[tauri::command]
-async fn fetch_singbox_config(state: Desktop<'_>, node_id: String) -> IpcResult<SingboxConfig> {
-    decode(dispatch!(state, get_singbox_config(&node_id))?)
+async fn fetch_singbox_config(state: Desktop<'_>, node_id: String, include_raw: Option<bool>) -> IpcResult<SingboxConfig> {
+    decode(dispatch!(state, get_singbox_config_with_options(&node_id, include_raw.unwrap_or(true)))?)
 }
 
 #[tauri::command]
@@ -693,6 +704,15 @@ async fn save_export_file(
 }
 
 #[tauri::command]
+async fn save_export_presets(state: Desktop<'_>, presets: Vec<ExportPresetConfig>) -> IpcResult<AppConfig> {
+    dispatch!(state, save_export_presets(presets))
+}
+#[tauri::command]
+async fn save_export_batch(state: Desktop<'_>, items: Vec<ExportBatchItem>) -> IpcResult<Vec<ExportBatchResult>> {
+    dispatch!(state, sync save_export_batch(items))
+}
+
+#[tauri::command]
 async fn open_exports_dir(state: Desktop<'_>) -> IpcResult<()> {
     dispatch!(state, sync open_export_folder())
 }
@@ -767,9 +787,7 @@ async fn save_export_as<R: Runtime>(
             .save_export_file(&filename, &content)
             .map(Some);
     }
-    if filename.is_empty() || filename.contains(['/', '\\', ':']) || filename.contains("..") {
-        return Err(CoreError::validation("另存为仅接受文件名"));
-    }
+    nodedeck_domain::client_export::validate_export_filename(&filename)?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
@@ -912,6 +930,11 @@ async fn save_probe_targets(
     request: SaveTargetsInput,
 ) -> IpcResult<SaveTargetsResult> {
     dispatch!(state, save_probe_targets(request))
+}
+
+#[tauri::command]
+async fn run_probe_trial_fleet(state: Desktop<'_>, request: TrialInput) -> IpcResult<Vec<TrialResult>> {
+    dispatch!(state, run_probe_trial_fleet(request))
 }
 
 #[tauri::command]
@@ -1081,6 +1104,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         get_probe_targets,
         save_probe_targets,
         run_probe_now,
+        run_probe_trial_fleet,
         cancel_probe_trial,
         plan_agent_deploy,
         deploy_agents_v3,
@@ -1116,6 +1140,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         probe_ssh_quick_fill,
         launch_ssh_key_wizard,
         save_export_file,
+        save_export_presets,
+        save_export_batch,
         open_exports_dir,
         preflight_machine,
         verify_domain_dns,

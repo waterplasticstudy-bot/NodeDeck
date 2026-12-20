@@ -5,6 +5,7 @@ import datetime
 import glob
 import contextlib
 import functools
+import gzip
 import json
 import ipaddress
 import os
@@ -13,6 +14,7 @@ import secrets
 import shlex
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -42,6 +44,11 @@ BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
 WG_LATENCY_MAX_AGE_SEC = 300                 # Low-frequency private tunnel sample freshness.
 ROUTE_MAX_HOPS = 24                           # One interactive trace, two packets per hop.
 ROUTE_TIMEOUT_SEC = 54
+HISTORY_READ_BLOCK_BYTES = 64 * 1024
+HISTORY_BOUNDARY_SAMPLE_BYTES = 4096
+HISTORY_PAGE_MAX_ROWS = 4096
+HISTORY_PAGE_MAX_BYTES = 2 * 1024 * 1024
+HISTORY_GZIP_MAX_BYTES = 90 * 1024  # Base64 remains below 120 KiB.
 WG_DF_PAYLOAD = 1292
 WG_PRIVATE_CIDRS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
@@ -250,88 +257,49 @@ def get_sb_ver():
     return STATE["sb_ver"]
 
 
-def _wg_fields(interface, field):
-    output, _, rc = run_cmd(["wg", "show", interface, field], timeout=3)
+def get_wg_tunnel_info(light=False):
+    """Read one WG snapshot and project only public fields from the dump."""
+    if not shutil.which("wg"):
+        return None
+    output, _, rc = run_cmd(["wg", "show", "all", "dump"], timeout=3)
     if rc:
         return None
-    return output
-
-
-def _wg_interfaces():
-    if not shutil.which("wg"):
-        return []
-    # `wg show interfaces` is the documented interface inventory form.
-    output, _, rc = run_cmd(["wg", "show", "interfaces"], timeout=3)
-    if rc:
-        return []
-    return [name for name in output.split() if PROBE_INTERFACE_PATTERN.fullmatch(name)]
-
-
-def get_wg_tunnel_info(light=False):
-    """Query only public WG fields. Secret-bearing dump output is never requested."""
     now_sec = int(time.time())
-    interfaces = []
-    for name in _wg_interfaces():
-        if light:
-            # A background poll needs only the interface and peer handshake ages.
-            handshakes = _wg_fields(name, "latest-handshakes")
-            if handshakes is None:
-                continue
-            peers = []
-            for line in handshakes.splitlines():
-                columns = line.split()
-                if len(columns) == 2 and columns[1].isdigit():
-                    timestamp = int(columns[1])
-                    peers.append({"latestHandshake": timestamp,
-                                  "handshakeAgeSec": max(0, now_sec - timestamp) if timestamp else None})
-            interfaces.append({"name": name, "peers": peers})
+    by_name = {}
+    for line in output.splitlines():
+        columns = line.split("\t")
+        if not columns or not PROBE_INTERFACE_PATTERN.fullmatch(columns[0]):
             continue
-        fields = {}
-        failed = False
-        for field in ("public-key", "listen-port", "endpoints", "allowed-ips", "latest-handshakes", "transfer"):
-            output = _wg_fields(name, field)
-            if output is None:
-                failed = True
-                break
-            fields[field] = output
-        if failed:
-            continue
-        peers = {}
-        for field in ("endpoints", "allowed-ips", "latest-handshakes", "transfer"):
-            for line in fields[field].splitlines():
-                columns = line.split()
-                if len(columns) < 2:
-                    continue
-                key, values = columns[0], columns[1:]
-                peer = peers.setdefault(key, {"publicKeyPrefix": key[:8], "endpoint": "", "endpointHost": "",
-                    "endpointPort": 0, "allowedIps": [], "latestHandshake": 0, "handshakeAgeSec": None,
-                    "rxBytes": 0, "txBytes": 0})
-                if field == "endpoints":
-                    endpoint = "" if values[0] == "(none)" else values[0]
-                    match = re.fullmatch(r"(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):(\d{1,5})", endpoint)
-                    if match and 0 < int(match[3]) <= 65535:
-                        try:
-                            address = ipaddress.ip_address(match[1] or match[2])
-                        except ValueError:
-                            continue
-                        peer["endpointHost"] = str(address)
-                        peer["endpointPort"] = int(match[3])
-                        peer["endpoint"] = endpoint
-                elif field == "allowed-ips":
-                    for value in values:
-                        try:
-                            peer["allowedIps"].append(str(ipaddress.ip_network(value.rstrip(","), strict=False)))
-                        except ValueError:
-                            pass
-                elif field == "latest-handshakes" and values[0].isdigit():
-                    handshake = int(values[0])
-                    peer["latestHandshake"] = handshake
-                    peer["handshakeAgeSec"] = max(0, now_sec - handshake) if handshake else None
-                elif field == "transfer" and len(values) == 2 and all(value.isdigit() for value in values):
-                    peer["rxBytes"], peer["txBytes"] = map(int, values)
-        port = fields["listen-port"]
-        interfaces.append({"name": name, "publicKeyPrefix": fields["public-key"][:8],
-            "listenPort": int(port) if port.isdigit() else 0, "peers": list(peers.values())})
+        name = columns[0]
+        # Interface: name/private/public/port/fwmark. Never retain private or PSK columns.
+        if len(columns) == 5:
+            by_name[name] = {"name": name, "publicKeyPrefix": columns[2][:8],
+                             "listenPort": int(columns[3]) if columns[3].isdigit() else 0, "peers": []}
+        elif len(columns) == 9 and name in by_name:
+            handshake = int(columns[5]) if columns[5].isdigit() else 0
+            peer = {"latestHandshake": handshake,
+                    "handshakeAgeSec": max(0, now_sec - handshake) if handshake else None}
+            if not light:
+                endpoint = "" if columns[3] == "(none)" else columns[3]
+                match = re.fullmatch(r"(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):(\d{1,5})", endpoint)
+                host, port = "", 0
+                if match and 0 < int(match[3]) <= 65535:
+                    try:
+                        host, port = str(ipaddress.ip_address(match[1] or match[2])), int(match[3])
+                    except ValueError:
+                        pass
+                allowed = []
+                for raw in columns[4].split(","):
+                    try:
+                        allowed.append(str(ipaddress.ip_network(raw, strict=False)))
+                    except ValueError:
+                        pass
+                peer.update(publicKeyPrefix=columns[1][:8], endpoint=endpoint if host else "",
+                            endpointHost=host, endpointPort=port, allowedIps=allowed,
+                            rxBytes=int(columns[6]) if columns[6].isdigit() else 0,
+                            txBytes=int(columns[7]) if columns[7].isdigit() else 0)
+            by_name[name]["peers"].append(peer)
+    interfaces = list(by_name.values())
     if not interfaces:
         return None
     peers = [peer for interface in interfaces for peer in interface["peers"]]
@@ -356,13 +324,16 @@ def recent_wg_latency():
         for line in reversed(lines):
             try:
                 row = json.loads(line)
-                if not 0 <= time.time() - row["t"] <= WG_LATENCY_MAX_AGE_SEC:
+                age = time.time() - row["t"]
+                if age > WG_LATENCY_MAX_AGE_SEC:
                     return None
+                if age < 0:
+                    continue
                 measurement = row.get("wireguard")
                 value = measurement.get("rttMs") if isinstance(measurement, dict) else None
                 if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf"):
                     return value
-                return None
+                continue
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
     except OSError:
@@ -422,19 +393,27 @@ def _read_vnstat_monthly(iface, month):
 
 
 def _is_virtual_iface(name):
-    return not name or any(name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES)
+    return (not name or any(name.startswith(prefix) for prefix in VIRTUAL_IFACE_PREFIXES)
+            or os.path.exists(os.path.join("/sys/devices/virtual/net", name)))
+
+
+def physical_interfaces(dev_path="/proc/net/dev"):
+    available = {}
+    try:
+        with open(dev_path, encoding="utf-8") as f:
+            for line in f:
+                name, _, raw = line.partition(":")
+                name, cols = name.strip(), raw.split()
+                if not _is_virtual_iface(name) and PROBE_INTERFACE_PATTERN.fullmatch(name) and len(cols) >= 12:
+                    available[name] = int(cols[0]) + int(cols[8])
+    except (OSError, ValueError):
+        pass
+    return available
 
 
 def get_iface(route_path="/proc/net/route", dev_path="/proc/net/dev"):
-    # C3: prefer a physical default route, then the busiest physical interface.
-    available = {}
-    with open(dev_path, encoding="utf-8") as f:
-        for line in f:
-            name, _, raw = line.partition(":")
-            name = name.strip()
-            cols = raw.split()
-            if not _is_virtual_iface(name) and len(cols) >= 12:
-                available[name] = int(cols[0]) + int(cols[8])
+    # Prefer a physical default route, then the busiest physical interface.
+    available = physical_interfaces(dev_path)
     try:
         with open(route_path, encoding="utf-8") as f:
             for line in f:
@@ -939,6 +918,7 @@ def handle_overview(params):
         cfg_summary["error"] = str(exc)
 
     member_live = None
+    audit = None
     if not light and cfg_summary["clashApiEnabled"]:
         try:
             audit = handle_audit({})
@@ -1021,7 +1001,8 @@ def handle_overview(params):
         "wgTunnel": wg_tunnel,
         "wgRttMs": recent_wg_latency(),
         "memberLive": member_live,
-        "storageHealth": _overview_storage_health(light),
+        "auditSnapshot": audit,
+        "storageHealth": audit.get("storageHealth") if audit else _overview_storage_health(light),
         "security": None if light else get_security_info(force=bool(params.get("forceSecurity"))),
     }
 
@@ -1326,9 +1307,17 @@ def _history_stats(path):
 
         # Only decode the two boundaries, tolerating an incomplete final append.
         with open(path, "rb") as f:
-            rows = f.read().splitlines()
-        first, last = boundary(rows), boundary(reversed(rows))
-        result = (stat.st_size, len(rows), first, last, int(stat.st_mtime) if last else 0)
+            head = f.read(HISTORY_BOUNDARY_SAMPLE_BYTES).splitlines()
+            tail_offset = max(0, stat.st_size - HISTORY_BOUNDARY_SAMPLE_BYTES)
+            f.seek(tail_offset)
+            tail = f.read(HISTORY_BOUNDARY_SAMPLE_BYTES).splitlines()
+        if tail_offset and tail:
+            tail = tail[1:]
+        first, last = boundary(head), boundary(reversed(tail))
+        # Counts are an estimate from boundary density, avoiding full-history I/O.
+        sample_bytes = min(stat.st_size, HISTORY_BOUNDARY_SAMPLE_BYTES)
+        count = round(stat.st_size * len(head) / sample_bytes) if sample_bytes else 0
+        result = (stat.st_size, count, first, last, int(stat.st_mtime) if last else 0)
         _METRICS_STAT_CACHE[path] = (key, result)
         return result
     except (OSError, KeyError, ValueError, TypeError):
@@ -1344,7 +1333,14 @@ def _overview_storage_health(light):
     return health
 
 
-def _read_vps_storage_health(ledger_status=None):
+def _telemetry_page_storage_health():
+    cached = STATE["storage_cache"]
+    if cached and time.monotonic() - cached[0] < STORAGE_CACHE_TTL_SEC:
+        return cached[1]
+    return _read_vps_storage_health({}, metadata_only=True)
+
+
+def _read_vps_storage_health(ledger_status=None, metadata_only=False):
     st = ledger_status if isinstance(ledger_status, dict) else _read_vps_ledger_status()
     policy = _load_storage_policy()
     now_sec = int(time.time())
@@ -1352,7 +1348,9 @@ def _read_vps_storage_health(ledger_status=None):
     active = bool(st.get("active"))
     updated_at = int(st.get("updatedAt", 0) or 0)
     stale_sec = max(0, now_sec - updated_at) if updated_at > 0 else 0
-    schema_ver = max(int(st.get("version", 0) or 0), _installed_ledger_schema_version())
+    schema_ver = int(st.get("version", 0) or 0)
+    if not metadata_only:
+        schema_ver = max(schema_ver, _installed_ledger_schema_version())
 
     ledger_bytes = os.path.getsize(LEDGER_JSON_PATH) if os.path.isfile(LEDGER_JSON_PATH) else (
         os.path.getsize(LEDGER_FALLBACK_JSON_PATH) if os.path.isfile(LEDGER_FALLBACK_JSON_PATH) else 0
@@ -1363,8 +1361,12 @@ def _read_vps_storage_health(ledger_status=None):
     v2 = _history_stats(METRICS_HISTORY_PATH)
     metrics = _history_stats(os.path.join(root, "metrics_history.jsonl"))
     probes = _history_stats(os.path.join(root, "probe_history.jsonl"))
-    out, _, rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=3)
-    v3_active = rc == 0 and out.strip() == "active"
+    if metadata_only:
+        v3_active = 0 <= now_sec - int(manifest.get("heartbeatAt", 0) or 0) <= 3 * int(manifest.get("intervalSec", 30) or 30)
+        schema_ver = max(schema_ver, int(manifest.get("schema", 0) or 0))
+    else:
+        out, _, rc = run_cmd(["systemctl", "is-active", "nodedeck-telemetry"], timeout=3)
+        v3_active = rc == 0 and out.strip() == "active"
     last_write = max(metrics[4], probes[4])
     age = max(0, now_sec - last_write) if last_write else None
     interval = manifest.get("intervalSec")
@@ -1581,7 +1583,7 @@ def handle_history(params):
 
 
 def handle_audit(_params):
-    wg_tunnel = get_wg_tunnel_info()
+    wg_tunnel = None
     if not os.path.isfile(CONFIG_PATH):
         ledger_st = _read_vps_ledger_status()
         return {
@@ -1976,7 +1978,7 @@ def _extract_users_detail(raw_inb):
 
 
 def handle_sb_config(_params):
-    wg_tunnel = get_wg_tunnel_info()
+    wg_tunnel = None
     if not os.path.isfile(CONFIG_PATH):
         return {
             "installed": False,
@@ -2058,7 +2060,7 @@ def handle_sb_config(_params):
         "dns": sanitized.get("dns", {}),
         "log": sanitized.get("log", {}),
         "backups": backups[:MAX_BACKUP_VIEW],
-        "rawJson": json.dumps(sanitized, indent=2, ensure_ascii=False),
+        "rawJson": json.dumps(sanitized, indent=2, ensure_ascii=False) if _params.get("includeRaw", True) else "",
         "wgTunnel": wg_tunnel,
     }
 
@@ -3530,6 +3532,7 @@ def handle_telemetry_caps(_params):
         "transport": "pythonRpc",
         "supervisor": sup,
         "methods": methods,
+        "physicalInterfaces": sorted(physical_interfaces()),
         "features": feats,
         "lastHeartbeatAtMs": int(manifest.get("heartbeatAt", 0) or 0) * 1000 if manifest else int(sh_info.get("updatedAt", 0) or 0) * 1000,
         "appliedRevision": manifest.get("appliedRevision"),
@@ -3540,8 +3543,33 @@ def handle_telemetry_caps(_params):
     }
 
 
+def _history_tail_start(stream, from_sec):
+    """Seek backwards to the window boundary, never decoding older history."""
+    position = stream.seek(0, os.SEEK_END)
+    carry = b""
+    while position:
+        start = max(0, position - HISTORY_READ_BLOCK_BYTES)
+        stream.seek(start)
+        data = stream.read(position - start) + carry
+        lines = data.splitlines(keepends=True)
+        carry = lines.pop(0) if start else b""
+        offset = start + (len(carry) if start else 0)
+        boundaries = []
+        for raw in lines:
+            boundaries.append((offset, raw))
+            offset += len(raw)
+        for offset, raw in reversed(boundaries):
+            try:
+                if int(json.loads(raw).get("t", 0)) < from_sec:
+                    return offset + len(raw)
+            except (ValueError, TypeError, AttributeError):
+                continue
+        position = start
+    return 0
+
+
 def handle_telemetry_page(params):
-    """分页读取 v3 时序或兼容 v2 历史（绕过旧 360 点预抽样，保留所有原始峰值）。"""
+    """Read chronological pages with incremental byte cursors and optional gzip."""
     stream = str(params.get("stream") or "metrics")
     if stream not in ("metrics", "probe"):
         raise ValueError("不支持的时序流类型")
@@ -3550,67 +3578,105 @@ def handle_telemetry_page(params):
     if params.get("lookbackSec") is not None:
         now = int(time.time())
         from_sec, to_sec = now - max(0, int(params["lookbackSec"])), now + 5
+    from_sec = max(from_sec, int(params.get("sinceSec") or 0))
     cursor_offset = max(0, int(params.get("cursor") or 0))
-    max_rows = max(1, min(512, int(params.get("maxRows") or 512)))
-    max_bytes = max(4096, min(131072, int(params.get("maxBytes") or 131072)))
-    v3_metrics = os.path.join(LEDGER_DIR, "v3", "metrics_history.jsonl")
-    v3_probe = os.path.join(LEDGER_DIR, "v3", "probe_history.jsonl")
-    if stream == "metrics":
-        if os.path.isfile(v3_metrics):
-            src_path, fmt = v3_metrics, "v3"
-        elif os.path.isfile(METRICS_HISTORY_PATH):
-            src_path, fmt = METRICS_HISTORY_PATH, "v2"
-        else:
-            src_path, fmt = None, "none"
+    byte_cursor = params.get("byteCursor")
+    compressed = params.get("gzip") is True
+    max_rows = max(1, min(HISTORY_PAGE_MAX_ROWS if compressed else 512,
+                          int(params.get("maxRows") or (HISTORY_PAGE_MAX_ROWS if compressed else 512))))
+    max_bytes = max(4096, min(HISTORY_PAGE_MAX_BYTES if compressed else 131072,
+                             int(params.get("maxBytes") or (HISTORY_PAGE_MAX_BYTES if compressed else 131072))))
+    v3_path = os.path.join(LEDGER_DIR, "v3", stream + "_history.jsonl")
+    if os.path.isfile(v3_path):
+        src_path, fmt = v3_path, "v3"
+    elif stream == "metrics" and os.path.isfile(METRICS_HISTORY_PATH):
+        src_path, fmt = METRICS_HISTORY_PATH, "v2"
     else:
-        src_path, fmt = (v3_probe, "v3") if os.path.isfile(v3_probe) else (None, "none")
-
-    rows = []
-    used_bytes = 0
-    next_cursor = None
+        src_path, fmt = None, "none"
+    rows, offsets = [], []
+    used_bytes, file_size = 2, 0
+    next_cursor = next_byte_cursor = None
     complete = True
     if src_path:
-        line_idx = 0
         try:
-            with open(src_path, "r", encoding="utf-8", errors="ignore") as f:
-                for raw in f:
-                    if line_idx < cursor_offset:
-                        line_idx += 1
-                        continue
-                    s = raw.strip()
+            with open(src_path, "rb") as f:
+                file_size = f.seek(0, os.SEEK_END)
+                if byte_cursor is not None:
+                    start = max(0, int(byte_cursor))
+                    start = start if start <= file_size else 0
+                elif cursor_offset:
+                    start = 0
+                elif from_sec:
+                    start = _history_tail_start(f, from_sec)
+                else:
+                    start = 0
+                f.seek(start)
+                line_idx = 0
+                while True:
+                    offset = f.tell()
+                    raw = f.readline()
+                    if not raw:
+                        break
                     line_idx += 1
-                    if not s:
+                    if cursor_offset and byte_cursor is None and line_idx <= cursor_offset:
                         continue
                     try:
-                        rec = json.loads(s)
-                    except Exception:
-                        continue
-                    try:
+                        rec = json.loads(raw)
                         ts = int(rec.get("t", 0) or 0)
-                    except (TypeError, ValueError, AttributeError):
+                    except (ValueError, TypeError, AttributeError):
                         continue
                     if ts < from_sec or ts > to_sec:
                         continue
                     if fmt == "v2":
                         rec["_fmt"] = "v2"
-                    rb = len(s.encode("utf-8"))
-                    if len(rows) >= max_rows or (used_bytes + rb > max_bytes and rows):
+                    size = len(json.dumps(rec, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
+                    if size + 2 > max_bytes or (compressed and size > HISTORY_GZIP_MAX_BYTES - 100):
+                        # A corrupt oversized row must not trap every continuation at the same offset.
+                        continue
+                    if len(rows) >= max_rows or used_bytes + size > max_bytes:
+                        next_byte_cursor, complete = str(offset), False
                         next_cursor = str(line_idx - 1)
-                        complete = False
                         break
+                    offsets.append(offset)
                     rows.append(rec)
-                    used_bytes += rb
+                    used_bytes += size
+                if not complete and not compressed and byte_cursor is None and start:
+                    # Preserve absolute legacy line cursors without decoding old JSON.
+                    f.seek(0)
+                    prefix_lines, remaining = 0, start
+                    while remaining:
+                        block = f.read(min(HISTORY_READ_BLOCK_BYTES, remaining))
+                        prefix_lines += block.count(b"\n")
+                        remaining -= len(block)
+                    next_cursor = str(prefix_lines + int(next_cursor))
         except OSError:
             pass
-    return {
-        "schema": 3 if fmt == "v3" else 2,
-        "format": fmt,
-        "serverNowMs": int(time.time() * 1000),
-        "rows": rows,
-        "nextCursor": next_cursor,
-        "complete": complete,
-        "storageHealth": _overview_storage_health(True),
-    }
+    result = {"schema": 3 if fmt == "v3" else 2, "format": fmt,
+              "serverNowMs": int(time.time() * 1000), "rows": rows,
+              "nextCursor": next_cursor, "nextByteCursor": next_byte_cursor,
+              "fileSize": file_size, "complete": complete}
+    if compressed:
+        def packed(count):
+            return gzip.compress(json.dumps(rows[:count], ensure_ascii=False, separators=(",", ":")).encode("utf-8"), mtime=0)
+        blob = packed(len(rows))
+        if len(blob) > HISTORY_GZIP_MAX_BYTES:
+            low, high = 0, len(rows)
+            while low < high:
+                middle = (low + high + 1) // 2
+                if len(packed(middle)) <= HISTORY_GZIP_MAX_BYTES:
+                    low = middle
+                else:
+                    high = middle - 1
+            result["nextByteCursor"] = str(offsets[low])
+            result["nextCursor"] = None
+            result["complete"] = False
+            blob = packed(low)
+        result["rows"] = []
+        result["nextCursor"] = None
+        result["rowsGzipB64"] = base64.b64encode(blob).decode("ascii")
+    if cursor_offset == 0 and byte_cursor is None:
+        result["storageHealth"] = _telemetry_page_storage_health()
+    return result
 
 
 def _trace_destination(host):
@@ -3662,21 +3728,53 @@ def _parse_route_output(output, mtr=False):
 
 
 def handle_route_trace(params):
-    interface = params.get("egressInterface") or "eth0"
-    if probe_interface_error(interface):
-        return {"hops": [], "note": "回程出口网卡无效、无权限或不存在"}
+    interface = params.get("egressInterface") or get_iface()
+    if not interface or probe_interface_error(interface):
+        return {"hops": [], "egressInterface": interface, "note": "回程出口网卡无效、无权限或不存在"}
     target = _trace_destination(params.get("host"))
-    if shutil.which("mtr"):
-        command = ["mtr", "-n", "-c", "2", "-r", "-m", str(ROUTE_MAX_HOPS), "-I", interface, target]
-        mtr = True
-    elif shutil.which("traceroute"):
-        command = ["traceroute", "-n", "-q", "2", "-w", "1", "-m", str(ROUTE_MAX_HOPS), "-i", interface, target]
-        mtr = False
-    else:
-        return {"hops": [], "note": "未安装 mtr 或 traceroute，可在远端自行安装后重试"}
-    output, _, code = run_cmd(command, timeout=ROUTE_TIMEOUT_SEC)
-    hops = _parse_route_output(output, mtr)
-    return {"hops": hops, "note": None if code == 0 and hops else "路由追踪超时、被过滤或权限不足，已保留可用跳点"}
+    has_mtr = bool(shutil.which("mtr"))
+    has_tr = bool(shutil.which("traceroute"))
+    if not has_mtr and not has_tr:
+        return {"hops": [], "egressInterface": interface, "note": "未安装 mtr 或 traceroute，可在远端自行安装后重试"}
+    tcping = params.get("proto") == "tcping"
+    port = None
+    if tcping:
+        port = params.get("port") or STANDARD_TLS_PORT
+        if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+            raise ValueError("路由目标端口无效")
+
+    def _tr_cmd(icmp=False):
+        cmd = ["traceroute"]
+        if icmp:
+            cmd.append("-I")
+        elif tcping:
+            cmd.extend(["-T", "-p", str(port)])
+        cmd.extend(["-n", "-q", "2", "-w", "1", "-m", str(ROUTE_MAX_HOPS), "-i", interface, target])
+        return cmd
+
+    attempts = []
+    if has_mtr:
+        mtr_cmd = ["mtr", "-n", "-c", "2", "-r", "-m", str(ROUTE_MAX_HOPS), "-I", interface, target]
+        if tcping:
+            mtr_cmd[1:1] = ["--tcp", "-P", str(port)]
+        attempts.append((mtr_cmd, True))
+    if has_tr:
+        attempts.append((_tr_cmd(icmp=False), False))
+        attempts.append((_tr_cmd(icmp=True), False))
+
+    deadline = time.monotonic() + ROUTE_TIMEOUT_SEC
+    hops, code = [], 1
+    for idx, (command, is_mtr) in enumerate(attempts):
+        remaining = deadline - time.monotonic()
+        if remaining < 4:
+            break
+        has_more = idx + 1 < len(attempts)
+        step_timeout = min(24, remaining) if has_more else remaining
+        output, _, code = run_cmd(command, timeout=max(4, int(step_timeout)))
+        hops = _parse_route_output(output, is_mtr)
+        if any(hop["ip"] for hop in hops):
+            break
+    return {"hops": hops, "egressInterface": interface, "note": None if code == 0 and any(hop["ip"] for hop in hops) else "路由追踪超时、被过滤或权限不足，已保留可用跳点"}
 
 
 def _project_mesh_bindings_python(cfg):
@@ -4030,7 +4128,7 @@ def handle_targets_apply(params):
             if proto not in ("icmp", "tcping") or (proto == "icmp" and port is not None) or (proto == "tcping" and (type(port) is not int or not 1 <= port <= 65535)):
                 raise ValueError(f"{carrier} 目标协议或端口无效")
             timeout = target.get("timeoutMs", 1000)
-            if type(timeout) is not int or timeout not in (500, 800, 1000):
+            if type(timeout) is not int or timeout not in (500, 800, 1000, 2000):
                 raise ValueError(f"{carrier} 探针超时范围无效")
     if payload.get("dualProtocol"):
         for carrier in ("ct", "cu", "cm"):
@@ -4074,7 +4172,7 @@ def handle_probe_once(params):
         host = str(t.get("host")).strip()
         proto = str(t.get("proto") or "tcping")
         port = t.get("port")
-        tmo_ms = max(200, min(900, int(t.get("timeoutMs") or 900)))
+        tmo_ms = max(200, min(2000, int(t.get("timeoutMs") or 1000)))
         attempts = []
         completed = 0
         # 解析并检查所有返回 IP 均为全球可路由公网地址（防 DNS Rebinding）
@@ -4102,7 +4200,7 @@ def handle_probe_once(params):
                             dns_code = 5
                             resolved_ip = None
                             break
-                        if resolved_ip is None:
+                        if resolved_ip is None or (af == socket.AF_INET and fam != socket.AF_INET):
                             resolved_ip, fam = sa[0], af
             except OSError:
                 dns_code = 4
@@ -4135,7 +4233,7 @@ def handle_probe_once(params):
                         if pr.returncode == 0:
                             m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", out)
                             if "time<" in out.lower():
-                                code = 10
+                                code, rtt_us = 10, 500
                             elif m:
                                 code, rtt_us = 0, max(1, int(round(float(m.group(1)) * 1000.0)))
                             else:
@@ -4195,6 +4293,10 @@ def handle_probe_once(params):
                         code = 11
                     finally:
                         if sock is not None:
+                            try:
+                                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                            except OSError:
+                                pass
                             try:
                                 sock.close()
                             except OSError:

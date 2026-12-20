@@ -1,4 +1,4 @@
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import {
   ArrowUpRight,
   Box,
@@ -23,9 +23,10 @@ import {
   GlassNoticeBanner,
   GlassPill,
 } from "../components/glass"
+import { protocolKey, withInbounds } from "../hooks/useProtocolScan"
 import { api } from "../services/api"
 import { usesReality } from "../utils/format"
-import type { ServiceAction, SingboxInbound } from "../types/ipc"
+import type { NodeUsersResult, ServiceAction, SingboxInbound } from "../types/ipc"
 import "./engine.css"
 
 const serviceLabels: Record<ServiceAction, string> = {
@@ -36,8 +37,9 @@ const serviceLabels: Record<ServiceAction, string> = {
 }
 
 export default function SingboxView() {
-  const { node, constants, confirm, openShare, openEditor } = useApp()
+  const { node, nodes, viewCache, constants, confirm, openShare, openEditor } = useApp()
   const nodeId = node?.id ?? ""
+  const bindingKey = JSON.stringify([nodeId, node?.host, node?.sshPort, node?.sshUser, node?.sshKeyPath])
   const { busy, run } = useAction()
   const { data, error, loading, reload, setData } = useResource(
     async () => {
@@ -45,11 +47,22 @@ export default function SingboxView() {
       const descriptions = await api.domainDescribeRules({ rules: config.rules })
       return { config, descriptions }
     },
-    [nodeId],
-    { enabled: !!nodeId, paused: !!busy },
+    [bindingKey],
+    { enabled: !!nodeId, paused: !!busy, localOnly: true, cacheKey: "singbox:" + bindingKey },
   )
   const [backupsOpen, setBackupsOpen] = useState(false)
   const config = data?.config
+  const inventory = protocolKey(nodes)
+  useEffect(() => {
+    if (!config) return
+    const previous = viewCache.get<NodeUsersResult[]>(inventory)
+    if (previous.loading) {
+      viewCache.invalidatePrefix("protocols:")
+      return
+    }
+    if (!previous.data) return
+    viewCache.set(inventory, previous.data.map(row => row.nodeId === nodeId ? withInbounds(row, config) : row))
+  }, [config, inventory, nodeId, viewCache])
 
   async function service(action: ServiceAction) {
     if (

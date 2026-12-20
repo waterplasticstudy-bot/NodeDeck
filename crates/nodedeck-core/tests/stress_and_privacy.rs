@@ -483,15 +483,12 @@ const [outer, inner] = collision["proxy-groups"].slice(-2);
 assert.equal(outer.name, kept[6]["dialer-proxy"]);
 assert.deepEqual(outer.proxies, ["Nested", kept[1].name]);
 assert.deepEqual(inner.proxies, [kept[3].name, kept[4].name, "Repeated"]);
-for (const proxies of [[], [{ name: "CycleExit", "dialer-proxy": "A" }]]) {
-  assert.throws(() => main({
-    proxies,
-    "proxy-groups": [
-      { name: "A", type: "select", proxies: ["B"] },
-      { name: "B", type: "select", proxies: ["A", "DIRECT"] },
-    ],
-  }), /检测到代理循环依赖/);
-}
+const isolatedCycle = { "proxy-groups": [
+  { name: "A", type: "select", proxies: ["B"] },
+  { name: "B", type: "select", proxies: ["A", "DIRECT"] },
+] };
+verify(isolatedCycle);
+assert.throws(() => main({ ...isolatedCycle, proxies: [{ name: "CycleExit", "dialer-proxy": "A" }] }), /检测到代理循环依赖/);
 assert.throws(() => main({
   proxies: [{ name: "Exit", "dialer-proxy": "Self" }],
   "proxy-groups": [{ name: "Self", proxies: ["Self"] }],

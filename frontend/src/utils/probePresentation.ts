@@ -63,6 +63,7 @@ export function probeSavePolicy(
   followGlobal: boolean,
   applyIds: string[],
   comparison?: { enabled: boolean; draft: DraftMap },
+  replaceOverrides = true,
 ): ProbePolicy {
   const next = structuredClone(snap.policy)
   const nodeId = snap.nodeId
@@ -87,7 +88,7 @@ export function probeSavePolicy(
         }
       }
     }
-    for (const id of applyIds) {
+    for (const id of replaceOverrides ? applyIds : []) {
       if (isProbeNode(next, id)) delete next.overrides[id]
     }
   } else {
@@ -119,6 +120,39 @@ export function probeSavePolicy(
     else next.overrides[nodeId]![key] = { mode: "use", id }
   }
   return next
+}
+
+export function protocolFrame(frame: ProbeFrame, proto: ProbeProto): ProbeFrame {
+  const protocol = frame.protocols?.[proto]
+  if (protocol) return { ...frame, ...protocol, scores: {
+    ct: protocol.carriers.ct.score, cu: protocol.carriers.cu.score, cm: protocol.carriers.cm.score,
+  } }
+  // Older frames can contain a primary series without protocol projections.
+  if (carriers.every((key) => !frame.carriers[key].sample || frame.carriers[key].sample?.effectiveProto === proto)) return frame
+  const empty = { sample: null, score: null, grade: null, provisional: false, reason: null, coveragePct: null }
+  return {
+    ...frame, buckets: [], gaps: [], events: [], scores: { ct: null, cu: null, cm: null },
+    carriers: { ct: empty, cu: empty, cm: empty },
+    drawIndices: { ct: [], cu: [], cm: [] }, heatSlots: { ct: [], cu: [], cm: [] },
+  }
+}
+
+export function recommendedLines(rows: { node: { id: string }; frame: ProbeFrame }[]) {
+  return Object.fromEntries(carriers.map((carrier) => {
+    const candidates = rows.filter(({ frame }) => frame.carriers[carrier].sample?.rttAvg != null &&
+      frame.carriers[carrier].score != null)
+    candidates.sort((a, b) => (b.frame.carriers[carrier].score! - a.frame.carriers[carrier].score!) ||
+      (a.frame.carriers[carrier].sample!.rttAvg! - b.frame.carriers[carrier].sample!.rttAvg!))
+    return [carrier, candidates[0]?.node.id]
+  })) as Partial<Record<Carrier, string>>
+}
+
+export function collapseTrailingHops<T extends { hop: number; ip: string | null }>(hops: T[]) {
+  let last = hops.length - 1
+  while (last >= 0 && hops[last]!.ip == null) last--
+  const trailing = hops.slice(last + 1)
+  return { hops: trailing.length > 1 ? hops.slice(0, last + 1) : hops,
+    trailing: trailing.length > 1 ? { from: trailing[0]!.hop, to: trailing.at(-1)!.hop } : undefined }
 }
 
 export function draftTarget(row: DraftMap[Carrier]): ProbeTarget {
@@ -187,6 +221,25 @@ export function probeCadenceText(draft: DraftMap, cadence: ProbeCadenceMode) {
     }
   }
   return labels.join(" / ") || "已关闭三网探测"
+}
+
+export function plannedProbeSchedule(drafts: DraftMap[], cadence: ProbeCadenceMode, config: typeof uiConfig) {
+  const budget = config.probeUi.budget
+  const monthMs = budget.periodDays * 86_400_000
+  const rows = drafts.flatMap((draft) => carriers.flatMap((carrier) => {
+    const row = draft[carrier]
+    if (!row.enabled || !row.host.trim()) return []
+    const ipv4 = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(row.host.trim())
+    const rule = row.proto === "icmp" ? budget.icmp : ipv4 ? budget.tcp4 : budget.tcp6
+    return [{ proto: row.proto, bytes: rule.bytes,
+      intervalMs: cadence === "highFreq60s" ? budget.fastIntervalMs : rule.intervalMs }]
+  }))
+  const unscaled = rows.reduce((sum, row) => sum + monthMs / row.intervalMs * row.bytes, 0)
+  const scale = cadence === "budget20m" ? Math.max(1, unscaled / budget.activeCapBytes) : 1
+  const slotMs = config.monitoring.utcSlotSec * 1000
+  const effective = rows.map((row) => ({ ...row, intervalMs: Math.ceil(row.intervalMs * scale / slotMs) * slotMs }))
+  return { bytes: effective.reduce((sum, row) => sum + Math.floor(monthMs / row.intervalMs) * row.bytes, 0),
+    labels: [...new Set(effective.map((row) => `${row.proto.toUpperCase()} ${row.intervalMs / 1000}s`))].join(" / ") }
 }
 
 type LossSpan = { from: number; to: number; tone: "carrier" | "warn" | "danger" }

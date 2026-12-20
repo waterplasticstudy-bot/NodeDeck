@@ -48,6 +48,7 @@ import { AgentDeployModal, FloatingDeployPill, GlassProbeTargetDrawer } from "..
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp, useOverview, useResource } from "../context/AppContext"
 import { useNodeFrame } from "../context/nodeFrameStore"
+import { isFreshAt } from "../context/viewCache"
 import { api } from "../services/api"
 import type {
   Carrier,
@@ -156,7 +157,7 @@ function Indicators({ data, node, exits }: { data: Overview; node: ManagedNode; 
 
 function MembersPreview({ node }: { node: ManagedNode }) {
   const { openAudit } = useApp()
-  const audit = useMemberAudit(node.host ? node.id : "")
+  const audit = useMemberAudit(node.host ? node.id : "", false, true)
   const { members, summary, history } = audit
 
   return (
@@ -488,12 +489,11 @@ export default function OverviewView() {
   }, [frameStore, probeIdsKey, windowVisible])
 
   useEffect(() => {
-    if (!windowVisible) return
+    if (!windowVisible || mode === "probe" || mode === "mesh") return
     const timer = window.setTimeout(() => {
-      if (mode === "probe") {
-        if (probeEnabled && node?.host) void frameStore.fleet([node.id], "sync")
-      } else {
-        void refreshFleetProbes(automatic && mode === "fleet")
+      if (mode === "fleet") void refreshFleetProbes(automatic)
+      else if (probeEnabled && node?.host && !frameStore.get(node.id).pill) {
+        void frameStore.fleet([node.id], "cacheOnly")
       }
     }, uiConfig.monitoring.switchDebounceMs)
     const interval = automatic && mode === "fleet" ? window.setInterval(() => {
@@ -521,8 +521,8 @@ export default function OverviewView() {
       const latest = frameStore.get(id)[kind][windowId]
       const interval = kind === "probe" ? uiConfig.monitoring.probeSyncMs : uiConfig.monitoring.remoteSyncMs
       const justSynced = latest && latest.syncedAt > (warm?.syncedAt ?? 0)
-      const recent = kind === "probe" && latest && Date.now() - latest.syncedAt < interval
-      if (!justSynced && (automatic || !warm)) void refresh(id, windowId, recent ? "cacheOnly" : "sync")
+      const recent = latest && isFreshAt(latest.syncedAt, interval)
+      if (!justSynced && !recent && (automatic || !warm)) void refresh(id, windowId, "sync")
     }, uiConfig.monitoring.switchDebounceMs)
     return () => window.clearTimeout(timer)
   }, [node?.id, node?.host, mode, windowId, frame.awaitingFirstSample, automatic, windowVisible, frameStore,
@@ -537,9 +537,12 @@ export default function OverviewView() {
     return () => { window.clearTimeout(timer); window.clearInterval(interval) }
   }, [node?.id, node?.host, mode, frameStore, automatic, windowVisible, frame.awaitingFirstSample, Boolean(telemetryTick)])
 
+  const lastHistoryTick = useRef({ id: "", tick: 0 })
   useEffect(() => {
     if (!telemetryTick || !node?.host || !windowVisible || mode === "fleet" || mode === "mesh" || frame.awaitingFirstSample) return
     const id = node.id
+    if (lastHistoryTick.current.id === id && lastHistoryTick.current.tick === telemetryTick) return
+    lastHistoryTick.current = { id, tick: telemetryTick }
     const current = frameStore.get(id)
     if (mode === "detail") {
       const age = Date.now() - (current.telemetry[windowId]?.syncedAt ?? 0)
@@ -553,14 +556,13 @@ export default function OverviewView() {
     (targetNodeId: string, win: WindowId) => {
       probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
       if (!isProbeNode(config.probePolicy, targetNodeId)) return
-      probeFollowupTimersRef.current = [2500, 6500].map((delay) =>
+      probeFollowupTimersRef.current = uiConfig.probeUi.followupMs.map((delay) =>
         window.setTimeout(() => {
           void syncProbeHistory(targetNodeId, win, "sync")
-          void refreshFleetProbes(true)
         }, delay),
       )
     },
-    [syncProbeHistory, refreshFleetProbes, config.probePolicy],
+    [syncProbeHistory, config.probePolicy],
   )
 
   useEffect(
@@ -901,6 +903,7 @@ export default function OverviewView() {
             ) : probeFrame && (probeHasSamples || nodeCaps?.status === "ready") ? (
               <>
                 <GlassProbeChart
+                  key={node.id + config.probePolicy.revision}
                   frame={probeFrame}
                   focus={probeFocus}
                   onFocusChange={setProbeFocus}
@@ -1040,7 +1043,6 @@ export default function OverviewView() {
           onSaved={() => {
             void reloadConfig().catch((error) => toast(errorMessage(error), "warn"))
             void syncProbeHistory(node.id, windowId, "sync")
-            void refreshFleetProbes(true)
             scheduleProbeFollowup(node.id, windowId)
           }}
           onOpenDeploy={() => openDeployModal([node.id])}
@@ -1060,8 +1062,8 @@ export default function OverviewView() {
         }}
         onCompletedRefresh={() => {
           void reloadTelemetryCache()
-          void refreshFleetProbes(true)
-          if (node?.id) {
+          if (mode === "fleet") void refreshFleetProbes(true)
+          else if (node?.id) {
             void syncStitchedHistory(node.id, windowId, "sync")
             void syncProbeHistory(node.id, windowId, "sync")
             scheduleProbeFollowup(node.id, windowId)

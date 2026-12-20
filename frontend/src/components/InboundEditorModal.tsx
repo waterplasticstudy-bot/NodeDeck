@@ -13,7 +13,7 @@ import { errorMessage } from "../utils/format"
 import "./provision.css"
 
 export default function InboundEditorModal({ onClose }: { onClose: () => void }) {
-  const { node, meta, constants, refresh, reloadConfig, toast } = useApp()
+  const { node, meta, constants, refresh, reloadConfig, toast, viewCache } = useApp()
   const protocols = constants.protocols.filter((item) => item.id !== "wireguard")
   const [input, setDraft] = useState(() => newProtocolDraft(protocols[0]!))
   const [edited, setEdited] = useState(false)
@@ -53,6 +53,7 @@ export default function InboundEditorModal({ onClose }: { onClose: () => void })
         if (!result.ok) throw new Error(result.message || "新增入站未完成")
         setCreated(true)
       }
+      viewCache.invalidatePrefix("protocols:")
       await reloadConfig()
       await refresh()
       toast("入站已创建")

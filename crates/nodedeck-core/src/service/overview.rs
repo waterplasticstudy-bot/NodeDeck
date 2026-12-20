@@ -334,15 +334,12 @@ impl NodeDeckCore {
         let node_id = node_id
             .map(|id| id.trim().to_owned())
             .filter(|id| !id.is_empty());
-        let snapshot = clear_telemetry_cache_async(node_id.clone())
-            .await
-            .map_err(|e| CoreError::new("CACHE_ERR", e, None))?;
+        let snapshot = self.probe.clear_local_cache(node_id.as_deref()).await?;
         self.overview
             .prev_net
             .lock()
             .unwrap()
             .retain(|key, _| node_id.as_ref().is_some_and(|id| id != key));
-        self.probe.clear_node_caches(node_id.as_deref()).await;
         Ok(snapshot)
     }
 

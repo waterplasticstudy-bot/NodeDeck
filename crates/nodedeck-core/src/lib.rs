@@ -14,5 +14,6 @@ pub mod ssh_client;
 pub mod telemetry_store;
 pub mod terminal;
 pub mod tunnel;
+mod v3_mirror;
 
 pub use service::NodeDeckCore;

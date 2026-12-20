@@ -3,28 +3,251 @@
 use crate::config_store::resolve_panel_dir;
 use nodedeck_domain::audit_engine::NodeSharingSummary;
 use nodedeck_domain::constants::{
-    ORPHAN_CACHE_TTL_MS, TELEMETRY_CACHE_FILE_NAME, TELEMETRY_CACHE_VERSION,
+    DIRECT_HISTORY_LIMIT, HEALTH_EVENT_LIMIT, ORPHAN_CACHE_TTL_MS, PROBE_LOSS_ALARM_PCT,
+    PROBE_RETRANS_WARN_PCT, TELEMETRY_CACHE_FILE_NAME, TELEMETRY_CACHE_VERSION, TELEMETRY_FLUSH_MS,
     TELEMETRY_FUTURE_TOLERANCE_MS, TELEMETRY_GAP_BREAK_MS, TELEMETRY_LOCAL_MAX_BYTES,
     TELEMETRY_LOCAL_MAX_SAMPLES, TELEMETRY_MERGE_BUCKET_MS, TELEMETRY_MIN_LEGACY_RATE_DELTA_MS,
-    TELEMETRY_SLOT_MS, DIRECT_HISTORY_LIMIT, HEALTH_EVENT_LIMIT, WG_HANDSHAKE_WARN_SEC,
-    PROBE_LOSS_ALARM_PCT, PROBE_RETRANS_WARN_PCT,
+    TELEMETRY_SLOT_MS, WG_HANDSHAKE_WARN_SEC,
 };
 use nodedeck_domain::telemetry_agg::{AgentCaps, FleetPill};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(test)]
+use std::sync::Mutex;
+use std::sync::{mpsc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-static CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn cache_lock() -> &'static Mutex<()> {
-    CACHE_LOCK.get_or_init(|| Mutex::new(()))
+type CacheChange = Box<dyn FnOnce(&mut TelemetryCacheSnapshot) -> bool + Send>;
+
+enum CacheCommand {
+    Read(PathBuf, mpsc::Sender<TelemetryCacheSnapshot>),
+    Update(PathBuf, Option<u64>, CacheChange, mpsc::Sender<()>),
+    Clear(
+        PathBuf,
+        Option<String>,
+        mpsc::Sender<Result<TelemetryCacheSnapshot, String>>,
+    ),
+    Flush(mpsc::Sender<Result<(), String>>),
+}
+
+struct MemoryCache {
+    snapshot: TelemetryCacheSnapshot,
+    dirty_since: Option<Instant>,
+    writing: Option<std::thread::JoinHandle<Result<TelemetryCacheSnapshot, String>>>,
+}
+
+impl MemoryCache {
+    fn load(path: &Path) -> Self {
+        Self {
+            snapshot: read_cache_disk(path),
+            dirty_since: None,
+            writing: None,
+        }
+    }
+
+    // Serialization, pruning and filesystem retries run outside the memory owner.
+    // A flush has its own snapshot. Newer updates always win in memory.
+    fn begin_write(&mut self, path: PathBuf) {
+        let mut snapshot = self.snapshot.clone();
+        self.dirty_since = None;
+        self.writing = Some(std::thread::spawn(move || {
+            write_cache_disk(&path, &mut snapshot)?;
+            Ok(snapshot)
+        }));
+    }
+
+    fn finish_write(&mut self) {
+        let Some(writer) = self.writing.take() else { return };
+        match writer.join().unwrap_or_else(|_| Err("监控缓存写入线程异常退出".into())) {
+            Ok(snapshot) if self.dirty_since.is_none() => self.snapshot = snapshot,
+            Ok(snapshot) => self.snapshot.cache_bytes = snapshot.cache_bytes,
+            Err(error) => {
+                eprintln!("NodeDeck cache flush failed: {error}");
+                self.dirty_since.get_or_insert_with(Instant::now);
+            }
+        }
+    }
+
+    fn flush(&mut self, path: &Path) -> Result<(), String> {
+        self.finish_write();
+        if self.dirty_since.is_none() {
+            return Ok(());
+        }
+        write_cache_disk(path, &mut self.snapshot)?;
+        self.dirty_since = None;
+        Ok(())
+    }
+
+    fn clear(
+        &mut self,
+        path: &Path,
+        node_id: Option<&str>,
+    ) -> Result<TelemetryCacheSnapshot, String> {
+        self.finish_write();
+        self.snapshot.generation = CACHE_GENERATION
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        match node_id {
+            Some(id) => {
+                self.snapshot.nodes.remove(id);
+                self.snapshot
+                    .health_events
+                    .retain(|event| event.node_id != id);
+            }
+            None => {
+                self.snapshot.nodes.clear();
+                self.snapshot.health_events.clear();
+            }
+        }
+        self.snapshot.updated_at_ms = now_ms();
+        self.dirty_since = Some(Instant::now());
+        // This actor is the only writer. A pre-clear snapshot can never be
+        // persisted after this generation has been published.
+        if self.snapshot.nodes.is_empty() {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(format!("清空本机缓存失败: {error}")),
+            }
+            self.snapshot.cache_bytes = 0;
+            self.dirty_since = None;
+        } else {
+            self.flush(path)?;
+        }
+        crate::v3_mirror::clear(path.parent().unwrap_or_else(|| Path::new(".")), node_id)?;
+        Ok(self.snapshot.clone())
+    }
+}
+
+fn cache_sender() -> &'static mpsc::Sender<CacheCommand> {
+    static SENDER: OnceLock<mpsc::Sender<CacheCommand>> = OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("nodedeck-telemetry-cache".into())
+            .spawn(move || cache_worker(receiver))
+            .expect("telemetry cache worker");
+        sender
+    })
+}
+
+fn cache_worker(receiver: mpsc::Receiver<CacheCommand>) {
+    let mut entries: BTreeMap<PathBuf, MemoryCache> = BTreeMap::new();
+    let delay = Duration::from_millis(TELEMETRY_FLUSH_MS);
+    loop {
+        let wait = entries
+            .values()
+            .filter_map(|entry| {
+                if entry.writing.is_some() {
+                    Some(delay)
+                } else {
+                    entry.dirty_since.map(|started| delay.saturating_sub(started.elapsed()))
+                }
+            })
+            .min();
+        let command = match wait {
+            Some(wait) => match receiver.recv_timeout(wait) {
+                Ok(command) => Some(command),
+                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            None => match receiver.recv() {
+                Ok(command) => Some(command),
+                Err(_) => break,
+            },
+        };
+        match command {
+            Some(CacheCommand::Read(path, reply)) => {
+                let entry = entries
+                    .entry(path.clone())
+                    .or_insert_with(|| MemoryCache::load(&path));
+                let _ = reply.send(entry.snapshot.clone());
+            }
+            Some(CacheCommand::Update(path, generation, change, reply)) => {
+                let entry = entries
+                    .entry(path.clone())
+                    .or_insert_with(|| MemoryCache::load(&path));
+                if generation.is_none_or(|generation| generation == entry.snapshot.generation)
+                    && change(&mut entry.snapshot)
+                {
+                    if entry.snapshot.health_events.len() > HEALTH_EVENT_LIMIT {
+                        entry
+                            .snapshot
+                            .health_events
+                            .drain(..entry.snapshot.health_events.len() - HEALTH_EVENT_LIMIT);
+                    }
+                    entry.snapshot.updated_at_ms = now_ms();
+                    entry.dirty_since.get_or_insert_with(Instant::now);
+                }
+                let _ = reply.send(());
+            }
+            Some(CacheCommand::Clear(path, node_id, reply)) => {
+                let entry = entries
+                    .entry(path.clone())
+                    .or_insert_with(|| MemoryCache::load(&path));
+                let _ = reply.send(entry.clear(&path, node_id.as_deref()));
+            }
+            Some(CacheCommand::Flush(reply)) => {
+                let result = entries
+                    .iter_mut()
+                    .try_for_each(|(path, entry)| entry.flush(path));
+                let _ = reply.send(result);
+            }
+            None => {}
+        }
+        for (path, entry) in &mut entries {
+            if entry.writing.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+                entry.finish_write();
+            }
+            if entry.writing.is_none() && entry.dirty_since.is_some_and(|started| started.elapsed() >= delay) {
+                entry.begin_write(path.clone());
+            }
+        }
+    }
+}
+
+fn update_cache(
+    generation: Option<u64>,
+    change: impl FnOnce(&mut TelemetryCacheSnapshot) + Send + 'static,
+) {
+    update_if_changed(generation, move |snapshot| {
+        change(snapshot);
+        true
+    });
+}
+
+fn update_if_changed(
+    generation: Option<u64>,
+    change: impl FnOnce(&mut TelemetryCacheSnapshot) -> bool + Send + 'static,
+) {
+    let (reply, result) = mpsc::channel();
+    if cache_sender()
+        .send(CacheCommand::Update(
+            telemetry_cache_path(),
+            generation,
+            Box::new(change),
+            reply,
+        ))
+        .is_ok()
+    {
+        let _ = result.recv();
+    }
+}
+
+/// Wait for every accepted mutation to reach disk before application shutdown.
+pub fn flush_telemetry_cache() -> Result<(), String> {
+    let (reply, result) = mpsc::channel();
+    cache_sender()
+        .send(CacheCommand::Flush(reply))
+        .map_err(|error| error.to_string())?;
+    result.recv().map_err(|error| error.to_string())?
 }
 
 #[cfg(test)]
@@ -138,18 +361,36 @@ pub struct CachedNodeTelemetry {
 /// 脱敏裁剪落盘总览快照：剥离原始来源 IP 与敏感域名，仅保留主机指标与聚合计数。
 pub fn sanitize_overview_for_cache(overview: &Value) -> Value {
     let mut cleaned = overview.clone();
-    if let Some(members) = cleaned
-        .get_mut("memberLive")
-        .and_then(|ml| ml.get_mut("members"))
-        .and_then(Value::as_object_mut)
-    {
-        for m in members.values_mut() {
-            if let Some(obj) = m.as_object_mut() {
-                obj.remove("sourceIPs");
-                obj.remove("suspiciousHosts");
+    fn remove_private(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.retain(|key, _| {
+                    !matches!(
+                        key.to_ascii_lowercase().as_str(),
+                        "auditsnapshot"
+                            | "sourceips"
+                            | "sourceip"
+                            | "suspicioushosts"
+                            | "password"
+                            | "passwd"
+                            | "uuid"
+                            | "privatekey"
+                            | "private_key"
+                            | "secret"
+                            | "token"
+                            | "apitoken"
+                            | "authorization"
+                            | "cookie"
+                            | "cookies"
+                    )
+                });
+                fields.values_mut().for_each(remove_private);
             }
+            Value::Array(items) => items.iter_mut().for_each(remove_private),
+            _ => {}
         }
     }
+    remove_private(&mut cleaned);
     cleaned
 }
 
@@ -333,7 +574,7 @@ fn empty_snapshot() -> TelemetryCacheSnapshot {
     }
 }
 
-fn read_cache_disk(path: &PathBuf) -> TelemetryCacheSnapshot {
+fn read_cache_disk(path: &Path) -> TelemetryCacheSnapshot {
     let Ok(raw) = fs::read(path) else {
         return empty_snapshot();
     };
@@ -358,6 +599,9 @@ fn read_cache_disk(path: &PathBuf) -> TelemetryCacheSnapshot {
     CACHE_GENERATION.fetch_max(snap.generation, Ordering::AcqRel);
     snap.generation = CACHE_GENERATION.load(Ordering::Acquire);
     snap.cache_bytes = raw.len() as u64;
+    for node in snap.nodes.values_mut() {
+        node.overview = node.overview.as_ref().map(sanitize_overview_for_cache);
+    }
     if snap.version < TELEMETRY_CACHE_VERSION {
         let mut dropped = 0;
         let now = now_ms();
@@ -365,7 +609,6 @@ fn read_cache_disk(path: &PathBuf) -> TelemetryCacheSnapshot {
             let clean = migrate_samples(&node.samples, now);
             dropped += node.samples.len().saturating_sub(clean.len());
             node.samples = clean;
-            node.overview = node.overview.as_ref().map(sanitize_overview_for_cache);
         }
         eprintln!("NodeDeck cache v1 -> v2 migration dropped {dropped} samples");
         if let Err(error) = write_cache_disk(path, &mut snap) {
@@ -375,7 +618,33 @@ fn read_cache_disk(path: &PathBuf) -> TelemetryCacheSnapshot {
     snap
 }
 
-fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result<(), String> {
+fn encode_snapshot(snap: &mut TelemetryCacheSnapshot) -> Result<Vec<u8>, String> {
+    snap.cache_bytes = 0;
+    let mut body = serde_json::to_vec(snap).map_err(|error| format!("序列化缓存失败: {error}"))?;
+    // cacheBytes is a fixed top-level field. Patch only its numeric token so a
+    // normal flush traverses the full snapshot exactly once.
+    let marker = b"\"cacheBytes\":0";
+    let offset = body
+        .windows(marker.len())
+        .position(|part| part == marker)
+        .ok_or_else(|| "本机缓存缺少 cacheBytes 字段".to_string())?
+        + marker.len()
+        - 1;
+    let base_len = body.len() - 1;
+    let mut size = body.len();
+    loop {
+        let adjusted = base_len + size.to_string().len();
+        if adjusted == size {
+            break;
+        }
+        size = adjusted;
+    }
+    body.splice(offset..offset + 1, size.to_string().bytes());
+    snap.cache_bytes = size as u64;
+    Ok(body)
+}
+
+fn write_cache_disk(path: &Path, snap: &mut TelemetryCacheSnapshot) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建缓存目录失败: {e}"))?;
     }
@@ -383,28 +652,32 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     snap.updated_at_ms = now_ms();
 
     if snap.health_events.len() > HEALTH_EVENT_LIMIT {
-        snap.health_events.drain(..snap.health_events.len() - HEALTH_EVENT_LIMIT);
+        snap.health_events
+            .drain(..snap.health_events.len() - HEALTH_EVENT_LIMIT);
     }
     // 严格遵守单节点上限与总文件 4 MB 硬上限，超限时逐级裁剪：最旧采样 -> 全部采样 -> 冷节点快照。
     for node in snap.nodes.values_mut() {
         if node.direct_history.len() > DIRECT_HISTORY_LIMIT {
-            node.direct_history.drain(..node.direct_history.len() - DIRECT_HISTORY_LIMIT);
+            node.direct_history
+                .drain(..node.direct_history.len() - DIRECT_HISTORY_LIMIT);
         }
         if node.samples.len() > TELEMETRY_LOCAL_MAX_SAMPLES {
             let drop_n = node.samples.len() - TELEMETRY_LOCAL_MAX_SAMPLES;
             node.samples.drain(0..drop_n);
         }
     }
-    let mut body = serde_json::to_string(snap).map_err(|e| format!("序列化缓存失败: {e}"))?;
+    let mut body = encode_snapshot(snap)?;
     while body.len() > TELEMETRY_LOCAL_MAX_BYTES {
         let mut trimmed_any = false;
         if !snap.health_events.is_empty() {
-            snap.health_events.drain(..(snap.health_events.len() / 2).max(1));
+            snap.health_events
+                .drain(..(snap.health_events.len() / 2).max(1));
             trimmed_any = true;
         }
         for node in snap.nodes.values_mut() {
             if !node.direct_history.is_empty() {
-                node.direct_history.drain(..(node.direct_history.len() / 2).max(1));
+                node.direct_history
+                    .drain(..(node.direct_history.len() / 2).max(1));
                 trimmed_any = true;
             }
             if !node.samples.is_empty() {
@@ -432,27 +705,14 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
         if !trimmed_any {
             break;
         }
-        body = serde_json::to_string(snap).map_err(|e| format!("序列化缓存失败: {e}"))?;
+        body = encode_snapshot(snap)?;
     }
     if body.len() > TELEMETRY_LOCAL_MAX_BYTES {
         return Err("本机监控缓存超出 4 MiB 硬上限且无可裁剪项".into());
     }
-    loop {
-        snap.cache_bytes = body.len() as u64;
-        let updated = serde_json::to_string(snap).map_err(|e| format!("序列化缓存失败: {e}"))?;
-        if updated.len() == body.len() {
-            body = updated;
-            break;
-        }
-        body = updated;
-    }
-    if body.len() > TELEMETRY_LOCAL_MAX_BYTES {
-        return Err("本机监控缓存超出 4 MiB 硬上限".into());
-    }
-
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
-    fs::write(&tmp_path, body.as_bytes()).map_err(|e| format!("写入缓存临时文件失败: {e}"))?;
+    fs::write(&tmp_path, &body).map_err(|e| format!("写入缓存临时文件失败: {e}"))?;
     let mut last_err = None;
     for attempt in 0..4u32 {
         match fs::rename(&tmp_path, path) {
@@ -473,32 +733,58 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     Ok(())
 }
 
+/// Never queue a callback to the cache worker from the mirror writer: clear waits on that writer.
+pub(crate) fn published_generation() -> u64 {
+    CACHE_GENERATION.load(Ordering::Acquire)
+}
+
 pub fn cache_generation() -> u64 {
-    // Initialize once from the disk header. A poll must not deserialize the
-    // entire four-MiB cache just to take a generation ticket.
     static INITIALIZED: OnceLock<()> = OnceLock::new();
-    INITIALIZED.get_or_init(|| { load_telemetry_cache(); });
+    INITIALIZED.get_or_init(|| {
+        load_telemetry_cache();
+    });
     CACHE_GENERATION.load(Ordering::Acquire)
 }
 
 pub fn load_telemetry_cache() -> TelemetryCacheSnapshot {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    read_cache_disk(&telemetry_cache_path())
+    load_cache_at(telemetry_cache_path())
+}
+
+fn load_cache_at(path: PathBuf) -> TelemetryCacheSnapshot {
+    let (reply, result) = mpsc::channel();
+    if cache_sender()
+        .send(CacheCommand::Read(path, reply))
+        .is_err()
+    {
+        return empty_snapshot();
+    }
+    result.recv().unwrap_or_else(|_| empty_snapshot())
 }
 
 pub async fn load_telemetry_cache_async() -> TelemetryCacheSnapshot {
-    tokio::task::spawn_blocking(load_telemetry_cache)
+    let path = telemetry_cache_path();
+    tokio::task::spawn_blocking(move || load_cache_at(path))
         .await
         .unwrap_or_default()
 }
 
 /// Update one measured condition. Absent measurements leave the previous condition unchanged.
-fn observe_health(entry: &mut CachedNodeTelemetry, kind: HealthEventKind, active: Option<bool>, events: &mut Vec<HealthEvent>, ts: u64) {
+fn observe_health(
+    entry: &mut CachedNodeTelemetry,
+    kind: HealthEventKind,
+    active: Option<bool>,
+    events: &mut Vec<HealthEvent>,
+    ts: u64,
+) {
     let Some(active) = active else { return };
     let was_active = entry.active_health_flags.contains(&kind);
     if active && !was_active {
         entry.active_health_flags.push(kind);
-        events.push(HealthEvent { node_id: entry.node_id.clone(), at_ms: ts, kind });
+        events.push(HealthEvent {
+            node_id: entry.node_id.clone(),
+            at_ms: ts,
+            kind,
+        });
     } else if !active && was_active {
         entry.active_health_flags.retain(|flag| *flag != kind);
     }
@@ -506,10 +792,22 @@ fn observe_health(entry: &mut CachedNodeTelemetry, kind: HealthEventKind, active
 
 fn handshake_expired(overview: &Value) -> Option<bool> {
     let wg = overview.get("wgTunnel")?;
-    let mut measured = wg.get("handshakeAgeSec").and_then(Value::as_u64)
+    let mut measured = wg
+        .get("handshakeAgeSec")
+        .and_then(Value::as_u64)
         .map(|age| age >= WG_HANDSHAKE_WARN_SEC);
-    let peers = wg.get("interfaces").and_then(Value::as_array).into_iter().flatten()
-        .flat_map(|iface| iface.get("peers").and_then(Value::as_array).into_iter().flatten());
+    let peers = wg
+        .get("interfaces")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|iface| {
+            iface
+                .get("peers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        });
     for peer in peers {
         if peer.get("latestHandshake").and_then(Value::as_u64) == Some(0) {
             return Some(true);
@@ -528,28 +826,40 @@ pub fn get_health_events() -> Vec<HealthEvent> {
 }
 
 pub fn clear_health_events() -> Result<(), String> {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    snap.health_events.clear();
-    write_cache_disk(&path, &mut snap)
+    update_cache(None, |snapshot| snapshot.health_events.clear());
+    flush_telemetry_cache()
 }
 
 /// Caller records only a successfully verified direct handshake median.
 pub fn record_direct_latency(node_id: &str, ms: f64, generation: u64) {
-    if !ms.is_finite() || ms < 0.0 { return; }
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    if snap.generation != generation { return; }
-    let entry = snap.nodes.entry(node_id.into()).or_insert_with(|| CachedNodeTelemetry {
-        node_id: node_id.into(), ..Default::default()
-    });
-    let ts = now_ms();
-    if entry.direct_history.last().is_none_or(|last| ts >= last.at_ms) {
-        entry.direct_history.push(DirectLatencySample { at_ms: ts, ms });
+    if !ms.is_finite() || ms < 0.0 {
+        return;
     }
-    let _ = write_cache_disk(&path, &mut snap);
+    let node_id = node_id.to_owned();
+    update_cache(Some(generation), move |snap| {
+        let entry = snap
+            .nodes
+            .entry(node_id.clone())
+            .or_insert_with(|| CachedNodeTelemetry {
+                node_id: node_id.clone(),
+                ..Default::default()
+            });
+        let ts = now_ms();
+        if entry
+            .direct_history
+            .last()
+            .is_none_or(|last| ts >= last.at_ms)
+        {
+            entry
+                .direct_history
+                .push(DirectLatencySample { at_ms: ts, ms });
+            if entry.direct_history.len() > DIRECT_HISTORY_LIMIT {
+                entry
+                    .direct_history
+                    .drain(..entry.direct_history.len() - DIRECT_HISTORY_LIMIT);
+            }
+        }
+    });
 }
 
 pub fn record_overview_snapshot(
@@ -558,57 +868,70 @@ pub fn record_overview_snapshot(
     sharing: Option<NodeSharingSummary>,
     generation: u64,
 ) {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    if snap.generation != generation {
-        return;
-    }
-    let ts = now_ms();
-    let mut sample = extract_sample_from_overview(overview, ts);
-    let storage_health = overview.get("storageHealth").cloned();
-    let entry = snap
-        .nodes
-        .entry(node_id.to_string())
-        .or_insert_with(|| CachedNodeTelemetry {
-            node_id: node_id.to_string(),
-            ..Default::default()
-        });
-    entry.node_id = node_id.to_string();
-    entry.updated_at_ms = ts;
-    if entry.last_error.is_some() {
-        snap.health_events.push(HealthEvent { node_id: node_id.into(), at_ms: ts, kind: HealthEventKind::Recovered });
-    }
-    observe_health(entry, HealthEventKind::Handshake, handshake_expired(overview), &mut snap.health_events, ts);
-    observe_health(entry, HealthEventKind::MemberRisk, sharing.as_ref().map(|value| value.high_risk_members > 0), &mut snap.health_events, ts);
-    entry.last_error = None;
-    entry.last_error_at_ms = None;
-    entry.overview = Some(sanitize_overview_for_cache(overview));
-    entry.member_sampled_at_ms = overview["memberLive"]["members"].is_object().then_some(ts);
-    if sharing.is_some() {
-        entry.sharing = sharing;
-    }
-    if storage_health.is_some() {
-        entry.storage_health = storage_health;
-    }
-    // Clock rollback cannot rewrite an earlier observation's timestamp.
-    if entry
-        .samples
-        .last()
-        .is_none_or(|previous| sample.time >= previous.time)
-    {
-        sample.seq = Some(
-            entry
-                .samples
-                .iter()
-                .filter_map(|point| point.seq)
-                .max()
-                .unwrap_or(0)
-                .saturating_add(1),
+    let node_id = node_id.to_owned();
+    let overview = overview.clone();
+    update_cache(Some(generation), move |snap| {
+        let ts = now_ms();
+        let mut sample = extract_sample_from_overview(&overview, ts);
+        let storage_health = overview.get("storageHealth").cloned();
+        let entry = snap
+            .nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| CachedNodeTelemetry {
+                node_id: node_id.to_string(),
+                ..Default::default()
+            });
+        entry.node_id = node_id.to_string();
+        entry.updated_at_ms = ts;
+        if entry.last_error.is_some() {
+            snap.health_events.push(HealthEvent {
+                node_id: node_id.clone(),
+                at_ms: ts,
+                kind: HealthEventKind::Recovered,
+            });
+        }
+        observe_health(
+            entry,
+            HealthEventKind::Handshake,
+            handshake_expired(&overview),
+            &mut snap.health_events,
+            ts,
         );
-        entry.samples = merge_samples(&entry.samples, &[sample], TELEMETRY_LOCAL_MAX_SAMPLES);
-    }
-    let _ = write_cache_disk(&path, &mut snap);
+        observe_health(
+            entry,
+            HealthEventKind::MemberRisk,
+            sharing.as_ref().map(|value| value.high_risk_members > 0),
+            &mut snap.health_events,
+            ts,
+        );
+        entry.last_error = None;
+        entry.last_error_at_ms = None;
+        entry.overview = Some(sanitize_overview_for_cache(&overview));
+        entry.member_sampled_at_ms = overview["memberLive"]["members"].is_object().then_some(ts);
+        if sharing.is_some() {
+            entry.sharing = sharing;
+        }
+        if storage_health.is_some() {
+            entry.storage_health = storage_health;
+        }
+        // Clock rollback cannot rewrite an earlier observation's timestamp.
+        if entry
+            .samples
+            .last()
+            .is_none_or(|previous| sample.time >= previous.time)
+        {
+            sample.seq = Some(
+                entry
+                    .samples
+                    .iter()
+                    .filter_map(|point| point.seq)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            );
+            entry.samples = merge_samples(&entry.samples, &[sample], TELEMETRY_LOCAL_MAX_SAMPLES);
+        }
+    });
 }
 
 /// 缓存单节点三网探针 Fleet 摘要与能力快照（仅存聚合指标与状态，不落盘目标地址或凭据）。
@@ -618,55 +941,65 @@ pub fn record_probe_summary_snapshot(
     caps: Option<AgentCaps>,
     generation: u64,
 ) {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    if snap.generation != generation {
-        return;
-    }
-    let entry = snap
-        .nodes
-        .entry(node_id.to_string())
-        .or_insert_with(|| CachedNodeTelemetry {
-            node_id: node_id.to_string(),
-            ..Default::default()
-        });
-    entry.node_id = node_id.to_string();
-    entry.updated_at_ms = now_ms();
-    if let Some(pill) = pill {
-        observe_health(entry, HealthEventKind::Loss, pill.max_loss_pct.map(|value| value >= PROBE_LOSS_ALARM_PCT), &mut snap.health_events, now_ms());
-        observe_health(entry, HealthEventKind::Retrans, pill.tcp_retrans_pct.map(|value| value >= PROBE_RETRANS_WARN_PCT), &mut snap.health_events, now_ms());
-        entry.probe_summary = Some(pill);
-    }
-    if caps.is_some() {
-        entry.agent_caps = caps;
-    }
-    let _ = write_cache_disk(&path, &mut snap);
+    let node_id = node_id.to_owned();
+    update_cache(Some(generation), move |snap| {
+        let entry = snap
+            .nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| CachedNodeTelemetry {
+                node_id: node_id.to_string(),
+                ..Default::default()
+            });
+        entry.node_id = node_id.to_string();
+        entry.updated_at_ms = now_ms();
+        if let Some(pill) = pill {
+            observe_health(
+                entry,
+                HealthEventKind::Loss,
+                pill.max_loss_pct.map(|value| value >= PROBE_LOSS_ALARM_PCT),
+                &mut snap.health_events,
+                now_ms(),
+            );
+            observe_health(
+                entry,
+                HealthEventKind::Retrans,
+                pill.tcp_retrans_pct
+                    .map(|value| value >= PROBE_RETRANS_WARN_PCT),
+                &mut snap.health_events,
+                now_ms(),
+            );
+            entry.probe_summary = Some(pill);
+        }
+        if caps.is_some() {
+            entry.agent_caps = caps;
+        }
+    });
 }
 
 pub fn record_overview_error(node_id: &str, error_msg: &str, generation: u64) {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    if snap.generation != generation {
-        return;
-    }
-    let ts = now_ms();
-    let entry = snap
-        .nodes
-        .entry(node_id.to_string())
-        .or_insert_with(|| CachedNodeTelemetry {
-            node_id: node_id.to_string(),
-            ..Default::default()
-        });
-    entry.node_id = node_id.to_string();
-    entry.updated_at_ms = ts;
-    if entry.last_error.is_none() {
-        snap.health_events.push(HealthEvent { node_id: node_id.into(), at_ms: ts, kind: HealthEventKind::Offline });
-    }
-    entry.last_error = Some(error_msg.to_string());
-    entry.last_error_at_ms = Some(ts);
-    let _ = write_cache_disk(&path, &mut snap);
+    let node_id = node_id.to_owned();
+    let error_msg = error_msg.to_owned();
+    update_cache(Some(generation), move |snap| {
+        let ts = now_ms();
+        let entry = snap
+            .nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| CachedNodeTelemetry {
+                node_id: node_id.to_string(),
+                ..Default::default()
+            });
+        entry.node_id = node_id.to_string();
+        entry.updated_at_ms = ts;
+        if entry.last_error.is_none() {
+            snap.health_events.push(HealthEvent {
+                node_id: node_id.clone(),
+                at_ms: ts,
+                kind: HealthEventKind::Offline,
+            });
+        }
+        entry.last_error = Some(error_msg.to_string());
+        entry.last_error_at_ms = Some(ts);
+    });
 }
 
 pub fn record_audit_snapshot(
@@ -675,70 +1008,61 @@ pub fn record_audit_snapshot(
     storage_health: Option<Value>,
     generation: u64,
 ) {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    if snap.generation != generation {
-        return;
-    }
-    let entry = snap
-        .nodes
-        .entry(node_id.to_string())
-        .or_insert_with(|| CachedNodeTelemetry {
-            node_id: node_id.to_string(),
-            ..Default::default()
-        });
-    entry.node_id = node_id.to_string();
-    entry.updated_at_ms = now_ms();
-    entry.audit_updated_at_ms = Some(entry.updated_at_ms);
-    observe_health(entry, HealthEventKind::MemberRisk, Some(sharing.high_risk_members > 0), &mut snap.health_events, entry.updated_at_ms);
-    entry.sharing = Some(sharing);
-    if storage_health.is_some() {
-        entry.storage_health = storage_health;
-    }
-    let _ = write_cache_disk(&path, &mut snap);
+    let node_id = node_id.to_owned();
+    update_cache(Some(generation), move |snap| {
+        let entry = snap
+            .nodes
+            .entry(node_id.to_string())
+            .or_insert_with(|| CachedNodeTelemetry {
+                node_id: node_id.to_string(),
+                ..Default::default()
+            });
+        entry.node_id = node_id.to_string();
+        entry.updated_at_ms = now_ms();
+        entry.audit_updated_at_ms = Some(entry.updated_at_ms);
+        observe_health(
+            entry,
+            HealthEventKind::MemberRisk,
+            Some(sharing.high_risk_members > 0),
+            &mut snap.health_events,
+            entry.updated_at_ms,
+        );
+        entry.sharing = Some(sharing);
+        if storage_health.is_some() {
+            entry.storage_health = storage_health;
+        }
+    });
 }
 
 pub fn clear_telemetry_cache(node_id: Option<&str>) -> Result<TelemetryCacheSnapshot, String> {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    snap.generation = snap.generation.saturating_add(1);
-    match node_id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => {
-            snap.nodes.remove(id);
-            snap.health_events.retain(|event| event.node_id != id);
-        }
-        None => {
-            snap.nodes.clear();
-            snap.health_events.clear();
-        }
-    }
-    if snap.nodes.is_empty() {
-        match fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("清空本机缓存失败: {e}")),
-        }
-        snap.cache_bytes = 0;
-        snap.updated_at_ms = now_ms();
-    } else {
-        write_cache_disk(&path, &mut snap)?;
-    }
-    CACHE_GENERATION.store(snap.generation, Ordering::Release);
-    Ok(snap)
+    cache_generation();
+    let node_id = node_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned);
+    clear_cache_at(telemetry_cache_path(), node_id)
+}
+
+fn clear_cache_at(
+    path: PathBuf,
+    node_id: Option<String>,
+) -> Result<TelemetryCacheSnapshot, String> {
+    let (reply, result) = mpsc::channel();
+    cache_sender()
+        .send(CacheCommand::Clear(path, node_id, reply))
+        .map_err(|error| error.to_string())?;
+    result.recv().map_err(|error| error.to_string())?
 }
 
 /// Called after configuration loading or by the six-hour maintenance task.
 pub fn prune_orphan_nodes(valid: &HashSet<String>, active: &HashSet<String>) {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    let before = snap.nodes.len();
-    retain_live_nodes(&mut snap, valid, active, now_ms());
-    if snap.nodes.len() != before {
-        let _ = write_cache_disk(&path, &mut snap);
-    }
+    let valid = valid.clone();
+    let active = active.clone();
+    update_if_changed(None, move |snapshot| {
+        let before = snapshot.nodes.len();
+        retain_live_nodes(snapshot, &valid, &active, now_ms());
+        snapshot.nodes.len() != before
+    });
 }
 
 fn retain_live_nodes(
@@ -755,32 +1079,34 @@ fn retain_live_nodes(
 }
 
 pub fn update_storage_health(node_id: &str, health: &Value, generation: u64) {
-    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let path = telemetry_cache_path();
-    let mut snap = read_cache_disk(&path);
-    if snap.generation != generation {
-        return;
-    }
-    let entry = snap
-        .nodes
-        .entry(node_id.into())
-        .or_insert_with(|| CachedNodeTelemetry {
-            node_id: node_id.into(),
-            ..Default::default()
-        });
-    entry.updated_at_ms = now_ms();
-    entry.storage_health = Some(health.clone());
-    entry.probe_summary = None;
-    if let Some(overview) = entry.overview.as_mut().and_then(Value::as_object_mut) {
-        overview.insert("storageHealth".into(), health.clone());
-    }
-    let _ = write_cache_disk(&path, &mut snap);
+    let node_id = node_id.to_owned();
+    let health = health.clone();
+    update_cache(Some(generation), move |snap| {
+        let entry = snap
+            .nodes
+            .entry(node_id.clone())
+            .or_insert_with(|| CachedNodeTelemetry {
+                node_id: node_id.clone(),
+                ..Default::default()
+            });
+        entry.updated_at_ms = now_ms();
+        entry.storage_health = Some(health.clone());
+        entry.probe_summary = None;
+        if let Some(overview) = entry.overview.as_mut().and_then(Value::as_object_mut) {
+            overview.insert("storageHealth".into(), health.clone());
+        }
+    });
 }
 
 pub async fn clear_telemetry_cache_async(
     node_id: Option<String>,
 ) -> Result<TelemetryCacheSnapshot, String> {
-    tokio::task::spawn_blocking(move || clear_telemetry_cache(node_id.as_deref()))
+    cache_generation();
+    let path = telemetry_cache_path();
+    let node_id = node_id
+        .map(|id| id.trim().to_owned())
+        .filter(|id| !id.is_empty());
+    tokio::task::spawn_blocking(move || clear_cache_at(path, node_id))
         .await
         .map_err(|e| format!("清理本机缓存任务异常: {e}"))?
 }
@@ -792,23 +1118,163 @@ mod tests {
 
     static TEST_CACHE_SERIAL: Mutex<()> = Mutex::new(());
 
+    fn test_cache_root() -> PathBuf {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/telemetry-tests");
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn memory_is_authoritative_and_flush_persists_the_latest_snapshot() {
+        let _serial = TEST_CACHE_SERIAL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory = test_cache_root().join(format!("memory-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(TELEMETRY_CACHE_FILE_NAME);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(path.clone()));
+        let generation = cache_generation();
+        record_overview_snapshot(
+            "a",
+            &json!({"cpu":{"percent": 12.0}, "network":{}}),
+            None,
+            generation,
+        );
+        flush_telemetry_cache().unwrap();
+        fs::write(&path, "external invalid JSON").unwrap();
+        assert_eq!(
+            load_telemetry_cache().nodes["a"].overview.as_ref().unwrap()["cpu"]["percent"],
+            12.0
+        );
+        record_overview_snapshot(
+            "a",
+            &json!({"cpu":{"percent": 21.0}, "network":{}}),
+            None,
+            generation,
+        );
+        flush_telemetry_cache().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let saved: TelemetryCacheSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            saved.nodes["a"].overview.as_ref().unwrap()["cpu"]["percent"],
+            21.0
+        );
+        assert_eq!(saved.cache_bytes, bytes.len() as u64);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn concurrent_mutations_and_clear_never_resurrect_an_old_generation() {
+        let _serial = TEST_CACHE_SERIAL
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let directory =
+            test_cache_root().join(format!("concurrent-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(TELEMETRY_CACHE_FILE_NAME);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(path.clone()));
+        let generation = cache_generation();
+        std::thread::scope(|scope| {
+            for index in 0..8 {
+                let path = path.clone();
+                scope.spawn(move || {
+                    TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(path));
+                    record_direct_latency(&format!("node-{index}"), index as f64, generation);
+                    TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+                });
+            }
+        });
+        assert_eq!(load_telemetry_cache().nodes.len(), 8);
+        let cleared = clear_telemetry_cache(None).unwrap();
+        assert!(cleared.generation > generation);
+        record_direct_latency("late", 1.0, generation);
+        flush_telemetry_cache().unwrap();
+        assert!(load_telemetry_cache().nodes.is_empty());
+        assert!(!path.exists());
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn encoded_cache_size_matches_single_serialization_output() {
+        let mut snapshot = empty_snapshot();
+        snapshot.nodes.insert(
+            "a".into(),
+            CachedNodeTelemetry {
+                node_id: "a".into(),
+                overview: Some(json!({"padding": "x".repeat(1000)})),
+                ..Default::default()
+            },
+        );
+        let bytes = encode_snapshot(&mut snapshot).unwrap();
+        assert_eq!(snapshot.cache_bytes, bytes.len() as u64);
+        let decoded: TelemetryCacheSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.cache_bytes, bytes.len() as u64);
+    }
+
+    #[test]
+    fn concurrent_snapshot_flush_preserves_later_samples_and_clear_wins() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let root = test_cache_root().join(format!("flush-{}", uuid::Uuid::new_v4()));
+        let path = root.join(TELEMETRY_CACHE_FILE_NAME);
+        let mut entry = MemoryCache::load(&path);
+        entry.snapshot.nodes.insert("first".into(), CachedNodeTelemetry::default());
+        entry.begin_write(path.clone());
+        entry.snapshot.nodes.insert("later".into(), CachedNodeTelemetry::default());
+        entry.dirty_since = Some(Instant::now());
+        entry.flush(&path).unwrap();
+        assert!(read_cache_disk(&path).nodes.contains_key("later"));
+        entry.begin_write(path.clone());
+        assert!(entry.clear(&path, None).unwrap().nodes.is_empty());
+        assert!(!path.exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn asynchronous_cache_calls_keep_the_callers_resolved_path() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|error| error.into_inner());
+        let directory = test_cache_root().join(format!("async-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&directory).unwrap();
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(directory.join(TELEMETRY_CACHE_FILE_NAME)));
+        let generation = cache_generation();
+        record_direct_latency("async-node", 4.0, generation);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        runtime.block_on(async {
+            assert!(load_telemetry_cache_async().await.nodes.contains_key("async-node"));
+            assert!(clear_telemetry_cache_async(None).await.unwrap().nodes.is_empty());
+        });
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn health_events_follow_transitions_and_clear_without_repeating_active_alerts() {
         let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("nodedeck-events-{}", uuid::Uuid::new_v4().simple()));
+        let tmp =
+            test_cache_root().join(format!("nodedeck-events-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp).unwrap();
         TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(tmp.join(TELEMETRY_CACHE_FILE_NAME)));
         let generation = load_telemetry_cache().generation;
-        let unhealthy = json!({"network":{},"wgTunnel":{"interfaces":[{"peers":[{"handshakeAgeSec":180}]}]}});
+        let unhealthy =
+            json!({"network":{},"wgTunnel":{"interfaces":[{"peers":[{"handshakeAgeSec":180}]}]}});
         let healthy = json!({"network":{},"wgTunnel":{"handshakeAgeSec":179}});
-        let risk = NodeSharingSummary { high_risk_members: 1, ..Default::default() };
+        let risk = NodeSharingSummary {
+            high_risk_members: 1,
+            ..Default::default()
+        };
         record_overview_error("a", "192.0.2.99 example.com private-value", generation);
         record_overview_error("a", "repeated", generation);
         record_overview_snapshot("a", &unhealthy, Some(risk.clone()), generation);
         record_overview_snapshot("a", &unhealthy, Some(risk.clone()), generation);
         let events = get_health_events();
         assert_eq!(events.len(), 4);
-        for kind in [HealthEventKind::Offline, HealthEventKind::Recovered, HealthEventKind::Handshake, HealthEventKind::MemberRisk] {
+        for kind in [
+            HealthEventKind::Offline,
+            HealthEventKind::Recovered,
+            HealthEventKind::Handshake,
+            HealthEventKind::MemberRisk,
+        ] {
             assert_eq!(events.iter().filter(|event| event.kind == kind).count(), 1);
         }
         let encoded = serde_json::to_string(&events).unwrap();
@@ -818,7 +1284,12 @@ mod tests {
         clear_health_events().unwrap();
         record_overview_snapshot("a", &unhealthy, Some(risk.clone()), generation);
         assert!(get_health_events().is_empty());
-        record_overview_snapshot("a", &healthy, Some(NodeSharingSummary::default()), generation);
+        record_overview_snapshot(
+            "a",
+            &healthy,
+            Some(NodeSharingSummary::default()),
+            generation,
+        );
         record_overview_snapshot("a", &unhealthy, Some(risk), generation);
         assert_eq!(get_health_events().len(), 2);
         let cleared = clear_telemetry_cache(Some("a")).unwrap();
@@ -828,12 +1299,16 @@ mod tests {
         assert!(get_health_events().is_empty());
         assert!(cleared.generation > generation);
         TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        flush_telemetry_cache().unwrap();
         fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
     fn health_missing_measurements_do_not_rearm_alerts() {
-        let mut entry = CachedNodeTelemetry { node_id: "a".into(), ..Default::default() };
+        let mut entry = CachedNodeTelemetry {
+            node_id: "a".into(),
+            ..Default::default()
+        };
         let mut events = Vec::new();
         for kind in [HealthEventKind::Loss, HealthEventKind::Retrans] {
             observe_health(&mut entry, kind, Some(true), &mut events, 1);
@@ -843,17 +1318,24 @@ mod tests {
             observe_health(&mut entry, kind, Some(true), &mut events, 5);
         }
         assert_eq!(events.len(), 4);
-        assert_eq!(events.iter().map(|e| e.at_ms).collect::<Vec<_>>(), vec![1, 5, 1, 5]);
+        assert_eq!(
+            events.iter().map(|e| e.at_ms).collect::<Vec<_>>(),
+            vec![1, 5, 1, 5]
+        );
         assert_eq!(handshake_expired(&json!({"wgTunnel":null})), None);
         let never = json!({"wgTunnel":{"interfaces":[{"peers":[{"latestHandshake":0,"handshakeAgeSec":null}]}]}});
         assert_eq!(handshake_expired(&never), Some(true));
-        assert_eq!(handshake_expired(&json!({"wgTunnel":{"handshakeAgeSec":179}})), Some(false));
+        assert_eq!(
+            handshake_expired(&json!({"wgTunnel":{"handshakeAgeSec":179}})),
+            Some(false)
+        );
     }
 
     #[test]
     fn direct_history_and_events_share_disk_budget_and_keep_latest_values() {
         let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!("nodedeck-direct-{}", uuid::Uuid::new_v4().simple()));
+        let tmp =
+            test_cache_root().join(format!("nodedeck-direct-{}", uuid::Uuid::new_v4().simple()));
         fs::create_dir_all(&tmp).unwrap();
         let path = tmp.join(TELEMETRY_CACHE_FILE_NAME);
         TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(path.clone()));
@@ -866,18 +1348,28 @@ mod tests {
         let mut snap = load_telemetry_cache();
         assert_eq!(snap.nodes["a"].direct_history.len(), DIRECT_HISTORY_LIMIT);
         assert_eq!(snap.nodes["a"].direct_history[0].ms, 3.0);
-        assert_eq!(snap.nodes["a"].direct_history.last().unwrap().ms, (DIRECT_HISTORY_LIMIT + 2) as f64);
-        snap.health_events = (0..HEALTH_EVENT_LIMIT + 2).map(|at_ms| HealthEvent {
-            node_id: "a".into(), at_ms: at_ms as u64, kind: HealthEventKind::Offline,
-        }).collect();
+        assert_eq!(
+            snap.nodes["a"].direct_history.last().unwrap().ms,
+            (DIRECT_HISTORY_LIMIT + 2) as f64
+        );
+        flush_telemetry_cache().unwrap();
+        snap.health_events = (0..HEALTH_EVENT_LIMIT + 2)
+            .map(|at_ms| HealthEvent {
+                node_id: "a".into(),
+                at_ms: at_ms as u64,
+                kind: HealthEventKind::Offline,
+            })
+            .collect();
         write_cache_disk(&path, &mut snap).unwrap();
         assert_eq!(snap.health_events.len(), HEALTH_EVENT_LIMIT);
         assert_eq!(snap.health_events[0].at_ms, 2);
-        snap.nodes.get_mut("a").unwrap().overview = Some(json!({"padding":"x".repeat(TELEMETRY_LOCAL_MAX_BYTES)}));
+        snap.nodes.get_mut("a").unwrap().overview =
+            Some(json!({"padding":"x".repeat(TELEMETRY_LOCAL_MAX_BYTES)}));
         write_cache_disk(&path, &mut snap).unwrap();
         assert!(fs::metadata(&path).unwrap().len() <= TELEMETRY_LOCAL_MAX_BYTES as u64);
         assert!(snap.nodes["a"].overview.is_none());
         TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        flush_telemetry_cache().unwrap();
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -1047,7 +1539,7 @@ mod tests {
     #[test]
     fn t10_clear_generation_discards_in_flight_writes_and_keeps_other_nodes() {
         let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = test_cache_root().join(format!(
             "nodedeck-clear-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -1074,13 +1566,14 @@ mod tests {
         assert!(empty.nodes.is_empty());
         assert!(empty.generation > cleared.generation);
         TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        flush_telemetry_cache().unwrap();
         fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
     fn corrupt_cache_is_archived_and_valid_v1_is_migrated_in_place() {
         let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = test_cache_root().join(format!(
             "nodedeck-migration-test-{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -1100,7 +1593,10 @@ mod tests {
         );
         fs::write(&path, [0xff, 0xfe]).unwrap();
         assert!(read_cache_disk(&path).nodes.is_empty());
-        assert_eq!(fs::read(tmp.join("telemetry_cache.v1.bak")).unwrap(), b"invalid json");
+        assert_eq!(
+            fs::read(tmp.join("telemetry_cache.v1.bak")).unwrap(),
+            b"invalid json"
+        );
         assert!(fs::read_dir(&tmp).unwrap().flatten().any(|entry| {
             entry.path().extension().is_some_and(|ext| ext == "bak")
                 && fs::read(entry.path()).unwrap() == [0xff, 0xfe]
@@ -1120,6 +1616,7 @@ mod tests {
                 .version,
             TELEMETRY_CACHE_VERSION
         );
+        flush_telemetry_cache().unwrap();
         fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -1127,6 +1624,8 @@ mod tests {
     fn cache_sanitization_strips_raw_source_ips_and_hosts() {
         let raw = json!({
             "cpu": { "percent": 10.0 },
+            "auditSnapshot": {"connections": [{"sourceIP": "192.0.2.15"}]},
+            "nested": {"password": "sample-secret", "children": [{"privateKey": "private-value", "safe": 7}]},
             "memberLive": {
                 "totalConnections": 2,
                 "members": {
@@ -1143,12 +1642,18 @@ mod tests {
         assert_eq!(alice["activeConnections"], 2);
         assert!(alice.get("sourceIPs").is_none());
         assert!(alice.get("suspiciousHosts").is_none());
+        assert!(cleaned.get("auditSnapshot").is_none());
+        assert_eq!(cleaned["nested"]["children"][0]["safe"], 7);
+        let encoded = cleaned.to_string();
+        for private in ["sample-secret", "private-value", "192.0.2.15"] {
+            assert!(!encoded.contains(private));
+        }
     }
 
     #[test]
     fn telemetry_cache_roundtrips_and_clears_isolated_dir() {
         let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = std::env::temp_dir().join(format!(
+        let tmp = test_cache_root().join(format!(
             "nodedeck_telemetry_test_{}",
             uuid::Uuid::new_v4().simple()
         ));
@@ -1190,6 +1695,7 @@ mod tests {
         let after = read_cache_disk(&path);
         assert!(!after.nodes.contains_key("vps_main"));
 
+        flush_telemetry_cache().unwrap();
         let _ = fs::remove_dir_all(&tmp);
     }
 }

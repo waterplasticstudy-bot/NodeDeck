@@ -10,7 +10,7 @@ import {
 } from "react"
 import type { LucideIcon } from "lucide-react"
 import { AlertTriangle, SlidersHorizontal } from "lucide-react"
-import { probeLossSpans, probeStepMs, splitProbePoints } from "../../utils/probePresentation"
+import { probeLossSpans, probeStepMs, protocolFrame, splitProbePoints } from "../../utils/probePresentation"
 import { uiConfig } from "../../config/uiConfig"
 import type {
   Carrier,
@@ -38,6 +38,7 @@ export function GlassProbeComparisonChart({ rows, carrier }: {
 }) {
   const element = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
+  const [hoverTime, setHoverTime] = useState<number>()
   const config = uiConfig.probeUi
   const plot = config.plot
   useLayoutEffect(() => {
@@ -60,7 +61,19 @@ export function GlassProbeComparisonChart({ rows, carrier }: {
         {row.node.name}
       </span>)}
     </div>
-    <div ref={element} className="probe-comparison-plot" role="img" aria-label={config.compareAria}>
+    <div ref={element} className="probe-comparison-plot" role="img" aria-label={config.compareAria} tabIndex={0}
+      onPointerMove={(event) => {
+        const x = event.clientX - event.currentTarget.getBoundingClientRect().left - plot.padLeft
+        setHoverTime(start + Math.max(0, Math.min(1, x / Math.max(1, width - plot.padLeft - plot.padRight))) * (end - start))
+      }} onPointerLeave={() => setHoverTime(undefined)}
+      onKeyDown={(event) => {
+        if (event.key === "Escape") setHoverTime(undefined)
+        if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+          event.preventDefault()
+          const step = rows[0]?.frame.bucketMs ?? 1
+          setHoverTime(Math.max(start, Math.min(end, (hoverTime ?? start) + (event.key === "ArrowRight" ? step : -step))))
+        }
+      }}>
       {rows.length > 0 && width > 0 && <svg width="100%" height={plot.height} className="chart-svg">
         {[0, max / 2, max].map((value) => <g key={value}>
           <line x1={plot.padLeft} x2={width - plot.padRight} y1={yAt(value)} y2={yAt(value)} stroke="var(--chart-grid)" />
@@ -83,7 +96,15 @@ export function GlassProbeComparisonChart({ rows, carrier }: {
               : <path key={part} d={monotonePath(segment)} stroke={color} strokeWidth={plot.strokeWidth} fill="none" />)}
           </g>
         })}
+        {hoverTime != null && <line x1={xAt(hoverTime)} x2={xAt(hoverTime)} y1={plot.padTop}
+          y2={plot.height - plot.padBottom} stroke="var(--muted)" strokeDasharray="3 3" />}
       </svg>}
+      {hoverTime != null && <div className="toolbar" aria-live="polite"><time>{formatTime(hoverTime)}</time>
+        {rows.map(({ node, frame }) => {
+          const nearest = frame.buckets.reduce<typeof frame.buckets[number] | undefined>((best, bucket) =>
+            !best || Math.abs(bucket.t - hoverTime) < Math.abs(best.t - hoverTime) ? bucket : best, undefined)
+          return <span key={node.id}>{node.name} {nearest?.[carrier]?.rttAvg?.toFixed(1) ?? "—"}ms · {frame.carriers[carrier].score ?? "—"}{config.scoreUnit}</span>
+        })}</div>}
     </div>
   </GlassCard>
 }
@@ -1011,21 +1032,23 @@ export interface GlassProbeChartProps {
 
 export function GlassProbeChart(props: GlassProbeChartProps) {
   const available = (["icmp", "tcping"] as const).filter((proto) => props.frame.protocols?.[proto])
-  const [view, setView] = useState<ProbeProto | "both">("icmp")
-  const selected = available.includes(view as ProbeProto) || view === "both" ? view : available[0]
-  const shown = selected === "both" ? available : selected ? [selected] : []
+  const primary = CARRIER_META.map(({ id }) => props.frame.carriers[id].sample?.effectiveProto)
+    .find(proto => proto != null) ?? available[0] ?? "icmp"
+  const [choice, setView] = useState<ProbeProto | "both">()
+  const view = choice ?? primary
+  const selected = available.includes(view as ProbeProto) || (view === "both" && available.length > 1) ? view : available[0]
+  const frame = selected === "both" ? protocolFrame(props.frame, "icmp") : selected ? protocolFrame(props.frame, selected) : props.frame
+  const comparisonFrame = selected === "both" ? protocolFrame(props.frame, "tcping") : undefined
   return <div className="stack">
     {available.length > 1 && <GlassSegmented<ProbeProto | "both"> value={selected ?? "both"} onChange={setView}
       aria-label={uiConfig.probeUi.dualToggle} options={uiConfig.probeUi.protocolViews} />}
-    {shown.length ? shown.map((proto) => {
-      const protocol = props.frame.protocols![proto]!
-      const frame: ProbeFrame = { ...props.frame, ...protocol,
-        scores: { ct: protocol.carriers.ct.score, cu: protocol.carriers.cu.score, cm: protocol.carriers.cm.score } }
-      return <div className="stack" key={proto}>
-        {selected === "both" && <h3>{proto.toUpperCase()}</h3>}
-        <ProbeChartLayer {...props} frame={frame} />
-      </div>
-    }) : <ProbeChartLayer {...props} />}
+    {comparisonFrame && <div className="toolbar"><span className="muted">{uiConfig.probeUi.overlayLegend}</span>
+      {CARRIER_META.map((carrier) => {
+        const icmp = frame.carriers[carrier.id].sample?.rttAvg
+        const tcp = comparisonFrame.carriers[carrier.id].sample?.rttAvg
+        return <GlassPill key={carrier.id}>{carrier.short} {uiConfig.probeUi.handshakeDelta} {icmp == null || tcp == null ? "—" : `${(tcp - icmp).toFixed(1)}ms`}</GlassPill>
+      })}</div>}
+    <ProbeChartLayer {...props} frame={frame} comparisonFrame={comparisonFrame} />
   </div>
 }
 
@@ -1035,7 +1058,8 @@ function ProbeChartLayer({
   onFocusChange,
   onOpenTargets,
   onPlotWidthChange,
-}: GlassProbeChartProps) {
+  comparisonFrame,
+}: GlassProbeChartProps & { comparisonFrame?: ProbeFrame }) {
   const frameRef = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(0)
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
@@ -1076,7 +1100,7 @@ function ProbeChartLayer({
 
   const rttMax = useMemo(() => {
     let mx = 0
-    for (const b of buckets) {
+    for (const b of [...buckets, ...(comparisonFrame?.buckets ?? [])]) {
       for (const c of CARRIER_META) {
         const s = b[c.id]
         if (s?.rttAvg != null) mx = Math.max(mx, s.rttAvg)
@@ -1084,7 +1108,7 @@ function ProbeChartLayer({
       }
     }
     return niceUpperBound(mx, "ms")
-  }, [buckets, showP95Band])
+  }, [buckets, showP95Band, comparisonFrame])
 
   const retransMax = useMemo(() => {
     let mx = 1.5
@@ -1344,6 +1368,20 @@ function ProbeChartLayer({
               )
             })}
 
+            {comparisonFrame && CARRIER_META.map((carrier) => {
+              const points = comparisonFrame.buckets.flatMap((bucket) => {
+                const sample = bucket[carrier.id]
+                return sample?.rttAvg != null && (sample.lossPct ?? 0) < frame.thresholds.lossBreak
+                  ? [{ t: bucket.t, x: xAt(bucket.t), y: yRtt(sample.rttAvg), v: sample.rttAvg }] : []
+              })
+              const segments = splitProbePoints(points, comparisonFrame.gaps, probeStepMs(comparisonFrame, carrier.id), carrier.id)
+              return <g key={carrier.id} opacity={focus && focus !== carrier.id ? 0.18 : 1}>
+                {segments.map((segment, index) => segment.length === 1
+                  ? <circle key={index} cx={segment[0]!.x} cy={segment[0]!.y} r={2.5} fill="var(--panel)" stroke={`var(${carrier.colorVar})`} />
+                  : <path key={index} d={monotonePath(segment)} fill="none"
+                    stroke={`var(${carrier.colorVar})`} strokeWidth={1.5} strokeDasharray="5 4" />)}
+              </g>
+            })}
             {/* 缺口底部齿条（共享 X 轴） */}
             <GlassGapMarker
               gaps={frame.gaps}
@@ -1385,11 +1423,8 @@ function ProbeChartLayer({
 
             {/* Layer 3: 34px Linux 内核 TCP 重传微图（常态石板灰，>1% 琥珀，>3% 红） */}
             <g className="probe-retrans-strip">
-              <text x={padL - 6} y={retransTop + 12} textAnchor="end" className="probe-strip-label">
-                重传
-              </text>
               <text x={padL + plotW} y={retransTop + 9} textAnchor="end" className="probe-strip-label">
-                TCP {frame.tcpCurrentPct != null ? `${frame.tcpCurrentPct.toFixed(2)}%` : "—"}
+                {uiConfig.probeUi.retrans} {frame.tcpCurrentPct != null ? `${frame.tcpCurrentPct.toFixed(2)}%` : "—"}
                 {frame.tcpP95Pct != null ? ` · P95 ${frame.tcpP95Pct.toFixed(2)}%` : ""}
               </text>
               <line x1={padL} x2={padL + plotW} y1={retransTop + retransH} y2={retransTop + retransH} stroke="var(--line)" strokeWidth={1} />
@@ -1521,7 +1556,7 @@ function ProbeChartLayer({
             <div className="probe-tip-divider" />
             <div className="row between chart-tooltip-sub">
               <span>
-                TCP 重传{" "}
+                {uiConfig.probeUi.retrans}{" "}
                 <b className={(activeBucket.tcpRetransPeakPct ?? 0) > frame.thresholds.retransDanger ? "probe-loss-bad" : undefined}>
                   {activeBucket.tcpRetransPct != null ? `${activeBucket.tcpRetransPct.toFixed(2)}%` : "—"}
                 </b>
@@ -1549,7 +1584,7 @@ function ProbeChartLayer({
               <th>CT RTT</th>
               <th>CU RTT</th>
               <th>CM RTT</th>
-              <th>TCP 重传</th>
+              <th>{uiConfig.probeUi.retrans}</th>
             </tr>
           </thead>
           <tbody>

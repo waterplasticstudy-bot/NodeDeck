@@ -513,16 +513,22 @@ impl DemoState {
         filename: &str,
         content: &str,
     ) -> Result<PathBuf, CoreError> {
-        if filename.is_empty()
-            || filename.contains("..")
-            || !filename
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
-        {
-            return Err(CoreError::validation("导出文件名无效"));
-        }
+        nodedeck_domain::client_export::validate_export_filename(filename)?;
         self.exports.insert(filename.into(), content.into());
         Ok(PathBuf::from(format!("{DEMO_EXPORT_ROOT}/{filename}")))
+    }
+
+    pub fn save_export_presets(&mut self, presets: Vec<nodedeck_domain::model::ExportPresetConfig>) -> Result<AppConfig, CoreError> {
+        self.config.export_presets = presets;
+        Ok(self.config.clone())
+    }
+    pub fn save_export_batch(
+        &mut self,
+        items: Vec<nodedeck_domain::client_export::ExportBatchItem>,
+    ) -> Result<Vec<nodedeck_domain::client_export::ExportBatchResult>, CoreError> {
+        Ok(nodedeck_domain::client_export::save_export_batch(items, |name, content| {
+            self.save_export_file(name, content)
+        }))
     }
 
     pub fn open_export_folder(&self) -> Result<(), CoreError> {

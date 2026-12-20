@@ -1,13 +1,15 @@
 //! Validate the stable parts of remote responses at the IPC boundary. Protocol-
 //! specific extension fields survive a round trip without exposing untyped commands.
 use crate::state::IpcResult;
+pub use nodedeck_domain::client_export::{ExportBatchItem, ExportBatchResult};
+pub use nodedeck_domain::model::ExportPresetConfig;
 use nodedeck_domain::{
     audit_engine::{
         assess_all_members_sharing_with_context, extract_relay_ips, is_domestic_leak_domain,
         is_suspicious_location_domain, parse_conn_rows, summarize_node_sharing, AuditConnRow,
         AuditRates, AuditTracker, MemberSharingAssessment, NodeSharingSummary,
     },
-    client_export::{ExportOptions, ExportValidation, ScenarioTemplate},
+    client_export::{ExportOptions, ScenarioTemplate},
     constants::ProtocolSpec,
     format::ExpiryMeta,
     model::{AppConfig, CoreError, ManagedNode, TrafficSnapshot},
@@ -158,14 +160,7 @@ pub struct ShareLink {
     pub qr: QrMatrix,
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ExportPreview {
-    pub content: String,
-    pub size_bytes: usize,
-    pub validation: ExportValidation,
-    pub lint: Option<ExportValidation>,
-}
+pub use nodedeck_domain::client_export::ExportPreview;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

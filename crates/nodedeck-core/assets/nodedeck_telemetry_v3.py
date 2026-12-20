@@ -2,12 +2,16 @@
 # NODEDECK_TELEMETRY_SCHEMA=3
 """NodeDeck v3 Independent Telemetry & Tri-Carrier Probe Daemon (Python 3 stdlib only)."""
 import concurrent.futures
+import copy
 from contextlib import contextmanager
 import errno
 import hashlib
 import ipaddress
 import json
 import os
+import math
+import struct
+import threading
 import re
 import select
 import shutil
@@ -51,6 +55,16 @@ TCP_V4_INTERVAL_SEC = 240
 TCP_V6_INTERVAL_SEC = 300
 ICMP_INTERVAL_SEC = 60
 HIGH_FREQ_INTERVAL_SEC = 60
+DNS_CACHE_TTL_SEC = 300
+DNS_CACHE_MAX_ENTRIES = 128
+_DNS_CACHE = {}
+_DNS_CACHE_LOCK = threading.Lock()
+DNS_TIMEOUT_SEC = 2.0
+DNS_POLL_SEC = 0.05
+DNS_MAX_WORKERS = 6
+PROBE_DRAIN_TIMEOUT_SEC = 4.0
+_DNS_SLOTS = threading.BoundedSemaphore(DNS_MAX_WORKERS)
+_PROBE_CONTEXT = threading.local()
 TCP_V4_EST_BYTES = 512
 TCP_V6_EST_BYTES = 640
 ICMP_EST_BYTES = 128
@@ -155,7 +169,38 @@ def is_globally_routable_ip(raw_ip, allow_demo=False):
     return True
 
 
-def resolve_safe_ip(host, allow_demo=False):
+def _probe_cancelled():
+    event = getattr(_PROBE_CONTEXT, "cancel", None)
+    return event is not None and event.is_set()
+
+
+def _resolve_addresses(host):
+    """Bound libc DNS without leaving non-daemon threads at process shutdown."""
+    if not _DNS_SLOTS.acquire(blocking=False):
+        return None
+    done = threading.Event()
+    answer = []
+
+    def resolve():
+        try:
+            answer.extend(socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP))
+        except OSError:
+            pass
+        finally:
+            _DNS_SLOTS.release()
+            done.set()
+
+    threading.Thread(target=resolve, name="nodedeck-dns", daemon=True).start()
+    # Event.wait is independent of the wall clock and supports cancelling a stale policy.
+    for _ in range(int(math.ceil(DNS_TIMEOUT_SEC / DNS_POLL_SEC))):
+        if _probe_cancelled():
+            return None
+        if done.wait(DNS_POLL_SEC):
+            return answer
+    return None
+
+
+def resolve_safe_ip(host, allow_demo=False, egress_interface=None):
     h = str(host or "").strip()
     if not h or len(h) > 253:
         return None, None, CODE_DNS_ERROR
@@ -167,10 +212,13 @@ def resolve_safe_ip(host, allow_demo=False):
         return str(ip), fam, CODE_OK
     except ValueError:
         pass
-    try:
-        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
-    except OSError:
-        return None, None, CODE_DNS_ERROR
+    key = (h.lower(), egress_interface, allow_demo)
+    now = time.monotonic()
+    with _DNS_CACHE_LOCK:
+        cached = _DNS_CACHE.get(key)
+        if cached and now < cached[0]:
+            return cached[1], cached[2], CODE_OK
+    infos = _resolve_addresses(h)
     if not infos:
         return None, None, CODE_DNS_ERROR
     picked = None
@@ -178,10 +226,14 @@ def resolve_safe_ip(host, allow_demo=False):
         cand = sockaddr[0]
         if not is_globally_routable_ip(cand, allow_demo=allow_demo):
             return None, None, CODE_DENIED
-        if picked is None:
+        if picked is None or (fam == socket.AF_INET and picked[1] != socket.AF_INET):
             picked = (cand, fam)
     if picked is None:
         return None, None, CODE_DNS_ERROR
+    with _DNS_CACHE_LOCK:
+        if len(_DNS_CACHE) >= DNS_CACHE_MAX_ENTRIES:
+            _DNS_CACHE.pop(min(_DNS_CACHE, key=lambda item: _DNS_CACHE[item][0]))
+        _DNS_CACHE[key] = (now + DNS_CACHE_TTL_SEC, picked[0], picked[1])
     return picked[0], picked[1], CODE_OK
 
 
@@ -204,7 +256,7 @@ def probe_tcping_ip(ip_str, family, port, timeout_ms, egress_interface=None):
     interface_error = probe_interface_error(egress_interface)
     if interface_error:
         return interface_error, None
-    timeout_sec = max(0.2, min(1.0, float(timeout_ms) / 1000.0))
+    timeout_sec = max(0.2, min(2.0, float(timeout_ms) / 1000.0))
     sock = None
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
@@ -245,6 +297,10 @@ def probe_tcping_ip(ip_str, family, port, timeout_ms, egress_interface=None):
         return CODE_LOCAL_ERROR, None
     finally:
         if sock is not None:
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            except (OSError, AttributeError):
+                pass
             try:
                 sock.close()
             except OSError:
@@ -294,7 +350,7 @@ def probe_icmp_ip(ip_str, family, timeout_ms, egress_interface=None):
     m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", out)
     if proc.returncode == 0:
         if "time<" in low:
-            return CODE_OK_SUB_MS, None
+            return CODE_OK_SUB_MS, 500
         if m:
             return CODE_OK, max(1, int(round(float(m.group(1)) * 1000.0)))
         return CODE_PARSE_ERROR, None
@@ -302,6 +358,8 @@ def probe_icmp_ip(ip_str, family, timeout_ms, egress_interface=None):
 
 
 def execute_single_probe(target, allow_demo=False, egress_interface=None):
+    if _probe_cancelled():
+        return CODE_LOCAL_ERROR, None, "unknown"
     interface_error = probe_interface_error(egress_interface)
     if interface_error:
         return interface_error, None, "unknown"
@@ -309,10 +367,12 @@ def execute_single_probe(target, allow_demo=False, egress_interface=None):
     proto = target.get("proto", "tcping")
     port = target.get("port")
     timeout_ms = int(target.get("timeoutMs", 1000) or 1000)
-    ip_str, fam, rc = resolve_safe_ip(host, allow_demo=allow_demo)
+    ip_str, fam, rc = resolve_safe_ip(host, allow_demo=allow_demo, egress_interface=egress_interface)
     if rc != CODE_OK or ip_str is None:
         return rc, None, "unknown"
     fam_str = "v6" if fam == socket.AF_INET6 else "v4"
+    if _probe_cancelled():
+        return CODE_LOCAL_ERROR, None, fam_str
     if proto == "icmp":
         code, rtt_us = probe_icmp_ip(ip_str, fam, timeout_ms, egress_interface)
         return code, rtt_us, fam_str
@@ -733,20 +793,23 @@ def next_sample_slot(now_sec):
     return (int(now_sec // SAMPLE_INTERVAL_SEC) + 1) * SAMPLE_INTERVAL_SEC
 
 
+_ON_IDLE_WAIT = None
+
+
 def wait_for_sample_slot(manifest, slot_sec):
     global RELOAD_DUE, CONTROL_DUE
-    reloaded = False
     while RUNNING and time.time() < slot_sec:
         if RELOAD_DUE:
             RELOAD_DUE = False
-            reloaded = True
-            enforce_quota_and_retention(load_policy())
+            return True
         # Also poll the control file so control remains usable without a supervisor signal.
         if CONTROL_DUE or os.path.isfile(CONTROL_PATH):
             process_control(manifest)
         CONTROL_DUE = False
+        if _ON_IDLE_WAIT is not None:
+            _ON_IDLE_WAIT()
         time.sleep(min(0.1, max(0.001, slot_sec - time.time())))
-    return reloaded
+    return False
 
 
 def read_paged_stream(stream, from_sec, to_sec, cursor_offset=0, max_rows=MAX_PAGE_ROWS):
@@ -946,6 +1009,7 @@ def read_wireguard_latency():
         interfaces = subprocess.run(["wg", "show", "interfaces"], capture_output=True,
                                     text=True, timeout=3, check=False)
         full_tunnel_ifaces = []
+        samples = []
         for interface in interfaces.stdout.split():
             if not PROBE_INTERFACE_PATTERN.fullmatch(interface):
                 continue
@@ -972,7 +1036,8 @@ def read_wireguard_latency():
                                            capture_output=True, text=True, timeout=3, check=False,
                                            env={**os.environ, "LC_ALL": "C"})
                     match = re.search(r"time[=<]([0-9.]+)", reply.stdout)
-                    return {"interface": interface, "rttMs": float(match.group(1)) if reply.returncode == 0 and match else None}
+                    if reply.returncode == 0 and match:
+                        samples.append({"interface": interface, "rttMs": 0.5 if "time<" in reply.stdout else float(match.group(1))})
         for interface in full_tunnel_ifaces:
             gateway = _infer_full_tunnel_wg_gateway(interface)
             if not gateway:
@@ -981,28 +1046,69 @@ def read_wireguard_latency():
                                    capture_output=True, text=True, timeout=3, check=False,
                                    env={**os.environ, "LC_ALL": "C"})
             match = re.search(r"time[=<]([0-9.]+)", reply.stdout)
-            return {"interface": interface, "rttMs": float(match.group(1)) if reply.returncode == 0 and match else None}
+            if reply.returncode == 0 and match:
+                samples.append({"interface": interface, "rttMs": 0.5 if "time<" in reply.stdout else float(match.group(1))})
+        if samples:
+            return sorted(samples, key=lambda sample: sample["rttMs"])[len(samples) // 2]
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     return None
 
 
-def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
+def probe_schedule_interval(proto, family, cadence, scale=1.0):
+    if cadence == "highFreq60s":
+        return HIGH_FREQ_INTERVAL_SEC
+    base = ICMP_INTERVAL_SEC if proto == "icmp" else TCP_V4_INTERVAL_SEC if family == "v4" else TCP_V6_INTERVAL_SEC
+    return int(math.ceil(base * scale / SAMPLE_INTERVAL_SEC)) * SAMPLE_INTERVAL_SEC
+
+
+def probe_budget_scale(groups, cadence):
+    if cadence != "budget20m":
+        return 1.0
+    monthly = 0.0
+    for slots in groups:
+        for target in slots.values():
+            if not isinstance(target, dict) or not target.get("host"):
+                continue
+            proto = target.get("proto", "tcping")
+            try:
+                family = "v6" if ipaddress.ip_address(target["host"]).version == 6 else "v4"
+            except ValueError:
+                family = "unknown"
+            cost = ICMP_EST_BYTES if proto == "icmp" else TCP_V4_EST_BYTES if family == "v4" else TCP_V6_EST_BYTES
+            monthly += 31 * 86400 * cost / probe_schedule_interval(proto, family, cadence)
+    return max(1.0, monthly / ACTIVE_BUDGET_CAP_BYTES)
+
+
+def _execute_scheduled_probe(target, interface, cancel):
+    _PROBE_CONTEXT.cancel = cancel
+    try:
+        return execute_single_probe(target, False, interface)
+    finally:
+        _PROBE_CONTEXT.cancel = None
+
+
+def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec, cancel=None):
     if not isinstance(targets_cfg, dict) or not targets_cfg.get("enabled"):
         return []
     revision = str(targets_cfg.get("revision") or "rev-0")
+    manifest.setdefault("effectiveIntervalMs", {})
+    manifest.setdefault("nextDueAtMs", {})
     manifest["appliedRevision"] = revision
     cadence = str(targets_cfg.get("cadenceMode") or "budget20m")
     if now_sec >= int(manifest.get("budgetResetAt", 0) or 0):
         manifest["budgetUsedBytes"] = 0
+        manifest["highFrequencyUsedBytes"] = 0
         manifest["budgetResetAt"] = now_sec + 31 * 86400
     groups = [targets_cfg.get("targets") or {}]
     if targets_cfg.get("dualProtocol"):
         groups.append(targets_cfg.get("comparisonTargets") or {})
+    scale = probe_budget_scale(groups, cadence)
+    counter = "highFrequencyUsedBytes" if cadence == "highFreq60s" else "budgetUsedBytes"
     records = []
     jobs = []
     sequences = manifest.setdefault("protocolSeq", {})
-    reserved = int(manifest.get("budgetUsedBytes", 0))
+    reserved = int(manifest.get(counter, 0))
     for group_index, slots in enumerate(groups):
         record = {"v": SCHEMA_VERSION, "t": now_sec, "e": manifest["epoch"], "r": revision,
                   "x": [None, None, None], "carrierSeq": {}, "proto": {}, "intervalMs": {},
@@ -1021,9 +1127,7 @@ def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
                 family = "v6" if ipaddress.ip_address(host).version == 6 else "v4"
             except ValueError:
                 family = "unknown"
-            interval = ICMP_INTERVAL_SEC if proto == "icmp" else (
-                HIGH_FREQ_INTERVAL_SEC if cadence == "highFreq60s" else
-                TCP_V6_INTERVAL_SEC if family == "v6" else TCP_V4_INTERVAL_SEC)
+            interval = probe_schedule_interval(proto, family, cadence, scale)
             cost = ICMP_EST_BYTES if proto == "icmp" else TCP_V4_EST_BYTES if family == "v4" else TCP_V6_EST_BYTES
             key = carrier + ":" + proto
             # Schedule on aligned sample slots. A few ms of wake-up jitter must not skip a round.
@@ -1045,12 +1149,11 @@ def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
                 manifest["nextDueAtMs"][carrier] = next_due[key] * 1000
         records.append(record)
     # Reserve before starting concurrent handshakes so the shared hard cap cannot overshoot.
-    manifest["budgetUsedBytes"] = reserved
+    manifest[counter] = reserved
     if jobs:
-        atomic_write_json(MANIFEST_PATH, manifest)
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
-            futures = [(record, index, carrier, cost, pool.submit(execute_single_probe, target, False,
-                        targets_cfg.get("egressInterface"))) for record, index, carrier, target, cost in jobs]
+            futures = [(record, index, carrier, cost, pool.submit(_execute_scheduled_probe, target,
+                        targets_cfg.get("egressInterface"), cancel)) for record, index, carrier, target, cost in jobs]
             for record, index, carrier, cost, future in futures:
                 try:
                     code, rtt_us, family = future.result()
@@ -1058,16 +1161,16 @@ def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
                     code, rtt_us, family = CODE_LOCAL_ERROR, None, "unknown"
                 record["x"][index] = [code, rtt_us]
                 record["family"][carrier] = family
-                if record["proto"][carrier] != "tcping":
-                    continue
-                if family == "v4":
-                    manifest["budgetUsedBytes"] -= cost - TCP_V4_EST_BYTES
-                if family == "v6" and cadence == "budget20m":
-                    record["intervalMs"][carrier] = TCP_V6_INTERVAL_SEC * 1000
-                    next_due[carrier + ":tcping"] = now_sec + TCP_V6_INTERVAL_SEC
-                    if record is records[0]:
-                        manifest["effectiveIntervalMs"][carrier] = record["intervalMs"][carrier]
-                        manifest["nextDueAtMs"][carrier] = next_due[carrier + ":tcping"] * 1000
+                if code in (CODE_DNS_ERROR, CODE_DENIED, CODE_LOCAL_ERROR, CODE_UNSUPPORTED):
+                    manifest[counter] -= cost
+                elif record["proto"][carrier] == "tcping" and family == "v4":
+                    manifest[counter] -= cost - TCP_V4_EST_BYTES
+                interval = probe_schedule_interval(record["proto"][carrier], family, cadence, scale)
+                record["intervalMs"][carrier] = interval * 1000
+                next_due[carrier + ":" + record["proto"][carrier]] = now_sec + interval
+                if record is records[0]:
+                    manifest["effectiveIntervalMs"][carrier] = interval * 1000
+                    manifest["nextDueAtMs"][carrier] = (now_sec + interval) * 1000
     output = []
     for record in records:
         if any(cell is not None for cell in record["x"]):
@@ -1075,6 +1178,29 @@ def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
             record["q"] = manifest["probeSeq"]
             output.append(record)
     return output
+
+
+def _scheduled_probe_tick(targets, manifest, next_due, now_sec, cancel=None):
+    rows = run_scheduled_probes(targets, manifest, next_due, now_sec, cancel)
+    return manifest, next_due, rows
+
+
+def _merge_probe_tick(future, manifest, next_due, current_revision):
+    snapshot, scheduled, rows = future.result()
+    for key in ("budgetUsedBytes", "budgetResetAt", "highFrequencyUsedBytes", "protocolSeq", "probeSeq"):
+        if key in snapshot:
+            manifest[key] = snapshot[key]
+    if snapshot.get("appliedRevision") == current_revision:
+        for key in ("appliedRevision", "effectiveIntervalMs", "nextDueAtMs"):
+            if key in snapshot:
+                manifest[key] = snapshot[key]
+        next_due.clear()
+        next_due.update(scheduled)
+    for row in rows:
+        try:
+            append_history(PROBE_V3_PATH, row)
+        except OSError:
+            pass
 
 
 def daemon_loop():
@@ -1104,12 +1230,41 @@ def daemon_loop():
     next_wg_probe = 0.0
     wg_latency = None
     next_due = {}
+    probe_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="nodedeck-probe")
+    probe_future = None
+    probe_cancel = threading.Event()
+    probe_generation = 0
+    future_generation = 0
+
+    global _ON_IDLE_WAIT
+
+    def _flush_completed_probe():
+        nonlocal probe_future
+        if probe_future is not None and probe_future.done():
+            completed, probe_future = probe_future, None
+            rev = str((load_targets() or {}).get("revision") or "rev-0") if future_generation == probe_generation else None
+            _merge_probe_tick(completed, manifest, next_due, rev)
+            manifest["heartbeatAt"] = int(time.time() // SAMPLE_INTERVAL_SEC) * SAMPLE_INTERVAL_SEC
+            try:
+                atomic_write_json(MANIFEST_PATH, manifest)
+            except OSError:
+                pass
 
     slot_sec = next_sample_slot(time.time())
+    _ON_IDLE_WAIT = _flush_completed_probe
     while RUNNING:
         try:
             if wait_for_sample_slot(manifest, slot_sec):
                 next_due.clear()
+                probe_generation += 1
+                if probe_future is not None:
+                    # DNS cancellation wakes in 50 ms. Already sent packets finish within
+                    # the existing bounded probe timeout before the replacement is queued.
+                    probe_cancel.set()
+                    try:
+                        probe_future.result(timeout=PROBE_DRAIN_TIMEOUT_SEC)
+                    except concurrent.futures.TimeoutError:
+                        pass
             if not RUNNING:
                 break
             process_control(manifest)
@@ -1200,13 +1355,17 @@ def daemon_loop():
                 except OSError:
                     pass
 
-                # Both protocols share one reserved byte budget and one bounded history stream.
-                targets_cfg = load_targets()
-                for probe_record in run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
-                    try:
-                        append_history(PROBE_V3_PATH, probe_record)
-                    except OSError:
-                        pass
+                # DNS and probes run independently from the 30s metrics collector.
+                targets_cfg = load_targets() or {}
+                if probe_future is not None and probe_future.done():
+                    completed, probe_future = probe_future, None
+                    _merge_probe_tick(completed, manifest, next_due,
+                                      str(targets_cfg.get("revision") or "rev-0") if future_generation == probe_generation else None)
+                if probe_future is None:
+                    future_generation = probe_generation
+                    probe_cancel = threading.Event()
+                    probe_future = probe_pool.submit(_scheduled_probe_tick, targets_cfg,
+                                                     copy.deepcopy(manifest), next_due.copy(), now_sec, probe_cancel)
 
             if tick_start - last_prune >= PRUNE_INTERVAL_SEC or compute_dir_bytes(ROOT_DIR) > int(MAX_DIR_BYTES * 0.85):
                 enforce_quota_and_retention(policy)
@@ -1222,6 +1381,11 @@ def daemon_loop():
             print(f"nodedeck-telemetry sample error: {type(exc).__name__}: {detail}", file=sys.stderr, flush=True)
 
         slot_sec = next_sample_slot(time.time())
+    _ON_IDLE_WAIT = None
+    probe_cancel.set()
+    if probe_future is not None and probe_future.done():
+        _merge_probe_tick(probe_future, manifest, next_due, str((load_targets() or {}).get("revision") or "rev-0"))
+    probe_pool.shutdown(wait=False, cancel_futures=True)
 
 
 def main():

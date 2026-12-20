@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import io
 import time
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import json
@@ -57,6 +58,41 @@ def make_agent(config_path):
 
 
 class RemoteAgentRegressions(unittest.TestCase):
+    def test_overview_reuses_one_audit_snapshot_and_health(self):
+        with tempfile.TemporaryDirectory(prefix="nodedeck-overview-") as root:
+            ctx = sandbox(Path(root))
+            config_path = Path(root) / "config.json"
+            config_path.write_text(json.dumps({"experimental": {"clash_api": {
+                "external_controller": "127.0.0.1:9090"}}}), encoding="utf-8")
+            audit = {"enabled": True, "connections": [], "userSummary": {},
+                     "storageHealth": {"marker": "same-audit"}}
+            calls = []
+            ctx.update(get_cpu_pct=lambda: (2.0, "test"), get_iface=lambda: "eth0",
+                       get_os_name=lambda: "test", get_tcp_retrans=lambda: {},
+                       get_udp_stats=lambda: {}, get_tcp_states=lambda: {},
+                       get_conntrack_info=lambda: {}, get_vnstat_monthly=lambda iface: {},
+                       get_security_info=lambda **kwargs: {}, get_sb_ver=lambda: "test",
+                       load_disabled_users=lambda: [], is_antichina_enabled=lambda cfg: False,
+                       get_wg_tunnel_info=lambda **kwargs: None, recent_wg_latency=lambda: None,
+                       handle_audit=lambda params: calls.append(params) or audit,
+                       _overview_storage_health=lambda light: {"marker": "light"})
+            real_open = open
+            proc = {"/proc/meminfo": "MemTotal: 100 kB\nMemAvailable: 50 kB\n",
+                    "/proc/uptime": "100.0 0.0", "/proc/net/dev": "header\nheader\n"}
+            def fake_open(path, *args, **kwargs):
+                return io.StringIO(proc[str(path)]) if str(path) in proc else real_open(path, *args, **kwargs)
+            ctx["open"] = fake_open
+            ctx["os"] = SimpleNamespace(path=os.path, cpu_count=lambda: 2,
+                                        getloadavg=lambda: (0.1, 0.1, 0.1),
+                                        uname=lambda: SimpleNamespace(release="test"))
+            full = ctx["handle_overview"]({})
+            self.assertIs(full["auditSnapshot"], audit)
+            self.assertIs(full["storageHealth"], audit["storageHealth"])
+            self.assertEqual(len(calls), 1)
+            light = ctx["handle_overview"]({"light": True})
+            self.assertIsNone(light["auditSnapshot"])
+            self.assertEqual(len(calls), 1)
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="nodedeck-agent-test-")
         self.addCleanup(self.directory.cleanup)
@@ -66,11 +102,12 @@ class RemoteAgentRegressions(unittest.TestCase):
     def write_config(self, rules):
         self.config_path.write_text(json.dumps({"inbounds": [{"users": []}], "route": {"rules": rules}}), encoding="utf-8")
 
-    def run_daemon_ticks(self, failed_tick=None):
+    def run_daemon_ticks(self, failed_tick=None, probe_block=None, without_targets=False, reload_pending=False):
         root = self.config_path.parent
         daemon = make_daemon(root)
         clock = {"tick": 0, "now": 1_800_000_000.0, "net_reads": 0}
         open_file = open
+        pending_entered = threading.Event()
 
         def fake_open(path, *args, **kwargs):
             if path == "/proc/net/dev":
@@ -82,19 +119,43 @@ class RemoteAgentRegressions(unittest.TestCase):
             return open_file(path, *args, **kwargs)
 
         def wait_for_tick(manifest, slot):
+            # Allow the real independent worker to finish before advancing the fake UTC clock.
+            time.sleep(0.02)
+            if reload_pending and clock["tick"] == 1:
+                self.assertTrue(pending_entered.wait(1))
             clock["tick"] += 1
+            if clock["tick"] == 2 and probe_block is not None:
+                # A slow DNS/probe worker must not prevent the first metrics write or next tick.
+                self.assertTrue(Path(daemon.METRICS_V3_PATH).is_file())
+                probe_block.set()
             clock["now"] = float(slot)
             if clock["tick"] > 3:
                 daemon.RUNNING = False
-            return False
+            return reload_pending and clock["tick"] == 2
 
         def disk_stats():
             if clock["tick"] == failed_tick:
                 raise TypeError("transient\nproc failure")
             return {"readonly": False, "free": 2_000_000_000, "usedPct": 10.0}
 
+        def run_probe(*_args):
+            if reload_pending and _args[0]["host"] == "192.0.2.1":
+                pending_entered.set()
+                while not daemon._probe_cancelled():
+                    time.sleep(.001)
+                return daemon.CODE_LOCAL_ERROR, None, "unknown"
+            if probe_block is not None:
+                self.assertTrue(probe_block.wait(1))
+            return daemon.CODE_OK, 10_000, "v4"
+
         errors = io.StringIO()
         targets = {carrier: {"host": "192.0.2.1", "proto": "icmp"} for carrier in ("ct", "cu", "cm")}
+        def target_config():
+            if without_targets:
+                return None
+            return {"enabled": True, "cadenceMode": "budget20m", "revision": "rev-new" if reload_pending and clock["tick"] >= 2 else "rev-test",
+                    "targets": {carrier: {**target, "host": "192.0.2.2"} for carrier, target in targets.items()} if reload_pending and clock["tick"] >= 2 else targets,
+                    "egressInterface": "eth0"}
         with patch.object(daemon, "open", fake_open, create=True), \
              patch.object(daemon.signal, "signal"), \
              patch.object(daemon, "time", SimpleNamespace(time=lambda: clock["now"], monotonic=lambda: clock["now"])), \
@@ -105,18 +166,40 @@ class RemoteAgentRegressions(unittest.TestCase):
              patch.object(daemon, "read_mem_pct", return_value=20.0), \
              patch.object(daemon, "read_disk_stats", disk_stats), \
              patch.object(daemon, "compute_dir_bytes", return_value=0), \
-             patch.object(daemon, "load_targets", return_value={"enabled": True, "revision": "rev-test", "targets": targets, "egressInterface": "eth0"}), \
-             patch.object(daemon, "execute_single_probe", return_value=(daemon.CODE_OK, 10_000, "v4")) as probe, \
+             patch.object(daemon, "load_targets", side_effect=target_config), \
+             patch.object(daemon, "execute_single_probe", side_effect=run_probe) as probe, \
              patch.object(daemon, "ICMP_INTERVAL_SEC", 30), \
+             patch.object(daemon, "ACTIVE_BUDGET_CAP_BYTES", 50_000_000), \
              patch.object(daemon.sys, "stderr", errors):
             # Non-string legacy callers fall back to the real proc path.
             self.assertEqual(daemon.read_net_dev(None)["iface"], "eth0")
             daemon.daemon_loop()
-            self.assertTrue(probe.called)
+            self.assertEqual(probe.called, not without_targets)
             self.assertTrue(all(call.args[2] == "eth0" for call in probe.call_args_list))
         metrics = [json.loads(line) for line in Path(daemon.METRICS_V3_PATH).read_text().splitlines()]
-        probes = [json.loads(line) for line in Path(daemon.PROBE_V3_PATH).read_text().splitlines()]
+        probes = [json.loads(line) for line in Path(daemon.PROBE_V3_PATH).read_text().splitlines()] if Path(daemon.PROBE_V3_PATH).exists() else []
         return metrics, probes, errors.getvalue()
+
+    def test_sighup_replaces_pending_probe_in_same_sampling_tick(self):
+        metrics, probes, errors = self.run_daemon_ticks(reload_pending=True)
+        self.assertEqual(len(metrics), 3)
+        self.assertEqual(errors, "")
+        current = [row for row in probes if row["r"] == "rev-new"]
+        self.assertTrue(current)
+        self.assertEqual(current[0]["t"], metrics[1]["t"])
+        self.assertEqual(current[0]["x"][0][0], 0)
+        self.assertTrue(all(row["x"][0][0] == 11 for row in probes if row["r"] == "rev-test"))
+
+    def test_metrics_only_daemon_has_no_target_configuration(self):
+        metrics, probes, errors = self.run_daemon_ticks(without_targets=True)
+        self.assertEqual(len(metrics), 3)
+        self.assertEqual(probes, [])
+        self.assertEqual(errors, "")
+
+    def test_slow_probe_worker_keeps_metrics_loop_responsive(self):
+        metrics, _, errors = self.run_daemon_ticks(probe_block=threading.Event())
+        self.assertEqual(len(metrics), 3)
+        self.assertEqual(errors, "")
 
     def test_probe_interface_tcp_binding_and_fail_closed(self):
         daemon = make_daemon(self.config_path.parent)
@@ -127,7 +210,7 @@ class RemoteAgentRegressions(unittest.TestCase):
              patch.object(daemon.socket, "socket", return_value=sock):
             code, _ = daemon.probe_tcping_ip("192.0.2.1", daemon.socket.AF_INET, 443, 900, "eth0")
             self.assertEqual(code, daemon.CODE_OK)
-            sock.setsockopt.assert_called_once_with(daemon.socket.SOL_SOCKET, 25, b"eth0\0")
+            sock.setsockopt.assert_any_call(daemon.socket.SOL_SOCKET, 25, b"eth0\0")
             sock.reset_mock()
             sock.setsockopt.side_effect = PermissionError("binding denied")
             self.assertEqual(daemon.probe_tcping_ip("192.0.2.1", daemon.socket.AF_INET, 443, 900, "eth0"), (daemon.CODE_DENIED, None))
@@ -161,8 +244,8 @@ class RemoteAgentRegressions(unittest.TestCase):
              patch.dict(ctx, _v3_is_globally_routable=lambda ip: True):
             result = ctx["handle_probe_once"](payload)
             self.assertTrue(all(attempt["code"] == 0 for attempt in result["results"]["ct"]["attempts"]))
-            self.assertEqual(sock.setsockopt.call_count, 5)
-            sock.setsockopt.assert_called_with(ctx["socket"].SOL_SOCKET, 25, b"eth0\0")
+            self.assertEqual(sock.setsockopt.call_count, 10)
+            sock.setsockopt.assert_any_call(ctx["socket"].SOL_SOCKET, 25, b"eth0\0")
             sock.reset_mock()
             sock.setsockopt.side_effect = PermissionError("binding denied")
             result = ctx["handle_probe_once"](payload)
@@ -275,6 +358,7 @@ class RemoteAgentRegressions(unittest.TestCase):
         f = root / "v3" / "metrics_history.jsonl"
         now = int(time.time())
         f.write_text("".join(json.dumps({"t": now + dt}) + "\n" for dt in (-950, -30, 0, 120)))
+        (root / "v3" / "manifest.json").write_text(json.dumps({"schema": 3, "heartbeatAt": now, "intervalSec": 30}))
         page = ctx["handle_telemetry_page"]({"lookbackSec": 900, "toSec": now - 7200, "maxRows": 1})
         self.assertEqual(page["rows"], [{"t": now - 30}])
         self.assertEqual(ctx["handle_telemetry_page"]({"lookbackSec": 900, "cursor": page["nextCursor"]})["rows"], [{"t": now}])
@@ -606,14 +690,13 @@ class RemoteAgentRegressions(unittest.TestCase):
         ctx = sandbox(self.config_path.parent)
         key = "abcdefghijklmnop-public"
         calls = []
-        values = {"public-key": "localpub-rest", "listen-port": "51820",
-                  "endpoints": key + "\t203.0.113.7:51820", "allowed-ips": key + "\t10.8.0.2/32, 0.0.0.0/0",
-                  "latest-handshakes": key + "\t" + str(int(time.time()) - 20), "transfer": key + "\t123\t456"}
+        dump = ["wg0\tPRIVATE-MATERIAL\tlocalpub-rest\t51820\toff",
+                "wg0\t" + key + "\tPRESHARED-MATERIAL\t203.0.113.7:51820\t10.8.0.2/32,0.0.0.0/0\t"
+                + str(int(time.time()) - 20) + "\t123\t456\t0"]
         def run(command, timeout=8):
             calls.append(command)
-            if command == ["wg", "show", "interfaces"]:
-                return "wg0", "", 0
-            return values[command[-1]], "", 0
+            self.assertEqual(command, ["wg", "show", "all", "dump"])
+            return "\n".join(dump), "", 0
         ctx["run_cmd"] = run
         with patch.object(ctx["shutil"], "which", return_value="/stub"):
             result = ctx["get_wg_tunnel_info"]()
@@ -622,15 +705,17 @@ class RemoteAgentRegressions(unittest.TestCase):
         self.assertEqual(result["interfaces"][0]["publicKeyPrefix"], "localpub")
         self.assertEqual(result["interfaces"][0]["peers"][0]["publicKeyPrefix"], "abcdefgh")
         self.assertNotIn(key, json.dumps(result))
+        self.assertNotIn("PRIVATE-MATERIAL", json.dumps(result))
+        self.assertNotIn("PRESHARED-MATERIAL", json.dumps(result))
         self.assertEqual(result["endpoint"], "203.0.113.7:51820")
-        values["endpoints"] = key + "\tidentifier:51820"
+        self.assertEqual(len(calls), 1)
+        dump[1] = dump[1].replace("203.0.113.7", "identifier")
         with patch.object(ctx["shutil"], "which", return_value="/stub"):
             self.assertEqual(ctx["get_wg_tunnel_info"]()["endpoint"], "")
-        self.assertTrue(all("dump" not in call and "private-key" not in call and "preshared-keys" not in call for call in calls))
         calls.clear()
         with patch.object(ctx["shutil"], "which", return_value="/stub"):
             light = ctx["get_wg_tunnel_info"](light=True)
-        self.assertEqual([call[-1] for call in calls], ["interfaces", "latest-handshakes"])
+        self.assertEqual(calls, [["wg", "show", "all", "dump"]])
         self.assertEqual(light["peerCount"], 1)
         self.assertNotIn("endpoint", json.dumps(light))
         self.assertNotIn("abcdefgh", json.dumps(light))
@@ -638,6 +723,7 @@ class RemoteAgentRegressions(unittest.TestCase):
     def test_revision5_route_resolves_all_addresses_binds_device_and_keeps_gaps(self):
         ctx = sandbox(self.config_path.parent)
         ctx["probe_interface_error"] = lambda interface: 0
+        ctx["get_iface"] = lambda: "enp3s0"
         ctx["_v3_is_globally_routable"] = lambda ip: ip == "192.0.2.1"
         ctx["run_cmd"] = Mock(return_value=("1.|-- 192.0.2.8 0.0% 2 1.0 2.0 1.0 3.0 1.0\n2.|-- ??? 100.0 2 0 0 0 0 0", "", 0))
         with patch.object(ctx["shutil"], "which", return_value="/stub"):
@@ -737,7 +823,7 @@ class RemoteAgentRegressions(unittest.TestCase):
         self.assertEqual(ctx["recent_wg_latency"](), 3.5)
         with history.open("a") as stream:
             stream.write(json.dumps({"t": now, "wireguard": {"rttMs": None}}))
-        self.assertIsNone(ctx["recent_wg_latency"]())
+        self.assertEqual(ctx["recent_wg_latency"](), 3.5)
         history.write_text(json.dumps({"t": now - 301, "wireguard": {"rttMs": 3.5}}))
         self.assertIsNone(ctx["recent_wg_latency"]())
 
@@ -823,6 +909,205 @@ class RemoteAgentRegressions(unittest.TestCase):
         mod.enforce_quota_and_retention({"retentionDays": 7, "maxBytes": 300 * 1024})
         self.assertLessEqual(os.path.getsize(mod.METRICS_V3_PATH), 120 * 1024)
         self.assertEqual(json.loads(Path(mod.LEDGER_JSON_PATH).read_text(encoding="utf-8"))["users"]["Alice"]["monthDown"], 999)
+
+
+
+class RevisionSevenRegressions(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="nodedeck-revision7-")
+        self.addCleanup(self.directory.cleanup)
+        self.root = Path(self.directory.name)
+        self.ctx = sandbox(self.root)
+
+    def test_tail_lookup_decodes_only_recent_rows_and_gzip_byte_pages_roundtrip(self):
+        import base64
+        import gzip
+        (self.root / "v3").mkdir()
+        now = int(time.time())
+        rows = [{"t": now - 30 * (9999 - index), "q": index, "x": [index]} for index in range(10000)]
+        (self.root / "v3" / "metrics_history.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        self.ctx["_telemetry_page_storage_health"] = Mock(return_value={})
+        original = self.ctx["json"].loads
+        with patch.object(self.ctx["json"], "loads", wraps=original) as decoded:
+            first = self.ctx["handle_telemetry_page"]({"sinceSec": now - 90, "gzip": True, "maxRows": 2})
+        self.assertLess(decoded.call_count, 20)
+        first_rows = json.loads(gzip.decompress(base64.b64decode(first["rowsGzipB64"])))
+        self.assertEqual(first_rows, rows[-4:-2])
+        self.assertFalse(first["complete"])
+        second = self.ctx["handle_telemetry_page"]({
+            "sinceSec": now - 90, "gzip": True, "byteCursor": first["nextByteCursor"]})
+        second_rows = json.loads(gzip.decompress(base64.b64decode(second["rowsGzipB64"])))
+        self.assertEqual(second_rows, rows[-2:])
+        self.assertTrue(second["complete"])
+        self.assertNotIn("storageHealth", second)
+        self.ctx["_telemetry_page_storage_health"].assert_called_once()
+
+    def test_storage_boundaries_read_small_samples(self):
+        path = self.root / "large.jsonl"
+        rows = [{"t": index, "padding": "x" * 100} for index in range(5000)]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        original = self.ctx["json"].loads
+        with patch.object(self.ctx["json"], "loads", wraps=original) as decoded:
+            size, count, first, last, _ = self.ctx["_history_stats"](str(path))
+        self.assertEqual(size, path.stat().st_size)
+        self.assertGreater(count, 0)
+        self.assertEqual((first, last), (0, 4999))
+        self.assertLess(decoded.call_count, 5)
+
+    def test_sighup_breaks_wait_without_prune(self):
+        daemon = make_daemon(self.root)
+        daemon.RELOAD_DUE = True
+        with patch.object(daemon, "enforce_quota_and_retention") as prune:
+            self.assertTrue(daemon.wait_for_sample_slot({}, time.time() + 30))
+        prune.assert_not_called()
+        self.assertFalse(daemon.RELOAD_DUE)
+
+    def test_blocked_dns_is_bounded_and_cancellation_allows_replacement(self):
+        daemon = make_daemon(self.root)
+        entered, release = threading.Event(), threading.Event()
+        cancel = threading.Event()
+        config = {"enabled": True, "revision": "old", "targets": {
+            "ct": {"host": "example.com", "proto": "tcping", "port": 443}}}
+        manifest = {"epoch": 1, "sessionEpoch": "test", "budgetResetAt": 99999,
+                    "budgetUsedBytes": 12, "effectiveIntervalMs": {}, "nextDueAtMs": {}}
+        def blocked_resolve(*args, **kwargs):
+            entered.set()
+            release.wait(2)
+            return [(daemon.socket.AF_INET, 1, 6, "", ("192.0.2.1", 0))]
+        try:
+            with patch.object(daemon.socket, "getaddrinfo", side_effect=blocked_resolve), \
+                 patch.object(daemon, "probe_tcping_ip", return_value=(0, 1000)) as probe:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    old = pool.submit(daemon._scheduled_probe_tick, config, manifest.copy(), {}, 100, cancel)
+                    self.assertTrue(entered.wait(1))
+                    cancel.set()
+                    old_manifest, _, rows = old.result(timeout=1)
+                    self.assertEqual(old_manifest["budgetUsedBytes"], 12)
+                    self.assertEqual(rows[0]["x"][0][0], daemon.CODE_DNS_ERROR)
+                    probe.assert_not_called()
+                    next_config = {**config, "revision": "new", "targets": {
+                        "ct": {"host": "192.0.2.2", "proto": "tcping", "port": 443}}}
+                    with patch.object(daemon, "is_globally_routable_ip", return_value=True):
+                        new = pool.submit(daemon._scheduled_probe_tick, next_config, old_manifest, {}, 100)
+                        updated, _, rows = new.result(timeout=1)
+                    self.assertEqual(updated["appliedRevision"], "new")
+                    self.assertEqual(rows[0]["r"], "new")
+                    self.assertEqual(probe.call_count, 1)
+        finally:
+            release.set()
+
+    def test_dns_timeout_returns_without_waiting_for_libc(self):
+        daemon = make_daemon(self.root)
+        release = threading.Event()
+        try:
+            with patch.object(daemon.socket, "getaddrinfo", side_effect=lambda *a, **k: (release.wait(2), [])[1]), \
+                 patch.object(daemon, "DNS_TIMEOUT_SEC", .05):
+                started = time.monotonic()
+                self.assertEqual(daemon.resolve_safe_ip("example.com")[2], daemon.CODE_DNS_ERROR)
+                self.assertLess(time.monotonic() - started, .5)
+        finally:
+            release.set()
+
+    def test_dns_prefers_ipv4_caches_by_interface_and_expires(self):
+        daemon = make_daemon(self.root)
+        answers = [(daemon.socket.AF_INET6, 1, 6, "", ("2001:4860::1", 0)),
+                   (daemon.socket.AF_INET, 1, 6, "", ("192.0.2.1", 0))]
+        with patch.object(daemon.socket, "getaddrinfo", return_value=answers) as resolve, \
+             patch.object(daemon.time, "monotonic", return_value=100):
+            first = daemon.resolve_safe_ip("example.com", True, "eth0")
+            self.assertEqual(first[1], daemon.socket.AF_INET)
+            self.assertEqual(daemon.resolve_safe_ip("example.com", True, "eth0"), first)
+            self.assertEqual(resolve.call_count, 1)
+            daemon.resolve_safe_ip("example.com", True, "eth1")
+            self.assertEqual(resolve.call_count, 2)
+        with patch.object(daemon.socket, "getaddrinfo", return_value=answers) as resolve, \
+             patch.object(daemon.time, "monotonic", return_value=401):
+            daemon.resolve_safe_ip("example.com", True, "eth0")
+            resolve.assert_called_once()
+
+    def test_submillisecond_icmp_and_tcp_two_second_linger(self):
+        daemon = make_daemon(self.root)
+        reply = SimpleNamespace(returncode=0, stdout="64 bytes time<1 ms", stderr="")
+        with patch.object(daemon.shutil, "which", return_value="/stub"), \
+             patch.object(daemon.subprocess, "run", return_value=reply):
+            self.assertEqual(daemon.probe_icmp_ip("192.0.2.1", daemon.socket.AF_INET, 1000),
+                             (daemon.CODE_OK_SUB_MS, 500))
+        sock = Mock()
+        sock.connect_ex.return_value = daemon.errno.EINPROGRESS
+        sock.getsockopt.return_value = 0
+        with patch.object(daemon.socket, "socket", return_value=sock), \
+             patch.object(daemon.select, "select", return_value=([], [sock], [])) as wait:
+            self.assertEqual(daemon.probe_tcping_ip("192.0.2.1", daemon.socket.AF_INET, 443, 2000)[0], 0)
+        self.assertEqual(wait.call_args.args[-1], 2.0)
+        self.assertEqual(sock.setsockopt.call_args.args[1], daemon.socket.SO_LINGER)
+
+    def test_preflight_failure_refunds_and_high_frequency_keeps_separate_budget(self):
+        daemon = make_daemon(self.root)
+        manifest = {"epoch": 1, "sessionEpoch": "r7", "budgetResetAt": 99999,
+                    "budgetUsedBytes": 1234, "effectiveIntervalMs": {}, "nextDueAtMs": {}}
+        config = {"enabled": True, "targets": {"ct": {"host": "example.com", "port": 443, "proto": "tcping"}}}
+        with patch.object(daemon, "execute_single_probe", return_value=(daemon.CODE_DNS_ERROR, None, "unknown")):
+            daemon.run_scheduled_probes(config, manifest, {}, 100)
+        self.assertEqual(manifest["budgetUsedBytes"], 1234)
+        config["cadenceMode"] = "highFreq60s"
+        with patch.object(daemon, "execute_single_probe", return_value=(0, 1000, "v4")):
+            daemon.run_scheduled_probes(config, manifest, {}, 100)
+        self.assertEqual(manifest["budgetUsedBytes"], 1234)
+        self.assertEqual(manifest["highFrequencyUsedBytes"], daemon.TCP_V4_EST_BYTES)
+
+    def test_trace_udp_to_icmp_fallback_uses_detected_interface(self):
+        self.ctx["get_iface"] = lambda: "enp3s0"
+        self.ctx["probe_interface_error"] = lambda interface: 0
+        self.ctx["_v3_is_globally_routable"] = lambda ip: True
+        run = Mock(side_effect=[("1 * * *", "", 0), ("1 192.0.2.2 1 ms", "", 0)])
+        self.ctx["run_cmd"] = run
+        with patch.object(self.ctx["shutil"], "which", side_effect=lambda name: "/stub" if name == "traceroute" else None):
+            result = self.ctx["handle_route_trace"]({"host": "192.0.2.1"})
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args.args[0][1], "-I")
+        self.assertIn("enp3s0", run.call_args.args[0])
+        self.assertEqual(result["hops"][0]["ip"], "192.0.2.2")
+        self.assertEqual(result["egressInterface"], "enp3s0")
+
+    def test_trace_mtr_header_only_falls_back_to_traceroute_with_interface(self):
+        self.ctx["get_iface"] = lambda: "eth0"
+        self.ctx["probe_interface_error"] = lambda interface: 0
+        self.ctx["_v3_is_globally_routable"] = lambda ip: True
+        mtr_empty = "Start: 2026-12-20T00:00:00+0000\nHOST: test  Loss%   Snt   Last   Avg  Best  Wrst StDev\n"
+        run = Mock(side_effect=[(mtr_empty, "", 0), (" 1  192.0.2.9  1.23 ms  1.45 ms\n", "", 0)])
+        self.ctx["run_cmd"] = run
+        with patch.object(self.ctx["shutil"], "which", return_value="/stub"):
+            result = self.ctx["handle_route_trace"]({"host": "192.0.2.1"})
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_args_list[0].args[0][0], "mtr")
+        self.assertEqual(run.call_args_list[1].args[0][0], "traceroute")
+        self.assertIn("eth0", run.call_args_list[1].args[0])
+        self.assertEqual(result["hops"][0]["ip"], "192.0.2.9")
+        self.assertIsNone(result["note"])
+
+    def test_wait_for_sample_slot_invokes_idle_probe_flush_callback(self):
+        daemon = make_daemon(self.root)
+        flushed = []
+        daemon._ON_IDLE_WAIT = lambda: flushed.append(1)
+        try:
+            daemon.wait_for_sample_slot({}, time.time() + 0.05)
+        finally:
+            daemon._ON_IDLE_WAIT = None
+        self.assertGreaterEqual(len(flushed), 1)
+
+    def test_telemetry_page_skips_single_row_at_max_bytes_boundary(self):
+        (self.root / "v3").mkdir()
+        now = int(time.time())
+        big = {"t": now, "p": "a" * 5000}
+        row_size = len(json.dumps(big, separators=(",", ":"), ensure_ascii=False).encode("utf-8")) + 1
+        (self.root / "v3" / "metrics_history.jsonl").write_text(
+            json.dumps(big) + "\n" + json.dumps({"t": now, "q": 2}) + "\n", encoding="utf-8")
+        self.ctx["_telemetry_page_storage_health"] = Mock(return_value={})
+        page = self.ctx["handle_telemetry_page"]({"sinceSec": now - 60, "maxBytes": row_size + 1})
+        self.assertTrue(page["complete"])
+        self.assertEqual(len(page["rows"]), 1)
+        self.assertEqual(page["rows"][0]["q"], 2)
 
 
 if __name__ == "__main__":

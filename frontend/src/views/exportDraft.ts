@@ -1,16 +1,22 @@
-import { useEffect, useRef, useState } from "react"
+import { useContext, useEffect, useMemo, useState } from "react"
 import { uiConfig } from "../config/uiConfig"
 import { api } from "../services/api"
+import { ViewCacheContext } from "../context/resources"
+import { useApp } from "../context/AppContext"
+import { useTelemetryCache } from "../context/nodeFrameStore"
+import { isWireguardGateway } from "../utils/fleetPresentation"
+import { useProtocolScan } from "../hooks/useProtocolScan"
 import type {
   ExportNodeCtx,
   ExportOptions,
   ExportPreview,
-  InboundUser,
   ManagedNode,
   SingboxInbound,
 } from "../types/ipc"
 import { errorMessage } from "../utils/format"
 import { exportNode } from "../utils/share"
+import { memberId, selectedMember } from "./exportWorkflow"
+export { memberId } from "./exportWorkflow"
 
 export interface Endpoint {
   id: string
@@ -21,77 +27,41 @@ export interface Endpoint {
 export interface Picked {
   role: "landing" | "front"
   member: string
+  access?: "direct" | "chained"
   publicKey?: string
 }
 export type Selection = Record<string, Picked>
-type Protocols = { entries: Endpoint[]; error?: string }
-export function memberId(user: InboundUser) {
-  return user.name || user.username || ""
-}
-
-async function syncNode(node: ManagedNode): Promise<Protocols> {
-  try {
-    const current = await api.fetchSingboxConfig({ nodeId: node.id })
-    if (!current.installed) throw new Error("未安装 sing-box")
-    if (!current.inbounds.length) throw new Error("没有可用入站")
+type Protocols = { entries: Endpoint[]; error?: string; gateway?: string }
+// Members and exporter use the same session-local protocol inventory.
+export function useProtocols(nodes: ManagedNode[]) {
+  const { data, error, loading, reload } = useProtocolScan()
+  const { frameStore } = useApp()
+  const cache = useTelemetryCache(frameStore)
+  const gateways = JSON.stringify(nodes.filter(node => isWireguardGateway(node, cache.nodes[node.id]?.overview) ||
+    /wireguard/i.test(node.assetDetails?.serviceName ?? "")).map(node => node.id))
+  const gatewayIds = useMemo(() => new Set<string>(JSON.parse(gateways)), [gateways])
+  const results = useMemo(() => new Map<string, Protocols>((data ?? []).flatMap(current => {
+    const node = nodes.find(node => node.id === current.nodeId)
+    if (!node) return []
     const entries = current.inbounds.map((inbound, index) => ({
       id: JSON.stringify([node.id, inbound.tag, inbound.type, inbound.listenPort]),
       label: `${node.name} · ${inbound.tag} [${inbound.type} ${node.host}:${inbound.listenPort ?? "—"}]`,
-      node,
-      inbound: { ...inbound, index: inbound.index ?? index },
+      node, inbound: { ...inbound, index: inbound.index ?? index },
     }))
-    return { entries }
-  } catch (reason) {
-    return { entries: [], error: node.name + " · " + errorMessage(reason) }
-  }
-}
-
-// 只在进入页面、机器变更和显式同步时读取协议，避免全局轮询不断重新建立 SSH 连接。
-export function useProtocols(nodes: ManagedNode[]) {
-  const [results, setResults] = useState<Map<string, Protocols>>(new Map())
-  const [syncing, setSyncing] = useState(true)
-  const generation = useRef(0)
-  const running = useRef(false)
-  async function sync(all: boolean) {
-    if (running.current) return
-    running.current = true
-    setSyncing(true)
-    const ticket = ++generation.current
-    const next = new Map(results)
-    const queue = nodes.filter((node) => all || !next.get(node.id)?.entries.length)
-    async function worker() {
-      while (ticket === generation.current) {
-        const node = queue.shift()
-        if (!node) return
-        next.set(node.id, await syncNode(node))
-      }
-    }
-    await Promise.all(Array.from({ length: Math.min(queue.length, uiConfig.exporter.syncConcurrency) }, worker))
-    if (ticket === generation.current) {
-      setResults(next)
-      setSyncing(false)
-      running.current = false
-    }
-  }
-  useEffect(() => {
-    const ticket = ++generation.current
-    queueMicrotask(() => {
-      if (ticket === generation.current) void sync(false)
-    })
-    return () => {
-      generation.current++
-      running.current = false
-    }
-  }, [])
-  return { results, syncing, sync }
+    const gateway = current.installed === false && !entries.length && gatewayIds.has(node.id)
+    return [[node.id, { entries, ...(gateway ? { gateway: node.name } : current.error ? { error: node.name + " · " + current.error } : {}) }]]
+  })), [data, nodes, gatewayIds])
+  if (error && !results.size) results.set("error", { entries: [], error })
+  return { results, syncing: loading && !data, refreshing: loading, sync: reload }
 }
 
 function endpointNode(entry: Endpoint, choice: Picked) {
   const { node, inbound } = entry
-  const user = inbound.usersDetail.find((item) => memberId(item) === choice.member)
+  const user = selectedMember(inbound.usersDetail, choice.member)
+  if (user === null) throw new Error(uiConfig.exporter.text.missingMember + choice.member)
   const ctx = exportNode({ node, inbound, user }, choice.publicKey)
   const name = node.name + " · " + inbound.tag
-  return { ...ctx, nodeName: name, landingName: name }
+  return { ...ctx, nodeName: name, landingName: name, directLanding: choice.access === "direct", dialerProxy: choice.access === "chained" ? uiConfig.exporter.chainFrontMarker : "" }
 }
 
 export function initialChoice(entry: Endpoint): Picked {
@@ -147,8 +117,8 @@ export function createDraft(
   if (options.format === "all_platform_yaml" && !httpUrl(frontSubUrl))
     return { problem: "请填写有效的 HTTP(S) 前置订阅地址" }
   if (options.testUrl.trim() && !httpUrl(options.testUrl.trim())) return { problem: "测速地址需要使用 HTTP(S)" }
-  const includeOpsChannel = options.format === "bettbox_js" || options.includeOpsChannel
-  const extraManagedIps = includeOpsChannel && options.includeAllManagedIps ? [...new Set(hosts)] : []
+  const includeOpsChannel = options.devicePreset === "desktop_ops" || (!["mobile_cn", "desktop_daily"].includes(options.devicePreset) && options.includeOpsChannel)
+  const extraManagedIps = includeOpsChannel && (options.includeAllManagedIps || options.devicePreset === "desktop_ops") ? [...new Set(hosts)] : []
   return {
     request: {
       nodes,
@@ -171,7 +141,8 @@ interface PreviewState {
   error?: string
 }
 export function usePreview(draft: Draft) {
-  const [result, setResult] = useState<PreviewState>()
+  const viewCache = useContext(ViewCacheContext)
+  const [result, setResult] = useState<PreviewState | undefined>(() => viewCache?.get<PreviewState>("export-preview").data)
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
     const { request } = draft
@@ -190,7 +161,9 @@ export function usePreview(draft: Draft) {
           preview.content.includes("REPLACE_WITH_FRONT_AIRPORT_SUB_URL")
         )
           throw new Error(errors.join(" · ") || "成品未通过结构自检")
-        setResult({ draft, preview })
+        const next = { draft, preview }
+        setResult(next)
+        viewCache?.set("export-preview", next)
       } catch (reason) {
         if (active) setResult({ draft, error: errorMessage(reason) })
       }
@@ -199,10 +172,11 @@ export function usePreview(draft: Draft) {
       active = false
       clearTimeout(timer)
     }
-  }, [draft, attempt])
+  }, [draft, attempt, viewCache])
   const current = result?.draft === draft ? result : undefined
   return {
     preview: current?.preview,
+    previousPreview: draft.problem ? undefined : result?.preview,
     error: draft.problem || current?.error,
     retry: current?.error
       ? () => {

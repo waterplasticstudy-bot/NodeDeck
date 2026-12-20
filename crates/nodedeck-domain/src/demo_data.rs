@@ -199,6 +199,7 @@ pub fn demo_agent_caps(node_id: &str, upgraded_v3: bool, revision: &str, as_of_m
         ledger_format: Some(REMOTE_LEDGER_SCHEMA_VERSION),
         transport: if is_nat { "posix" } else { "pythonRpc" }.into(),
         supervisor: if is_nat { "openrc" } else { "systemd" }.into(),
+        physical_interfaces: vec!["eth0".into()],
         methods: if ready_v3 {
             vec![ProbeProto::Tcping, ProbeProto::Icmp]
         } else {

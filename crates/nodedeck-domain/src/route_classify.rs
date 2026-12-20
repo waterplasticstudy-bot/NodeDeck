@@ -32,6 +32,7 @@ pub struct BidirectionalRouteTrace {
     pub carrier: Carrier,
     pub endpoint: String,
     pub outbound: RouteLeg,
+    pub outbound_reused: bool,
     pub inbound: RouteLeg,
 }
 
@@ -39,14 +40,21 @@ pub struct BidirectionalRouteTrace {
 fn signature(ip: IpAddr) -> Option<&'static str> {
     let IpAddr::V4(v4) = ip else { return None };
     Some(match v4.octets() {
-        [59, 43, ..] => "电信 CN2 GIA 特征",
+        [59, 43, ..] => "电信 CN2",
         [202, 97, ..] => "电信 163 骨干",
         [58, 83, ..] => "移动 CMIN2",
-        [223, 120, ..] => "移动 CMI",
+        [223, 118..=120, ..] => "移动 CMI",
         [221, 183, ..] => "移动 CMNet 骨干",
-        [219, 158, ..] => "联通 4837/9929",
+        [219, 158, ..] => "联通 AS4837",
         [218, 105, ..] | [210, 78, ..] => "联通 CUII AS9929",
-        [184, 104, ..] | [72, 52, 64..=95, _] => "HE",
+        [184, 104..=105, ..] | [64, 71, ..] | [72, 52, 64..=95, _] => "HE",
+        [62, 115, ..] => "Arelion/Telia",
+        [4, 69, ..] | [4, 68, ..] | [4, 59, ..] => "Lumen/Level3",
+        [63, 218, ..] | [63, 223, ..] => "PCCW",
+        [89, 149, ..] | [213, 200, ..] => "GTT",
+        [104, 16..=27, ..] | [172, 64..=71, ..] | [1, 1, 1, _] => "Cloudflare",
+        [52, 95, ..] | [52, 93, ..] | [54, 239, ..] => "AWS",
+        [72, 14, ..] | [209, 85, ..] | [108, 170, ..] => "Google/GCP",
         [129, 250, ..] => "NTT",
         [154, 54, ..] | [38, 104, ..] => "Cogent",
         _ => return None,
@@ -62,12 +70,28 @@ pub fn classify_route(
     hops.retain(|h| (1..=TRACE_HOPS).contains(&h.hop));
     hops.sort_by_key(|h| h.hop);
     hops.dedup_by_key(|h| h.hop);
+    let has_cn2 = hops
+        .iter()
+        .any(|hop| matches!(hop.ip, Some(IpAddr::V4(ip)) if ip.octets()[..2] == [59, 43]));
+    let has_163 = hops
+        .iter()
+        .any(|hop| matches!(hop.ip, Some(IpAddr::V4(ip)) if ip.octets()[..2] == [202, 97]));
+    collapse_trailing_timeouts(&mut hops);
     let mut labels = Vec::new();
     for hop in &mut hops {
         hop.rtt_ms = hop
             .rtt_ms
             .filter(|ms| hop.ip.is_some() && ms.is_finite() && *ms >= 0.0);
-        if let Some(label) = hop.ip.and_then(signature) {
+        if let Some(base_label) = hop.ip.and_then(signature) {
+            let label = if base_label == "电信 CN2" && has_cn2 {
+                if has_163 {
+                    "电信 CN2 GT 特征"
+                } else {
+                    "电信 CN2 GIA 特征"
+                }
+            } else {
+                base_label
+            };
             hop.label = Some(label.to_owned());
             if !labels.contains(&label) {
                 labels.push(label);
@@ -88,9 +112,23 @@ pub fn classify_route(
     }
 }
 
+/// Preserve one summary row for an unresponsive tail while retaining intermediate gaps.
+fn collapse_trailing_timeouts(hops: &mut Vec<RouteHop>) {
+    let first = hops
+        .iter()
+        .rposition(|hop| hop.ip.is_some())
+        .map_or(0, |index| index + 1);
+    if hops.len().saturating_sub(first) > 1 {
+        let end = hops.last().map_or(0, |hop| hop.hop);
+        let start = hops[first].hop;
+        hops.truncate(first + 1);
+        hops[first].label = Some(format!("{start}..{end} 无响应"));
+    }
+}
+
 /// Parse numeric tracert output regardless of the system language, retaining silent hops.
 pub fn parse_tracert(output: &str) -> Vec<RouteHop> {
-    output
+    let mut hops = output
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -117,7 +155,9 @@ pub fn parse_tracert(output: &str) -> Vec<RouteHop> {
                 label: None,
             })
         })
-        .collect()
+        .collect();
+    collapse_trailing_timeouts(&mut hops);
+    hops
 }
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
@@ -398,5 +438,32 @@ mod tests {
         };
         assert_eq!(mesh_checks(&pure_gw).len(), 3);
         assert!(mesh_checks(&pure_gw).iter().all(|c| c.status == CheckStatus::Good));
+    }    #[test]
+    fn cn2_gt_requires_163_and_silent_tail_is_collapsed() {
+        let gia = classify_route(
+            "example.com".into(),
+            parse_tracert("1 59.43.1.1 1 ms"),
+            None,
+            None,
+        );
+        assert!(gia.summary.contains("CN2 GIA"));
+        let gt = classify_route(
+            "example.com".into(),
+            parse_tracert("1 202.97.1.1 1 ms\n2 59.43.1.1 2 ms\n3 * * *\n4 * * *\n5 * * *"),
+            None,
+            None,
+        );
+        assert!(gt.summary.contains("CN2 GT"));
+        assert!(!gt.summary.contains("CN2 GIA"));
+        assert_eq!(gt.hops.len(), 3);
+        assert_eq!(gt.hops[2].label.as_deref(), Some("3..5 无响应"));
+        let cu = classify_route(
+            "example.com".into(),
+            parse_tracert("1 219.158.1.1 1 ms\n2 218.105.1.1 2 ms"),
+            None,
+            None,
+        );
+        assert!(cu.summary.contains("AS4837"));
+        assert!(cu.summary.contains("AS9929"));
     }
 }

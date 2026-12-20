@@ -4,11 +4,57 @@ import { uiConfig } from "../src/config/uiConfig.ts"
 import {
   comparisonDraft, demoPresetRegions, hasProbeOverride, isProbeNode, matchPresetFromDraft, presetDraft,
   probeCadenceText, probeLossSpans, probeSavePolicy, snapshotToDraft, probeStepMs, splitProbePoints,
+  collapseTrailingHops, plannedProbeSchedule, protocolFrame, recommendedLines,
 } from "../src/utils/probePresentation.ts"
 
 const regions = demoPresetRegions(uiConfig.probePresetRegions)
 const sh = regions.find((region) => region.id === "sh")
 const policy = { enabled: true, preset: "preset:gd:tcping", overrides: {} }
+
+test("dual protocol schedules use the shared active cap and preserve high-frequency estimates", () => {
+  const drafts = [presetDraft(sh, "icmp"), presetDraft(sh, "tcping")]
+  const budget = plannedProbeSchedule(drafts, "budget20m", uiConfig)
+  assert.ok(budget.bytes <= uiConfig.probeUi.budget.activeCapBytes)
+  assert.ok(budget.bytes > 0)
+  assert.ok(plannedProbeSchedule(drafts, "highFreq60s", uiConfig).bytes > budget.bytes)
+})
+
+test("matrix recommendations compare each carrier independently with RTT tie breaks", () => {
+  const frame = (scores, rtt) => ({ carriers: Object.fromEntries(["ct", "cu", "cm"].map((id, i) =>
+    [id, { score: scores[i], sample: { rttAvg: rtt[i] } }])) })
+  const first = { node: { id: "first" }, frame: frame([90, 80, null], [20, 30, null]) }
+  const second = { node: { id: "second" }, frame: frame([80, 80, 70], [10, 20, 40]) }
+  assert.deepEqual(recommendedLines([first, second]), { ct: "first", cu: "second", cm: "second" })
+  const protocol = { carriers: second.frame.carriers, buckets: [{ t: 10 }] }
+  const projected = protocolFrame({ ...first.frame, protocols: { tcping: protocol } }, "tcping")
+  assert.equal(projected.buckets, protocol.buckets)
+  assert.deepEqual(projected.scores, { ct: 80, cu: 80, cm: 70 })
+})
+
+test("dual overlay shares the time axis and never recommends an unavailable protocol", () => {
+  const carriers = Object.fromEntries(["ct","cu","cm"].map(key =>
+    [key, { score: 90, sample: { effectiveProto: "tcping", rttAvg: 20 } }]))
+  const tcping = { carriers, buckets: [{ t: 100 }, { t: 200 }], gaps: [] }
+  const frame = { startMs: 100, endMs: 300, bucketMs: 100, carriers, protocols: { tcping } }
+  const empty = protocolFrame(frame, "icmp")
+  assert.equal(empty.buckets.length, 0)
+  assert.equal(recommendedLines([{ node: { id: "tcp" }, frame: empty }]).ct, undefined)
+  const icmp = { carriers, buckets: [{ t: 200 }], gaps: [{ from: 100, to: 200 }] }
+  frame.protocols.icmp = icmp
+  const a = protocolFrame(frame, "icmp")
+  const b = protocolFrame(frame, "tcping")
+  assert.deepEqual([a.startMs, a.endMs, a.bucketMs], [b.startMs, b.endMs, b.bucketMs])
+  assert.equal(a.buckets[0].t, b.buckets[1].t)
+  assert.deepEqual(a.gaps, icmp.gaps)
+  assert.deepEqual(b.gaps, [])
+})
+
+test("trailing route timeouts collapse without losing intermediate unanswered hops", () => {
+  const hops = [{ hop: 1, ip: "192.0.2.1" }, { hop: 2, ip: null }, { hop: 3, ip: "192.0.2.3" },
+    { hop: 4, ip: null }, { hop: 5, ip: null }]
+  assert.deepEqual(collapseTrailingHops(hops), { hops: hops.slice(0, 3), trailing: { from: 4, to: 5 } })
+  assert.deepEqual(collapseTrailingHops(hops.slice(0, 4)), { hops: hops.slice(0, 4), trailing: undefined })
+})
 
 test("15 minute curves follow actual 60s and 240s cadence and retain real gaps", () => {
   for (const intervalMs of [60_000, 240_000]) {
@@ -53,6 +99,10 @@ test("dual protocol saves retain independent endpoints and single-node edits pre
   assert.deepEqual(disabled.comparisonTargets, { ct: null, cu: null, cm: null })
   const restored = comparisonDraft({ ...snap, policy: next }, regions, primary)
   assert.deepEqual(restored, comparison)
+  const overridden = { ...snap, policy: { ...snap.policy, overrides: { first: { ct: { mode: "off" } } } } }
+  const preserved = probeSavePolicy(overridden, "global", primary, regions, "budget20m", false,
+    ["first"], undefined, false)
+  assert.deepEqual(preserved.overrides.first, overridden.policy.overrides.first)
   const local = probeSavePolicy({ ...snap, policy: next }, "node", primary, regions, "budget20m", false, ["first"],
     { enabled: false, draft: comparison })
   assert.equal(local.dualProtocol, true)
