@@ -1,27 +1,16 @@
 import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react"
-import { ChevronRight } from "lucide-react"
+import { ChevronDown, ChevronRight, ChevronUp, ShieldAlert } from "lucide-react"
 import { uiConfig } from "../../config/uiConfig"
 import { formatBytes } from "../../utils/format"
-import { formatCalmRate, type MemberViewModel } from "../../utils/members"
+import {
+  memberActivity, memberPresence, memberRate, memberRiskLabel, type MemberViewModel, type summarizeMembers,
+} from "../../utils/members"
 import { GlassPill, GlassProgressBar, GlassSparkline } from "../glass"
 import "./members.css"
 
 function initials(name: string): string {
   const trimmed = name.trim()
   return trimmed ? Array.from(trimmed)[0]!.toUpperCase() : "?"
-}
-
-function ipSummaryText(member: MemberViewModel): string {
-  if (member.activeConns > 0) {
-    const pools = member.activePools.length
-    const ips = member.activeIps.length
-    if (pools > 0) return `${member.activeConns} 连接 · ${ips || 1} IP / ${pools} 池`
-    return `${member.activeConns} 条活动连接`
-  }
-  if (member.assessment.distinctIps24h > 0) {
-    return `24h ${member.assessment.distinctIps24h} IP / ${member.assessment.distinctSubnets24h} 段`
-  }
-  return "24h 无活动记录"
 }
 
 export interface MemberRowProps {
@@ -32,139 +21,147 @@ export interface MemberRowProps {
   onSelect: (member: MemberViewModel) => void
 }
 
-export function MemberRow({ member, density = "default", selected = false, sparkline, onSelect }: MemberRowProps) {
-  const rate = formatCalmRate(member.upBps, member.downBps, member.rateState, member.activeConns)
-  const quotaLabel =
-    member.quotaGb != null
-      ? `配额 ${member.quotaGb} GB (${Math.round(member.quotaPct ?? 0)}%)`
-      : member.todayBytes > 0
-        ? `今日 ${formatBytes(member.todayBytes)}`
-        : `占比 ${member.sharePct}%`
-
+export function MemberSummary({ summary, onAlert }: {
+  summary: ReturnType<typeof summarizeMembers>
+  onAlert: (member: MemberViewModel) => void
+}) {
+  const { online, label, firstAlert, alertCount } = summary
   return (
-    <button
-      type="button"
-      className="member-row"
-      data-density={density}
-      data-selected={selected || undefined}
-      data-risk={member.risk.level}
-      aria-pressed={selected}
-      aria-label={`查看成员 ${member.name} 详情，状态 ${member.risk.label}，本月 ${formatBytes(member.monthBytes)}`}
-      onClick={() => onSelect(member)}
-    >
-      <span className="member-id">
-        <span className="member-avatar" data-tone={member.online ? member.risk.tone : "neutral"} aria-hidden="true">
-          {initials(member.name)}
-        </span>
-        <span className="member-id-text">
-          <span className="member-name truncate">{member.name}</span>
-          <span className="member-sub truncate">{ipSummaryText(member)}</span>
-        </span>
-      </span>
+    <span className="member-summary">
+      <GlassPill tone={online ? "good" : "neutral"} pulse={online > 0} dot={!online}>{label}</GlassPill>
+      {firstAlert && (
+        <button type="button" className="member-alert" onClick={() => onAlert(firstAlert)}
+          title={`查看 ${firstAlert.name} · ${firstAlert.risk.label}`}>
+          <GlassPill tone={firstAlert.risk.tone}>
+            <ShieldAlert size={13} />
+            {alertCount} 人需关注
+          </GlassPill>
+        </button>
+      )}
+    </span>
+  )
+}
 
+function MemberIdentity({ member }: { member: MemberViewModel }) {
+  const presence = memberPresence[member.presence]
+  return (
+    <span className="member-id">
+      <span className="member-avatar" data-tone={presence.tone} aria-hidden="true">{initials(member.name)}</span>
+      <span className="member-id-text">
+        <span className="member-name-line">
+          <span className="member-name truncate" title={member.name}>{member.name}</span>
+          <span className="member-presence" data-tone={presence.tone}>
+            <i className={member.presence === "active" ? "pulse" : "pill-dot"} />
+            {presence.label}
+          </span>
+        </span>
+        <span className="member-sub truncate" title={memberActivity(member)}>{memberActivity(member)}</span>
+      </span>
+    </span>
+  )
+}
+
+function MemberRate({ member, sparkline }: Pick<MemberRowProps, "member" | "sparkline">) {
+  const rate = memberRate(member)
+  return (
+    <span className="member-rate-cell">
+      <span className="member-rate-text" data-idle={rate.idle || undefined}>{rate.text}</span>
+      {member.online && sparkline && sparkline.length >= 2 && (
+        <GlassSparkline points={sparkline} width={80} height={16} tone="accent" idle={rate.idle}
+          label={`${member.name} 近期吞吐趋势`} />
+      )}
+    </span>
+  )
+}
+
+function RiskBadge({ member }: { member: MemberViewModel }) {
+  const label = memberRiskLabel(member)
+  if (label === "—" || member.presence === "unknown") return <span className="member-sub">{label}</span>
+  return <GlassPill tone={member.risk.tone} title={member.risk.description}>{label}</GlassPill>
+}
+
+function Traffic({ member }: { member: MemberViewModel }) {
+  const quota = member.quotaGb != null
+    ? `配额 ${member.quotaGb} GB (${Math.round(member.quotaPct ?? 0)}%)`
+    : `今日 ${formatBytes(member.todayBytes)}`
+  return (
+    <span className="member-traffic-cell">
+      <span className="member-traffic-top">
+        <strong>本月 {formatBytes(member.monthBytes)}</strong>
+        <span className="member-traffic-meta" title={quota}>{quota}</span>
+      </span>
+      <GlassProgressBar value={member.barPct} tone={member.barTone} size="hair" />
+    </span>
+  )
+}
+
+export function MemberRow({ member, density = "default", selected = false, sparkline, onSelect }: MemberRowProps) {
+  return (
+    <button type="button" className="member-row" data-density={density}
+      data-selected={selected || undefined} data-risk={member.risk.level}
+      aria-pressed={selected} onClick={() => onSelect(member)}>
+      <MemberIdentity member={member} />
+      <MemberRate member={member} sparkline={sparkline} />
       <span className="member-status-cell">
-        <GlassPill
-          tone={member.risk.tone}
-          pulse={member.online && member.risk.tone === "good"}
-          dot={!member.online || member.risk.tone !== "good"}
-        >
-          {member.assessment.riskLabel || member.risk.label}
-        </GlassPill>
+        <RiskBadge member={member} />
         {density === "default" && member.activeIps.length > 0 && (
-          <span className="member-sub mono truncate">
-            {member.activeIps[0]}
-            {member.activeIps.length > 1 ? ` +${member.activeIps.length - 1}` : ""}
+          <span className="member-sub mono truncate" title={member.activeIps.join(", ")}>
+            {member.activeIps[0]}{member.activeIps.length > 1 ? ` +${member.activeIps.length - 1}` : ""}
           </span>
         )}
       </span>
-
-      <span className="member-traffic-cell">
-        <span className="member-traffic-top">
-          <strong>{formatBytes(member.monthBytes)}</strong>
-          <span className="member-traffic-meta">{quotaLabel}</span>
-        </span>
-        <GlassProgressBar value={member.barPct} tone={member.barTone} size="hair" />
-      </span>
-
-      {density === "default" && (
-        <span className="member-rate-cell">
-          <span className="member-rate-text" data-idle={rate.idle || undefined}>
-            {rate.text}
-          </span>
-          {sparkline && sparkline.length >= 2 && (
-            <GlassSparkline
-              points={sparkline}
-              width={72}
-              height={16}
-              tone={member.risk.isRedAnchor ? "danger" : "accent"}
-              idle={rate.idle}
-              label={`${member.name} 近期吞吐趋势`}
-            />
-          )}
-        </span>
-      )}
-
-      <span className="member-chevron" aria-hidden="true">
-        <ChevronRight size={16} />
-      </span>
+      {density === "default" && <Traffic member={member} />}
+      <span className="member-chevron" aria-hidden="true"><ChevronRight size={16} /></span>
     </button>
   )
 }
 
-export interface MemberCardProps {
-  member: MemberViewModel
-  selected?: boolean
-  onSelect: (member: MemberViewModel) => void
+export function MemberCard({ member, selected = false, sparkline, onSelect }: MemberRowProps) {
+  return (
+    <button type="button" className="member-card" data-selected={selected || undefined}
+      data-risk={member.risk.level} aria-pressed={selected} onClick={() => onSelect(member)}>
+      <span className="member-card-head">
+        <MemberIdentity member={member} />
+        <RiskBadge member={member} />
+      </span>
+      <MemberRate member={member} sparkline={sparkline} />
+      <Traffic member={member} />
+    </button>
+  )
 }
 
-export function MemberCard({ member, selected = false, onSelect }: MemberCardProps) {
-  const rate = formatCalmRate(member.upBps, member.downBps, member.rateState, member.activeConns)
-  const rightMeta =
-    member.quotaGb != null
-      ? `${Math.round(member.quotaPct ?? 0)}% / ${member.quotaGb}G`
-      : `今日 ${formatBytes(member.todayBytes)}`
-
+export function MemberList({ members, history, mode, selected, onSelect, searching = false }: {
+  members: MemberViewModel[]
+  history: Record<string, number[]>
+  mode: "compact" | "list" | "cards"
+  selected?: string
+  onSelect: MemberRowProps["onSelect"]
+  searching?: boolean
+}) {
+  const [expanded, setExpanded] = useState(false)
+  const offline = searching ? [] : members.filter((m) => m.presence === "offline")
+  const visible = offline.length ? members.filter((m) => m.presence !== "offline") : members
+  const Item = mode === "cards" ? MemberCard : MemberRow
+  const group = (rows: MemberViewModel[]) => {
+    const items = rows.map((member) => (
+      <Item key={member.name} density={mode === "compact" ? "compact" : "default"}
+        member={member} selected={selected === member.name} sparkline={history[member.name]} onSelect={onSelect} />
+    ))
+    return mode === "cards" ? <MemberCardGrid count={rows.length}>{items}</MemberCardGrid>
+      : <div className="member-list">{items}</div>
+  }
   return (
-    <button
-      type="button"
-      className="member-card"
-      data-selected={selected || undefined}
-      data-risk={member.risk.level}
-      aria-pressed={selected}
-      aria-label={`查看成员 ${member.name} 详情，状态 ${member.risk.label}，本月 ${formatBytes(member.monthBytes)}`}
-      onClick={() => onSelect(member)}
-    >
-      <div className="member-card-head">
-        <span className="member-id">
-          <span className="member-avatar" data-tone={member.online ? member.risk.tone : "neutral"} aria-hidden="true">
-            {initials(member.name)}
-          </span>
-          <span className="member-name truncate">{member.name}</span>
-        </span>
-        <GlassPill
-          tone={member.risk.tone}
-          pulse={member.online && member.risk.tone === "good"}
-          dot={!member.online || member.risk.tone !== "good"}
-        >
-          {member.risk.shortLabel}
-        </GlassPill>
-      </div>
-
-      <div className="stack" style={{ gap: 6 }}>
-        <div className="member-card-metric">
-          <strong>{formatBytes(member.monthBytes)}</strong>
-          <span className="member-traffic-meta">{rightMeta}</span>
-        </div>
-        <GlassProgressBar value={member.barPct} tone={member.barTone} size="hair" />
-      </div>
-
-      <div className="member-card-foot">
-        <span className="truncate">{ipSummaryText(member)}</span>
-        <span className="member-rate-text" data-idle={rate.idle || undefined}>
-          {rate.text}
-        </span>
-      </div>
-    </button>
+    <div className="member-groups">
+      {visible.length > 0 && group(visible)}
+      {offline.length > 0 && (
+        <button type="button" className="member-offline-toggle" aria-expanded={expanded}
+          onClick={() => setExpanded((value) => !value)}>
+          <span>{offline.length} 人离线 · 本月 {formatBytes(offline.reduce((sum, m) => sum + m.monthBytes, 0))}</span>
+          <span className="row">{expanded ? "收起" : "展开"}{expanded ? <ChevronUp size={15} /> : <ChevronDown size={15} />}</span>
+        </button>
+      )}
+      {expanded && offline.length > 0 && group(offline)}
+    </div>
   )
 }
 

@@ -71,6 +71,19 @@ fn primary_promotion_preserves_per_machine_state() {
 }
 
 #[test]
+fn overview_member_status_follows_audit_switch() {
+    let mut demo = DemoState::default();
+    demo.configure_audit(MAIN_VPS_NODE_ID, false).unwrap();
+    let off = demo.get_overview(MAIN_VPS_NODE_ID).unwrap();
+    assert!(off["memberLive"].is_null());
+    assert!(off["sharingSummary"].is_null());
+    demo.configure_audit(MAIN_VPS_NODE_ID, true).unwrap();
+    let on = demo.get_overview(MAIN_VPS_NODE_ID).unwrap();
+    assert_eq!(on["memberLive"]["members"]["Carol"]["activeConnections"], 0);
+    assert_eq!(on["sharingSummary"]["onlineMembers"], 3);
+}
+
+#[test]
 fn service_and_antichina_switches_change_reads() {
     let mut state = DemoState::default();
     state.toggle_antichina(MAIN_VPS_NODE_ID, false).unwrap();

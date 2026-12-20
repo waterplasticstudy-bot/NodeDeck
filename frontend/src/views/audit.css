@@ -62,13 +62,6 @@
   color: var(--muted);
 }
 
-.audit-risk-anchor {
-  display: inline-flex;
-  align-items: center;
-  border-radius: var(--pill-radius);
-}
-.audit-risk-anchor:hover { transform: translateY(-1px); }
-
 /* 主工作区：左侧 3 分页内容 + 右侧可停靠 MemberInspector */
 .audit-workspace {
   display: flex;

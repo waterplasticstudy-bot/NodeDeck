@@ -52,7 +52,7 @@ export const SHARING_RISK_META: Record<SharingRiskLevel, SharingRiskMeta> = {
   dual_stack: {
     level: "dual_stack",
     label: "双栈在线",
-    shortLabel: "双栈在线",
+    shortLabel: "双栈",
     tone: "good",
     rank: 4,
     isRedAnchor: false,
@@ -70,7 +70,7 @@ export const SHARING_RISK_META: Record<SharingRiskLevel, SharingRiskMeta> = {
   relay_only: {
     level: "relay_only",
     label: "经中转在线",
-    shortLabel: "中转在线",
+    shortLabel: "仅见中转",
     tone: "good",
     rank: 6,
     isRedAnchor: false,
@@ -79,7 +79,7 @@ export const SHARING_RISK_META: Record<SharingRiskLevel, SharingRiskMeta> = {
   normal: {
     level: "normal",
     label: "在线",
-    shortLabel: "在线",
+    shortLabel: "正常",
     tone: "good",
     rank: 7,
     isRedAnchor: false,
@@ -110,9 +110,7 @@ export function getSharingMeta(level?: SharingRiskLevel | null): SharingRiskMeta
 }
 
 export function isOnlineAssessment(assessment?: MemberSharingAssessment | null, activeConns = 0): boolean {
-  if (activeConns > 0) return true
-  if (!assessment) return false
-  return assessment.riskLevel !== "offline" && assessment.riskLevel !== "recent_shared" && assessment.riskLevel !== "roaming"
+  return activeConns > 0 || Boolean(assessment?.hasActiveConnections || assessment?.activeIps?.length)
 }
 
 export function summarizeNodeRisk(summary?: NodeSharingSummary | null): {
@@ -121,7 +119,7 @@ export function summarizeNodeRisk(summary?: NodeSharingSummary | null): {
   pulse: boolean
   firstUser?: string
 } {
-  if (!summary) return { label: "未检测", tone: "neutral", pulse: false }
+  if (!summary) return { label: "状态未知", tone: "neutral", pulse: false }
   if (summary.highRiskMembers > 0) {
     return {
       label: `${summary.highRiskMembers} 人疑似共用`,
@@ -158,5 +156,5 @@ export function summarizeNodeRisk(summary?: NodeSharingSummary | null): {
       pulse: true,
     }
   }
-  return { label: "当前空闲", tone: "neutral", pulse: false }
+  return { label: "0 人在线", tone: "neutral", pulse: false }
 }

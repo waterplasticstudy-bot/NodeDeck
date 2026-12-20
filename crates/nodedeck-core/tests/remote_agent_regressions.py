@@ -5,7 +5,7 @@ import importlib.util
 import io
 import time
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import json
 import os
 from pathlib import Path
@@ -105,16 +105,76 @@ class RemoteAgentRegressions(unittest.TestCase):
              patch.object(daemon, "read_mem_pct", return_value=20.0), \
              patch.object(daemon, "read_disk_stats", disk_stats), \
              patch.object(daemon, "compute_dir_bytes", return_value=0), \
-             patch.object(daemon, "load_targets", return_value={"enabled": True, "revision": "rev-test", "targets": targets}), \
-             patch.object(daemon, "execute_single_probe", return_value=(daemon.CODE_OK, 10_000, "v4")), \
+             patch.object(daemon, "load_targets", return_value={"enabled": True, "revision": "rev-test", "targets": targets, "egressInterface": "eth0"}), \
+             patch.object(daemon, "execute_single_probe", return_value=(daemon.CODE_OK, 10_000, "v4")) as probe, \
              patch.object(daemon, "ICMP_INTERVAL_SEC", 30), \
              patch.object(daemon.sys, "stderr", errors):
             # Non-string legacy callers fall back to the real proc path.
             self.assertEqual(daemon.read_net_dev(None)["iface"], "eth0")
             daemon.daemon_loop()
+            self.assertTrue(probe.called)
+            self.assertTrue(all(call.args[2] == "eth0" for call in probe.call_args_list))
         metrics = [json.loads(line) for line in Path(daemon.METRICS_V3_PATH).read_text().splitlines()]
         probes = [json.loads(line) for line in Path(daemon.PROBE_V3_PATH).read_text().splitlines()]
         return metrics, probes, errors.getvalue()
+
+    def test_probe_interface_tcp_binding_and_fail_closed(self):
+        daemon = make_daemon(self.config_path.parent)
+        sock = Mock()
+        sock.connect_ex.return_value = 0
+        with patch.object(daemon.socket, "if_nametoindex", return_value=2), \
+             patch.object(daemon.socket, "SO_BINDTODEVICE", 25, create=True), \
+             patch.object(daemon.socket, "socket", return_value=sock):
+            code, _ = daemon.probe_tcping_ip("192.0.2.1", daemon.socket.AF_INET, 443, 900, "eth0")
+            self.assertEqual(code, daemon.CODE_OK)
+            sock.setsockopt.assert_called_once_with(daemon.socket.SOL_SOCKET, 25, b"eth0\0")
+            sock.reset_mock()
+            sock.setsockopt.side_effect = PermissionError("binding denied")
+            self.assertEqual(daemon.probe_tcping_ip("192.0.2.1", daemon.socket.AF_INET, 443, 900, "eth0"), (daemon.CODE_DENIED, None))
+            sock.connect_ex.assert_not_called()
+            sock.close.assert_called_once()
+        with patch.object(daemon.socket, "if_nametoindex", side_effect=OSError("missing device")), \
+             patch.object(daemon.socket, "socket") as create_socket:
+            self.assertEqual(daemon.execute_single_probe({"host": "192.0.2.1"}, True, "missing0")[0], daemon.CODE_LOCAL_ERROR)
+            create_socket.assert_not_called()
+
+    def test_probe_interface_icmp_and_trial_propagation(self):
+        daemon = make_daemon(self.config_path.parent)
+        with patch.object(daemon.socket, "if_nametoindex", return_value=2), \
+             patch.object(daemon.shutil, "which", return_value="/bin/ping"), \
+             patch.object(daemon.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="time=12.5 ms", stderr="")) as ping:
+            self.assertEqual(daemon.probe_icmp_ip("192.0.2.1", daemon.socket.AF_INET, 900, "eth0"), (daemon.CODE_OK, 12500))
+            self.assertEqual(ping.call_args.args[0][-3:], ["-I", "eth0", "192.0.2.1"])
+        with patch.object(daemon, "execute_single_probe", return_value=(0, 12000, "v4")) as probe:
+            daemon.run_trial_batch({"candidates": {"ct": {"host": "192.0.2.1"}}, "egressInterface": "eth0"})
+            self.assertEqual(probe.call_count, 5)
+            self.assertTrue(all(call.kwargs["egress_interface"] == "eth0" for call in probe.call_args_list))
+
+    def test_agent_probe_interface_binding_and_invalid_config(self):
+        ctx = sandbox(self.config_path.parent)
+        sock = Mock()
+        sock.connect_ex.return_value = 0
+        payload = {"candidates": {"ct": {"host": "192.0.2.1", "proto": "tcping", "port": 443}}, "egressInterface": "eth0"}
+        with patch.object(ctx["socket"], "if_nametoindex", return_value=2), \
+             patch.object(ctx["socket"], "SO_BINDTODEVICE", 25, create=True), \
+             patch.object(ctx["socket"], "socket", return_value=sock), \
+             patch.dict(ctx, _v3_is_globally_routable=lambda ip: True):
+            result = ctx["handle_probe_once"](payload)
+            self.assertTrue(all(attempt["code"] == 0 for attempt in result["results"]["ct"]["attempts"]))
+            self.assertEqual(sock.setsockopt.call_count, 5)
+            sock.setsockopt.assert_called_with(ctx["socket"].SOL_SOCKET, 25, b"eth0\0")
+            sock.reset_mock()
+            sock.setsockopt.side_effect = PermissionError("binding denied")
+            result = ctx["handle_probe_once"](payload)
+            self.assertTrue(all(attempt["code"] == 5 for attempt in result["results"]["ct"]["attempts"]))
+            sock.connect_ex.assert_not_called()
+        with patch.object(ctx["socket"], "socket") as create_socket:
+            result = ctx["handle_probe_once"]({**payload, "egressInterface": "eth0; echo x"})
+            self.assertEqual(result["results"]["ct"]["attempts"][0]["code"], 11)
+            with self.assertRaisesRegex(ValueError, "出口网卡"):
+                ctx["handle_targets_apply"]({"payload": {"egressInterface": "eth0; echo x"}})
+            create_socket.assert_not_called()
+        self.assertFalse((self.config_path.parent / "probe_targets.json").exists())
 
     def test_v221_daemon_three_ticks_keep_epoch_and_network_deltas(self):
         metrics, probes, errors = self.run_daemon_ticks()
@@ -165,7 +225,8 @@ class RemoteAgentRegressions(unittest.TestCase):
             if path in files:
                 return io.StringIO(files[path])
             raise FileNotFoundError(path)
-        ctx.update(open=fake_open, get_security_info=self.fail, get_vnstat_monthly=self.fail,
+        monthly = {"rxBytes": 500, "txBytes": 300, "source": "vnstat"}
+        ctx.update(open=fake_open, get_security_info=self.fail, get_vnstat_monthly=Mock(return_value=monthly),
                    get_os_name=lambda: "test", load_disabled_users=list, get_tcp_retrans=dict,
                    get_udp_stats=dict, get_conntrack_info=dict)
         with patch.object(os, "getloadavg", lambda: (0, 0, 0), create=True), \
@@ -174,11 +235,38 @@ class RemoteAgentRegressions(unittest.TestCase):
         self.assertTrue(overview["light"])
         self.assertEqual(overview["network"]["iface"], "eth0")
         self.assertEqual(overview["network"]["rxBytes"], 20)
+        ctx["get_vnstat_monthly"].assert_called_once_with("eth0")
+        self.assertEqual(overview["network"]["monthlyBilled"], monthly)
         self.assertTrue(all(k in overview for k in ("cpu", "disk", "memory", "storageHealth", "monotonicSec", "agentEpoch")))
         daemon = make_daemon(root)
         (root / "route").write_text("Iface Destination Gateway Flags\nwg0 00000000 0 3\neth0 00000000 0 3\n")
         self.assertEqual(daemon.read_default_iface(str(root / "route")), "eth0")
         self.assertEqual(daemon.next_sample_slot(60.3), 90)
+
+    def test_vnstat_shared_cache_respects_interface_and_month(self):
+        ctx = sandbox(self.config_path.parent)
+        local = time.localtime()
+        entry = {"date": {"year": local.tm_year, "month": local.tm_mon}, "rx": 500, "tx": 300}
+        def query(*args, **kwargs):
+            return json.dumps({"interfaces": [{"traffic": {"month": [entry]}}]}), "", 0
+        ctx["run_cmd"] = Mock(side_effect=query)
+        read = ctx["get_vnstat_monthly"]
+        with patch("shutil.which", return_value="/usr/bin/vnstat"):
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                samples = list(pool.map(read, ["eth0"] * 6))
+            self.assertTrue(all(s["rxBytes"] == 500 and s["txBytes"] == 300 for s in samples))
+            self.assertEqual(ctx["run_cmd"].call_count, 1)
+            entry["rx"] = 0
+            self.assertEqual(read("eth1")["rxBytes"], 0)
+            self.assertEqual(ctx["run_cmd"].call_count, 2)
+            ctx["STATE"]["vnstat_ts"] = 0
+            entry["date"]["year"] -= 1
+            self.assertIsNone(read("eth1"))
+            entry["date"]["year"] += 1
+            del entry["tx"]
+            self.assertIsNone(read("eth2"))
+        with patch("shutil.which", return_value=None):
+            self.assertIsNone(read("eth0"))
 
     def test_t7_storage_health_and_clock_skew_paging(self):
         root = self.config_path.parent
@@ -513,6 +601,169 @@ class RemoteAgentRegressions(unittest.TestCase):
             deleted_urls,
             ["http://127.0.0.1:19090/connections/c_alice_1", "http://127.0.0.1:19090/connections/c_gone"],
         )
+
+    def test_revision5_wg_queries_public_fields_and_keeps_legacy_summary(self):
+        ctx = sandbox(self.config_path.parent)
+        key = "abcdefghijklmnop-public"
+        calls = []
+        values = {"public-key": "localpub-rest", "listen-port": "51820",
+                  "endpoints": key + "\t203.0.113.7:51820", "allowed-ips": key + "\t10.8.0.2/32, 0.0.0.0/0",
+                  "latest-handshakes": key + "\t" + str(int(time.time()) - 20), "transfer": key + "\t123\t456"}
+        def run(command, timeout=8):
+            calls.append(command)
+            if command == ["wg", "show", "interfaces"]:
+                return "wg0", "", 0
+            return values[command[-1]], "", 0
+        ctx["run_cmd"] = run
+        with patch.object(ctx["shutil"], "which", return_value="/stub"):
+            result = ctx["get_wg_tunnel_info"]()
+        self.assertEqual(result["role"], "client_full_tunnel")
+        self.assertEqual(result["rxBytes"], 123)
+        self.assertEqual(result["interfaces"][0]["publicKeyPrefix"], "localpub")
+        self.assertEqual(result["interfaces"][0]["peers"][0]["publicKeyPrefix"], "abcdefgh")
+        self.assertNotIn(key, json.dumps(result))
+        self.assertEqual(result["endpoint"], "203.0.113.7:51820")
+        values["endpoints"] = key + "\tidentifier:51820"
+        with patch.object(ctx["shutil"], "which", return_value="/stub"):
+            self.assertEqual(ctx["get_wg_tunnel_info"]()["endpoint"], "")
+        self.assertTrue(all("dump" not in call and "private-key" not in call and "preshared-keys" not in call for call in calls))
+        calls.clear()
+        with patch.object(ctx["shutil"], "which", return_value="/stub"):
+            light = ctx["get_wg_tunnel_info"](light=True)
+        self.assertEqual([call[-1] for call in calls], ["interfaces", "latest-handshakes"])
+        self.assertEqual(light["peerCount"], 1)
+        self.assertNotIn("endpoint", json.dumps(light))
+        self.assertNotIn("abcdefgh", json.dumps(light))
+
+    def test_revision5_route_resolves_all_addresses_binds_device_and_keeps_gaps(self):
+        ctx = sandbox(self.config_path.parent)
+        ctx["probe_interface_error"] = lambda interface: 0
+        ctx["_v3_is_globally_routable"] = lambda ip: ip == "192.0.2.1"
+        ctx["run_cmd"] = Mock(return_value=("1.|-- 192.0.2.8 0.0% 2 1.0 2.0 1.0 3.0 1.0\n2.|-- ??? 100.0 2 0 0 0 0 0", "", 0))
+        with patch.object(ctx["shutil"], "which", return_value="/stub"):
+            result = ctx["handle_route_trace"]({"host": "192.0.2.1", "egressInterface": "eth0"})
+        self.assertEqual(result["hops"][0]["rttMs"], 2.0)
+        self.assertIsNone(result["hops"][1]["ip"])
+        self.assertEqual(ctx["run_cmd"].call_args.args[0][-3:], ["-I", "eth0", "192.0.2.1"])
+        answers = [(ctx["socket"].AF_INET, 1, 6, "", (ip, 0)) for ip in ("192.0.2.1", "10.0.0.1")]
+        with patch.object(ctx["socket"], "getaddrinfo", return_value=answers):
+            with self.assertRaisesRegex(ValueError, "非公网"):
+                ctx["handle_route_trace"]({"host": "example.com", "egressInterface": "eth0"})
+        with patch.object(ctx["shutil"], "which", return_value=None):
+            result = ctx["handle_route_trace"]({"host": "192.0.2.1"})
+        self.assertIn("未安装", result["note"])
+        self.assertEqual(result["hops"], [])
+        with self.assertRaisesRegex(ValueError, "无效"):
+            ctx["_trace_destination"]("example.com;touch /tmp/x")
+        ctx["run_cmd"] = Mock(return_value=("1 192.0.2.8 1.0 ms 3.0 ms", "permission denied", 1))
+        with patch.object(ctx["shutil"], "which", side_effect=lambda name: "/stub" if name == "traceroute" else None):
+            result = ctx["handle_route_trace"]({"host": "192.0.2.1"})
+        self.assertEqual(len(result["hops"]), 1)
+        self.assertIn("权限", result["note"])
+
+    def test_revision5_mesh_inspection_and_df_are_readonly_and_private(self):
+        ctx = sandbox(self.config_path.parent)
+        ctx["get_wg_tunnel_info"] = lambda: {"interfaces": [{"name": "wg0", "publicKeyPrefix": "abcdefgh",
+            "peers": [{"allowedIps": ["0.0.0.0/0", "10.8.0.2/32"]}]}]}
+        ctx["_read_mesh_bindings"] = lambda: {"outbound": [], "dns": [], "reality": []}
+        calls = []
+        def run(command, timeout=8):
+            calls.append(command)
+            if command[0] == "iptables":
+                return "-A FORWARD -i wg0 -j TCPMSS --clamp-mss-to-pmtu\n-A FORWARD -o wg0 -j TCPMSS --set-mss 1280", "", 0
+            if command[:3] == ["ip", "-j", "link"]:
+                return '[{"mtu":1320}]', "", 0
+            if command[:3] == ["ip", "-j", "route"]:
+                return '[{"dev":"eth0"}]', "", 0
+            if command[0] == "sysctl":
+                return "1", "", 0
+            return "", "", 0
+        ctx["run_cmd"] = run
+        with patch.object(ctx["shutil"], "which", return_value="/stub"):
+            result = ctx["handle_wg_inspect"]({"testDf": True, "dfPayload": 999999})
+        self.assertEqual(result["dfResult"], "passed")
+        self.assertEqual(result["interfaces"][0]["mtu"], 1320)
+        self.assertTrue(result["interfaces"][0]["mssIn"] and result["interfaces"][0]["mssOut"])
+        self.assertEqual(calls[-1][-3:], ["-s", "1292", "10.8.0.2"])
+        self.assertIn("wg0", calls[-1])
+        ctx["get_wg_tunnel_info"] = lambda: None
+        with patch.object(ctx["shutil"], "which", return_value=None):
+            result = ctx["handle_wg_inspect"]({"testDf": True})
+        self.assertEqual(result["dfResult"], "unavailable")
+        self.assertIsNotNone(result["note"])
+
+    def test_mss_requires_forward_rule_for_right_interface_and_safe_size(self):
+        mss = sandbox(self.config_path.parent)["_has_tcp_mss"]
+        self.assertFalse(mss("-A UNUSED -i wg0 -j TCPMSS --clamp-mss-to-pmtu", "wg0", "-i", 1320))
+        self.assertFalse(mss("-A FORWARD -i wg0 -j TCPMSS --set-mss 1460", "wg0", "-i", 1320))
+        self.assertFalse(mss("-A FORWARD -i wg00 -j TCPMSS --set-mss 1280", "wg0", "-i", 1320))
+        self.assertIsNone(mss("-A FORWARD -i wg0 -j TCPMSS --set-mss 1280", "wg0", "-i", None))
+
+    def test_revision5_bindings_projection_never_returns_tags_or_secrets(self):
+        ctx = sandbox(self.config_path.parent)
+        self.config_path.write_text('{}')
+        value = {"outbound": [{"interface": "wg0", "detour": True}], "dns": [{"interface": "wg0", "detour": False}],
+                 "reality": [{"interface": "eth0", "detour": False}], "private_key": "secret", "uuid": "identifier"}
+        ctx["run_cmd"] = Mock(return_value=(json.dumps(value), "", 0))
+        with patch.object(ctx["shutil"], "which", return_value="/stub"):
+            result = ctx["_read_mesh_bindings"]()
+        self.assertEqual(set(result), {"outbound", "dns", "reality"})
+        self.assertNotIn("secret", json.dumps(result))
+        self.assertNotIn("identifier", json.dumps(result))
+        self.assertEqual(ctx["run_cmd"].call_args.args[0][0], "jq")
+        # Pure Python fallback when jq is unavailable still strips secrets/tags cleanly
+        self.config_path.write_text(json.dumps({
+            "inbounds": [{"type": "vless", "users": [{"uuid": "u-secret"}], "tls": {"reality": {"private_key": "k-secret", "handshake": {"bind_interface": "eth0"}}}}],
+            "outbounds": [{"tag": "direct", "type": "direct", "bind_interface": "usvpswg0"}],
+            "dns": {"servers": [{"tag": "cf", "detour": "direct"}]},
+            "route": {"final": "direct"},
+        }))
+        with patch.object(ctx["shutil"], "which", return_value=None):
+            py_res = ctx["_read_mesh_bindings"]()
+        self.assertEqual(py_res, {
+            "outbound": [{"interface": "usvpswg0", "detour": False}],
+            "dns": [{"interface": "usvpswg0", "detour": True}],
+            "reality": [{"interface": "eth0", "detour": False}],
+        })
+        self.assertNotIn("secret", json.dumps(py_res))
+
+    def test_revision5_wg_history_freshness_and_invalid_rows(self):
+        root = self.config_path.parent
+        (root / "v3").mkdir()
+        history = root / "v3" / "metrics_history.jsonl"
+        ctx = sandbox(root)
+        now = int(time.time())
+        history.write_text(json.dumps({"t": now - 10, "wireguard": {"rttMs": 3.5}}) + "\ninvalid\n")
+        self.assertEqual(ctx["recent_wg_latency"](), 3.5)
+        with history.open("a") as stream:
+            stream.write(json.dumps({"t": now, "wireguard": {"rttMs": None}}))
+        self.assertIsNone(ctx["recent_wg_latency"]())
+        history.write_text(json.dumps({"t": now - 301, "wireguard": {"rttMs": 3.5}}))
+        self.assertIsNone(ctx["recent_wg_latency"]())
+
+    def test_revision5_comparison_targets_validate_before_write(self):
+        ctx = sandbox(self.config_path.parent)
+        primary = {"ct": {"host": "192.0.2.1", "proto": "icmp", "timeoutMs": 1000}}
+        comparison = {"ct": {"host": "192.0.2.2", "proto": "tcping", "port": 443, "timeoutMs": 1000}}
+        ctx["_v3_is_globally_routable"] = lambda ip: ip.startswith("192.0.2.")
+        daemon = self.config_path.parent / "daemon.py"
+        daemon.write_bytes(b"fake daemon")
+        original_open = open
+        def redirected_open(path, *args, **kwargs):
+            return original_open(daemon if path == "/usr/local/bin/nodedeck-telemetry.py" else path, *args, **kwargs)
+        import hashlib
+        params = {"requiredDaemonSha": hashlib.sha256(daemon.read_bytes()).hexdigest(),
+                  "payload": {"dualProtocol": True, "targets": primary, "comparisonTargets": comparison}}
+        with patch("builtins.open", redirected_open), patch.object(ctx["shutil"], "which", return_value=None):
+            self.assertTrue(ctx["handle_targets_apply"](params)["ok"])
+            comparison["ct"]["host"] = "10.0.0.1"
+            with self.assertRaisesRegex(ValueError, "非公网"):
+                ctx["handle_targets_apply"](params)
+            comparison["ct"]["host"] = "192.0.2.2"
+            comparison["ct"]["proto"] = "icmp"
+            comparison["ct"].pop("port")
+            with self.assertRaisesRegex(ValueError, "协议不同"):
+                ctx["handle_targets_apply"](params)
 
     def test_v3_telemetry_daemon_snmp_paging_ssrf_and_quota(self):
         import importlib.util

@@ -25,7 +25,7 @@ use nodedeck_domain::model::{
 use nodedeck_domain::node_pool::normalize_node_pool;
 use nodedeck_domain::probe_policy::{
     compute_target_version, effective_interval_ms, effective_probe_targets_equal,
-    resolve_effective_targets, sha256_hex,
+    resolve_effective_targets, resolve_comparison_targets, sha256_hex,
     validate_probe_policy, validate_probe_target,
 };
 use nodedeck_domain::telemetry_agg::{
@@ -529,16 +529,26 @@ impl ProbeService {
                 } else {
                     rev.clone()
                 };
-                let proto = target.as_ref().map(|t| t.proto).unwrap_or(ProbeProto::Tcping);
-                let fam = target
-                    .as_ref()
-                    .map(|t| if t.host.contains(':') { "v6" } else { "v4" })
-                    .unwrap_or("v4")
-                    .to_string();
-                let interval = target
-                    .as_ref()
-                    .map(|t| effective_interval_ms(t, cadence_mode))
-                    .unwrap_or(240_000);
+                let proto = match row.get("proto").and_then(|value| value.get(carrier.as_str())).and_then(Value::as_str) {
+                    Some("icmp") => ProbeProto::Icmp,
+                    Some("tcping") => ProbeProto::Tcping,
+                    _ => target.as_ref().map(|t| t.proto).unwrap_or(ProbeProto::Tcping),
+                };
+                let fam = row.get("family")
+                    .and_then(|families| families.get(carrier.as_str()))
+                    .and_then(Value::as_str)
+                    .filter(|family| matches!(*family, "v4" | "v6" | "unknown"))
+                    .unwrap_or_else(|| if target.as_ref().is_some_and(|t| t.host.contains(':')) { "v6" } else { "v4" })
+                    .to_owned();
+                let interval = row.get("intervalMs").and_then(|value| value.get(carrier.as_str())).and_then(Value::as_u64)
+                    .filter(|value| *value >= 1_000)
+                    .unwrap_or_else(|| {
+                        let mut historical = target.clone().unwrap_or(ProbeTarget {
+                            host: String::new(), proto, port: None, timeout_ms: 1000,
+                        });
+                        historical.proto = proto;
+                        effective_interval_ms(&historical, cadence_mode)
+                    });
                 out.push(ProbeAttempt {
                     carrier,
                     t_ms: adj_ms,
@@ -1149,7 +1159,7 @@ impl ProbeService {
             probes.as_ref().map_or(&[], |c| c.rows.as_slice()),
             kernels.as_ref().map_or(&[], |c| c.rows.as_slice()),
             &spec,
-            cfg.probe_policy.baseline_rtt_ms,
+            &cfg.probe_policy,
             &query.node_id,
             &binding_id,
             &query.request_id,
@@ -1184,7 +1194,7 @@ impl ProbeService {
 
     fn probe_key(a: &ProbeAttempt) -> (String, String, u64) {
         (
-            a.carrier.as_str().to_string(),
+            format!("{}:{:?}", a.carrier.as_str(), a.effective_proto),
             a.session_epoch
                 .clone()
                 .unwrap_or_else(|| a.endpoint_epoch.clone()),
@@ -1265,7 +1275,7 @@ impl ProbeService {
                         &[],
                         &[],
                         &empty_spec,
-                        cfg.probe_policy.baseline_rtt_ms,
+                        &cfg.probe_policy,
                         &nid,
                         &binding_id,
                         "fleet-cache",
@@ -1357,7 +1367,7 @@ impl ProbeService {
                     &attempts,
                     &kernels,
                     &spec,
-                    cfg_c.probe_policy.baseline_rtt_ms,
+                    &cfg_c.probe_policy,
                     &nid,
                     &binding_id,
                     &format!("fleet-{idx}"),
@@ -1460,6 +1470,9 @@ impl ProbeService {
         }
 
         Ok(TargetSnapshot {
+            estimated_monthly_bytes: nodedeck_domain::probe_policy::estimate_policy_monthly_probe_bytes(
+                &cfg.probe_policy, node_id,
+            ),
             node_id: node_id.to_string(),
             policy: cfg.probe_policy,
             effective,
@@ -1476,7 +1489,14 @@ impl ProbeService {
         revision: &str,
     ) -> Result<(), CoreError> {
         let effective = resolve_effective_targets(&cfg.probe_policy, node_id);
+        let interface = cfg.probe_policy.egress_interfaces.get(node_id);
         if Self::is_alpine_only(cfg, node_id) {
+            if cfg.probe_policy.dual_protocol {
+                return Err(CoreError::validation("Alpine 探针暂不支持双协议，请使用单协议或 Python 守护"));
+            }
+            if interface.is_some() {
+                return Err(CoreError::validation("Alpine 探针暂不支持指定出口网卡"));
+            }
             let nat = Self::node_as_nat_view(cfg, node_id)?;
             let mut lines = Vec::new();
             for carrier in Carrier::ALL {
@@ -1498,9 +1518,16 @@ impl ProbeService {
             "revision": revision,
             "enabled": cfg.probe_policy.enabled,
             "cadenceMode": cfg.probe_policy.cadence_mode,
+            "egressInterface": interface,
             "targets": effective,
+            "dualProtocol": cfg.probe_policy.dual_protocol,
+            "comparisonTargets": resolve_comparison_targets(&cfg.probe_policy, node_id),
         });
-        ssh.call_target(&target, "targets_apply", json!({ "payload": payload }), SSH_MUTATE_CALL_TIMEOUT_MS)
+        let params = json!({
+            "payload": payload,
+            "requiredDaemonSha": (interface.is_some() || cfg.probe_policy.dual_protocol).then(|| &embedded_v3_py_b64_and_sha256().1),
+        });
+        ssh.call_target(&target, "targets_apply", params, SSH_MUTATE_CALL_TIMEOUT_MS)
             .await?;
         Ok(())
     }
@@ -1518,6 +1545,9 @@ impl ProbeService {
             .into_iter()
             .map(|n| n.id)
             .collect();
+        if !current_cfg.probe_policy.includes_node(&req.node_id) {
+            return Err(CoreError::validation("此节点未启用三网探测，请选择线路机"));
+        }
         let validated = validate_probe_policy(&req.policy, &valid_node_ids, false)?;
         let expected_rev = req.expected_revision.clone();
         let saved_cfg = try_update_config_async(move |cfg| {
@@ -1528,6 +1558,8 @@ impl ProbeService {
                 ));
             }
             let mut next_pol = validated;
+            // Editing targets cannot expand the set of machines allowed to run probes.
+            next_pol.probe_node_ids.clone_from(&cfg.probe_policy.probe_node_ids);
             let node_ids: Vec<_> = normalize_node_pool(cfg).into_iter().map(|node| node.id).collect();
             next_pol.revision = if cfg.probe_policy.revision != "rev-0"
                 && effective_probe_targets_equal(&cfg.probe_policy, &next_pol, &node_ids)
@@ -1549,12 +1581,12 @@ impl ProbeService {
         })?;
 
         let new_rev = saved_cfg.probe_policy.revision.clone();
-        let apply_ids: Vec<String> = if req.apply_node_ids.is_empty() {
+        let apply_ids: Vec<String> = if req.scope == "node" || req.apply_node_ids.is_empty() {
             vec![req.node_id.clone()]
         } else {
             req.apply_node_ids
                 .into_iter()
-                .filter(|id| valid_node_ids.contains(id))
+                .filter(|id| valid_node_ids.contains(id) && saved_cfg.probe_policy.includes_node(id))
                 .collect()
         };
 
@@ -1614,6 +1646,9 @@ impl ProbeService {
     /// 6. 3 秒硬截止 5 轮即时对比测速（候选与当前旧目标 24h 基线同口径对比，不写入主图）
     pub async fn run_probe_now(&self, req: TrialInput) -> Result<TrialResult, CoreError> {
         let cfg = load_config_async().await;
+        if !cfg.probe_policy.includes_node(&req.node_id) {
+            return Err(CoreError::validation("此节点未启用三网探测，请选择线路机"));
+        }
         let started = now_ms();
         let deadline_ms = started.saturating_add(PROBE_TRIAL_DEADLINE_MS);
         let trial_id = format!("trial-{}", &Uuid::new_v4().simple().to_string()[..10]);
@@ -1660,6 +1695,7 @@ impl ProbeService {
                 "probe_once",
                 json!({
                     "candidates": validated_candidates,
+                    "egressInterface": cfg.probe_policy.egress_interfaces.get(&req.node_id),
                     "deadlineMs": PROBE_TRIAL_DEADLINE_MS
                 }),
                 PROBE_TRIAL_DEADLINE_MS + 1_500,
@@ -2416,4 +2452,21 @@ mod v22_tests {
             .unwrap();
         assert!(empty.carriers.ct.sample.is_none());
     }
+    #[test]
+    fn decoding_preserves_recorded_protocol_and_interval() {
+        let rows = vec![json!({"t":1800000000,"q":1,"r":"r1","x":[[0,10000],null,null],
+            "proto":{"ct":"icmp"},"intervalMs":{"ct":60000},"carrierSeq":{"ct":1}}),
+            json!({"t":1800000000,"q":2,"r":"r1","x":[[0,30000],null,null],
+            "proto":{"ct":"tcping"},"family":{"ct":"v6"},"intervalMs":{"ct":300000},"carrierSeq":{"ct":1}})];
+        let decoded = ProbeService::decode_probe_rows(&rows, &Tri::default(),
+            nodedeck_domain::model::ProbeCadenceMode::Budget20m, 0);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].effective_proto, ProbeProto::Icmp);
+        assert_eq!(decoded[0].interval_ms, 60_000);
+        assert_eq!(decoded[1].effective_proto, ProbeProto::Tcping);
+        assert_eq!(decoded[1].family, "v6");
+        assert_eq!(decoded[1].interval_ms, 300_000);
+        assert_ne!(ProbeService::probe_key(&decoded[0]), ProbeService::probe_key(&decoded[1]));
+    }
+
 }

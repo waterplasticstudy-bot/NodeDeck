@@ -298,6 +298,8 @@ pub struct LocalLinkLatency {
     pub node_id: String,
     pub ssh_rtt_ms: Option<f64>,
     pub tcp_handshake_ms: Option<f64>,
+    pub direct_bypass_verified: bool,
+    pub direct_note: Option<String>,
     pub measured_at_sec: Option<u64>,
 }
 
@@ -310,6 +312,7 @@ pub struct PruneRemoteResult {
     pub storage_health: Option<Value>,
 }
 
+mod diagnostics;
 mod overview;
 use overview::OverviewPipeline;
 
@@ -416,6 +419,7 @@ impl NodeDeckCore {
                 port_bandwidth_mbps: cfg.port_bandwidth_mbps,
                 node_role: "vps".into(),
                 public_ip: cfg.host.clone(),
+                service_port: cfg.service_port,
                 ssh_port: cfg.ssh_port,
                 ssh_user: cfg.user.clone(),
                 ssh_key_path: cfg.key_path.clone(),
@@ -1102,20 +1106,28 @@ impl NodeDeckCore {
             samples.sort_unstable();
             Some(samples[samples.len() / 2] as f64)
         };
+        let generation = cache_generation();
         let tcp = async {
-            if !include_tcp.unwrap_or(cfg.monitoring.tcp_handshake_probe) { return None; }
-            let mut samples = [0.0; HOP_PROBE_SAMPLE_COUNT as usize];
-            for sample in &mut samples {
-                let reply = tcp_ping(&node.public_ip, node.ssh_port).await.ok()?;
-                if reply["reachable"] != true { return None; }
-                *sample = reply["ms"].as_f64()?;
+            if !include_tcp.unwrap_or(cfg.monitoring.tcp_handshake_probe) {
+                return (None, None);
             }
-            samples.sort_by(f64::total_cmp);
-            Some(samples[samples.len() / 2])
+            let port = if node.service_port == 0 { DEFAULT_SERVICE_PORT } else { node.service_port };
+            match diagnostics::direct_latency(&node.public_ip, port).await {
+                Ok(ms) => {
+                    let id = node_id.to_owned();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::telemetry_store::record_direct_latency(&id, ms, generation);
+                    }).await;
+                    (Some(ms), None)
+                }
+                Err(note) => (None, Some(note.to_owned())),
+            }
         };
-        let (ssh_rtt_ms, tcp_handshake_ms) = tokio::join!(ssh, tcp);
+        let (ssh_rtt_ms, (tcp_handshake_ms, direct_note)) = tokio::join!(ssh, tcp);
         Ok(LocalLinkLatency {
-            node_id: node_id.into(), ssh_rtt_ms, tcp_handshake_ms, measured_at_sec: Some(now_ms() / 1000),
+            node_id: node_id.into(), ssh_rtt_ms, tcp_handshake_ms,
+            direct_bypass_verified: tcp_handshake_ms.is_some(), direct_note,
+            measured_at_sec: Some(now_ms() / 1000),
         })
     }
 

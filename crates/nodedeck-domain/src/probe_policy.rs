@@ -2,7 +2,7 @@
 
 use crate::constants::{
     PROBE_ALLOWED_TIMEOUTS_MS, PROBE_DEFAULT_ALLOWED_PORTS, PROBE_HIGH_FREQ_TCP_INTERVAL_MS,
-    PROBE_ICMP_DEFAULT_INTERVAL_MS, PROBE_ICMP_EST_BYTES, PROBE_MAX_BASELINE_RTT_MS,
+    PROBE_ICMP_DEFAULT_INTERVAL_MS, PROBE_ICMP_EST_BYTES, PROBE_INTERFACE_MAX_BYTES, PROBE_MAX_BASELINE_RTT_MS,
     PROBE_MAX_CATALOG_ENTRIES, PROBE_MIN_BASELINE_RTT_MS, PROBE_TCP_V4_DEFAULT_INTERVAL_MS,
     PROBE_TCP_V4_EST_BYTES, PROBE_TCP_V6_DEFAULT_INTERVAL_MS, PROBE_TCP_V6_EST_BYTES,
 };
@@ -320,7 +320,7 @@ pub fn validate_probe_policy(
     }
     let regional_preset = policy.preset.strip_prefix("preset:").is_some_and(|suffix| {
         suffix.split_once(':').is_some_and(|(region, proto)| {
-            matches!(region, "gd" | "sh" | "bj" | "sc") && matches!(proto, "icmp" | "tcping")
+            matches!(region, "js" | "jx" | "gd" | "sh" | "bj" | "sc") && matches!(proto, "icmp" | "tcping")
         })
     });
     if !regional_preset && !matches!(policy.preset.as_str(), "triDefault" | "custom" | "primaryOnly") {
@@ -393,6 +393,17 @@ pub fn validate_probe_policy(
     }
 
     let valid_nodes: HashSet<&str> = valid_node_ids.iter().map(String::as_str).collect();
+    for (nid, interface) in &policy.egress_interfaces {
+        if !valid_nodes.is_empty() && !valid_nodes.contains(nid.as_str()) {
+            return Err(CoreError::validation(format!("探针出口引用了未知节点 ID: {nid}")));
+        }
+        if interface.len() > PROBE_INTERFACE_MAX_BYTES
+            || !interface.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !interface.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+        {
+            return Err(CoreError::validation("探针出口网卡名称无效"));
+        }
+    }
     for (nid, slots) in &policy.overrides {
         if !valid_nodes.is_empty() && !valid_nodes.contains(nid.as_str()) {
             return Err(CoreError::validation(format!("节点覆盖引用了未知节点 ID: {nid}")));
@@ -416,12 +427,39 @@ pub fn validate_probe_policy(
     clean.version = 1;
     clean.catalog = clean_catalog;
     clean.approved_endpoints = clean_approved;
+    for carrier in Carrier::ALL {
+        if let Some(target) = policy.comparison_targets.get(carrier) {
+            *clean.comparison_targets.get_mut(carrier) = Some(validate_probe_target(
+                target, &clean.approved_endpoints, allow_demo_doc_ips,
+            )?);
+        }
+    }
+    if clean.dual_protocol {
+        for node_id in valid_node_ids {
+            let primary = resolve_effective_targets(&clean, node_id);
+            for carrier in Carrier::ALL {
+                if let Some(target) = primary.get(carrier) {
+                    let comparison = clean.comparison_targets.get(carrier).as_ref()
+                        .ok_or_else(|| CoreError::validation("双协议模式需要三网的对照目标"))?;
+                    if comparison.proto == target.proto {
+                        return Err(CoreError::validation("对照目标必须使用另一种探针协议"));
+                    }
+                }
+            }
+        }
+    }
     Ok(clean)
+}
+
+impl ProbePolicy {
+    pub fn includes_node(&self, node_id: &str) -> bool {
+        self.probe_node_ids.as_ref().is_none_or(|ids| ids.iter().any(|id| id == node_id))
+    }
 }
 
 /// 按全局模板 + 单机继承/关闭/覆盖解析指定节点的最终三网生效目标。
 pub fn resolve_effective_targets(policy: &ProbePolicy, node_id: &str) -> Tri<Option<ProbeTarget>> {
-    if !policy.enabled {
+    if !policy.enabled || !policy.includes_node(node_id) {
         return Tri::default();
     }
     let find_target = |id: &str| {
@@ -439,6 +477,25 @@ pub fn resolve_effective_targets(policy: &ProbePolicy, node_id: &str) -> Tri<Opt
     }
 }
 
+/// Resolve independently configured comparison targets only for enabled primary slots.
+pub fn resolve_comparison_targets(policy: &ProbePolicy, node_id: &str) -> Tri<Option<ProbeTarget>> {
+    if !policy.dual_protocol {
+        return Tri::default();
+    }
+    resolve_effective_targets(policy, node_id).map(|carrier, primary| {
+        primary.and_then(|_| policy.comparison_targets.get(carrier).clone())
+    })
+}
+
+/// Estimate both protocol schedules using the same conservative byte model.
+pub fn estimate_policy_monthly_probe_bytes(policy: &ProbePolicy, node_id: &str) -> u64 {
+    let planned = estimate_monthly_probe_bytes(&resolve_effective_targets(policy, node_id), policy.cadence_mode)
+        .saturating_add(estimate_monthly_probe_bytes(&resolve_comparison_targets(policy, node_id), policy.cadence_mode));
+    if policy.cadence_mode == ProbeCadenceMode::Budget20m {
+        planned.min(crate::constants::PROBE_ACTIVE_BUDGET_CAP_BYTES)
+    } else { planned }
+}
+
 /// Compare the effective endpoints for the complete node pool. Presentation,
 /// cadence, baseline and timeout edits do not create a new history revision.
 pub fn effective_probe_targets_equal(
@@ -447,14 +504,19 @@ pub fn effective_probe_targets_equal(
     node_ids: &[String],
 ) -> bool {
     node_ids.iter().all(|node_id| {
-        let before = resolve_effective_targets(previous, node_id);
-        let after = resolve_effective_targets(next, node_id);
-        Carrier::ALL.into_iter().all(|carrier| {
-            match (before.get(carrier), after.get(carrier)) {
-                (Some(a), Some(b)) => a.host == b.host && a.proto == b.proto && a.port == b.port,
-                (None, None) => true,
-                _ => false,
-            }
+        if previous.egress_interfaces.get(node_id) != next.egress_interfaces.get(node_id) {
+            return false;
+        }
+        [resolve_effective_targets, resolve_comparison_targets].into_iter().all(|resolve| {
+            let before = resolve(previous, node_id);
+            let after = resolve(next, node_id);
+            Carrier::ALL.into_iter().all(|carrier| {
+                match (before.get(carrier), after.get(carrier)) {
+                    (Some(a), Some(b)) => a.host == b.host && a.proto == b.proto && a.port == b.port,
+                    (None, None) => true,
+                    _ => false,
+                }
+            })
         })
     })
 }
@@ -593,6 +655,38 @@ mod tests {
             validate_probe_host("192.0.2.11", true).unwrap(),
             ("192.0.2.11".to_string(), "v4")
         );
+    }
+
+    #[test]
+    fn probe_pool_excludes_gateways_even_with_old_overrides() {
+        let mut policy = crate::demo_data::demo_probe_policy();
+        assert!(resolve_effective_targets(&policy, "gateway").ct.is_some());
+        policy.overrides.insert("gateway".into(), Tri {
+            ct: ProbeSlot::Use { id: "demo_ct".into() },
+            cu: ProbeSlot::Inherit,
+            cm: ProbeSlot::Inherit,
+        });
+        policy.probe_node_ids = Some(vec!["line".into()]);
+        assert!(resolve_effective_targets(&policy, "line").ct.is_some());
+        assert_eq!(resolve_effective_targets(&policy, "gateway"), Tri::default());
+        policy.probe_node_ids = Some(Vec::new());
+        assert!(!policy.includes_node("line"));
+    }
+
+    #[test]
+    fn probe_interface_is_node_scoped_and_changes_history_revision() {
+        let original = crate::demo_data::demo_probe_policy();
+        let ids: Vec<String> = vec!["first".into(), "second".into()];
+        let mut edited = original.clone();
+        edited.egress_interfaces.insert(ids[0].clone(), "eth0".into());
+        assert!(validate_probe_policy(&edited, &ids, true).is_ok());
+        assert!(!effective_probe_targets_equal(&original, &edited, &ids));
+        assert!(effective_probe_targets_equal(&original, &edited, &ids[1..]));
+        assert!(validate_probe_policy(&edited, &ids[1..], true).is_err());
+        for invalid in ["", "-I", "eth 0", "eth0\n", "eth0;pwd", "longinterface123"] {
+            edited.egress_interfaces.insert(ids[0].clone(), invalid.into());
+            assert!(validate_probe_policy(&edited, &ids, true).is_err());
+        }
     }
 
     #[test]

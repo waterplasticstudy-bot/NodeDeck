@@ -51,6 +51,7 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
             latencyCmd: "",
           },
           notes: node?.notes || "",
+          assetDetails: node?.assetDetails || (node?.isPrimary ? config.assetDetails : undefined),
         },
   )
   const [quickText, setQuickText] = useState("")
@@ -136,6 +137,7 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
               realityPublicKey: next.realityPublicKey,
               engineProfile: next.engineProfile,
               notes: next.notes,
+              assetDetails: next.assetDetails,
               primaryNodeMetadata: current.primaryNodeMetadata
                 ? { ...current.primaryNodeMetadata, ...next }
                 : current.primaryNodeMetadata,
@@ -286,6 +288,47 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
           <input value={draft.region} onChange={(e) => field("region", e.target.value)} />
         </label>
         <label>
+          已核实 IPv4
+          <input
+            value={draft.assetDetails?.ipv4 || ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, ipv4: e.target.value.trim() })}
+          />
+        </label>
+        <label>
+          CPU 核数
+          <input
+            type="number"
+            min="0"
+            value={draft.assetDetails?.cpuCores ?? ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, cpuCores: e.target.value ? Number(e.target.value) : undefined })}
+          />
+        </label>
+        <label>
+          内存 / MB
+          <input
+            type="number"
+            min="0"
+            value={draft.assetDetails?.memoryMB ?? ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, memoryMB: e.target.value ? Number(e.target.value) : undefined })}
+          />
+        </label>
+        <label>
+          磁盘 / GB
+          <input
+            type="number"
+            min="0"
+            value={draft.assetDetails?.diskGB ?? ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, diskGB: e.target.value ? Number(e.target.value) : undefined })}
+          />
+        </label>
+        <label>
+          操作系统
+          <input
+            value={draft.assetDetails?.os || ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, os: e.target.value })}
+          />
+        </label>
+        <label>
           分组
           <input value={draft.groupName} onChange={(e) => field("groupName", e.target.value)} />
         </label>
@@ -305,6 +348,31 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
             max={uiConfig.provision.maxPort}
             value={draft.servicePort}
             onChange={(e) => field("servicePort", Number(e.target.value))}
+          />
+        </label>
+        <label>
+          服务传输协议
+          <select
+            value={draft.assetDetails?.serviceProtocol || ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, serviceProtocol: e.target.value })}
+          >
+            <option value="">未指定</option>
+            <option value="TCP">TCP</option>
+            <option value="UDP">UDP</option>
+          </select>
+        </label>
+        <label>
+          服务名称
+          <input
+            value={draft.assetDetails?.serviceName || ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, serviceName: e.target.value })}
+          />
+        </label>
+        <label className="full-span">
+          连接关系
+          <input
+            value={draft.assetDetails?.connection || ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, connection: e.target.value })}
           />
         </label>
         <label>
@@ -352,15 +420,30 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
             type="number"
             min="0"
             value={draft.monthlyQuotaGB}
-            onChange={(e) => field("monthlyQuotaGB", Number(e.target.value))}
+            onChange={(e) => {
+              const monthlyQuotaGB = Number(e.target.value)
+              setDraft((current) => ({
+                ...current,
+                monthlyQuotaGB,
+                assetDetails: current.assetDetails ? { ...current.assetDetails, quotaLabel: undefined } : current.assetDetails,
+              }))
+            }}
           />
         </label>
         <label>
           计费方向
-          <select value={draft.trafficBillingMode} onChange={(e) => field("trafficBillingMode", e.target.value)}>
+          <select
+            value={draft.trafficBillingMode}
+            onChange={(e) => setDraft((current) => ({
+              ...current,
+              trafficBillingMode: e.target.value,
+              assetDetails: current.assetDetails ? { ...current.assetDetails, billingLabel: undefined } : current.assetDetails,
+            }))}
+          >
             <option value="">自动</option>
             <option value="bidirectional">双向</option>
             <option value="unidirectional">仅出站</option>
+            <option value="max_direction">入出取大</option>
           </select>
         </label>
         <label>

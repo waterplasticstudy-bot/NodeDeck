@@ -141,6 +141,26 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     assert!(latency["sshRttMs"].is_number());
     assert!(latency["tcpHandshakeMs"].is_number());
     assert!(latency["measuredAtSec"].is_number());
+    assert_eq!(latency["directBypassVerified"], true);
+    for carrier in ["ct", "cu", "cm"] {
+        let trace = call("run_bidirectional_route_trace", json!({"nodeId":MAIN_VPS_NODE_ID, "carrier":carrier}));
+        assert_eq!(trace["carrier"], carrier);
+        assert!(trace["inbound"]["hops"][0]["ip"].is_string());
+        assert!(trace["outbound"]["hops"][0]["rttMs"].is_number());
+    }
+    let mesh = call("inspect_wireguard_mesh", empty.clone());
+    assert_eq!(mesh[0]["checks"].as_array().unwrap().len(), 6);
+    assert!(mesh[0]["interfaces"][0]["peers"][0]["linkedNodeId"].is_string());
+    assert!(mesh[0]["dfResult"].is_null());
+    for forbidden in ["privateKey", "presharedKey", "uuid", "usersDetail"] {
+        assert!(!mesh.to_string().contains(forbidden));
+    }
+    let tested = call("inspect_wireguard_mesh", json!({"testNodeId": MAIN_VPS_NODE_ID}));
+    assert_eq!(tested[0]["dfResult"], "passed");
+    assert!(tested[1]["dfResult"].is_null());
+    assert!(!call("get_health_events", empty.clone()).as_array().unwrap().is_empty());
+    call("clear_health_events", empty.clone());
+    assert_eq!(call("get_health_events", empty.clone()), json!([]));
     let constants = call("domain_get_constants", empty.clone());
     assert_eq!(
         constants["antiLocationDomains"].as_array().unwrap().len(),

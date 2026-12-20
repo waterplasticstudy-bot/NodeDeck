@@ -3,6 +3,7 @@ import { uiConfig } from "../config/uiConfig"
 import type { LocalLinkLatency, Overview, StorageHealth, TelemetrySample } from "../types/ipc"
 import { formatBytes, formatRate, formatRtt, formatTime } from "../utils/format"
 import { GlassPill, GlassSparkline } from "./glass"
+import { latestFleetRates } from "../utils/fleetPresentation"
 
 const guardLabels = {
   v3_healthy: "v3 守护 · 历史正常",
@@ -54,8 +55,8 @@ export function FleetLive({ samples, overview, paused, sparkline }: {
   const recent = samples.slice(-uiConfig.timing.sparklinePoints)
     .flatMap((sample) => [...(sample.slotPoints ?? []), sample])
     .slice(-uiConfig.timing.sparklinePoints)
-    .filter((s) => s.rx != null || s.tx != null)
-  const points = recent.map((s) => (s.rx ?? 0) + (s.tx ?? 0))
+  const points = recent.filter((s) => s.rx != null || s.tx != null).map((s) => (s.rx ?? 0) + (s.tx ?? 0))
+  const rates = latestFleetRates(recent, overview, uiConfig.fleet.maxRateGapMs)
   const peak = (key: "rx" | "tx") => {
     const values = recent.flatMap((sample) => sample[key] == null ? [] : [sample[key]])
     return values.length ? formatRate(Math.max(...values)) : "—"
@@ -65,8 +66,8 @@ export function FleetLive({ samples, overview, paused, sparkline }: {
   return (
     <div className="fleet-live row-hit-top" tabIndex={0} aria-label={hint}>
       <div className="fleet-rates">
-        <span>↓ {formatRate(overview?.network.rxBps, true)}</span>
-        <span>↑ {formatRate(overview?.network.txBps, true)}</span>
+        <span>↓ {formatRate(rates.rx, true)}</span>
+        <span>↑ {formatRate(rates.tx, true)}</span>
       </div>
       {sparkline && <GlassSparkline fleet points={points} width={104} height={22} idle={paused || !points.length} label={hint} />}
       <span role="tooltip" className="fleet-peak">{hint}</span>

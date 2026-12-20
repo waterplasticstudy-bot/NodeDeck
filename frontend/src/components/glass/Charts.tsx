@@ -10,7 +10,7 @@ import {
 } from "react"
 import type { LucideIcon } from "lucide-react"
 import { AlertTriangle, SlidersHorizontal } from "lucide-react"
-import { probeLossSpans } from "../../utils/probePresentation"
+import { probeLossSpans, probeStepMs, splitProbePoints } from "../../utils/probePresentation"
 import { uiConfig } from "../../config/uiConfig"
 import type {
   Carrier,
@@ -19,16 +19,74 @@ import type {
   GapReason,
   GapSpan,
   ProbeFrame,
+  ProbeProto,
+  ManagedNode,
   SourceSpan,
   TelemetryPoint,
   TelemetrySeries,
 } from "../../types/ipc"
 import { clampPct, formatDateTime, formatRate, formatTime } from "../../utils/format"
-import { GlassButton, GlassCard, GlassPill, type Tone } from "./Controls"
+import { GlassButton, GlassCard, GlassPill, GlassSegmented, type Tone } from "./Controls"
 
 // ============================================================================
 // 共享 KPI 环与迷你趋势线
 // ============================================================================
+
+export function GlassProbeComparisonChart({ rows, carrier }: {
+  rows: { node: ManagedNode; frame: ProbeFrame }[]
+  carrier: Carrier
+}) {
+  const element = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  const config = uiConfig.probeUi
+  const plot = config.plot
+  useLayoutEffect(() => {
+    if (!element.current) return
+    const observer = new ResizeObserver(([entry]) => setWidth(entry?.contentRect.width ?? 0))
+    observer.observe(element.current)
+    return () => observer.disconnect()
+  }, [])
+  const start = Math.min(...rows.map((row) => row.frame.startMs))
+  const end = Math.max(...rows.map((row) => row.frame.endMs))
+  const max = niceUpperBound(Math.max(0, ...rows.flatMap((row) =>
+    row.frame.buckets.map((bucket) => bucket[carrier]?.rttAvg ?? 0))), "ms")
+  const xAt = (t: number) => plot.padLeft + (t - start) / Math.max(1, end - start) * Math.max(1, width - plot.padLeft - plot.padRight)
+  const yAt = (ms: number) => plot.padTop + (1 - ms / max) * (plot.height - plot.padTop - plot.padBottom)
+  return <GlassCard className="stack">
+    <h3>{config.compareTitle}</h3>
+    <div className="toolbar">
+      {rows.map((row, index) => <span key={row.node.id} className="row">
+        <i className="tri-dot" style={{ "--dot-color": `var(${config.colors[index % config.colors.length]})` } as CSSProperties} />
+        {row.node.name}
+      </span>)}
+    </div>
+    <div ref={element} className="probe-comparison-plot" role="img" aria-label={config.compareAria}>
+      {rows.length > 0 && width > 0 && <svg width="100%" height={plot.height} className="chart-svg">
+        {[0, max / 2, max].map((value) => <g key={value}>
+          <line x1={plot.padLeft} x2={width - plot.padRight} y1={yAt(value)} y2={yAt(value)} stroke="var(--chart-grid)" />
+          <text x={plot.padLeft - plot.padRight} y={yAt(value)} textAnchor="end">{Math.round(value)}ms</text>
+        </g>)}
+        {[start, end].map((time, index) => <text key={time} x={xAt(time)} y={plot.height - plot.padRight} textAnchor={index ? "end" : "start"}>{formatTime(time)}</text>)}
+        {rows.map((row, index) => {
+          const lossGaps = row.frame.buckets.flatMap((bucket) => (bucket[carrier]?.lossPct ?? 0) >= row.frame.thresholds.lossBreak
+            ? [{ from: bucket.t, to: bucket.t + row.frame.bucketMs, tracks: [carrier], evidence: "confirmed" as const }] : [])
+          const points = row.frame.buckets.flatMap((bucket) => {
+            const sample = bucket[carrier]
+            if (sample?.rttAvg == null || (sample.lossPct ?? 0) >= row.frame.thresholds.lossBreak) return []
+            return [{ t: bucket.t, x: xAt(bucket.t), y: yAt(sample.rttAvg), v: sample.rttAvg }]
+          })
+          const segments = splitProbePoints(points, [...row.frame.gaps, ...lossGaps], probeStepMs(row.frame, carrier), carrier)
+          const color = `var(${config.colors[index % config.colors.length]})`
+          return <g key={row.node.id}>
+            {segments.map((segment, part) => segment.length === 1
+              ? <circle key={part} cx={segment[0]!.x} cy={segment[0]!.y} r={plot.pointRadius} fill={color} />
+              : <path key={part} d={monotonePath(segment)} stroke={color} strokeWidth={plot.strokeWidth} fill="none" />)}
+          </g>
+        })}
+      </svg>}
+    </div>
+  </GlassCard>
+}
 
 interface RingProps {
   title: string
@@ -186,33 +244,6 @@ function burstPoint(series: TelemetrySeries): TelemetryPoint | undefined {
   const median = values[Math.floor(values.length / 2)]!
   const bursts = series.points.filter((point) => (point.vMax ?? point.v) > median * uiConfig.monitoring.burstRatio)
   return bursts.length === 1 ? bursts[0] : undefined
-}
-
-function splitByGaps<T extends { t: number }>(
-  pts: T[],
-  gaps: GapSpan[],
-  bucketMs: number,
-  trackId: string,
-): T[][] {
-  if (!pts.length) return []
-  const relevantGaps = gaps.filter((g) => !g.tracks.length || g.tracks.includes(trackId))
-  const segs: T[][] = []
-  let cur: T[] = [pts[0]!]
-  for (let i = 1; i < pts.length; i++) {
-    const prev = pts[i - 1]!
-    const next = pts[i]!
-    const dt = next.t - prev.t
-    const hasExplicit = relevantGaps.some((g) => g.from >= prev.t && g.to <= next.t + bucketMs && g.to > g.from)
-    // 严格遵守：仅缺失 >= 2 整桶时切段，微断不撕裂曲线
-    if (hasExplicit || dt >= bucketMs * 2.5) {
-      segs.push(cur)
-      cur = [next]
-    } else {
-      cur.push(next)
-    }
-  }
-  segs.push(cur)
-  return segs
 }
 
 export function gapReasonLabel(reason?: GapReason): string {
@@ -643,9 +674,9 @@ export function GlassTelemetryChart({
                 isMirrorDown ? yMirror(val, "up") : isMirrorUp ? yMirror(val, "down") : yArea(val)
 
               const xyPts: XYPoint[] = drawnPts.map((p) => ({ x: xAt(p.t), y: yFn(p.v), t: p.t, v: p.v }))
-              const segs = splitByGaps(xyPts, gaps, bucketMs, s.id)
+              const segs = splitProbePoints(xyPts, gaps, bucketMs, s.id)
               const peakSegs = showPeak
-                ? splitByGaps(
+                ? splitProbePoints(
                     drawnPts.map((p) => ({ x: xAt(p.t), y: yFn(p.vMax ?? p.v), t: p.t, v: p.vMax ?? p.v })),
                     gaps,
                     bucketMs,
@@ -978,7 +1009,27 @@ export interface GlassProbeChartProps {
   onPlotWidthChange?: (plotWidthPx: number) => void
 }
 
-export function GlassProbeChart({
+export function GlassProbeChart(props: GlassProbeChartProps) {
+  const available = (["icmp", "tcping"] as const).filter((proto) => props.frame.protocols?.[proto])
+  const [view, setView] = useState<ProbeProto | "both">("icmp")
+  const selected = available.includes(view as ProbeProto) || view === "both" ? view : available[0]
+  const shown = selected === "both" ? available : selected ? [selected] : []
+  return <div className="stack">
+    {available.length > 1 && <GlassSegmented<ProbeProto | "both"> value={selected ?? "both"} onChange={setView}
+      aria-label={uiConfig.probeUi.dualToggle} options={uiConfig.probeUi.protocolViews} />}
+    {shown.length ? shown.map((proto) => {
+      const protocol = props.frame.protocols![proto]!
+      const frame: ProbeFrame = { ...props.frame, ...protocol,
+        scores: { ct: protocol.carriers.ct.score, cu: protocol.carriers.cu.score, cm: protocol.carriers.cm.score } }
+      return <div className="stack" key={proto}>
+        {selected === "both" && <h3>{proto.toUpperCase()}</h3>}
+        <ProbeChartLayer {...props} frame={frame} />
+      </div>
+    }) : <ProbeChartLayer {...props} />}
+  </div>
+}
+
+function ProbeChartLayer({
   frame,
   focus,
   onFocusChange,
@@ -1234,7 +1285,7 @@ export function GlassProbeChart({
                   ? [{ from: bucket.t, to: bucket.t + frame.bucketMs, tracks: [c.id], evidence: "confirmed" as const }]
                   : []
               })
-              const segs = splitByGaps(validPts, [...frame.gaps, ...lossGaps], frame.bucketMs, c.id)
+              const segs = splitProbePoints(validPts, [...frame.gaps, ...lossGaps], probeStepMs(frame, c.id), c.id)
 
               return (
                 <g key={c.id} opacity={opacity}>

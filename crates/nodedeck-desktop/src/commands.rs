@@ -13,7 +13,7 @@ use nodedeck_core::{
         PruneRemoteResult,
     },
     ssh_client::SshTarget,
-    telemetry_store::{record_audit_snapshot, TelemetryCacheSnapshot},
+    telemetry_store::{record_audit_snapshot, HealthEvent, TelemetryCacheSnapshot},
     terminal::{PtyEvent, PtySessionInfo},
     tunnel::TunnelInfo,
 };
@@ -25,12 +25,13 @@ use nodedeck_domain::{
     },
     constants::*,
     format::{
-        build_standard_node_link, describe_singbox_rule, get_expiry_meta, parse_traffic_text,
+        build_standard_node_link, describe_singbox_rule, calc_monthly_cost, get_expiry_meta, parse_traffic_text,
         NodeLinkInput,
     },
-    model::{AppConfig, CoreError, MonitoringConfig, TrafficSnapshot, TrustedCidrEntry},
-    node_pool::{cost_for_pool, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
+    model::{AppConfig, Carrier, CoreError, MonitoringConfig, TrafficSnapshot, TrustedCidrEntry},
+    node_pool::{cost_for_pool, infer_exit_flag, normalize_node_pool, parse_quick_import_text, QuickImportParsed},
     qr::encode_qr,
+    route_classify::{BidirectionalRouteTrace, MeshNode},
     telemetry_agg::{
         DeployInput, DeployJob, DeployPlan, FleetPill, ProbeFrame, SaveTargetsInput,
         SaveTargetsResult, TargetSnapshot, TelemetryFrame, TelemetryQuery, TrialInput, TrialResult,
@@ -116,7 +117,9 @@ fn domain_normalize_pool(config: AppConfig) -> NodePool {
         .into_iter()
         .map(|node| {
             let expiry = get_expiry_meta(&node.expires_at, node.auto_renew);
-            EvaluatedNode { node, expiry }
+            let monthly_cost = calc_monthly_cost(node.price_cny, &node.billing_cycle);
+            let flag = infer_exit_flag(&node.region, &node.name);
+            EvaluatedNode { node, expiry, monthly_cost, flag }
         })
         .collect();
     NodePool { nodes, cost }
@@ -324,11 +327,16 @@ async fn fetch_audit(state: Desktop<'_>, node_id: String) -> IpcResult<AuditView
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let view = {
+    // Failed controller reads contain zero-filled member rows. Keep them out of
+    // the live rate tracker, connection history and persistent sharing summary.
+    let available = raw["enabled"] != false && raw["apiError"].is_null();
+    let view = if available {
         let mut tracker = session.audit.lock().await;
         AuditView::sample(&mut tracker, &node_id, raw, now, &cfg, is_demo)?
+    } else {
+        AuditView::sample(&mut Default::default(), &node_id, raw, now, &cfg, is_demo)?
     };
-    if let Some(generation) = generation {
+    if let Some(generation) = generation.filter(|_| available) {
         let nid = node_id.clone();
         let summary = view.sharing_summary.clone();
         let sh = view.details.get("storageHealth").cloned();
@@ -386,6 +394,26 @@ async fn get_local_link_latency(
     include_tcp: Option<bool>,
 ) -> IpcResult<LocalLinkLatency> {
     dispatch!(state, get_local_link_latency(&node_id, include_tcp))
+}
+
+#[tauri::command]
+async fn run_bidirectional_route_trace(state: Desktop<'_>, node_id: String, carrier: Carrier) -> IpcResult<BidirectionalRouteTrace> {
+    dispatch!(state, run_bidirectional_route_trace(&node_id, carrier))
+}
+
+#[tauri::command]
+async fn inspect_wireguard_mesh(state: Desktop<'_>, test_node_id: Option<String>) -> IpcResult<Vec<MeshNode>> {
+    dispatch!(state, inspect_wireguard_mesh(test_node_id))
+}
+
+#[tauri::command]
+async fn get_health_events(state: Desktop<'_>) -> IpcResult<Vec<HealthEvent>> {
+    dispatch!(state, get_health_events())
+}
+
+#[tauri::command]
+async fn clear_health_events(state: Desktop<'_>) -> IpcResult<()> {
+    dispatch!(state, clear_health_events())
 }
 
 #[tauri::command]
@@ -999,7 +1027,7 @@ async fn set_telemetry_subscription(
     page: String,
     generation: u64,
 ) -> IpcResult<SubscriptionAck> {
-    if !matches!(page.as_str(), "detail" | "probe" | "fleet" | "other") {
+    if !matches!(page.as_str(), "detail" | "probe" | "fleet" | "mesh" | "other") {
         return Err(CoreError::validation("订阅页面标识无效"));
     }
     let gen = match &state.session.read().await.backend {
@@ -1038,6 +1066,10 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         fetch_overview,
         set_monitoring_config,
         get_local_link_latency,
+        run_bidirectional_route_trace,
+        inspect_wireguard_mesh,
+        get_health_events,
+        clear_health_events,
         prune_remote_history,
         load_telemetry_cache,
         clear_telemetry_cache,

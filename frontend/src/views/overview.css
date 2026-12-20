@@ -322,20 +322,7 @@
 .fleet-summary { flex-wrap: wrap; gap: 12px; padding: 14px 16px; }
 .fleet-pills, .fleet-actions { flex-wrap: wrap; gap: 8px; }
 .fleet-cache-meta { display: inline-flex; align-items: center; gap: 5px; font-size: var(--fs-sm); }
-.fleet-row {
-  position: relative;
-  display: grid;
-  grid-template-columns: minmax(120px, 1.15fr) minmax(112px, .85fr) minmax(210px, 1.7fr) minmax(104px, 1fr) minmax(126px, .9fr) 132px auto;
-  align-items: center;
-  gap: 8px;
-  padding: 13px 12px 13px 14px;
-  transition: background-color var(--fast), transform var(--fast) var(--spring);
-}
-.fleet-summary .glass-pill, .fleet-row .glass-pill { white-space: nowrap; }
-.fleet-row .glass-pill { font-size: var(--fs-caption); padding-inline: 6px; }
-.fleet-primary-hit, .fleet-col-probe > .truncate, .fleet-col-traffic > .truncate { max-width: 100%; }
-.fleet-over-quota { color: var(--warn-ink); }
-.fleet-row .fleet-col-probe > .truncate, .fleet-row .fleet-age { font-size: var(--fs-caption); white-space: nowrap; }
+.fleet-summary .glass-pill { white-space: nowrap; }
 .monitor-switch, .fleet-storage, .fleet-cache-meta { min-height: 28px; border-radius: var(--pill-radius); }
 .monitor-switch .glass-pill { transition: color var(--fast), background-color var(--fast); }
 .fleet-live .glass-sparkline { --tone: var(--chart-sparkline); }
@@ -360,10 +347,7 @@
   visibility: hidden; transition: visibility 0s;
 }
 .fleet-live:is(:hover, :focus-visible) .fleet-peak { visibility: visible; transition-delay: var(--spark-hover); }
-.fleet-list { min-width: 0; }
-.fleet-col-members { align-items: flex-start; }
 .fleet-storage .glass-pill { font-size: 11px; }
-.fleet-col-actions .glass-btn { padding-inline: 8px; }
 .waiting-chart { display: grid; place-items: center; height: var(--chart-height); position: relative; }
 .waiting-chart::before {
   content: ""; position: absolute; inset: 24px 16px 28px 36px;
@@ -379,74 +363,28 @@
   max-height: var(--chart-height); overflow-y: auto; list-style: none; background: var(--panel);
   border: 1px solid var(--line); border-radius: var(--control-radius);
 }
-.fleet-row:hover { background: var(--hover); }
-.fleet-row[data-risk="high"]::after {
-  content: "";
-  position: absolute;
-  inset: 10px auto 10px 4px;
-  width: var(--rail-width);
-  border-radius: var(--pill-radius);
-  background: var(--danger);
-  pointer-events: none;
-}
-.fleet-primary-hit { gap: 8px; min-width: 0; }
-.fleet-risk-btn { align-self: flex-start; border-radius: var(--pill-radius); }
-.fleet-col-main, .fleet-col-metric, .fleet-col-probe, .fleet-col-traffic, .fleet-col-members {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-  font-size: var(--fs-sm);
-}
-.fleet-col-probe { align-items: flex-start; }
-.fleet-col-main p { margin: 0; font-size: var(--fs-sm); }
-.fleet-col-main strong { font-size: 14px; }
+.fleet-risk-btn { display: grid; justify-items: start; gap: 3px; align-self: flex-start; border-radius: var(--control-radius); }
 .fleet-err { color: var(--danger); font-size: var(--fs-sm); }
 .fleet-age { gap: 4px; font-size: var(--fs-caption); }
-.fleet-col-actions { gap: 8px; justify-content: flex-end; align-items: center; }
 .hop-result { padding: 12px 14px; gap: 10px; }
 .hop-samples { display: flex; flex-wrap: wrap; gap: 8px; font-size: var(--fs-sm); }
 .hop-samples > span { padding: 4px 8px; border-radius: var(--control-radius); background: var(--accent-soft); }
-@media (max-width: 1179px) {
-  .fleet-live .glass-sparkline { display: none; }
+
+.overview .history-toolbar > .row { min-width: 0; flex-wrap: wrap; }
+:root[data-layout="mobile"] .overview .segmented {
+  max-width: 100%;
+  grid-template-columns: repeat(var(--count), minmax(0, 1fr));
 }
-@media (max-width: 979px) {
-  .fleet-live { display: none; }
+:root[data-layout="mobile"] .overview-mode-bar > .segmented { width: 100%; }
+:root[data-layout="mobile"] .overview-mode-bar > .segmented svg { display: none; }
+:root[data-layout="mobile"] .overview .segmented button {
+  padding-inline: var(--matrix-gap);
+  min-width: 0;
+  white-space: normal;
 }
-@media (min-width: 1040px) and (max-width: 1440px) {
-  .fleet-row {
-    grid-template-columns: minmax(100px, 1fr) 112px minmax(260px, 1.8fr) minmax(88px, 1fr) 112px 132px auto;
-    column-gap: 6px;
-    padding-inline: 10px;
-  }
-  .fleet-col-probe .tri-compact { padding-inline: 6px; gap: 3px; }
-  .fleet-col-probe .tri-pill-cell { gap: 3px; }
-  .fleet-col-probe .tri-pill-alert { padding-inline: 4px; }
-  .fleet-col-actions .member-chevron { display: none; }
-}
-@media (min-width: 1040px) and (max-width: 1239px) {
-  .fleet-row {
-    grid-template-columns: minmax(0, 1fr) 112px minmax(260px, 1.25fr) 132px auto;
-    row-gap: 12px;
-  }
-  .fleet-col-traffic { grid-column: 1 / 3; grid-row: 2; }
-  .fleet-col-members { grid-column: 3 / 5; grid-row: 2; flex-direction: row; align-items: center; }
-  .fleet-col-members .fleet-risk-btn { align-self: center; }
-  .fleet-col-actions { grid-column: 5; grid-row: 1 / 3; }
-}
-@media (max-width: 1039px) {
-  .fleet-pills, .overview-mode-bar > .glass-segmented, .history-toolbar > .row {
-    max-width: 100%; flex-wrap: nowrap; overflow-x: auto; padding-block: 3px;
-  }
-  .fleet-pills > *, .history-toolbar > .row > * { flex-shrink: 0; }
-}
-:root[data-layout="compact"] .fleet-row,
-:root[data-layout="mobile"] .fleet-row {
-  grid-template-columns: 1fr;
-  gap: 10px;
-}
-:root[data-layout="compact"] .fleet-col-actions,
-:root[data-layout="mobile"] .fleet-col-actions { justify-content: flex-start; }
+:root[data-layout="mobile"] .overview .history-toolbar > .row { width: 100%; }
+:root[data-layout="mobile"] .overview .history-toolbar .segmented { width: 100%; }
+
 :root[data-layout="mobile"] .probe-summary-grid { grid-template-columns: 1fr; }
 :root[data-layout="mobile"] .probe-target-inputs,
 :root[data-layout="mobile"] .probe-preset-controls { grid-template-columns: 1fr; }
@@ -471,8 +409,7 @@
   .monitor-switch .glass-pill, .monitor-switch .pulse, .fleet-peak { animation: none; transition: none; }
   .probe-score-seg > i,
   .tri-carrier-pill,
-  .probe-carrier-card,
-  .fleet-row {
+  .probe-carrier-card {
     transition: none;
   }
 }

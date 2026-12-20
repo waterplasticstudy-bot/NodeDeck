@@ -1,7 +1,7 @@
 //! 统一多机多厂家节点池、月费去重计算、智能粘贴解析与动态出口旗帜推断（铁律 #3 唯一真源）
 
 use crate::constants::{
-    DEFAULT_HOST_EXIT_API_URL, DEFAULT_NAT_SINGBOX_CONFIG, DEFAULT_SERVICE_PORT,
+    ASSET_DETAILS_KEY, DEFAULT_HOST_EXIT_API_URL, DEFAULT_NAT_SINGBOX_CONFIG, DEFAULT_SERVICE_PORT,
     DEFAULT_SSH_PORT, DEFAULT_SSH_USER, DEFAULT_VPS_SINGBOX_CONFIG, EXIT_CODE_PATTERN,
     MAIN_VPS_NODE_ID, PROFILE_ID_PATTERN,
 };
@@ -108,6 +108,10 @@ pub fn normalize_node_pool(cfg: &AppConfig) -> Vec<ManagedNode> {
             plan: cfg.plan.clone(),
             portal_url: cfg.portal_url.clone(),
             notes: cfg.notes.clone(),
+            asset_details: cfg.extra.get(ASSET_DETAILS_KEY)
+                .or_else(|| cfg.primary_node_metadata.as_ref()?.extra.get(ASSET_DETAILS_KEY))
+                .filter(|value| value.is_object())
+                .cloned(),
             engine_profile: ep,
             exit_adapter: ExitAdapterConfig {
                 adapter_type: "none".into(),
@@ -175,6 +179,7 @@ pub fn normalize_node_pool(cfg: &AppConfig) -> Vec<ManagedNode> {
             plan: n.plan.clone(),
             portal_url: n.portal_url.clone(),
             notes: n.notes.clone(),
+            asset_details: n.extra.get(ASSET_DETAILS_KEY).filter(|value| value.is_object()).cloned(),
             engine_profile: EngineProfileConfig {
                 engine_hint: if n.engine_profile.engine_hint.is_empty() { "auto".into() } else { n.engine_profile.engine_hint.clone() },
                 panel_url: n.engine_profile.panel_url.clone(),
@@ -343,7 +348,7 @@ pub struct QuickImportParsed {
     pub share_link: Option<String>,
 }
 
-fn valid_import_host(host: &str) -> bool {
+pub(crate) fn valid_import_host(host: &str) -> bool {
     if host.is_empty() || host.len() > 253 {
         return false;
     }

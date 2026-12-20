@@ -6,7 +6,8 @@ use nodedeck_domain::constants::{
     ORPHAN_CACHE_TTL_MS, TELEMETRY_CACHE_FILE_NAME, TELEMETRY_CACHE_VERSION,
     TELEMETRY_FUTURE_TOLERANCE_MS, TELEMETRY_GAP_BREAK_MS, TELEMETRY_LOCAL_MAX_BYTES,
     TELEMETRY_LOCAL_MAX_SAMPLES, TELEMETRY_MERGE_BUCKET_MS, TELEMETRY_MIN_LEGACY_RATE_DELTA_MS,
-    TELEMETRY_SLOT_MS,
+    TELEMETRY_SLOT_MS, DIRECT_HISTORY_LIMIT, HEALTH_EVENT_LIMIT, WG_HANDSHAKE_WARN_SEC,
+    PROBE_LOSS_ALARM_PCT, PROBE_RETRANS_WARN_PCT,
 };
 use nodedeck_domain::telemetry_agg::{AgentCaps, FleetPill};
 use serde::{Deserialize, Serialize};
@@ -75,6 +76,33 @@ pub struct TelemetrySample {
     pub slot_points: Option<Vec<TelemetrySample>>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum HealthEventKind {
+    Loss,
+    Retrans,
+    Offline,
+    Recovered,
+    Handshake,
+    MemberRisk,
+}
+
+/// Fixed event kinds deliberately omit raw errors, member names, IPs and hostnames.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct HealthEvent {
+    pub node_id: String,
+    pub at_ms: u64,
+    pub kind: HealthEventKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectLatencySample {
+    pub at_ms: u64,
+    pub ms: f64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CachedNodeTelemetry {
@@ -82,6 +110,9 @@ pub struct CachedNodeTelemetry {
     pub updated_at_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audit_updated_at_ms: Option<u64>,
+    /// 仅完整成员采样更新，探针、存储维护等写入不能延长在线状态有效期。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member_sampled_at_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +128,11 @@ pub struct CachedNodeTelemetry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_caps: Option<AgentCaps>,
     pub samples: Vec<TelemetrySample>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub direct_history: Vec<DirectLatencySample>,
+    /// Persist active conditions so identical polls and process restarts do not repeat events.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub active_health_flags: Vec<HealthEventKind>,
 }
 
 /// 脱敏裁剪落盘总览快照：剥离原始来源 IP 与敏感域名，仅保留主机指标与聚合计数。
@@ -126,6 +162,8 @@ pub struct TelemetryCacheSnapshot {
     #[serde(default)]
     pub generation: u64,
     pub nodes: BTreeMap<String, CachedNodeTelemetry>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub health_events: Vec<HealthEvent>,
 }
 
 pub fn extract_sample_from_overview(overview: &Value, time_ms: u64) -> TelemetrySample {
@@ -344,8 +382,14 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     snap.version = TELEMETRY_CACHE_VERSION;
     snap.updated_at_ms = now_ms();
 
+    if snap.health_events.len() > HEALTH_EVENT_LIMIT {
+        snap.health_events.drain(..snap.health_events.len() - HEALTH_EVENT_LIMIT);
+    }
     // 严格遵守单节点上限与总文件 4 MB 硬上限，超限时逐级裁剪：最旧采样 -> 全部采样 -> 冷节点快照。
     for node in snap.nodes.values_mut() {
+        if node.direct_history.len() > DIRECT_HISTORY_LIMIT {
+            node.direct_history.drain(..node.direct_history.len() - DIRECT_HISTORY_LIMIT);
+        }
         if node.samples.len() > TELEMETRY_LOCAL_MAX_SAMPLES {
             let drop_n = node.samples.len() - TELEMETRY_LOCAL_MAX_SAMPLES;
             node.samples.drain(0..drop_n);
@@ -354,7 +398,15 @@ fn write_cache_disk(path: &PathBuf, snap: &mut TelemetryCacheSnapshot) -> Result
     let mut body = serde_json::to_string(snap).map_err(|e| format!("序列化缓存失败: {e}"))?;
     while body.len() > TELEMETRY_LOCAL_MAX_BYTES {
         let mut trimmed_any = false;
+        if !snap.health_events.is_empty() {
+            snap.health_events.drain(..(snap.health_events.len() / 2).max(1));
+            trimmed_any = true;
+        }
         for node in snap.nodes.values_mut() {
+            if !node.direct_history.is_empty() {
+                node.direct_history.drain(..(node.direct_history.len() / 2).max(1));
+                trimmed_any = true;
+            }
             if !node.samples.is_empty() {
                 let drop_n = (node.samples.len() / 2).max(1);
                 node.samples.drain(0..drop_n);
@@ -440,6 +492,66 @@ pub async fn load_telemetry_cache_async() -> TelemetryCacheSnapshot {
         .unwrap_or_default()
 }
 
+/// Update one measured condition. Absent measurements leave the previous condition unchanged.
+fn observe_health(entry: &mut CachedNodeTelemetry, kind: HealthEventKind, active: Option<bool>, events: &mut Vec<HealthEvent>, ts: u64) {
+    let Some(active) = active else { return };
+    let was_active = entry.active_health_flags.contains(&kind);
+    if active && !was_active {
+        entry.active_health_flags.push(kind);
+        events.push(HealthEvent { node_id: entry.node_id.clone(), at_ms: ts, kind });
+    } else if !active && was_active {
+        entry.active_health_flags.retain(|flag| *flag != kind);
+    }
+}
+
+fn handshake_expired(overview: &Value) -> Option<bool> {
+    let wg = overview.get("wgTunnel")?;
+    let mut measured = wg.get("handshakeAgeSec").and_then(Value::as_u64)
+        .map(|age| age >= WG_HANDSHAKE_WARN_SEC);
+    let peers = wg.get("interfaces").and_then(Value::as_array).into_iter().flatten()
+        .flat_map(|iface| iface.get("peers").and_then(Value::as_array).into_iter().flatten());
+    for peer in peers {
+        if peer.get("latestHandshake").and_then(Value::as_u64) == Some(0) {
+            return Some(true);
+        }
+        if let Some(age) = peer.get("handshakeAgeSec").and_then(Value::as_u64) {
+            measured = Some(measured.unwrap_or(false) || age >= WG_HANDSHAKE_WARN_SEC);
+        }
+    }
+    measured
+}
+
+pub fn get_health_events() -> Vec<HealthEvent> {
+    let mut events = load_telemetry_cache().health_events;
+    events.reverse();
+    events
+}
+
+pub fn clear_health_events() -> Result<(), String> {
+    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = telemetry_cache_path();
+    let mut snap = read_cache_disk(&path);
+    snap.health_events.clear();
+    write_cache_disk(&path, &mut snap)
+}
+
+/// Caller records only a successfully verified direct handshake median.
+pub fn record_direct_latency(node_id: &str, ms: f64, generation: u64) {
+    if !ms.is_finite() || ms < 0.0 { return; }
+    let _guard = cache_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let path = telemetry_cache_path();
+    let mut snap = read_cache_disk(&path);
+    if snap.generation != generation { return; }
+    let entry = snap.nodes.entry(node_id.into()).or_insert_with(|| CachedNodeTelemetry {
+        node_id: node_id.into(), ..Default::default()
+    });
+    let ts = now_ms();
+    if entry.direct_history.last().is_none_or(|last| ts >= last.at_ms) {
+        entry.direct_history.push(DirectLatencySample { at_ms: ts, ms });
+    }
+    let _ = write_cache_disk(&path, &mut snap);
+}
+
 pub fn record_overview_snapshot(
     node_id: &str,
     overview: &Value,
@@ -464,9 +576,15 @@ pub fn record_overview_snapshot(
         });
     entry.node_id = node_id.to_string();
     entry.updated_at_ms = ts;
+    if entry.last_error.is_some() {
+        snap.health_events.push(HealthEvent { node_id: node_id.into(), at_ms: ts, kind: HealthEventKind::Recovered });
+    }
+    observe_health(entry, HealthEventKind::Handshake, handshake_expired(overview), &mut snap.health_events, ts);
+    observe_health(entry, HealthEventKind::MemberRisk, sharing.as_ref().map(|value| value.high_risk_members > 0), &mut snap.health_events, ts);
     entry.last_error = None;
     entry.last_error_at_ms = None;
     entry.overview = Some(sanitize_overview_for_cache(overview));
+    entry.member_sampled_at_ms = overview["memberLive"]["members"].is_object().then_some(ts);
     if sharing.is_some() {
         entry.sharing = sharing;
     }
@@ -515,8 +633,10 @@ pub fn record_probe_summary_snapshot(
         });
     entry.node_id = node_id.to_string();
     entry.updated_at_ms = now_ms();
-    if pill.is_some() {
-        entry.probe_summary = pill;
+    if let Some(pill) = pill {
+        observe_health(entry, HealthEventKind::Loss, pill.max_loss_pct.map(|value| value >= PROBE_LOSS_ALARM_PCT), &mut snap.health_events, now_ms());
+        observe_health(entry, HealthEventKind::Retrans, pill.tcp_retrans_pct.map(|value| value >= PROBE_RETRANS_WARN_PCT), &mut snap.health_events, now_ms());
+        entry.probe_summary = Some(pill);
     }
     if caps.is_some() {
         entry.agent_caps = caps;
@@ -541,6 +661,9 @@ pub fn record_overview_error(node_id: &str, error_msg: &str, generation: u64) {
         });
     entry.node_id = node_id.to_string();
     entry.updated_at_ms = ts;
+    if entry.last_error.is_none() {
+        snap.health_events.push(HealthEvent { node_id: node_id.into(), at_ms: ts, kind: HealthEventKind::Offline });
+    }
     entry.last_error = Some(error_msg.to_string());
     entry.last_error_at_ms = Some(ts);
     let _ = write_cache_disk(&path, &mut snap);
@@ -568,6 +691,7 @@ pub fn record_audit_snapshot(
     entry.node_id = node_id.to_string();
     entry.updated_at_ms = now_ms();
     entry.audit_updated_at_ms = Some(entry.updated_at_ms);
+    observe_health(entry, HealthEventKind::MemberRisk, Some(sharing.high_risk_members > 0), &mut snap.health_events, entry.updated_at_ms);
     entry.sharing = Some(sharing);
     if storage_health.is_some() {
         entry.storage_health = storage_health;
@@ -583,9 +707,11 @@ pub fn clear_telemetry_cache(node_id: Option<&str>) -> Result<TelemetryCacheSnap
     match node_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => {
             snap.nodes.remove(id);
+            snap.health_events.retain(|event| event.node_id != id);
         }
         None => {
             snap.nodes.clear();
+            snap.health_events.clear();
         }
     }
     if snap.nodes.is_empty() {
@@ -663,6 +789,97 @@ pub async fn clear_telemetry_cache_async(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    static TEST_CACHE_SERIAL: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn health_events_follow_transitions_and_clear_without_repeating_active_alerts() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("nodedeck-events-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(tmp.join(TELEMETRY_CACHE_FILE_NAME)));
+        let generation = load_telemetry_cache().generation;
+        let unhealthy = json!({"network":{},"wgTunnel":{"interfaces":[{"peers":[{"handshakeAgeSec":180}]}]}});
+        let healthy = json!({"network":{},"wgTunnel":{"handshakeAgeSec":179}});
+        let risk = NodeSharingSummary { high_risk_members: 1, ..Default::default() };
+        record_overview_error("a", "192.0.2.99 example.com private-value", generation);
+        record_overview_error("a", "repeated", generation);
+        record_overview_snapshot("a", &unhealthy, Some(risk.clone()), generation);
+        record_overview_snapshot("a", &unhealthy, Some(risk.clone()), generation);
+        let events = get_health_events();
+        assert_eq!(events.len(), 4);
+        for kind in [HealthEventKind::Offline, HealthEventKind::Recovered, HealthEventKind::Handshake, HealthEventKind::MemberRisk] {
+            assert_eq!(events.iter().filter(|event| event.kind == kind).count(), 1);
+        }
+        let encoded = serde_json::to_string(&events).unwrap();
+        for excluded in ["192.0.2.99", "example.com", "private-value", "repeated"] {
+            assert!(!encoded.contains(excluded));
+        }
+        clear_health_events().unwrap();
+        record_overview_snapshot("a", &unhealthy, Some(risk.clone()), generation);
+        assert!(get_health_events().is_empty());
+        record_overview_snapshot("a", &healthy, Some(NodeSharingSummary::default()), generation);
+        record_overview_snapshot("a", &unhealthy, Some(risk), generation);
+        assert_eq!(get_health_events().len(), 2);
+        let cleared = clear_telemetry_cache(Some("a")).unwrap();
+        record_direct_latency("a", 12.0, generation);
+        record_overview_error("a", "late", generation);
+        assert!(load_telemetry_cache().nodes.is_empty());
+        assert!(get_health_events().is_empty());
+        assert!(cleared.generation > generation);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn health_missing_measurements_do_not_rearm_alerts() {
+        let mut entry = CachedNodeTelemetry { node_id: "a".into(), ..Default::default() };
+        let mut events = Vec::new();
+        for kind in [HealthEventKind::Loss, HealthEventKind::Retrans] {
+            observe_health(&mut entry, kind, Some(true), &mut events, 1);
+            observe_health(&mut entry, kind, None, &mut events, 2);
+            observe_health(&mut entry, kind, Some(true), &mut events, 3);
+            observe_health(&mut entry, kind, Some(false), &mut events, 4);
+            observe_health(&mut entry, kind, Some(true), &mut events, 5);
+        }
+        assert_eq!(events.len(), 4);
+        assert_eq!(events.iter().map(|e| e.at_ms).collect::<Vec<_>>(), vec![1, 5, 1, 5]);
+        assert_eq!(handshake_expired(&json!({"wgTunnel":null})), None);
+        let never = json!({"wgTunnel":{"interfaces":[{"peers":[{"latestHandshake":0,"handshakeAgeSec":null}]}]}});
+        assert_eq!(handshake_expired(&never), Some(true));
+        assert_eq!(handshake_expired(&json!({"wgTunnel":{"handshakeAgeSec":179}})), Some(false));
+    }
+
+    #[test]
+    fn direct_history_and_events_share_disk_budget_and_keep_latest_values() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = std::env::temp_dir().join(format!("nodedeck-direct-{}", uuid::Uuid::new_v4().simple()));
+        fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join(TELEMETRY_CACHE_FILE_NAME);
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = Some(path.clone()));
+        let generation = load_telemetry_cache().generation;
+        for ms in 0..DIRECT_HISTORY_LIMIT + 3 {
+            record_direct_latency("a", ms as f64, generation);
+        }
+        record_direct_latency("a", f64::NAN, generation);
+        record_direct_latency("a", -1.0, generation);
+        let mut snap = load_telemetry_cache();
+        assert_eq!(snap.nodes["a"].direct_history.len(), DIRECT_HISTORY_LIMIT);
+        assert_eq!(snap.nodes["a"].direct_history[0].ms, 3.0);
+        assert_eq!(snap.nodes["a"].direct_history.last().unwrap().ms, (DIRECT_HISTORY_LIMIT + 2) as f64);
+        snap.health_events = (0..HEALTH_EVENT_LIMIT + 2).map(|at_ms| HealthEvent {
+            node_id: "a".into(), at_ms: at_ms as u64, kind: HealthEventKind::Offline,
+        }).collect();
+        write_cache_disk(&path, &mut snap).unwrap();
+        assert_eq!(snap.health_events.len(), HEALTH_EVENT_LIMIT);
+        assert_eq!(snap.health_events[0].at_ms, 2);
+        snap.nodes.get_mut("a").unwrap().overview = Some(json!({"padding":"x".repeat(TELEMETRY_LOCAL_MAX_BYTES)}));
+        write_cache_disk(&path, &mut snap).unwrap();
+        assert!(fs::metadata(&path).unwrap().len() <= TELEMETRY_LOCAL_MAX_BYTES as u64);
+        assert!(snap.nodes["a"].overview.is_none());
+        TEST_CACHE_PATH.with(|slot| *slot.borrow_mut() = None);
+        fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn t4_fifo_361_720_721_preserves_original_time_and_peak() {
@@ -829,6 +1046,7 @@ mod tests {
 
     #[test]
     fn t10_clear_generation_discards_in_flight_writes_and_keeps_other_nodes() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "nodedeck-clear-test-{}",
             uuid::Uuid::new_v4().simple()
@@ -861,6 +1079,7 @@ mod tests {
 
     #[test]
     fn corrupt_cache_is_archived_and_valid_v1_is_migrated_in_place() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "nodedeck-migration-test-{}",
             uuid::Uuid::new_v4().simple()
@@ -928,6 +1147,7 @@ mod tests {
 
     #[test]
     fn telemetry_cache_roundtrips_and_clears_isolated_dir() {
+        let _serial = TEST_CACHE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = std::env::temp_dir().join(format!(
             "nodedeck_telemetry_test_{}",
             uuid::Uuid::new_v4().simple()

@@ -29,7 +29,6 @@ import type {
   DeployPlan,
   ManagedNode,
   ProbeCadenceMode,
-  ProbePolicy,
   ProbeProto,
   ProbeTarget,
   TargetSnapshot,
@@ -37,29 +36,24 @@ import type {
 } from "../types/ipc"
 import { errorMessage, formatBytes } from "../utils/format"
 import {
-  demoPresetRegions, matchPresetFromDraft, presetDraft, snapshotToDraft, type DraftMap,
+  comparisonDraft, demoPresetRegions, draftTarget, hasProbeOverride, isProbeNode, matchPresetFromDraft,
+  presetDraft, probeCadenceText, probeSavePolicy, snapshotToDraft, type DraftMap, type ProbeScope,
 } from "../utils/probePresentation"
 
-const CARRIERS: { id: Carrier; short: string; label: string; colorVar: string }[] = [
-  { id: "ct", short: "CT", label: "中国电信", colorVar: "--chart-ct" },
-  { id: "cu", short: "CU", label: "中国联通", colorVar: "--chart-cu" },
-  { id: "cm", short: "CM", label: "中国移动", colorVar: "--chart-cm" },
-]
+const CARRIERS = uiConfig.probeUi.carriers.map(({ value, label }) => ({
+  id: value, short: value.toUpperCase(), label, colorVar: "--chart-" + value,
+}))
 
 function estimateMonthlyBytes(draft: DraftMap, cadence: ProbeCadenceMode): number {
-  const monthMs = 31 * 86_400 * 1000
+  const budget = uiConfig.probeUi.budget
+  const monthMs = budget.periodDays * 86_400 * 1000
   let total = 0
-  for (const c of CARRIERS) {
-    const row = draft[c.id]
+  for (const { id } of CARRIERS) {
+    const row = draft[id]
     if (!row.enabled || !row.host.trim()) continue
-    const isV6 = row.host.includes(":")
-    if (row.proto === "icmp") {
-      total += Math.floor(monthMs / 60_000) * 128
-    } else if (cadence === "highFreq60s") {
-      total += Math.floor(monthMs / 60_000) * (isV6 ? 640 : 512)
-    } else {
-      total += Math.floor(monthMs / (isV6 ? 300_000 : 240_000)) * (isV6 ? 640 : 512)
-    }
+    const rule = row.proto === "icmp" ? budget.icmp : row.host.includes(":") ? budget.tcp6 : budget.tcp4
+    const interval = cadence === "highFreq60s" ? budget.fastIntervalMs : rule.intervalMs
+    total += Math.floor(monthMs / interval) * rule.bytes
   }
   return total
 }
@@ -103,18 +97,36 @@ export function GlassProbeTargetDrawer({
   const [snapshot, setSnapshot] = useState<TargetSnapshot>()
   const [loading, setLoading] = useState(false)
   const [loadErr, setLoadErr] = useState("")
-  const [draft, setDraft] = useState<DraftMap>({
+  const [draft, setCurrentDraft] = useState<DraftMap>({
     ct: { enabled: false, host: "", proto: "tcping", port: "443", timeoutMs: 1000 },
     cu: { enabled: false, host: "", proto: "tcping", port: "443", timeoutMs: 1000 },
     cm: { enabled: false, host: "", proto: "tcping", port: "443", timeoutMs: 1000 },
   })
   const [cadence, setCadence] = useState<ProbeCadenceMode>("budget20m")
-  const [scope, setScope] = useState<"global" | "node">("global")
+  const [globalDual, setDualProtocol] = useState(false)
+  const [globalComparison, setComparison] = useState<DraftMap>()
+  const [scope, setScope] = useState<ProbeScope>("global")
+  const [followGlobal, setFollowGlobal] = useState(false)
+  const dualProtocol = scope === "global" ? globalDual : Boolean(snapshot?.policy.dualProtocol)
+  const comparison = useMemo(() => {
+    if (!snapshot || !globalComparison) return undefined
+    if (scope === "node") return comparisonDraft(snapshot, regions, draft)
+    const rows = structuredClone(globalComparison)
+    for (const { id } of CARRIERS) {
+      rows[id].enabled = draft[id].enabled
+      rows[id].proto = draft[id].proto === "icmp" ? "tcping" : "icmp"
+    }
+    return rows
+  }, [scope, snapshot, globalComparison, regions, draft])
+  const drafts = useRef<Partial<Record<ProbeScope, { draft: DraftMap; preferredProto: ProbeProto; followGlobal: boolean }>>>({})
+  const applyIds = scope === "node" ? [node.id] : nodes
+    .filter((item) => item.host && snapshot && isProbeNode(snapshot.policy, item.id))
+    .map((item) => item.id)
+  const overrideCount = snapshot ? applyIds.filter((id) => hasProbeOverride(snapshot.policy, id)).length : 0
   const [preferredProto, setPreferredProto] = useState<ProbeProto>("icmp")
   const matched = matchPresetFromDraft(draft, regions)
   const presetRegion = matched === "custom" ? "custom" : matched.regionId
   const presetProto = matched === "custom" ? preferredProto : matched.proto
-  const [baselineRtt, setBaselineRtt] = useState<number>(constants.probeDefaultBaselineRttMs || 80)
   const [trialLoading, setTrialLoading] = useState(false)
   const [trialReqId, setTrialReqId] = useState<string | null>(null)
   const [trialResult, setTrialResult] = useState<TrialResult>()
@@ -128,16 +140,46 @@ export function GlassProbeTargetDrawer({
     return () => { drawerSession.current++ }
   }, [open, node.id])
 
+  function setDraft(change: React.SetStateAction<DraftMap>) {
+    setCurrentDraft(change)
+    setFollowGlobal(false)
+    setTrialResult(undefined)
+  }
+
+  function changeScope(next: ProbeScope) {
+    if (!snapshot || next === scope) return
+    drafts.current[scope] = { draft, preferredProto, followGlobal }
+    const saved = drafts.current[next]
+    const restored = saved ?? snapshotToDraft(snapshot, regions, next)
+    setScope(next)
+    setCurrentDraft(restored.draft)
+    setPreferredProto(restored.preferredProto)
+    setFollowGlobal(saved?.followGlobal ?? false)
+    setTrialResult(undefined)
+  }
+
+  function inheritTargets() {
+    if (!snapshot) return
+    const inherited = snapshotToDraft(snapshot, regions, "global")
+    setCurrentDraft(inherited.draft)
+    setPreferredProto(inherited.preferredProto)
+    setFollowGlobal(true)
+    setTrialResult(undefined)
+  }
+
   const restoreSnapshot = useCallback((snap: TargetSnapshot) => {
+    drafts.current = {}
+    setFollowGlobal(false)
     const restored = snapshotToDraft(snap, regions)
     setSnapshot(snap)
-    setDraft(restored.draft)
+    setCurrentDraft(restored.draft)
     setPreferredProto(restored.preferredProto)
     setScope(restored.scoped ? "node" : "global")
     setCadence(snap.policy.cadenceMode ?? "budget20m")
-    setBaselineRtt(snap.policy.baselineRttMs || constants.probeDefaultBaselineRttMs)
+    setDualProtocol(snap.policy.dualProtocol ?? false)
+    setComparison(comparisonDraft(snap, regions, snapshotToDraft(snap, regions, "global").draft))
     setTrialResult(undefined)
-  }, [regions, constants.probeDefaultBaselineRttMs])
+  }, [regions])
 
   useEffect(() => {
     if (!open) return
@@ -179,11 +221,22 @@ export function GlassProbeTargetDrawer({
           errs[c.id] = "TCPing 端口必须为 1–65535 整数"
         }
       }
+      if (dualProtocol && comparison) {
+        const other = comparison[c.id]
+        const otherError = validateHostDraft(other.host)
+        if (otherError) errs[c.id] = otherError
+        if (other.proto === r.proto) errs[c.id] = uiConfig.probeUi.dualProtocolConflict
+        if (other.proto === "tcping" && (!Number.isInteger(Number(other.port)) || Number(other.port) < 1 || Number(other.port) > 65535)) {
+          errs[c.id] = uiConfig.probeUi.dualPortInvalid
+        }
+      }
     }
     return errs
-  }, [draft])
+  }, [draft, dualProtocol, comparison])
 
-  const estBytes = useMemo(() => estimateMonthlyBytes(draft, cadence), [draft, cadence])
+  const currentCadence = scope === "node" && snapshot ? snapshot.policy.cadenceMode : cadence
+  const estBytes = estimateMonthlyBytes(draft, currentCadence) + (dualProtocol && comparison ? estimateMonthlyBytes(comparison, currentCadence) : 0)
+  const editingDisabled = !snapshot || loading || saving || trialLoading
   const hasValidationErr = Object.keys(validationErrors).length > 0
   const needsUpgrade = snapshot != null && snapshot.caps.status !== "ready"
 
@@ -192,11 +245,18 @@ export function GlassProbeTargetDrawer({
     const region = regions.find((item) => item.id === regionId)
     if (region) {
       setDraft(presetDraft(region, proto))
+      if (scope === "global") setComparison(presetDraft(region, proto === "icmp" ? "tcping" : "icmp"))
     } else if (presetRegion !== "custom") {
       setDraft({
         ct: { ...draft.ct, host: "" },
         cu: { ...draft.cu, host: "" },
         cm: { ...draft.cm, host: "" },
+      })
+    } else {
+      setDraft({
+        ct: { ...draft.ct, proto },
+        cu: { ...draft.cu, proto },
+        cm: { ...draft.cm, proto },
       })
     }
     setTrialResult(undefined)
@@ -226,9 +286,7 @@ export function GlassProbeTargetDrawer({
     const mk = (c: Carrier): ProbeTarget | null => {
       const r = draft[c]
       if (!r.enabled || !r.host.trim()) return null
-      return r.proto === "icmp"
-        ? { host: r.host.trim(), proto: "icmp", timeoutMs: r.timeoutMs }
-        : { host: r.host.trim(), proto: "tcping", port: Number(r.port) || 443, timeoutMs: r.timeoutMs }
+      return draftTarget(r)
     }
     return { ct: mk("ct"), cu: mk("cu"), cm: mk("cm") }
   }
@@ -270,74 +328,12 @@ export function GlassProbeTargetDrawer({
   }
 
   async function handleSave() {
-    if (!snapshot || hasValidationErr) return
+    if (!snapshot || editingDisabled || hasValidationErr || !applyIds.length) return
     const session = drawerSession.current
     setSaving(true)
     try {
-      const candidates = buildCandidates()
-      const nextPolicy: ProbePolicy = {
-        ...snapshot.policy,
-        enabled: Boolean(candidates.ct || candidates.cu || candidates.cm ||
-          (scope === "node" && snapshot.policy.enabled)),
-        preset: matched === "custom" ? "custom" : "preset:" + matched.regionId + ":" + matched.proto,
-        cadenceMode: cadence,
-        baselineRttMs: Math.max(20, Math.min(500, Math.round(baselineRtt))),
-        catalog: [...snapshot.policy.catalog],
-        defaults: { ...snapshot.policy.defaults },
-        overrides: { ...snapshot.policy.overrides },
-        approvedEndpoints: [...snapshot.policy.approvedEndpoints],
-      }
-
-      for (const c of CARRIERS) {
-        const cand = candidates[c.id]
-        const catId = `user_${scope === "node" ? `${node.id}_` : ""}${c.id}`
-        if (cand) {
-          // 若使用非 80/443 端口，随用户明确保存一并加入精确授权白名单
-          if (cand.proto === "tcping" && cand.port && cand.port !== 80 && cand.port !== 443) {
-            const exists = nextPolicy.approvedEndpoints.some(
-              (ep) => ep.host.toLowerCase() === cand.host.toLowerCase() && ep.port === cand.port && ep.proto === "tcping",
-            )
-            if (!exists) {
-              nextPolicy.approvedEndpoints.push({ host: cand.host, proto: "tcping", port: cand.port })
-            }
-          }
-          const idx = nextPolicy.catalog.findIndex((item) => item.id === catId)
-          const entry = {
-            id: catId,
-            carrier: c.id,
-            name: `${c.label}自定义目标`,
-            region: c.short,
-            provenance: "user",
-            verifiedAtMs: Date.now(),
-            target: cand,
-            fallback: null,
-          }
-          if (idx >= 0) nextPolicy.catalog[idx] = entry
-          else nextPolicy.catalog.push(entry)
-
-          if (scope === "global") {
-            nextPolicy.defaults[c.id] = catId
-          } else {
-            const curOv = nextPolicy.overrides[node.id] ?? {
-              ct: { mode: "inherit" as const },
-              cu: { mode: "inherit" as const },
-              cm: { mode: "inherit" as const },
-            }
-            nextPolicy.overrides[node.id] = { ...curOv, [c.id]: { mode: "use", id: catId } }
-          }
-        } else if (scope === "global") {
-          nextPolicy.defaults[c.id] = null
-        } else {
-          const curOv = nextPolicy.overrides[node.id] ?? {
-            ct: { mode: "inherit" as const },
-            cu: { mode: "inherit" as const },
-            cm: { mode: "inherit" as const },
-          }
-          nextPolicy.overrides[node.id] = { ...curOv, [c.id]: { mode: "off" } }
-        }
-      }
-
-      const applyIds = scope === "global" ? nodes.filter((n) => Boolean(n.host)).map((n) => n.id) : [node.id]
+      const nextPolicy = probeSavePolicy(snapshot, scope, draft, regions, cadence, followGlobal, applyIds,
+        comparison ? { enabled: dualProtocol, draft: comparison } : undefined)
       const res = await saveProbeTargets({
         nodeId: node.id,
         expectedRevision: snapshot.policy.revision,
@@ -349,7 +345,14 @@ export function GlassProbeTargetDrawer({
       if (session !== drawerSession.current) return
       restoreSnapshot(res.snapshot)
       const appliedCnt = res.rows.filter((r) => r.state === "applied").length
-      toast(`三网目标已保存并唤醒首测（已同步 ${appliedCnt}/${res.rows.length} 台在线节点，数秒内出图）`, "good")
+      const pending = nodes.filter((item) => applyIds.includes(item.id) &&
+        !res.rows.some((row) => row.nodeId === item.id && row.state === "applied"))
+      if (pending.length) {
+        const reason = res.rows.find((row) => row.error)?.error?.error
+        toast(`目标已保存，待同步：${pending.map((item) => item.name).join("、")}。${reason || "请重试同步"}`, "warn")
+      } else {
+        toast(`三网目标已同步到 ${appliedCnt} 台节点，等待首测结果`, "good")
+      }
       onSaved()
       onClose()
     } catch (err) {
@@ -387,7 +390,7 @@ export function GlassProbeTargetDrawer({
             </GlassButton>
             <GlassButton
               variant="primary"
-              disabled={!snapshot || loading || hasValidationErr || saving}
+              disabled={editingDisabled || hasValidationErr || !applyIds.length}
               loading={saving}
               onClick={() => void handleSave()}
             >
@@ -411,24 +414,43 @@ export function GlassProbeTargetDrawer({
           />
         )}
 
-        <div className="probe-drawer-controls stack">
+        <div className="probe-drawer-controls stack" inert={editingDisabled}>
           <div className="row between">
             <span className="muted">生效范围</span>
             <GlassSegmented<"global" | "node">
               aria-label="生效范围"
               value={scope}
-              onChange={setScope}
+              disabled={editingDisabled}
+              onChange={changeScope}
               options={[
                 { value: "global", label: "全局模板" },
                 { value: "node", label: "仅当前节点" },
               ]}
             />
           </div>
+          {snapshot && scope === "global" && (
+            <div className="probe-budget-hint muted" role="status">
+              应用到 {applyIds.length} 台探测节点{overrideCount > 0 && `，将替换其中 ${overrideCount} 台的独立目标`}
+            </div>
+          )}
+          {snapshot && scope === "node" && (
+            <div className="row between probe-budget-hint">
+              <span className="muted">{followGlobal ? "保存后跟随全局模板" : "只修改当前节点的三网目标"}</span>
+              {hasProbeOverride(snapshot.policy, node.id) && (
+                <GlassButton variant="pill" disabled={editingDisabled || followGlobal} onClick={inheritTargets}>跟随全局</GlassButton>
+              )}
+            </div>
+          )}
           <div className="row between">
-            <span className="muted">采样频率档</span>
+            <span className="muted">当前节点探测出口</span>
+            <span className="mono">{snapshot ? snapshot.policy.egressInterfaces?.[node.id] || "系统路由" : "加载中"}</span>
+          </div>
+          <div className="row between">
+            <span className="muted">{scope === "node" ? "频率跟随全局" : "全局采样频率"}</span>
             <GlassSegmented<ProbeCadenceMode>
               aria-label="探针频率档位"
-              value={cadence}
+              value={currentCadence}
+              disabled={editingDisabled || scope === "node"}
               onChange={setCadence}
               options={[
                 { value: "budget20m", label: "省流档 <20MB" },
@@ -438,17 +460,26 @@ export function GlassProbeTargetDrawer({
           </div>
           <div className="row between probe-budget-hint">
             <span className="muted">
-              {cadence === "budget20m"
-                ? "TCPing IPv4 每 4 分钟 / ICMP 每 60 秒"
-                : "TCPing 每 60 秒高频监测（适合充裕流量机器）"}
+              {probeCadenceText(draft, currentCadence)}
+              {dualProtocol && comparison && " · " + probeCadenceText(comparison, currentCadence)}
             </span>
             <GlassPill tone={estBytes <= constants.probeMonthlyBudgetBytes ? "good" : "warn"}>
-              预估 {formatBytes(estBytes)} / 31天
+              {uiConfig.probeUi.proposedSchedule} {formatBytes(estBytes)} / {uiConfig.probeUi.budget.periodDays}天
             </GlassPill>
           </div>
+          <label className="row probe-enable-toggle">
+            <input type="checkbox" checked={dualProtocol} disabled={editingDisabled || scope === "node"}
+              onChange={(event) => { setDualProtocol(event.target.checked); setTrialResult(undefined) }} />
+            {uiConfig.probeUi.dualToggle}
+          </label>
+          <p className="muted">{uiConfig.probeUi.dualHint}
+            {snapshot && " · " + uiConfig.probeUi.savedSchedule + " " + formatBytes(snapshot.estimatedMonthlyBytes)}
+          </p>
+          {dualProtocol && currentCadence === "budget20m" && estBytes > uiConfig.probeUi.budget.activeCapBytes &&
+            <p className="muted">{uiConfig.probeUi.dualBudgetCapped}</p>}
           <div className="stack probe-preset-box">
             <div className="row between">
-              <span className="muted">三网回程预设（4 大区 × 双协议）</span>
+              <span className="muted">{uiConfig.probeUi.presetLabel}</span>
               <span className="muted probe-preset-tip">支持粘贴 IP:端口 自动拆分</span>
             </div>
             <div className="probe-preset-controls">
@@ -471,7 +502,7 @@ export function GlassProbeTargetDrawer({
                 onChange={(proto) => applySelectedPreset(presetRegion, proto)}
                 options={[
                   { value: "icmp", label: "ICMP 回程" },
-                  { value: "tcping", label: "TCP 80" },
+                  { value: "tcping", label: "TCPing" },
                 ]}
               />
               <GlassButton
@@ -485,8 +516,24 @@ export function GlassProbeTargetDrawer({
           </div>
         </div>
 
+        {dualProtocol && comparison && <div className="stack probe-target-cards">
+          <h3>{uiConfig.probeUi.protocolViews[2]!.label}</h3>
+          {CARRIERS.filter(({ id }) => draft[id].enabled).map((carrier) => <label key={carrier.id} className="probe-target-inputs">
+            <span>{carrier.label} · {comparison[carrier.id].proto.toUpperCase()}</span>
+            <input aria-label={`${carrier.label} ${comparison[carrier.id].proto}`} value={comparison[carrier.id].host}
+              disabled={editingDisabled || scope === "node"} onChange={(event) => setComparison((current) => current && ({
+                ...current, [carrier.id]: { ...current[carrier.id], host: event.target.value },
+              }))} />
+            {comparison[carrier.id].proto === "tcping" && <input aria-label={`${carrier.label} TCPing port`} type="number"
+              value={comparison[carrier.id].port} disabled={editingDisabled || scope === "node"}
+              onChange={(event) => setComparison((current) => current && ({ ...current,
+                [carrier.id]: { ...current[carrier.id], port: event.target.value },
+              }))} />}
+          </label>)}
+        </div>}
+
         {/* 三网运营商目标卡片 */}
-        <div className="stack probe-target-cards">
+        <div className="stack probe-target-cards" inert={editingDisabled}>
           {CARRIERS.map((c) => {
             const row = draft[c.id]
             const err = validationErrors[c.id]
@@ -516,12 +563,12 @@ export function GlassProbeTargetDrawer({
                   <GlassSegmented<ProbeProto>
                     aria-label={`${c.label}协议`}
                     value={row.proto}
-                    onChange={(proto) =>
+                    onChange={(proto) => {
                       setDraft((prev) => ({
                         ...prev,
                         [c.id]: { ...prev[c.id], proto },
                       }))
-                    }
+                    }}
                     options={[
                       { value: "tcping", label: "TCPing" },
                       { value: "icmp", label: "ICMP" },
@@ -538,11 +585,12 @@ export function GlassProbeTargetDrawer({
                         onChange={(e) => handleHostChange(c.id, e.target.value)}
                       />
                       <input
-                        type="number"
+                        type={row.proto === "icmp" ? "text" : "number"}
+                        aria-label={`${c.label}目标端口`}
                         min={1}
                         max={65535}
                         disabled={row.proto === "icmp"}
-                        placeholder="443"
+                        placeholder={row.proto === "icmp" ? "无需端口" : "443"}
                         value={row.proto === "icmp" ? "" : row.port}
                         onChange={(e) =>
                           setDraft((prev) => ({

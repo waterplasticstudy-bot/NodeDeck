@@ -18,10 +18,12 @@ import {
   Zap,
 } from "lucide-react"
 import { useAction, useApp } from "../context/AppContext"
+import { useNodeFrame } from "../context/nodeFrameStore"
 import { api } from "../services/api"
 import { uiConfig } from "../config/uiConfig"
 import type { AppConfig, ManagedNode, ProviderAccountConfig, TcpPingResult } from "../types/ipc"
-import { formatBytes, formatRtt, rttTone } from "../utils/format"
+import { formatBytes, formatDateTime, formatRtt, rttTone } from "../utils/format"
+import { assetFacts, assetTcpProbe } from "../utils/assetDetails"
 import {
   GlassButton,
   GlassCard,
@@ -54,6 +56,55 @@ function references(config: AppConfig, id: string) {
     )
     .map((preset) => preset.name || preset.id || "未命名方案")
 }
+
+type TimedPing = TcpPingResult & { testedAt: number }
+
+function LastConnection({ id }: { id: string }) {
+  const { frameStore } = useApp()
+  const { cached } = useNodeFrame(frameStore, id)
+  const failed = Boolean(cached?.lastError)
+  const stamp = failed ? cached?.lastErrorAtMs : cached?.updatedAtMs
+  if (!stamp || (!failed && !cached?.overview)) return <GlassPill>待检测</GlassPill>
+  return (
+    <GlassPill tone={failed ? "danger" : "good"}>
+      {formatDateTime(stamp)} · {failed ? "连接失败" : "SSH 可达"}
+    </GlassPill>
+  )
+}
+
+function LastTcpTest({ node, ping }: { node: ManagedNode; ping?: TimedPing }) {
+  if (!ping || ping.host !== node.host || ping.port !== assetTcpProbe(node).port) return null
+  return (
+    <GlassPill tone={ping.reachable ? rttTone(ping.ms) : "danger"}>
+      {formatDateTime(ping.testedAt)} · TCP {ping.port} · {ping.reachable ? formatRtt(ping.ms) : ping.error || "不可达"}
+    </GlassPill>
+  )
+}
+
+function MachineDetails({ node }: { node: ManagedNode }) {
+  const facts = assetFacts(node)
+  const details = node.assetDetails
+  return (
+    <div className="assets-machine-details">
+      <p className="muted">{node.plan || "未填写套餐"}</p>
+      <dl className="assets-machine-specs">
+        <div><dt>配置</dt><dd>{facts.hardware || "待核"}</dd></div>
+        <div><dt>带宽</dt><dd>{facts.bandwidth}</dd></div>
+        <div><dt>流量</dt><dd>{facts.quota}</dd></div>
+        <div><dt>计费</dt><dd>{facts.billing}</dd></div>
+        <div><dt>地区</dt><dd>{node.region || "待核"}</dd></div>
+        {details?.os && <div><dt>系统</dt><dd>{details.os}</dd></div>}
+      </dl>
+      <div className="assets-machine-network">
+        {facts.addresses.map((address) => (
+          <span key={address.label}>{address.label} <code>{address.value}</code></span>
+        ))}
+        <span>{facts.ports}</span>
+        {details?.connection && <span>{details.connection}</span>}
+      </div>
+    </div>
+  )
+}
 export default function AssetsView() {
   const { config, pool, saveConfig, changePrimary, confirm, meta } = useApp()
   const { busy, run } = useAction()
@@ -63,12 +114,12 @@ export default function AssetsView() {
   const [role, setRole] = useState<"all" | "vps" | "nat">("all")
   const [grouped, setGrouped] = useState(true)
   const [search, setSearch] = useState("")
-  const [pings, setPings] = useState<Record<string, TcpPingResult>>({})
+  const [pings, setPings] = useState<Record<string, TimedPing>>({})
   const keyword = search.trim().toLocaleLowerCase()
   const nodes = pool.nodes.filter(
     (node) =>
       (role === "all" || node.nodeRole === role) &&
-      [node.name, node.host, node.providerName, node.region].some((value) =>
+      [node.name, node.host, node.assetDetails?.ipv4 || "", node.providerName, node.region].some((value) =>
         value.toLocaleLowerCase().includes(keyword),
       ),
   )
@@ -380,7 +431,7 @@ export default function AssetsView() {
               .map((node) => (
                 <GlassCard key={node.id} className="assets-machine stack">
                   <div className="row between">
-                    <h3 className="truncate" title={node.name}>
+                    <h3 className="assets-machine-name" title={node.name}>
                       {node.name}
                     </h3>
                     <GlassPill tone={node.isPrimary ? "accent" : "neutral"}>
@@ -388,19 +439,11 @@ export default function AssetsView() {
                     </GlassPill>
                   </div>
                   <div className="toolbar between">
-                    <code>{node.host}</code>
+                    <LastConnection id={node.id} />
                     <GlassPill tone={node.expiry.urgent ? "warn" : "neutral"}>{node.expiry.text}</GlassPill>
                   </div>
-                  <p className="muted">
-                    {node.plan || "未填写套餐"} · {node.region || "未设地区"}
-                  </p>
-                  {pings[node.id] && (
-                    <GlassPill tone={pings[node.id]?.reachable ? rttTone(pings[node.id]?.ms) : "danger"}>
-                      {pings[node.id]?.reachable
-                        ? formatRtt(pings[node.id]?.ms)
-                        : pings[node.id]?.error || "不可达"}
-                    </GlassPill>
-                  )}
+                  <MachineDetails node={node} />
+                  <LastTcpTest node={node} ping={pings[node.id]} />
                   <div className="toolbar assets-machine-actions">
                     <GlassButton
                       disabled={!!busy || !node.host}
@@ -409,15 +452,16 @@ export default function AssetsView() {
                         void run("ping:" + node.id, async () => {
                           const result = await api.tcpPingNode({
                             host: node.host,
-                            port: node.servicePort || node.sshPort,
+                            port: assetTcpProbe(node).port,
                           })
-                          setPings((previous) => ({ ...previous, [node.id]: result }))
+                          const ping = { ...result, testedAt: Date.now() }
+                          setPings((previous) => ({ ...previous, [node.id]: ping }))
                           if (!result.reachable) throw new Error(result.error || "TCP 端口不可达")
                         })
                       }
                     >
                       <Zap size={14} />
-                      TCP 测速
+                      {assetTcpProbe(node).label}
                     </GlassButton>
                     {!node.isPrimary && node.nodeRole === "vps" && (
                       <GlassButton

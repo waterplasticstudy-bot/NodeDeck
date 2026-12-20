@@ -25,7 +25,7 @@ import type {
   TrustedCidrEntry,
 } from "../../types/ipc"
 import { errorMessage, formatBytes, formatDateTime } from "../../utils/format"
-import { formatCalmRate, type MemberViewModel } from "../../utils/members"
+import { memberActivity, memberPresence, memberRate, memberRiskLabel, type MemberViewModel } from "../../utils/members"
 import {
   GlassButton,
   GlassDrawer,
@@ -345,7 +345,9 @@ export function MemberInspector({
     )
   }
 
-  const rate = formatCalmRate(member.upBps, member.downBps, member.rateState, member.activeConns)
+  const rate = memberRate(member)
+  const presence = memberPresence[member.presence]
+  const unknown = member.presence === "unknown"
   const nowSec = Math.floor(Date.now() / 1000)
   const windowStartSec = nowSec - 86_400
   const trustedEntries = member.policy?.trustedCidrs ?? []
@@ -356,20 +358,8 @@ export function MemberInspector({
       open={open}
       mode={mode}
       title={member.name}
-      badge={
-        <GlassPill
-          tone={member.risk.tone}
-          pulse={member.online && member.risk.tone === "good"}
-          dot={!member.online || member.risk.tone !== "good"}
-        >
-          {member.assessment.riskLabel || member.risk.label}
-        </GlassPill>
-      }
-      subtitle={
-        member.online
-          ? `${member.activeConns} 条连接 · ${member.activeIps.length || 1} IP / ${Math.max(1, member.activePools.length)} 地址池`
-          : `当前离线 · 24h 出现 ${member.assessment.distinctIps24h} 个公网 IP`
-      }
+      badge={<GlassPill tone={presence.tone} dot>{presence.label}</GlassPill>}
+      subtitle={memberActivity(member)}
       onClose={onClose}
     >
       {/* 顶部快捷操作条 */}
@@ -432,17 +422,17 @@ export function MemberInspector({
                 {rate.text}
               </span>
               <GlassSparkline
-                points={sparkline}
+                points={unknown ? [] : sparkline}
                 width={120}
                 height={20}
                 tone={member.risk.isRedAnchor ? "danger" : "accent"}
                 idle={rate.idle}
-                label={`${member.name} 10 分钟吞吐趋势`}
+                label={`${member.name} 近期吞吐趋势`}
               />
             </div>
             <div className="inspector-tile">
               <span className="inspector-tile-label">活动连接</span>
-              <span className="inspector-tile-val">{member.activeConns} 条</span>
+              <span className="inspector-tile-val">{unknown || (member.online && !member.activeConns) ? "—" : `${member.activeConns} 条`}</span>
               <span className="inspector-tile-sub">
                 24h 峰值并发 {member.assessment.peakConcurrentSubnets24h} 段
               </span>
@@ -504,10 +494,11 @@ export function MemberInspector({
             <div className="inspector-section-head">
               <h3>防共用判定依据</h3>
               <GlassPill tone={member.risk.tone} dot>
-                {member.risk.label}
+                {memberRiskLabel(member)}
               </GlassPill>
             </div>
-            <p className="muted">{member.risk.description}</p>
+            <p className="muted">{unknown ? "等待有效采样后判断共用风险。" :
+              member.online && member.risk.level === "offline" ? "缺少来源 IP，暂时无法判断共用风险。" : member.risk.description}</p>
             {(member.assessment.excludedRelayIps?.length ?? 0) > 0 && (
               <p className="inspector-tile-sub">
                 已自动排除纳管中转出口：{member.assessment.excludedRelayIps?.join(", ")}
@@ -551,8 +542,8 @@ export function MemberInspector({
           {member.connections.length === 0 ? (
             <GlassEmptyState
               icon={Unplug}
-              title="当前无活动连接"
-              description="该成员目前没有正在传输的活跃会话。"
+              title={unknown ? "连接状态未知" : "当前无活动连接"}
+              description={unknown ? "刷新后查看活动连接。" : "该成员目前没有正在传输的活跃会话。"}
             />
           ) : (
             <div className="inspector-conn-list">

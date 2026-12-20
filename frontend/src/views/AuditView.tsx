@@ -4,8 +4,6 @@ import {
   Activity,
   BookOpen,
   Cable,
-  ChevronDown,
-  ChevronUp,
   CircleUserRound,
   HardDrive,
   LayoutGrid,
@@ -15,7 +13,6 @@ import {
   RefreshCw,
   RotateCw,
   Search,
-  ShieldAlert,
   ShieldCheck,
   Trash2,
   Unplug,
@@ -33,20 +30,19 @@ import {
   type Tone,
 } from "../components/glass"
 import {
-  MemberCard,
-  MemberCardGrid,
   MemberInspector,
-  MemberRow,
+  MemberList,
+  MemberSummary,
   type InspectorTab,
 } from "../components/members"
 import { LocalCachePanel } from "../components/LocalCachePanel"
 import { uiConfig } from "../config/uiConfig"
-import { useAction, useApp, useResource } from "../context/AppContext"
-import { useRateHistory } from "../hooks/useRateHistory"
+import { useAction, useApp } from "../context/AppContext"
+import { useMemberAudit } from "../hooks/useMemberAudit"
 import { api } from "../services/api"
 import type { FlaggedConnection, OperationResult, PruneRemoteResult, StorageHealth } from "../types/ipc"
 import { errorMessage, formatBytes, formatDateTime, formatRate, formatRelativeAge, formatTime } from "../utils/format"
-import { buildMemberModels, formatCalmRate, type MemberViewModel } from "../utils/members"
+import { formatCalmRate, memberPresence, type MemberViewModel } from "../utils/members"
 import "./audit.css"
 
 type AuditSection = "members" | "connections" | "maintenance"
@@ -107,7 +103,6 @@ export default function AuditView() {
   const [section, setSection] = useState<AuditSection>("members")
   const memberView: MemberViewMode = config.uiMemberView === "cards" ? "cards" : "list"
   const [memberSearch, setMemberSearch] = useState("")
-  const [showOffline, setShowOffline] = useState(false)
   const [inspectedName, setInspectedName] = useState<string>("")
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview")
   const [hoverFrozen, setHoverFrozen] = useState(false)
@@ -120,11 +115,9 @@ export default function AuditView() {
 
   const [drawerMode, setDrawerMode] = useState<"dock" | "modal" | "sheet">("dock")
   const { busy, run } = useAction()
-  const { data, setData, loading, error, reload } = useResource(() => api.fetchAudit({ nodeId }), [nodeId], {
-    paused,
-    enabled: Boolean(nodeId),
-  })
-  const rateHistory = useRateHistory(nodeId, data, config.pollIntervalSec)
+  const {
+    data, setData, loading, error, reload, members: rawMembers, summary, history: rateHistory, available, status,
+  } = useMemberAudit(nodeId, paused)
 
   // 响应外部深链意图（来自 Overview 成员行 / 舰队风险胶囊 / 存储告警横幅）
   useEffect(() => {
@@ -164,8 +157,6 @@ export default function AuditView() {
     return () => window.removeEventListener("resize", sync)
   }, [])
 
-  const rawMembers = useMemo(() => buildMemberModels(data, config, nodeId), [data, config, nodeId])
-
   // 当鼠标悬停在成员列表或抽屉打开时冻结排序，杜绝实时轮询导致目标行在指针下跳动
   const sortFrozen = hoverFrozen || Boolean(inspectedName)
   const members = useMemo(() => {
@@ -192,28 +183,12 @@ export default function AuditView() {
             (m) =>
               m.name.toLocaleLowerCase().includes(memberQuery) ||
               m.activeIps.some((ip) => ip.toLocaleLowerCase().includes(memberQuery)) ||
-              m.risk.label.toLocaleLowerCase().includes(memberQuery),
+              memberPresence[m.presence].label.includes(memberQuery) ||
+              (m.presence !== "unknown" && m.risk.label.toLocaleLowerCase().includes(memberQuery)),
           )
         : members,
     [members, memberQuery],
   )
-
-  const activeOrNoteworthy = useMemo(
-    () =>
-      filteredMembers.filter(
-        (m) => m.online || m.risk.level === "high" || m.risk.level === "recent_shared" || m.risk.level === "observing",
-      ),
-    [filteredMembers],
-  )
-  const quietOffline = useMemo(
-    () =>
-      filteredMembers.filter(
-        (m) => !m.online && m.risk.level !== "high" && m.risk.level !== "recent_shared" && m.risk.level !== "observing",
-      ),
-    [filteredMembers],
-  )
-  const shouldFoldOffline = !memberQuery && activeOrNoteworthy.length > 0 && quietOffline.length > 0
-  const primaryDisplayMembers = shouldFoldOffline ? activeOrNoteworthy : filteredMembers
 
   const inspectedMember: MemberViewModel | null = useMemo(
     () => (inspectedName ? members.find((m) => m.name === inspectedName) ?? null : null),
@@ -222,7 +197,7 @@ export default function AuditView() {
 
   const connQuery = connSearch.trim().toLocaleLowerCase()
   const connections = useMemo(() => {
-    const rows = (data?.recent ?? []).filter((connection) => {
+    const rows = (available ? data?.recent ?? [] : []).filter((connection) => {
       const matchesFilter =
         connFilter === "all" ||
         (connFilter === "active" ? !connection.ended : connection.suspiciousLocation || connection.domesticLeak)
@@ -242,13 +217,10 @@ export default function AuditView() {
       if (connSort === "member") return a.user.localeCompare(b.user, "zh-CN")
       return b.lastSeenMs - a.lastSeenMs
     })
-  }, [data, connFilter, connQuery, connSort])
+  }, [data, available, connFilter, connQuery, connSort])
 
   const ledgerMonthTotal = members.reduce((sum, m) => sum + m.monthBytes, 0)
   const ledgerTodayTotal = members.reduce((sum, m) => sum + m.todayBytes, 0)
-  const onlineCount = members.filter((m) => m.online).length
-  const highRiskUsers = data?.sharingSummary?.flaggedUsers ?? members.filter((m) => m.risk.isRedAnchor).map((m) => m.name)
-  const highRiskCount = highRiskUsers.length
   const ledgerActive = data?.ledger?.active ?? data?.ledger?.enabled ?? false
   const storageHealth = data?.storageHealth ?? nodeFrame.storageHealth
   const storageProblems = storageHealth?.problems ?? []
@@ -269,7 +241,7 @@ export default function AuditView() {
     data?.rates?.rateState ?? (data?.rates?.hasSample ? "ok" : "warming"),
     data?.totalActiveConnections ?? data?.connections.length ?? 0,
   )
-  const totalRateHeadline = totalRate.idle ? totalRate.text : formatRate(totalBps)
+  const totalRateHeadline = !available ? "—" : totalRate.idle ? totalRate.text : formatRate(totalBps)
 
   const retentionOptions = useMemo(
     () => constants.remoteHistoryAllowedDays.map((d) => ({ value: d, label: `${d} 天` })),
@@ -448,7 +420,7 @@ export default function AuditView() {
               {totalRateHeadline}
             </strong>
             <GlassSparkline
-              points={rateHistory.nodeTotal}
+              points={available ? rateHistory.nodeTotal : []}
               width={64}
               height={18}
               tone="accent"
@@ -457,7 +429,7 @@ export default function AuditView() {
             />
           </div>
           <span className="audit-strip-foot truncate" title={data ? `进程累计 ↓${formatBytes(data.downloadTotal)} · ↑${formatBytes(data.uploadTotal)}` : undefined}>
-            {!totalRate.idle
+            {available && !totalRate.idle
               ? `↓${formatRate(totalDownBps)} · ↑${formatRate(totalUpBps)} · 累计 ${formatBytes((data?.downloadTotal ?? 0) + (data?.uploadTotal ?? 0))}`
               : data
                 ? `进程累计 ↓${formatBytes(data.downloadTotal)} · ↑${formatBytes(data.uploadTotal)}`
@@ -484,32 +456,14 @@ export default function AuditView() {
             成员与防共用
           </div>
           <div className="audit-strip-val-row">
-            {highRiskCount > 0 ? (
-              <button
-                type="button"
-                className="audit-risk-anchor"
-                onClick={() => {
-                  const first = members.find((m) => m.name === highRiskUsers[0])
-                  if (first) {
-                    setSection("members")
-                    handleSelectMember(first, "ips")
-                  }
-                }}
-              >
-                <GlassPill tone="danger" dot>
-                  <ShieldAlert size={12} />
-                  {highRiskCount} 人疑似共用 · 立即核查
-                </GlassPill>
-              </button>
-            ) : (
-              <GlassPill tone={onlineCount > 0 ? "good" : "neutral"} pulse={onlineCount > 0} dot={onlineCount === 0}>
-                {onlineCount > 0 ? `${onlineCount} 人在线 · 全部正常` : "当前无人在线"}
-              </GlassPill>
-            )}
+            <MemberSummary summary={summary} onAlert={(member) => {
+              setSection("members")
+              handleSelectMember(member, "ips")
+            }} />
           </div>
-          <span className="audit-strip-foot truncate">
-            活动连接 {(data?.totalActiveConnections ?? data?.connections.length ?? 0).toLocaleString()} 条
-            {data?.truncated ? `（仅展示前 ${data.connections.length} 条）` : ""}
+          <span className="audit-strip-foot">
+            {available && `${data?.totalActiveConnections ?? data?.connections.length ?? 0} 条连接 · `}
+            {status || (loading ? "正在读取成员" : "等待采样")}
           </span>
         </div>
 
@@ -677,81 +631,13 @@ export default function AuditView() {
                   <GlassSkeleton height="64px" />
                   <GlassSkeleton height="64px" />
                 </div>
-              ) : primaryDisplayMembers.length > 0 ? (
-                <>
-                  {memberView === "list" ? (
-                    <div className="member-list">
-                      {primaryDisplayMembers.map((member) => (
-                        <MemberRow
-                          key={member.name}
-                          member={member}
-                          selected={inspectedName === member.name}
-                          sparkline={rateHistory.members[member.name]}
-                          onSelect={(m) => handleSelectMember(m)}
-                        />
-                      ))}
-                    </div>
-                  ) : (
-                    <MemberCardGrid count={primaryDisplayMembers.length}>
-                      {primaryDisplayMembers.map((member) => (
-                        <MemberCard
-                          key={member.name}
-                          member={member}
-                          selected={inspectedName === member.name}
-                          onSelect={(m) => handleSelectMember(m)}
-                        />
-                      ))}
-                    </MemberCardGrid>
-                  )}
-
-                  {shouldFoldOffline && (
-                    <>
-                      <button
-                        type="button"
-                        className="member-offline-toggle"
-                        aria-expanded={showOffline}
-                        onClick={() => setShowOffline((v) => !v)}
-                      >
-                        <span>
-                          其余 {quietOffline.length} 位静默离线成员（本月合计{" "}
-                          {formatBytes(quietOffline.reduce((s, m) => s + m.monthBytes, 0))}）
-                        </span>
-                        <span className="row" style={{ gap: 4 }}>
-                          {showOffline ? "收起" : "展开查看"}
-                          {showOffline ? <ChevronUp size={15} /> : <ChevronDown size={15} />}
-                        </span>
-                      </button>
-                      {showOffline &&
-                        (memberView === "list" ? (
-                          <div className="member-list">
-                            {quietOffline.map((member) => (
-                              <MemberRow
-                                key={member.name}
-                                member={member}
-                                selected={inspectedName === member.name}
-                                onSelect={(m) => handleSelectMember(m)}
-                              />
-                            ))}
-                          </div>
-                        ) : (
-                          <MemberCardGrid count={quietOffline.length}>
-                            {quietOffline.map((member) => (
-                              <MemberCard
-                                key={member.name}
-                                member={member}
-                                selected={inspectedName === member.name}
-                                onSelect={(m) => handleSelectMember(m)}
-                              />
-                            ))}
-                          </MemberCardGrid>
-                        ))}
-                    </>
-                  )}
-                </>
+              ) : filteredMembers.length > 0 ? (
+                <MemberList key={nodeId} members={filteredMembers} history={rateHistory.members} mode={memberView}
+                  selected={inspectedName} searching={Boolean(memberQuery)} onSelect={(m) => handleSelectMember(m)} />
               ) : (
                 <GlassEmptyState
                   icon={CircleUserRound}
-                  title={memberQuery ? "没有匹配的成员" : "尚无成员流量记录"}
+                  title={memberQuery ? "没有匹配的成员" : error ? "成员状态未知" : "尚无成员流量记录"}
                   description={
                     memberQuery
                       ? "调整搜索关键词或清空搜索框。"
@@ -797,7 +683,7 @@ export default function AuditView() {
                 </div>
               </div>
 
-              {data?.truncated && (
+              {available && data?.truncated && (
                 <GlassNoticeBanner
                   tone="warn"
                   message={`当前节点共有 ${data.totalActiveConnections} 条活动连接，列表仅展示流量最高的 ${data.connections.length} 条；如需断开某成员的全部连接，请点击该成员打开抽屉使用「断开全部」。`}
@@ -891,6 +777,7 @@ export default function AuditView() {
                   title={
                     data?.enabled === false
                       ? "当前节点尚未开启连接审计"
+                      : !available ? "连接状态未知"
                       : connQuery || connFilter !== "all"
                         ? "没有符合条件的连接"
                         : "当前无活动或近期连接"
@@ -898,7 +785,7 @@ export default function AuditView() {
                   description={
                     data?.enabled === false
                       ? "开启后仅在 VPS 本地 127.0.0.1 监听统计接口，公网零暴露。"
-                      : "等待新流量进入或调整上方筛选条件。"
+                      : available ? "等待新流量进入或调整上方筛选条件。" : "刷新后查看活动连接。"
                   }
                 >
                   {data?.enabled === false && (

@@ -130,7 +130,10 @@ pub struct MemberDisconnectResult {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct EvaluatedNode {
+    pub monthly_cost: f64,
+    pub flag: &'static str,
     #[serde(flatten)]
     pub node: ManagedNode,
     pub expiry: ExpiryMeta,

@@ -308,6 +308,7 @@ pub async fn fetch_alpine_audit(
     }
 
     let data: Value = serde_json::from_str(raw_conn).unwrap_or_else(|_| json!({}));
+    let unavailable = !matches!(data.get("connections"), Some(Value::Array(_) | Value::Null));
 
     let mut user_summary: HashMap<String, UserAuditAcc> = HashMap::new();
     for u in &configured_users {
@@ -435,6 +436,7 @@ pub async fn fetch_alpine_audit(
     Ok(json!({
         "installed": true,
         "enabled": true,
+        "apiError": unavailable.then_some("无法读取节点连接列表"),
         "controller": controller,
         "logLevel": "warn",
         "configuredUsers": configured_users,

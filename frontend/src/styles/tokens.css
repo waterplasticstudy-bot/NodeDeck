@@ -32,6 +32,10 @@
   --chart-mem: #475569;
   --chart-sparkline: var(--accent);
   --chart-stale-opacity: 0.6;
+  --probe-panel-card-min: 280px;
+  --mesh-card-min: 390px;
+  --mesh-check-min: 140px;
+  --mesh-radius: 12px;
   --probe-local-link: var(--ink);
   --storage-bar-bg: rgba(15, 23, 42, 0.06);
   --chart-ct: #4f5bd5;
@@ -148,3 +152,24 @@
 :root[data-layout="compact"] { --sidebar-width: var(--sidebar-compact); }
 :root[data-layout="mobile"], :root[data-compact] { --gap: calc(var(--page-gap) * .75); }
 :root[data-compact] { --pad: var(--gap); }
+
+/* 公共矩阵与节点卡片语义尺寸、明暗主题色。 */
+:root {
+  --matrix-good: light-dark(#116e4b, #46d99b);
+  --matrix-yellow: light-dark(#836000, #f4ce64);
+  --matrix-orange: light-dark(#a14b0e, #ffa45f);
+  --matrix-danger: light-dark(#b62b44, #ff8292);
+  --matrix-empty: light-dark(#87909e, #68778b);
+  --matrix-gap: 2px;
+  --matrix-slot-height: 8px;
+  --matrix-slot-radius: 2px;
+  --matrix-label-width: 32px;
+  --matrix-column-gap: 10px;
+  --fleet-card-min: 330px;
+  --fleet-name-min: 150px;
+  --fleet-status-min: 140px;
+  --fleet-list-probe-min: 230px;
+  --fleet-card-gap: 12px;
+  --fleet-panel-gap: 8px;
+  --fleet-header-icon: 20px;
+}

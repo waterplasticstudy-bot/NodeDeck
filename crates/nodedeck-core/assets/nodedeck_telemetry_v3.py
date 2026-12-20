@@ -54,8 +54,11 @@ HIGH_FREQ_INTERVAL_SEC = 60
 TCP_V4_EST_BYTES = 512
 TCP_V6_EST_BYTES = 640
 ICMP_EST_BYTES = 128
+WG_PROBE_INTERVAL_SEC = 240
+WG_PRIVATE_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 MAX_PAGE_ROWS = 512
 MAX_PAGE_BYTES = 128 * 1024
+PROBE_INTERFACE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
 VIRTUAL_IFACE_PREFIXES = (
     "lo", "wg", "usvpswg", "tun", "tap", "docker", "veth", "br-", "virbr", "tailscale", "zt", "utun", "cni", "flannel",
 )
@@ -182,11 +185,33 @@ def resolve_safe_ip(host, allow_demo=False):
     return picked[0], picked[1], CODE_OK
 
 
-def probe_tcping_ip(ip_str, family, port, timeout_ms):
+def probe_interface_error(interface):
+    """An explicit interface must exist; failures must never use the default route."""
+    if interface is None or interface == "":
+        return CODE_OK
+    if not isinstance(interface, str) or not PROBE_INTERFACE_PATTERN.fullmatch(interface):
+        return CODE_LOCAL_ERROR
+    try:
+        socket.if_nametoindex(interface)
+    except PermissionError:
+        return CODE_DENIED
+    except (OSError, AttributeError):
+        return CODE_LOCAL_ERROR
+    return CODE_OK
+
+
+def probe_tcping_ip(ip_str, family, port, timeout_ms, egress_interface=None):
+    interface_error = probe_interface_error(egress_interface)
+    if interface_error:
+        return interface_error, None
     timeout_sec = max(0.2, min(1.0, float(timeout_ms) / 1000.0))
     sock = None
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
+        if egress_interface:
+            if not hasattr(socket, "SO_BINDTODEVICE"):
+                return CODE_LOCAL_ERROR, None
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, egress_interface.encode("ascii") + b"\0")
         sock.setblocking(False)
         addr = (ip_str, int(port), 0, 0) if family == socket.AF_INET6 else (ip_str, int(port))
         t0 = time.monotonic_ns()
@@ -226,7 +251,10 @@ def probe_tcping_ip(ip_str, family, port, timeout_ms):
                 pass
 
 
-def probe_icmp_ip(ip_str, family, timeout_ms):
+def probe_icmp_ip(ip_str, family, timeout_ms, egress_interface=None):
+    interface_error = probe_interface_error(egress_interface)
+    if interface_error:
+        return interface_error, None
     ping_bin = shutil.which("ping")
     if not ping_bin:
         return CODE_UNSUPPORTED, None
@@ -236,6 +264,8 @@ def probe_icmp_ip(ip_str, family, timeout_ms):
         cmd.append("-6")
     else:
         cmd.append("-4")
+    if egress_interface:
+        cmd.extend(["-I", egress_interface])
     cmd.append(ip_str)
     env = dict(os.environ)
     env["LC_ALL"] = "C"
@@ -259,6 +289,8 @@ def probe_icmp_ip(ip_str, family, timeout_ms):
         return CODE_DENIED, None
     if "network is unreachable" in low or "host unreachable" in low:
         return CODE_UNREACHABLE, None
+    if egress_interface and proc.returncode > 1:
+        return CODE_LOCAL_ERROR, None
     m = re.search(r"time[=<]\s*([0-9]+(?:\.[0-9]+)?)\s*ms", out)
     if proc.returncode == 0:
         if "time<" in low:
@@ -269,7 +301,10 @@ def probe_icmp_ip(ip_str, family, timeout_ms):
     return CODE_TIMEOUT, None
 
 
-def execute_single_probe(target, allow_demo=False):
+def execute_single_probe(target, allow_demo=False, egress_interface=None):
+    interface_error = probe_interface_error(egress_interface)
+    if interface_error:
+        return interface_error, None, "unknown"
     host = target.get("host", "")
     proto = target.get("proto", "tcping")
     port = target.get("port")
@@ -279,11 +314,11 @@ def execute_single_probe(target, allow_demo=False):
         return rc, None, "unknown"
     fam_str = "v6" if fam == socket.AF_INET6 else "v4"
     if proto == "icmp":
-        code, rtt_us = probe_icmp_ip(ip_str, fam, timeout_ms)
+        code, rtt_us = probe_icmp_ip(ip_str, fam, timeout_ms, egress_interface)
         return code, rtt_us, fam_str
     if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
         return CODE_LOCAL_ERROR, None, fam_str
-    code, rtt_us = probe_tcping_ip(ip_str, fam, port, timeout_ms)
+    code, rtt_us = probe_tcping_ip(ip_str, fam, port, timeout_ms, egress_interface)
     return code, rtt_us, fam_str
 
 
@@ -773,6 +808,7 @@ def run_trial_batch(payload):
     """3.5 秒硬截止 5 轮并发即时试测（三网并行互不拖累），不写入持久化历史。"""
     candidates = payload.get("candidates") or {}
     allow_demo = bool(payload.get("allowDemo", False))
+    egress_interface = payload.get("egressInterface")
     rounds = 5
     deadline_ms = int(payload.get("deadlineMs", 3500) or 3500)
     t_start = time.monotonic()
@@ -787,7 +823,7 @@ def run_trial_batch(payload):
                 break
             t_req = dict(target)
             t_req["timeoutMs"] = min(int(target.get("timeoutMs", 850) or 850), max(200, int(remain * 1000)))
-            code, rtt_us, fam = execute_single_probe(t_req, allow_demo=allow_demo)
+            code, rtt_us, fam = execute_single_probe(t_req, allow_demo=allow_demo, egress_interface=egress_interface)
             completed += 1
             attempts.append({
                 "seq": r + 1,
@@ -843,7 +879,7 @@ def build_caps_snapshot():
         "transport": "pythonRpc",
         "supervisor": sup,
         "methods": methods,
-        "features": ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB", "controlRotate", "carrierSeq"],
+        "features": ["telemetry30s", "triProbe", "kernelSnmp", "pagedHistory", "quota4MiB", "controlRotate", "carrierSeq", "dualProtocol"],
         "lastHeartbeatAtMs": int(manifest.get("heartbeatAt", 0) or 0) * 1000,
         "appliedRevision": manifest.get("appliedRevision"),
         "effectiveIntervalMs": manifest.get("effectiveIntervalMs", {"ct": None, "cu": None, "cm": None}),
@@ -879,6 +915,168 @@ def recover_abandoned_guards():
             continue
 
 
+def _infer_full_tunnel_wg_gateway(interface):
+    """For full-tunnel WG clients (0.0.0.0/0, local 10.x.y.z/32), infer private .1 gateway."""
+    if not shutil.which("ip"):
+        return None
+    reply = subprocess.run(["ip", "-4", "-o", "addr", "show", "dev", interface], capture_output=True,
+                           text=True, timeout=3, check=False)
+    if reply.returncode != 0:
+        return None
+    m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", reply.stdout)
+    if not m:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(m.group(1))
+    except ValueError:
+        return None
+    if not any(addr in private for private in WG_PRIVATE_NETWORKS):
+        return None
+    octets = addr.packed
+    if octets[3] <= 1:
+        return None
+    return f"{octets[0]}.{octets[1]}.{octets[2]}.1"
+
+
+def read_wireguard_latency():
+    """Probe one private peer address through its WG device without reading keys."""
+    if not shutil.which("wg") or not shutil.which("ping"):
+        return None
+    try:
+        interfaces = subprocess.run(["wg", "show", "interfaces"], capture_output=True,
+                                    text=True, timeout=3, check=False)
+        full_tunnel_ifaces = []
+        for interface in interfaces.stdout.split():
+            if not PROBE_INTERFACE_PATTERN.fullmatch(interface):
+                continue
+            allowed = subprocess.run(["wg", "show", interface, "allowed-ips"], capture_output=True,
+                                     text=True, timeout=3, check=False)
+            for line in allowed.stdout.splitlines():
+                fields = line.split(maxsplit=1)
+                if len(fields) != 2:
+                    continue
+                for item in fields[1].replace(",", " ").split():
+                    if item == "0.0.0.0/0":
+                        if interface not in full_tunnel_ifaces:
+                            full_tunnel_ifaces.append(interface)
+                        continue
+                    try:
+                        network = ipaddress.ip_network(item, strict=False)
+                    except ValueError:
+                        continue
+                    # Only a single private peer address is safe to infer as a ping target.
+                    address = network.network_address
+                    if network.num_addresses != 1 or not any(address in private for private in WG_PRIVATE_NETWORKS):
+                        continue
+                    reply = subprocess.run(["ping", "-n", "-c", "1", "-W", "1", "-I", interface, str(address)],
+                                           capture_output=True, text=True, timeout=3, check=False,
+                                           env={**os.environ, "LC_ALL": "C"})
+                    match = re.search(r"time[=<]([0-9.]+)", reply.stdout)
+                    return {"interface": interface, "rttMs": float(match.group(1)) if reply.returncode == 0 and match else None}
+        for interface in full_tunnel_ifaces:
+            gateway = _infer_full_tunnel_wg_gateway(interface)
+            if not gateway:
+                continue
+            reply = subprocess.run(["ping", "-n", "-c", "1", "-W", "1", "-I", interface, gateway],
+                                   capture_output=True, text=True, timeout=3, check=False,
+                                   env={**os.environ, "LC_ALL": "C"})
+            match = re.search(r"time[=<]([0-9.]+)", reply.stdout)
+            return {"interface": interface, "rttMs": float(match.group(1)) if reply.returncode == 0 and match else None}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return None
+
+
+def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
+    if not isinstance(targets_cfg, dict) or not targets_cfg.get("enabled"):
+        return []
+    revision = str(targets_cfg.get("revision") or "rev-0")
+    manifest["appliedRevision"] = revision
+    cadence = str(targets_cfg.get("cadenceMode") or "budget20m")
+    if now_sec >= int(manifest.get("budgetResetAt", 0) or 0):
+        manifest["budgetUsedBytes"] = 0
+        manifest["budgetResetAt"] = now_sec + 31 * 86400
+    groups = [targets_cfg.get("targets") or {}]
+    if targets_cfg.get("dualProtocol"):
+        groups.append(targets_cfg.get("comparisonTargets") or {})
+    records = []
+    jobs = []
+    sequences = manifest.setdefault("protocolSeq", {})
+    reserved = int(manifest.get("budgetUsedBytes", 0))
+    for group_index, slots in enumerate(groups):
+        record = {"v": SCHEMA_VERSION, "t": now_sec, "e": manifest["epoch"], "r": revision,
+                  "x": [None, None, None], "carrierSeq": {}, "proto": {}, "intervalMs": {},
+                  "family": {}, "sessionEpoch": manifest["sessionEpoch"]}
+        for index, carrier in enumerate(("ct", "cu", "cm")):
+            target = slots.get(carrier)
+            if not isinstance(target, dict) or not target.get("host"):
+                if group_index == 0:
+                    manifest["effectiveIntervalMs"][carrier] = None
+                    manifest["nextDueAtMs"][carrier] = None
+                continue
+            proto = target.get("proto", "tcping")
+            # Reserve the larger IPv6 cost until DNS has selected a validated address.
+            host = target["host"]
+            try:
+                family = "v6" if ipaddress.ip_address(host).version == 6 else "v4"
+            except ValueError:
+                family = "unknown"
+            interval = ICMP_INTERVAL_SEC if proto == "icmp" else (
+                HIGH_FREQ_INTERVAL_SEC if cadence == "highFreq60s" else
+                TCP_V6_INTERVAL_SEC if family == "v6" else TCP_V4_INTERVAL_SEC)
+            cost = ICMP_EST_BYTES if proto == "icmp" else TCP_V4_EST_BYTES if family == "v4" else TCP_V6_EST_BYTES
+            key = carrier + ":" + proto
+            # Schedule on aligned sample slots. A few ms of wake-up jitter must not skip a round.
+            if now_sec >= next_due.get(key, 0):
+                next_due[key] = now_sec + interval
+                record["proto"][carrier] = proto
+                record["intervalMs"][carrier] = interval * 1000
+                record["family"][carrier] = family
+                sequences[key] = int(sequences.get(key, 0)) + 1
+                record["carrierSeq"][carrier] = sequences[key]
+                if cadence == "budget20m" and reserved + cost > ACTIVE_BUDGET_CAP_BYTES:
+                    record["x"][index] = [CODE_BUDGET_PAUSED, None]
+                else:
+                    reserved += cost
+                    jobs.append((record, index, carrier, target, cost))
+            if group_index == 0:
+                if carrier in record["proto"]:
+                    manifest["effectiveIntervalMs"][carrier] = interval * 1000
+                manifest["nextDueAtMs"][carrier] = next_due[key] * 1000
+        records.append(record)
+    # Reserve before starting concurrent handshakes so the shared hard cap cannot overshoot.
+    manifest["budgetUsedBytes"] = reserved
+    if jobs:
+        atomic_write_json(MANIFEST_PATH, manifest)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+            futures = [(record, index, carrier, cost, pool.submit(execute_single_probe, target, False,
+                        targets_cfg.get("egressInterface"))) for record, index, carrier, target, cost in jobs]
+            for record, index, carrier, cost, future in futures:
+                try:
+                    code, rtt_us, family = future.result()
+                except Exception:
+                    code, rtt_us, family = CODE_LOCAL_ERROR, None, "unknown"
+                record["x"][index] = [code, rtt_us]
+                record["family"][carrier] = family
+                if record["proto"][carrier] != "tcping":
+                    continue
+                if family == "v4":
+                    manifest["budgetUsedBytes"] -= cost - TCP_V4_EST_BYTES
+                if family == "v6" and cadence == "budget20m":
+                    record["intervalMs"][carrier] = TCP_V6_INTERVAL_SEC * 1000
+                    next_due[carrier + ":tcping"] = now_sec + TCP_V6_INTERVAL_SEC
+                    if record is records[0]:
+                        manifest["effectiveIntervalMs"][carrier] = record["intervalMs"][carrier]
+                        manifest["nextDueAtMs"][carrier] = next_due[carrier + ":tcping"] * 1000
+    output = []
+    for record in records:
+        if any(cell is not None for cell in record["x"]):
+            manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
+            record["q"] = manifest["probeSeq"]
+            output.append(record)
+    return output
+
+
 def daemon_loop():
     global RELOAD_DUE
     signal.signal(signal.SIGTERM, _stop_handler)
@@ -894,7 +1092,8 @@ def daemon_loop():
     manifest["controlVersion"] = 1
     manifest["intervalSec"] = SAMPLE_INTERVAL_SEC
     manifest["sessionEpoch"] = uuid.uuid4().hex
-    manifest["carrierSeq"] = {"ct": 0, "cu": 0, "cm": 0}
+    manifest.pop("carrierSeq", None)
+    manifest["protocolSeq"] = {}
     atomic_write_json(MANIFEST_PATH, manifest)
 
     prev_cpu = read_cpu_jiffies()
@@ -902,13 +1101,15 @@ def daemon_loop():
     prev_snmp = read_snmp_tcp()
     prev_mono = time.monotonic()
     last_prune = time.monotonic()
-    next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
+    next_wg_probe = 0.0
+    wg_latency = None
+    next_due = {}
 
     slot_sec = next_sample_slot(time.time())
     while RUNNING:
         try:
             if wait_for_sample_slot(manifest, slot_sec):
-                next_due = {"ct": 0.0, "cu": 0.0, "cm": 0.0}
+                next_due.clear()
             if not RUNNING:
                 break
             process_control(manifest)
@@ -971,6 +1172,10 @@ def daemon_loop():
             prev_snmp = cur_snmp
             prev_mono = tick_start
 
+            if tick_start >= next_wg_probe:
+                wg_latency = read_wireguard_latency()
+                next_wg_probe = tick_start + WG_PROBE_INTERVAL_SEC
+
             if not low_disk:
                 manifest["metricsSeq"] = int(manifest.get("metricsSeq", 0)) + 1
                 rec = {
@@ -988,88 +1193,20 @@ def daemon_loop():
                     "monotonicSec": tick_start,
                     "serverTimeSec": server_time_sec,
                     "cpuSource": "jiffies",
+                    "wireguard": wg_latency,
                 }
                 try:
                     append_history(METRICS_V3_PATH, rec)
                 except OSError:
                     pass
 
-                # 独立执行到期的主动三网探测（带 31 天滚动预算账本）
+                # Both protocols share one reserved byte budget and one bounded history stream.
                 targets_cfg = load_targets()
-                if isinstance(targets_cfg, dict) and targets_cfg.get("enabled"):
-                    rev = str(targets_cfg.get("revision") or "rev-0")
-                    manifest["appliedRevision"] = rev
-                    cadence = str(targets_cfg.get("cadenceMode") or "budget20m")
-                    slots = targets_cfg.get("targets") or {}
-                    if now_sec >= int(manifest.get("budgetResetAt", 0) or 0):
-                        manifest["budgetUsedBytes"] = 0
-                        manifest["budgetResetAt"] = now_sec + 31 * 86400
-
-                    row_x = [None, None, None]
-                    ran_any = False
-                    due_jobs = []
-                    for c_idx, carrier in enumerate(("ct", "cu", "cm")):
-                        t_obj = slots.get(carrier)
-                        if not isinstance(t_obj, dict) or not t_obj.get("host"):
-                            manifest["effectiveIntervalMs"][carrier] = None
-                            manifest["nextDueAtMs"][carrier] = None
-                            continue
-                        proto = t_obj.get("proto", "tcping")
-                        is_v6 = ":" in str(t_obj.get("host", ""))
-                        if proto == "icmp":
-                            interval_s = ICMP_INTERVAL_SEC
-                            est_b = ICMP_EST_BYTES
-                        elif cadence == "highFreq60s":
-                            interval_s = HIGH_FREQ_INTERVAL_SEC
-                            est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
-                        else:
-                            interval_s = TCP_V6_INTERVAL_SEC if is_v6 else TCP_V4_INTERVAL_SEC
-                            est_b = TCP_V6_EST_BYTES if is_v6 else TCP_V4_EST_BYTES
-                        manifest["effectiveIntervalMs"][carrier] = interval_s * 1000
-                        if tick_start >= next_due[carrier]:
-                            ran_any = True
-                            if cadence == "budget20m" and int(manifest.get("budgetUsedBytes", 0)) + est_b > ACTIVE_BUDGET_CAP_BYTES:
-                                row_x[c_idx] = [CODE_BUDGET_PAUSED, None]
-                            else:
-                                due_jobs.append((c_idx, carrier, t_obj, est_b))
-                            next_due[carrier] = tick_start + interval_s
-                        manifest["nextDueAtMs"][carrier] = int((time.time() + max(0.0, next_due[carrier] - time.monotonic())) * 1000)
-
-                    if due_jobs:
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=len(due_jobs)) as pool:
-                            fut_map = {
-                                pool.submit(execute_single_probe, t_obj, False): (c_idx, est_b)
-                                for c_idx, _carrier, t_obj, est_b in due_jobs
-                            }
-                            for fut, (c_idx, est_b) in fut_map.items():
-                                try:
-                                    code, rtt_us, _fam = fut.result()
-                                except Exception:
-                                    code, rtt_us = CODE_LOCAL_ERROR, None
-                                manifest["budgetUsedBytes"] = int(manifest.get("budgetUsedBytes", 0)) + est_b
-                                row_x[c_idx] = [code, rtt_us]
-
-                    if ran_any:
-                        carrier_seq = {}
-                        for c_idx, carrier in enumerate(("ct", "cu", "cm")):
-                            if row_x[c_idx] is not None:
-                                manifest["carrierSeq"][carrier] += 1
-                                carrier_seq[carrier] = manifest["carrierSeq"][carrier]
-                        manifest["probeSeq"] = int(manifest.get("probeSeq", 0)) + 1
-                        p_rec = {
-                            "v": SCHEMA_VERSION,
-                            "t": now_sec,
-                            "e": manifest["epoch"],
-                            "q": manifest["probeSeq"],
-                            "r": rev,
-                            "x": row_x,
-                            "carrierSeq": carrier_seq,
-                            "sessionEpoch": manifest["sessionEpoch"],
-                        }
-                        try:
-                            append_history(PROBE_V3_PATH, p_rec)
-                        except OSError:
-                            pass
+                for probe_record in run_scheduled_probes(targets_cfg, manifest, next_due, now_sec):
+                    try:
+                        append_history(PROBE_V3_PATH, probe_record)
+                    except OSError:
+                        pass
 
             if tick_start - last_prune >= PRUNE_INTERVAL_SEC or compute_dir_bytes(ROOT_DIR) > int(MAX_DIR_BYTES * 0.85):
                 enforce_quota_and_retention(policy)

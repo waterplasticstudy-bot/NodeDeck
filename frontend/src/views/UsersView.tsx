@@ -34,7 +34,9 @@ import {
   usesPrimaryMemberApi,
 } from "../services/memberActions"
 import type { InboundUser, JsonValue, NodeUsersResult, SingboxInbound } from "../types/ipc"
-import { errorMessage, formatBytes } from "../utils/format"
+import { useFreshMemberNodes } from "../hooks/useMemberAudit"
+import { memberPresence } from "../utils/members"
+import { errorMessage, formatBytes, formatTime } from "../utils/format"
 import "./users.css"
 
 type Role = "all" | "vps" | "nat"
@@ -53,7 +55,8 @@ function cachedMemberLive(
   if (!members || typeof members !== "object" || Array.isArray(members)) return null
   const item = (members as Record<string, JsonValue>)[name]
   if (!item || typeof item !== "object" || Array.isArray(item)) return null
-  const activeConns = typeof item.activeConnections === "number" ? item.activeConnections : 0
+  if (typeof item.activeConnections !== "number") return null
+  const activeConns = item.activeConnections
   const up = typeof item.upload === "number" ? item.upload : 0
   const down = typeof item.download === "number" ? item.download : 0
   return { online: activeConns > 0, bytes: up + down }
@@ -70,6 +73,7 @@ export default function UsersView() {
     openAudit,
   } = useApp()
   const telemetryCache = useTelemetryCache(frameStore)
+  const freshNodes = useFreshMemberNodes(telemetryCache)
   const { busy, run } = useAction()
   const { data, error, loading, reload, setData } = useResource(() => api.scanAllNodesUsers(), [], {
     paused: !!busy,
@@ -351,7 +355,7 @@ export default function UsersView() {
 
       {filtered.map((row) => {
         const node = nodes.find((item) => item.id === row.nodeId)
-        const cachedOv = telemetryCache.nodes[row.nodeId]?.overview
+        const cached = telemetryCache.nodes[row.nodeId]
         const matchesNode = !query || `${row.nodeName} ${row.host}`.toLocaleLowerCase().includes(query)
         return (
           <GlassCard key={row.nodeId} className="users-node">
@@ -408,7 +412,9 @@ export default function UsersView() {
                         const enabled = user.enabled !== false
                         const key = `${row.nodeId}-${inbound.tag}-${name}`
                         const lastEnabled = enabled && enabledCount <= 1
-                        const liveInfo = cachedMemberLive(cachedOv?.memberLive, name)
+                        const liveInfo = cachedMemberLive(cached?.overview?.memberLive, name)
+                        const known = liveInfo && freshNodes.has(row.nodeId) && !error
+                        const presence = known ? memberPresence[liveInfo.online ? "online" : "offline"] : memberPresence.unknown
                         return (
                           <div className="users-member" key={`${name}-${userIndex}`}>
                             <div className="users-member-info">
@@ -419,15 +425,12 @@ export default function UsersView() {
                                 <strong title={name}>{name}</strong>
                                 <span>
                                   {user.flow || (user.uuid ? "UUID 身份认证" : "独立访问凭据")}
+                                  {liveInfo && cached?.memberSampledAtMs ? ` · ${formatTime(cached.memberSampledAtMs)} 采样` : ""}
                                   {liveInfo && liveInfo.bytes > 0 ? ` · 缓存 ${formatBytes(liveInfo.bytes)}` : ""}
                                 </span>
                               </div>
-                              <GlassPill
-                                tone={!enabled ? "neutral" : liveInfo?.online ? "good" : "neutral"}
-                                pulse={Boolean(enabled && liveInfo?.online)}
-                                dot={!enabled || !liveInfo?.online}
-                              >
-                                {!enabled ? "已停用" : liveInfo?.online ? "在线" : "已启用"}
+                              <GlassPill tone={enabled ? presence.tone : "neutral"} dot>
+                                {enabled ? presence.label : "已停用"}
                               </GlassPill>
                             </div>
                             <div className="users-member-actions">

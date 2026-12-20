@@ -11,6 +11,7 @@ pub mod model;
 pub mod node_pool;
 pub mod probe_policy;
 pub mod qr;
+pub mod route_classify;
 pub mod telemetry_agg;
 
 #[cfg(test)]
@@ -40,6 +41,33 @@ mod tests {
         let back = serde_json::to_string(&cfg).expect("serialize");
         assert!(back.contains("futureCustomFlag"));
         assert!(back.contains("futureNodeField"));
+    }
+
+    #[test]
+    fn normalized_assets_preserve_metadata_and_legacy_fallback() {
+        let mut cfg: model::AppConfig = serde_json::from_value(serde_json::json!({
+            "host": "198.51.100.10",
+            "assetDetails": { "cpuCores": 2, "futureDetail": true },
+            "primaryNodeMetadata": { "assetDetails": { "cpuCores": 1 } },
+            "natNodes": [{
+                "id": "secondary", "publicIp": "203.0.113.10",
+                "assetDetails": { "cpuCores": 4, "quotaUnit": "GB" }
+            }]
+        })).expect("asset config");
+        let pool = normalize_node_pool(&cfg);
+        assert_eq!(pool[0].asset_details.as_ref().unwrap()["cpuCores"], 2);
+        assert_eq!(pool[1].asset_details.as_ref().unwrap()["cpuCores"], 4);
+        let saved = serde_json::to_value(&cfg).expect("asset config roundtrip");
+        assert_eq!(saved["assetDetails"]["futureDetail"], true);
+        let rendered = serde_json::to_value(&pool).expect("asset IPC");
+        assert_eq!(rendered[1]["assetDetails"]["quotaUnit"], "GB");
+
+        cfg.extra.remove("assetDetails");
+        assert_eq!(normalize_node_pool(&cfg)[0].asset_details.as_ref().unwrap()["cpuCores"], 1);
+        cfg.primary_node_metadata = None;
+        assert!(normalize_node_pool(&cfg)[0].asset_details.is_none());
+        cfg.nat_nodes[0].extra.insert("assetDetails".into(), serde_json::json!("invalid"));
+        assert!(normalize_node_pool(&cfg)[1].asset_details.is_none());
     }
 
     #[test]

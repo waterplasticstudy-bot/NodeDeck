@@ -129,9 +129,13 @@ export class NodeFrameStore {
     const current = this.get(id)
     const prev = current.cached
     if ((prev?.overview?.requestEpoch ?? 0) > (data.requestEpoch ?? Infinity) && current.telemetryTick) return
+    // A light host poll supplies no member data. Keep the original sample's expiry.
+    const keepMembers = data.light && !data.memberLive && prev?.memberSampledAtMs
     const cached: CachedNodeTelemetry = {
       ...prev, nodeId: id, updatedAtMs: time, lastError: null, lastErrorAtMs: null,
-      overview: data, sharing: data.sharingSummary ?? prev?.sharing,
+      overview: keepMembers ? { ...data, memberLive: prev.overview?.memberLive } : data,
+      sharing: keepMembers ? prev.sharing : data.sharingSummary,
+      memberSampledAtMs: keepMembers ? prev.memberSampledAtMs : data.memberLive ? time : null,
       samples: appendSample(prev?.samples ?? [], data, time),
       storageHealth: data.storageHealth ?? current.storageHealth,
     }
@@ -142,6 +146,13 @@ export class NodeFrameStore {
       })
       this.publish({ ...this.snapshot, updatedAtMs: time, nodes: { ...this.snapshot.nodes, [id]: cached } })
     })
+  }
+  invalidateMembers(id: string) {
+    const prev = this.get(id).cached
+    if (!prev?.memberSampledAtMs && !prev?.sharing) return
+    const cached = { ...prev, memberSampledAtMs: null, sharing: null }
+    this.update(id, { cached })
+    this.publish({ ...this.snapshot, nodes: { ...this.snapshot.nodes, [id]: cached } })
   }
   private failed(id: string, message: string) {
     const current = this.get(id)
@@ -223,10 +234,16 @@ export class NodeFrameStore {
     }
   }
 
-  async link(id: string) {
+  async links(ids: string[], stopped = () => false) {
+    for (let index = 0; index < ids.length && !stopped(); index += limits.maxConcurrency) {
+      await Promise.all(ids.slice(index, index + limits.maxConcurrency).map((id) => this.link(id, true)))
+    }
+  }
+
+  async link(id: string, includeTcp?: boolean) {
     const token = this.ticket(id, "link")
     try {
-      const link = await api.getLocalLinkLatency({ nodeId: id })
+      const link = await api.getLocalLinkLatency({ nodeId: id, includeTcp })
       if (token.valid() && link.nodeId === id) this.update(id, { localLinkLatency: link })
     } catch {
       if (token.valid()) this.update(id, { localLinkLatency: undefined })

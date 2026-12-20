@@ -1,12 +1,10 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react"
 import {
   Activity,
   ArrowRight,
   ArrowUpRight,
   Cable,
   Check,
-  ChevronRight,
-  Clock3,
   Cpu,
   Database,
   Gauge,
@@ -20,7 +18,6 @@ import {
   Rocket,
   Router,
   Server,
-  ShieldAlert,
   ShieldCheck,
   Signal,
   SlidersHorizontal,
@@ -32,13 +29,10 @@ import {
 import {
   GlassButton,
   GlassCard,
-  GlassDrawer,
   GlassEmptyState,
-  GlassModal,
   GlassNoticeBanner,
   GlassPill,
   GlassProbeChart,
-  GlassProgressBar,
   GlassRingCard,
   GlassSegmented,
   GlassTelemetryChart,
@@ -46,18 +40,18 @@ import {
   gapReasonLabel,
   type Tone,
 } from "../components/glass"
-import { LocalCachePanel } from "../components/LocalCachePanel"
-import { FleetLive, LinkPill, StorageBadge } from "../components/MonitorStatus"
-import { MemberRow } from "../components/members"
+import { ProbePanel } from "../components/ProbePanel"
+import { WireGuardPanel } from "../components/WireGuardPanel"
+import { LinkPill } from "../components/MonitorStatus"
+import { MemberList, MemberSummary } from "../components/members"
 import { AgentDeployModal, FloatingDeployPill, GlassProbeTargetDrawer } from "../components/ProbeOverlays"
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp, useOverview, useResource } from "../context/AppContext"
-import { useNodeFrame, useTelemetryCache } from "../context/nodeFrameStore"
+import { useNodeFrame } from "../context/nodeFrameStore"
 import { api } from "../services/api"
 import type {
   Carrier,
   DeployJob,
-  HopLatency,
   IpCheckResult,
   JsonValue,
   ManagedNode,
@@ -67,7 +61,6 @@ import type {
   WindowId,
 } from "../types/ipc"
 import {
-  clampPct,
   errorMessage,
   formatBytes,
   formatRate,
@@ -77,11 +70,13 @@ import {
   metrics,
   rttTone,
 } from "../utils/format"
-import { buildMemberModels } from "../utils/members"
-import { summarizeNodeRisk } from "../utils/sharing"
+import { useMemberAudit } from "../hooks/useMemberAudit"
+import { isProbeNode } from "../utils/probePresentation"
+import { totalTraffic } from "../utils/overviewTraffic"
+import { FleetOverview } from "../components/FleetOverview"
 import "./overview.css"
 
-type OverviewMode = "detail" | "probe" | "fleet"
+type OverviewMode = "detail" | "probe" | "fleet" | "mesh"
 
 const WINDOW_LABELS: Record<WindowId, string> = {
   "15m": "实时",
@@ -100,20 +95,6 @@ const label = (value: JsonValue | undefined) =>
 const percentText = (value: number) => Number(value.toFixed(1)) + "%"
 const enabledText = (value: JsonValue | undefined) => (value == null ? "未知" : value ? "已开启" : "未开启")
 
-function totalTraffic(data: Overview, node: ManagedNode, exits?: NatExits) {
-  const month = record(data.network.monthlyBilled)
-  const billed = typeof month.rxBytes === "number" && typeof month.txBytes === "number"
-  const rx = numeric(month.rxBytes) ?? data.network.rxBytes
-  const tx = numeric(month.txBytes) ?? data.network.txBytes
-  const outbound = (data.trafficBillingMode || node.trafficBillingMode) === "unidirectional"
-  const used = exits?.usedBytes ?? (outbound ? tx : rx + tx)
-  const quota = exits?.totalBytes || (data.monthlyQuotaGB ?? node.monthlyQuotaGb) * 1024 ** 3
-  return {
-    title: billed || exits?.usedBytes != null ? "本月流量" : "网卡累计",
-    percent: quota ? (used / quota) * 100 : undefined,
-    caption: formatBytes(used) + (quota ? " / " + formatBytes(quota) : " · 未设配额"),
-  }
-}
 
 function health(value?: number, traffic = false): { status: string; tone: Tone } {
   if (value == null) return { status: "暂无数据", tone: "neutral" }
@@ -173,27 +154,22 @@ function Indicators({ data, node, exits }: { data: Overview; node: ManagedNode; 
   )
 }
 
-function MembersPreview({ data, node }: { data: Overview; node: ManagedNode }) {
-  const { config, openAudit } = useApp()
-  const audit = useResource(() => api.fetchAudit({ nodeId: node.id }), [node.id], { enabled: Boolean(node.host) })
-  const models = useMemo(() => buildMemberModels(audit.data, config, node.id), [audit.data, config, node.id])
-  const preview = models.slice(0, 3)
-  const risk = summarizeNodeRisk(audit.data?.sharingSummary ?? data.sharingSummary)
+function MembersPreview({ node }: { node: ManagedNode }) {
+  const { openAudit } = useApp()
+  const audit = useMemberAudit(node.host ? node.id : "")
+  const { members, summary, history } = audit
 
   return (
     <GlassCard className="stack">
       <div className="toolbar between">
-        <h2 className="row">
-          <Users size={18} />
-          成员在线与防共用
-          <GlassPill tone={risk.tone} pulse={risk.pulse} dot={!risk.pulse}>
-            {risk.tone === "danger" && <ShieldAlert size={12} />}
-            {risk.label}
-          </GlassPill>
-        </h2>
+        <div className="row member-summary">
+          <h2 className="row"><Users size={18} />成员在线</h2>
+          {audit.data && <MemberSummary summary={summary}
+            onAlert={(m) => openAudit({ inspect: m.name, tab: "ips" })} />}
+          <span className="member-sub">{audit.status}</span>
+        </div>
         <GlassButton variant="ghost" onClick={() => openAudit({ section: "members" })}>
-          {models.length > 0 ? `全部 ${models.length} 位成员` : "流量审计"}
-          <ArrowUpRight size={15} />
+          流量审计 <ArrowUpRight size={15} />
         </GlassButton>
       </div>
       {node.topologyRole === "landing" && (
@@ -202,389 +178,19 @@ function MembersPreview({ data, node }: { data: Overview; node: ManagedNode }) {
         </p>
       )}
       {audit.error && <GlassNoticeBanner message={audit.error} onRetry={audit.reload} />}
-      {preview.length > 0 ? (
-        <div className="member-list">
-          {preview.map((member) => (
-            <MemberRow
-              key={member.name}
-              density="compact"
-              member={member}
-              onSelect={(m) => openAudit({ inspect: m.name, tab: m.risk.isRedAnchor ? "ips" : "overview" })}
-            />
-          ))}
-        </div>
+      {members.length > 0 ? (
+        <MemberList key={node.id} members={members} mode="compact" history={history.members}
+          onSelect={(m) => openAudit({ inspect: m.name, tab: m.risk.isRedAnchor ? "ips" : "overview" })} />
       ) : (
         !audit.error && (
-          <GlassEmptyState
-            title={
-              audit.loading ? "正在读取成员" : audit.data?.enabled === false ? "连接审计未开启" : "暂无成员活动"
-            }
-            icon={Users}
-          />
+          <GlassEmptyState title={audit.loading ? "正在读取成员" : audit.data?.enabled === false
+            ? "连接审计未开启" : "暂无成员活动"} icon={Users} />
         )
       )}
     </GlassCard>
   )
 }
 
-function HopProbeModal({ onClose }: { onClose: () => void }) {
-  const { nodes, node } = useApp()
-  const { busy, run } = useAction()
-  const [fromId, setFromId] = useState(
-    node && (node.isPrimary || node.nodeRole === "vps")
-      ? node.id
-      : (nodes.find((candidate) => candidate.isPrimary || candidate.nodeRole === "vps")?.id ?? nodes[0]?.id ?? ""),
-  )
-  const [toId, setToId] = useState(nodes.find((candidate) => candidate.id !== fromId)?.id ?? "")
-  const [hop, setHop] = useState<HopLatency>()
-
-  async function probe() {
-    setHop(undefined)
-    await run("hop", async () => {
-      const result = await api.probeTcpHop({ fromNodeId: fromId, toNodeId: toId })
-      setHop(result)
-      if (!result.ok) throw new Error(result.error || "TCP 链路探测失败")
-      return result
-    })
-  }
-
-  return (
-    <GlassModal title="双机 TCP 链路探测" onClose={onClose}>
-      <div className="stack">
-        <p className="muted">从源节点向目标节点服务端口发起三次 TCP 握手测速，评估前置到落地的中转延迟与丢包。</p>
-        <div className="form-grid">
-          <label>
-            发起节点
-            <select value={fromId} onChange={(e) => setFromId(e.target.value)} disabled={!!busy}>
-              {nodes.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name} ({item.host || "未设主机"})
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            目标节点
-            <select value={toId} onChange={(e) => setToId(e.target.value)} disabled={!!busy}>
-              {nodes.map((item) => (
-                <option key={item.id} value={item.id}>
-                  {item.name} ({item.host || "未设主机"})
-                </option>
-              ))}
-            </select>
-          </label>
-        </div>
-        <div className="row between">
-          <span className="muted">
-            {fromId === toId ? "请选择两台不同节点进行链路探测" : "探测仅发起轻量化 TCP 握手，不产生额外流量"}
-          </span>
-          <GlassButton
-            variant="primary"
-            loading={busy === "hop"}
-            disabled={!fromId || !toId || fromId === toId || !!busy}
-            onClick={() => void probe()}
-          >
-            <Radar size={15} />
-            开始探测
-          </GlassButton>
-        </div>
-        {hop && (
-          <div className="subcard stack hop-result">
-            <div className="row between">
-              <span className="mono">
-                {hop.host}:{hop.port}
-              </span>
-              <div className="row">
-                <GlassPill tone={rttTone(hop.avgMs)}>平均 {formatRtt(hop.avgMs)}</GlassPill>
-                <GlassPill tone={hop.lossPct > 0 ? "warn" : "good"}>丢包 {hop.lossPct}%</GlassPill>
-              </div>
-            </div>
-            {hop.samplesMs.length > 0 && (
-              <div className="hop-samples">
-                {hop.samplesMs.map((ms, idx) => (
-                  <span key={idx} className="mono">
-                    #{idx + 1} {ms == null ? "超时" : `${Math.round(ms)} ms`}
-                  </span>
-                ))}
-              </div>
-            )}
-            {hop.error && <p className="fleet-err">{hop.error}</p>}
-          </div>
-        )}
-      </div>
-    </GlassModal>
-  )
-}
-
-const FleetRow = memo(function FleetRow({ item, busy }: { item: ManagedNode; busy: boolean }) {
-  const { frameStore, selectNode, openAudit, setOverviewMode, automatic, monitoring } = useApp()
-  const frame = useNodeFrame(frameStore, item.id)
-  const { cached } = frame
-  const ov = cached?.overview
-  const active = ov?.singbox?.active ?? ov?.service?.status === "active"
-  const rtt = ov?.rpcMs ?? ov?.sshLatencyMs ?? ov?.rttMs
-  const m = ov ? metrics(ov) : undefined
-  const traffic = ov ? totalTraffic(ov, item) : undefined
-  const risk = summarizeNodeRisk(cached?.sharing ?? ov?.sharingSummary)
-  const pill = frame.pill ?? cached?.probeSummary ?? null
-  const [checking, setChecking] = useState(false)
-  async function scanOne() {
-    setChecking(true)
-    try {
-      await frameStore.poll(item.id, false, true)
-    } finally {
-      setChecking(false)
-    }
-  }
-  const hasErr = Boolean(cached?.lastError)
-  const statusTone: Tone = hasErr ? "danger" : !ov ? "neutral" : active ? "good" : "warn"
-  const statusText = hasErr
-    ? frame.failures >= uiConfig.monitoring.retrySec.length ? "重连中" : "连接失败"
-    : !ov
-      ? "尚未检测"
-      : active
-        ? "sing-box 运行中"
-        : "sing-box 未运行"
-  return (
-    <GlassCard
-      key={item.id}
-      className="fleet-row row-hit"
-      data-risk={risk.tone === "danger" ? "high" : undefined}
-    >
-      <div className="fleet-col-main">
-        <button
-          type="button"
-          className="row row-hit-btn fleet-primary-hit"
-          onClick={() => {
-            selectNode(item.id)
-            setOverviewMode("detail")
-          }}
-        >
-          <Server size={16} />
-          <strong className="truncate" title={item.name}>
-            {item.name}
-          </strong>
-          <GlassPill>{item.isPrimary ? "主 VPS" : item.nodeRole.toUpperCase()}</GlassPill>
-        </button>
-        <p className="muted truncate">
-          {item.host || "未配置主机"}
-          {item.providerName ? ` · ${item.providerName}` : ""}
-        </p>
-        {cached?.lastError && (
-          <p className="fleet-err truncate" title={cached.lastError}>
-            上次错误：{cached.lastError}
-          </p>
-        )}
-      </div>
-
-      <div className="fleet-col-metric">
-        <GlassPill tone={statusTone} pulse={!hasErr && Boolean(active)} dot={hasErr || !active}>
-          {statusText}
-        </GlassPill>
-        <span className="muted row fleet-age">
-          <Clock3 size={12} />
-          {cached?.updatedAtMs
-            ? `${formatRelativeAge(cached.updatedAtMs)} (${formatTime(cached.updatedAtMs)})`
-            : "暂无快照"}
-        </span>
-      </div>
-
-      <div className="fleet-col-probe row-hit-top">
-        <GlassTriCarrierPill
-          pill={pill}
-          compact
-          onClick={() => {
-            selectNode(item.id)
-            setOverviewMode("probe")
-          }}
-        />
-        <span className="muted truncate">
-          {m
-            ? `CPU ${m.cpu != null ? percentText(m.cpu) : "—"} · 内存 ${m.mem != null ? percentText(m.mem) : "—"} · 采集 ${formatRtt(rtt)}`
-            : "等待指标"}
-        </span>
-      </div>
-
-      <div className="fleet-col-traffic">
-        <div className="row between">
-          <span className="muted">{traffic?.title ?? "流量配额"}</span>
-          <b className={(traffic?.percent ?? 0) > 100 ? "fleet-over-quota" : undefined}>
-            {traffic?.percent != null
-              ? traffic.percent > 100
-                ? `已超额 · ${percentText(traffic.percent)}`
-                : percentText(traffic.percent)
-              : "—"}
-          </b>
-        </div>
-        <GlassProgressBar
-          size="hair"
-          value={clampPct(traffic?.percent ?? 0)}
-          tone={(traffic?.percent ?? 0) >= uiConfig.thresholds.trafficWarnPct ? "warn" : "accent"}
-        />
-        <span className="muted truncate">{traffic?.caption ?? "未检测"}</span>
-      </div>
-
-      <div className="fleet-col-members">
-        <button
-          type="button"
-          className="fleet-risk-btn row-hit-top"
-          onClick={() =>
-            openAudit(
-              risk.firstUser
-                ? { inspect: risk.firstUser, section: "members", tab: "ips" }
-                : { section: "members" },
-              item.id,
-            )
-          }
-        >
-          <GlassPill tone={risk.tone} pulse={risk.pulse} dot={!risk.pulse}>
-            {risk.tone === "danger" && <ShieldAlert size={12} />}
-            {risk.label}
-          </GlassPill>
-        </button>
-        <StorageBadge health={frame.storageHealth} manage={() => openAudit({ section: "maintenance" }, item.id)} />
-      </div>
-
-      <FleetLive samples={cached?.samples ?? []} overview={ov} paused={!automatic || hasErr}
-        sparkline={monitoring.fleetSparklineEnabled} />
-
-      <div className="fleet-col-actions row row-hit-top">
-        <GlassButton
-          variant="ghost"
-          loading={checking}
-          disabled={!item.host || !!busy || checking}
-          onClick={() => void scanOne()}
-        >
-          <RefreshCw size={14} />
-          检测
-        </GlassButton>
-        <span className="member-chevron" aria-hidden="true">
-          <ChevronRight size={16} />
-        </span>
-      </div>
-    </GlassCard>
-  )
-})
-
-function FleetOverview({
-  onOpenDeploy,
-  onRefreshFleetProbes,
-}: {
-  onOpenDeploy: (nodeIds?: string[]) => void
-  onRefreshFleetProbes: () => Promise<void>
-}) {
-  const { nodes, frameStore, navigate, monitoring, setMonitoring, automatic, idleInterval, activeInterval } = useApp()
-  const [cacheOpen, setCacheOpen] = useState(false)
-  const running = automatic && monitoring.backgroundEnabled
-  const monitored = nodes.filter((item) => item.host).length
-  const telemetryCache = useTelemetryCache(frameStore)
-  const { busy, run } = useAction()
-  const [showHopModal, setShowHopModal] = useState(false)
-  async function scanAll() {
-    await run("scan-all", async () => {
-      await Promise.all([frameStore.scan(nodes.map((item) => item.id)), onRefreshFleetProbes()])
-      await frameStore.reload()
-    }, "全部节点检测与三网摘要已更新")
-  }
-
-  const rows = nodes.map((item) => {
-    const cached = telemetryCache.nodes[item.id]
-    const ov = cached?.overview
-    const risk = summarizeNodeRisk(cached?.sharing ?? ov?.sharingSummary)
-    const pill = frameStore.get(item.id).pill ?? cached?.probeSummary
-    return { item, cached, ov, risk, pill }
-  })
-  const onlineNodes = rows.filter((r) => r.ov && !r.cached?.lastError).length
-  const riskNodes = rows.filter((r) => r.risk.tone === "danger").length
-  const storageAlertNodes = rows.filter(
-    (r) =>
-      r.cached?.storageHealth &&
-      ["low_disk_guard", "stale", "near_limit"].includes(r.cached.storageHealth.guardStatus),
-  ).length
-  const upgradableIds = rows
-    .filter((r) => Boolean(r.item.host) && (r.pill?.caps.status !== "ready" || r.pill.caps.updateAvailable))
-    .map((r) => r.item.id)
-
-  return (
-    <div className="stack fleet-view" style={{ "--spark-hover": uiConfig.monitoring.sparklineHoverMs + "ms" } as React.CSSProperties}>
-      <GlassCard className="toolbar between fleet-summary">
-        <div className="row fleet-pills">
-          <GlassPill tone="accent">共 {nodes.length} 台托管节点</GlassPill>
-          <GlassPill tone={onlineNodes ? "good" : "neutral"} dot>
-            {onlineNodes} 台已有快照
-          </GlassPill>
-          {riskNodes > 0 && (
-            <GlassPill tone="danger" dot>
-              <ShieldAlert size={12} />
-              {riskNodes} 台存在疑似共用
-            </GlassPill>
-          )}
-          {storageAlertNodes > 0 && (
-            <GlassPill tone="warn" dot>
-              {storageAlertNodes} 台存储需关注
-            </GlassPill>
-          )}
-          <button type="button" className="fleet-cache-meta" onClick={() => {
-            setCacheOpen(true)
-            void frameStore.reload().catch(() => undefined)
-          }}>
-            <GlassPill><Database size={13} /> 本机缓存 {formatBytes(telemetryCache.cacheBytes)}</GlassPill>
-          </button>
-          <button type="button" className="monitor-switch" role="switch" aria-checked={monitoring.backgroundEnabled}
-            disabled={busy !== null}
-            title={automatic ? "当前节点每 " + activeInterval + " 秒完整采集，其他节点每 " + idleInterval + " 秒轻量采集。关闭后仅在全部节点页轻采。" : "手动模式或窗口隐藏时暂停轮询"}
-            onClick={() => void run("monitor", () => setMonitoring({ backgroundEnabled: !monitoring.backgroundEnabled }))}>
-            <GlassPill tone={running ? "good" : "neutral"} pulse={running} dot={!running}>
-              {running ? "多节点监测中 · 每 " + idleInterval + " 秒 · " + monitored + " 台" : "多节点监测已暂停"}
-            </GlassPill>
-          </button>
-        </div>
-        <div className="row fleet-actions">
-          {nodes.some((n) => Boolean(n.host)) && (
-            <GlassButton
-              variant={upgradableIds.length > 0 ? "pill" : "ghost"}
-              disabled={!!busy}
-              onClick={() => onOpenDeploy(upgradableIds.length ? upgradableIds : undefined)}
-            >
-              <Rocket size={14} />
-              {upgradableIds.length > 0 ? `升级 v3 探针守护 (${upgradableIds.length})` : "v3 探针守护管理"}
-            </GlassButton>
-          )}
-          {nodes.length >= 2 && (
-            <GlassButton variant="ghost" onClick={() => setShowHopModal(true)}>
-              <ArrowRight size={14} />
-              链路探测
-            </GlassButton>
-          )}
-          <GlassButton variant="primary" loading={busy === "scan-all"} disabled={!!busy} onClick={() => void scanAll()}>
-            <RefreshCw size={15} />
-            立刻全部检测
-          </GlassButton>
-        </div>
-      </GlassCard>
-
-      {rows.length ? (
-        <div className="stack fleet-list">
-          {nodes.map((item) => <FleetRow key={item.id} item={item} busy={Boolean(busy)} />)}
-        </div>
-      ) : (
-        <GlassEmptyState
-          icon={Server}
-          title="尚未添加托管节点"
-          description="前往资产管理添加机器，即可在此一屏巡检所有节点状态与三网质量。"
-        >
-          <GlassButton variant="primary" onClick={() => navigate("assets")}>
-            管理机器
-          </GlassButton>
-        </GlassEmptyState>
-      )}
-      <GlassDrawer open={cacheOpen} title="本机缓存" mode="modal" onClose={() => setCacheOpen(false)}>
-        <LocalCachePanel />
-      </GlassDrawer>
-      {showHopModal && <HopProbeModal onClose={() => setShowHopModal(false)} />}
-    </div>
-  )
-}
 
 function Exits({ node, resource }: { node: ManagedNode; resource: ReturnType<typeof useResource<NatExits>> }) {
   const { data, error, loading, reload, setData } = resource
@@ -793,6 +399,7 @@ function IpReport({ result }: { result: IpCheckResult }) {
 
 export default function OverviewView() {
   const {
+    config,
     node,
     nodes,
     frameStore,
@@ -810,12 +417,14 @@ export default function OverviewView() {
     constants,
     openEditor,
   } = useApp()
+  const probeEnabled = Boolean(node && isProbeNode(config.probePolicy, node.id))
+  const probeNodes = nodes.filter((item) => isProbeNode(config.probePolicy, item.id))
   const { data, error, loading, reload } = useOverview()
   const frame = useNodeFrame(frameStore, node?.id)
   const { telemetryTick } = frame
   const [clock, setClock] = useState(Date.now)
   useEffect(() => {
-    if (!automatic || mode === "fleet") return
+    if (!automatic || mode === "fleet" || mode === "mesh") return
     const timer = window.setInterval(() => setClock(Date.now()), activeInterval * 1000)
     return () => window.clearInterval(timer)
   }, [automatic, activeInterval, mode])
@@ -830,7 +439,7 @@ export default function OverviewView() {
   const [windowId, setWindowId] = useState<WindowId>("15m")
   const [ip, setIp] = useState<{ nodeId: string; result: IpCheckResult }>()
   const stitchedFrame = frame.telemetry[windowId]?.frame
-  const probeFrame = frame.probe[windowId]?.frame
+  const probeFrame = probeEnabled ? frame.probe[windowId]?.frame : undefined
   const syncingHistory = frame.syncing?.includes("telemetry" + windowId)
   const syncingProbe = frame.syncing?.includes("probe" + windowId)
   const [probeFocus, setProbeFocus] = useState<Carrier | null>(null)
@@ -869,19 +478,20 @@ export default function OverviewView() {
     setProbeFocus(null)
     setTargetDrawerOpen(false)
     probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
-  }, [node?.id])
+  }, [node?.id, probeEnabled])
 
-  const probeIds = [node?.host ? node.id : "", ...monitoredIds].filter(Boolean)
+  const probeIds = [node?.host ? node.id : "", ...monitoredIds]
+    .filter((id) => Boolean(id) && isProbeNode(config.probePolicy, id))
   const probeIdsKey = JSON.stringify(probeIds)
   const refreshFleetProbes = useCallback(async (syncNow = true) => {
-    if (windowVisible) await frameStore.fleet(probeIds, syncNow ? "sync" : "cacheOnly")
+    if (windowVisible && probeIds.length) await frameStore.fleet(probeIds, syncNow ? "sync" : "cacheOnly")
   }, [frameStore, probeIdsKey, windowVisible])
 
   useEffect(() => {
     if (!windowVisible) return
     const timer = window.setTimeout(() => {
-      if (mode === "probe" && node?.host) {
-        void frameStore.fleet([node.id], "sync")
+      if (mode === "probe") {
+        if (probeEnabled && node?.host) void frameStore.fleet([node.id], "sync")
       } else {
         void refreshFleetProbes(automatic && mode === "fleet")
       }
@@ -890,15 +500,18 @@ export default function OverviewView() {
       void refreshFleetProbes(true)
     }, uiConfig.monitoring.probeSyncMs) : undefined
     return () => { window.clearTimeout(timer); window.clearInterval(interval) }
-  }, [refreshFleetProbes, automatic, mode, windowVisible, frameStore, node?.id, node?.host])
+  }, [refreshFleetProbes, automatic, mode, windowVisible, frameStore, node?.id, node?.host, probeEnabled])
 
   const syncStitchedHistory = useCallback((id: string, win: WindowId, request: "cacheOnly" | "sync") =>
     frameStore.history(id, win, "telemetry", request, plotWidthRef.current), [frameStore])
   const syncProbeHistory = useCallback((id: string, win: WindowId, request: "cacheOnly" | "sync") =>
-    frameStore.history(id, win, "probe", request, probePlotWidthRef.current), [frameStore])
+    isProbeNode(config.probePolicy, id)
+      ? frameStore.history(id, win, "probe", request, probePlotWidthRef.current)
+      : Promise.resolve(), [frameStore, config.probePolicy])
 
   useEffect(() => {
-    if (!node?.host || !windowVisible || mode === "fleet" || frame.awaitingFirstSample) return
+    if (!node?.host || !windowVisible || mode === "fleet" || mode === "mesh" || frame.awaitingFirstSample) return
+    if (mode === "probe" && !probeEnabled) return
     const id = node.id
     const kind = mode === "probe" ? "probe" : "telemetry"
     const refresh = mode === "probe" ? syncProbeHistory : syncStitchedHistory
@@ -913,32 +526,33 @@ export default function OverviewView() {
     }, uiConfig.monitoring.switchDebounceMs)
     return () => window.clearTimeout(timer)
   }, [node?.id, node?.host, mode, windowId, frame.awaitingFirstSample, automatic, windowVisible, frameStore,
-      syncStitchedHistory, syncProbeHistory])
+      syncStitchedHistory, syncProbeHistory, probeEnabled])
 
   useEffect(() => {
-    if (!node?.host || mode === "fleet" || !windowVisible || frame.awaitingFirstSample) return
+    if (!node?.host || mode === "fleet" || mode === "mesh" || !windowVisible || frame.awaitingFirstSample) return
     const id = node.id
-    if (!telemetryTick && !frame.localLinkLatency) return
-    const timer = window.setTimeout(() => void frameStore.link(id), uiConfig.monitoring.switchDebounceMs)
-    const interval = automatic ? window.setInterval(() => void frameStore.link(id), uiConfig.monitoring.remoteSyncMs) : undefined
+    if (mode === "detail" && !telemetryTick && !frame.localLinkLatency) return
+    const timer = window.setTimeout(() => void frameStore.link(id, mode === "probe" ? true : undefined), uiConfig.monitoring.switchDebounceMs)
+    const interval = automatic ? window.setInterval(() => void frameStore.link(id, mode === "probe" ? true : undefined), uiConfig.monitoring.remoteSyncMs) : undefined
     return () => { window.clearTimeout(timer); window.clearInterval(interval) }
   }, [node?.id, node?.host, mode, frameStore, automatic, windowVisible, frame.awaitingFirstSample, Boolean(telemetryTick)])
 
   useEffect(() => {
-    if (!telemetryTick || !node?.host || !windowVisible || mode === "fleet" || frame.awaitingFirstSample) return
+    if (!telemetryTick || !node?.host || !windowVisible || mode === "fleet" || mode === "mesh" || frame.awaitingFirstSample) return
     const id = node.id
     const current = frameStore.get(id)
     if (mode === "detail") {
       const age = Date.now() - (current.telemetry[windowId]?.syncedAt ?? 0)
       if (!current.syncing?.includes("telemetry" + windowId)) void syncStitchedHistory(id, windowId, automatic && age >= uiConfig.monitoring.remoteSyncMs ? "sync" : "cacheOnly")
-    } else if (automatic && !current.syncing?.includes("probe" + windowId) && Date.now() - (current.probe[windowId]?.syncedAt ?? 0) >= uiConfig.monitoring.probeSyncMs) {
+    } else if (probeEnabled && automatic && !current.syncing?.includes("probe" + windowId) && Date.now() - (current.probe[windowId]?.syncedAt ?? 0) >= uiConfig.monitoring.probeSyncMs) {
       void syncProbeHistory(id, windowId, "sync")
     }
-  }, [telemetryTick, node?.id, windowId, mode, windowVisible, automatic, frameStore, syncProbeHistory, syncStitchedHistory])
+  }, [telemetryTick, node?.id, windowId, mode, windowVisible, automatic, frameStore, syncProbeHistory, syncStitchedHistory, probeEnabled])
 
   const scheduleProbeFollowup = useCallback(
     (targetNodeId: string, win: WindowId) => {
       probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
+      if (!isProbeNode(config.probePolicy, targetNodeId)) return
       probeFollowupTimersRef.current = [2500, 6500].map((delay) =>
         window.setTimeout(() => {
           void syncProbeHistory(targetNodeId, win, "sync")
@@ -946,7 +560,7 @@ export default function OverviewView() {
         }, delay),
       )
     },
-    [syncProbeHistory, refreshFleetProbes],
+    [syncProbeHistory, refreshFleetProbes, config.probePolicy],
   )
 
   useEffect(
@@ -964,14 +578,17 @@ export default function OverviewView() {
   const handleProbePlotWidth = useCallback((width: number) => {
     const changed = Math.abs(width - probePlotWidthRef.current) >= 24
     probePlotWidthRef.current = width
-    if (changed && node) void frameStore.history(node.id, windowId, "probe", "reproject", width)
-  }, [node?.id, windowId, frameStore])
+    if (changed && node && probeEnabled) void frameStore.history(node.id, windowId, "probe", "reproject", width)
+  }, [node?.id, windowId, frameStore, probeEnabled])
 
   const openDeployModal = useCallback((ids?: string[]) => {
-    setDeployInitialIds(ids)
+    const eligibleIds = nodes.filter((item) => item.host && isProbeNode(config.probePolicy, item.id)).map((item) => item.id)
+    const selectedIds = ids ? ids.filter((id) => eligibleIds.includes(id)) : eligibleIds
+    if (!selectedIds.length) return
+    setDeployInitialIds(selectedIds)
     setDeployMinimized(false)
     setDeployOpen(true)
-  }, [])
+  }, [nodes, config.probePolicy])
 
   const windowOptions = useMemo(
     () =>
@@ -984,9 +601,9 @@ export default function OverviewView() {
     [constants.telemetryWindows],
   )
 
-  const nodePill = frame.pill ?? frame.cached?.probeSummary ?? null
+  const nodePill = probeEnabled ? frame.pill ?? frame.cached?.probeSummary ?? null : null
   const nodeCaps = nodePill?.caps ?? frame.cached?.agentCaps ?? null
-  const nodeNeedsV3 = Boolean(node?.host) && nodeCaps != null && nodeCaps.status !== "ready"
+  const nodeNeedsV3 = probeEnabled && Boolean(node?.host) && nodeCaps != null && nodeCaps.status !== "ready"
 
   const liveMetrics = useMemo(() => (data ? metrics(data) : null), [data])
 
@@ -1057,7 +674,7 @@ export default function OverviewView() {
     return samples.every((s) => s!.rttAvg == null && ["timeout", "refused", "unreachable", "dnsError"].includes(s!.state))
   }, [probeFrame, probeHasSamples])
 
-  if (!node?.host && mode !== "fleet")
+  if (!node?.host && mode !== "fleet" && mode !== "mesh")
     return (
       <div ref={container} className="stack overview">
         <div className="toolbar between">
@@ -1069,6 +686,7 @@ export default function OverviewView() {
               { value: "detail", label: "单节点详情" },
               { value: "probe", label: "三网探针" },
               { value: "fleet", label: "全部节点一览" },
+              { value: "mesh", label: uiConfig.mesh.title },
             ]}
           />
         </div>
@@ -1122,6 +740,7 @@ export default function OverviewView() {
                 </>
               ),
             },
+            { value: "mesh", label: <><Network size={14} />{uiConfig.mesh.title}</> },
           ]}
         />
 
@@ -1155,7 +774,7 @@ export default function OverviewView() {
           </div>
         )}
 
-        {mode === "probe" && node && (
+        {mode === "probe" && node && probeEnabled && (
           <div className="toolbar quick-actions">
             <GlassButton
               variant={nodeNeedsV3 ? "primary" : "ghost"}
@@ -1180,118 +799,131 @@ export default function OverviewView() {
         )}
       </div>
 
-      {mode === "fleet" ? (
+      {mode === "mesh" ? <WireGuardPanel /> : mode === "fleet" ? (
         <FleetOverview
           onOpenDeploy={openDeployModal}
           onRefreshFleetProbes={() => refreshFleetProbes(true)}
         />
+      ) : mode === "probe" && node && !probeEnabled ? (
+        <GlassCard>
+          <GlassEmptyState
+            icon={Radar}
+            title="此节点不参与三网探测"
+            description="请切换到线路机查看回程。主机流量与系统指标可在单节点详情查看。"
+          >
+            <GlassButton onClick={() => setMode("detail")}>查看单节点详情</GlassButton>
+          </GlassEmptyState>
+        </GlassCard>
       ) : mode === "probe" && node ? (
-        <div className={interrupted ? "stack probe-tab stale-chart" : "stack probe-tab"}>
-          {nodeCaps?.status === "ready" && nodeCaps.updateAvailable && (
-            <GlassNoticeBanner
-              tone="warn"
-              message="检测到该节点仍运行旧版 v3 守护（可能导致周期重启与抖动无法计算），建议一键原地升级"
-              actionLabel="一键升级"
-              onRetry={() => openDeployModal([node.id])}
-            />
-          )}
-          <div className="toolbar between history-toolbar">
-            <div className="row">
-              <GlassSegmented<WindowId>
-                aria-label="三网探针时间窗"
-                value={windowId}
-                onChange={setWindowId}
-                options={windowOptions}
+        <ProbePanel node={node} windowId={windowId} onWindowChange={setWindowId}>
+          <div className={interrupted ? "stack probe-tab stale-chart" : "stack probe-tab"}>
+            {nodeCaps?.status === "ready" && nodeCaps.updateAvailable && (
+              <GlassNoticeBanner
+                tone="warn"
+                message="检测到该节点仍运行旧版 v3 守护（可能导致周期重启与抖动无法计算），建议一键原地升级"
+                actionLabel="一键升级"
+                onRetry={() => openDeployModal([node.id])}
               />
-              {staleBadge}
-              {syncingProbe && !probeFrame ? (
-                <GlassPill tone="neutral">读取三网历史…</GlassPill>
-              ) : probeFrame ? (
-                <GlassPill tone={probeFrame.stale ? "warn" : "good"}>
-                  {probeFrame.source === "demo"
-                    ? "v3 演示三网数据"
-                    : probeFrame.stale
-                      ? "展示本机缓存"
-                      : `三网探针 · 覆盖 ${Math.round(probeFrame.coveragePct ?? 0)}%`}
-                </GlassPill>
-              ) : null}
+            )}
+            <div className="toolbar between history-toolbar">
+              <div className="row">
+                <GlassSegmented<WindowId>
+                  aria-label="三网探针时间窗"
+                  value={windowId}
+                  onChange={setWindowId}
+                  options={windowOptions}
+                />
+                {staleBadge}
+                {syncingProbe && !probeFrame ? (
+                  <GlassPill tone="neutral">读取三网历史…</GlassPill>
+                ) : probeFrame ? (
+                  <GlassPill tone={probeFrame.stale ? "warn" : "good"}>
+                    {probeFrame.source === "demo"
+                      ? "v3 演示三网数据"
+                      : probeFrame.stale
+                        ? "展示本机缓存"
+                        : `三网探针 · 覆盖 ${Math.round(probeFrame.coveragePct ?? 0)}%`}
+                  </GlassPill>
+                ) : null}
+              </div>
+              <LinkPill link={frame.localLinkLatency} name={node.name} />
+              {nodeCaps && (
+                <span className="muted probe-caps-meta">
+                  守护状态：{nodeCaps.status === "ready" ? "v3 运行中" : nodeCaps.status === "legacy" ? "v2 兼容（待升 v3）" : "未安装 v3"}
+                  {nodeCaps.supervisor && nodeCaps.supervisor !== "none" ? ` · ${nodeCaps.supervisor}` : ""}
+                </span>
+              )}
             </div>
-            <LinkPill link={frame.localLinkLatency} name={node.name} />
-            {nodeCaps && (
-              <span className="muted probe-caps-meta">
-                守护状态：{nodeCaps.status === "ready" ? "v3 运行中" : nodeCaps.status === "legacy" ? "v2 兼容（待升 v3）" : "未安装 v3"}
-                {nodeCaps.supervisor && nodeCaps.supervisor !== "none" ? ` · ${nodeCaps.supervisor}` : ""}
-              </span>
+
+            {storageHealth && (
+              <GlassCard className="toolbar between probe-storage-strip">
+                <span className="row probe-storage-items">
+                  <Database size={14} /> v3 探针存储 {formatBytes(storageHealth.v3ProbeBytes)}
+                  <span>保留 {storageHealth.retentionDays} 天</span>
+                  <span>最近写入 {storageHealth.v3ProbeLastWriteSec
+                    ? formatRelativeAge(storageHealth.v3ProbeLastWriteSec * 1000)
+                    : storageHealth.lastWriteAgeSec != null ? storageHealth.lastWriteAgeSec + " 秒前" : "—"}</span>
+                  {probeFrame?.storage && <span>本月探针流量 {formatBytes(probeFrame.storage.budget.usedBytes)} / {formatBytes(probeFrame.storage.budget.limitBytes)}</span>}
+                </span>
+                <GlassButton variant="ghost" onClick={() => openAudit({ section: "maintenance" }, node.id)}>
+                  管理 <ArrowRight size={14} />
+                </GlassButton>
+              </GlassCard>
+            )}
+            {probeAllUnreachable && (
+              <GlassNoticeBanner
+                tone="warn"
+                message="当前三网探针目标全部不可达（可能为目标端禁 Ping、防火墙拦截或端口未开放），建议切换目标并运行 3 秒对比测速。"
+                actionLabel="目标设置与测速"
+                onRetry={() => setTargetDrawerOpen(true)}
+              />
+            )}
+
+            {frame.awaitingFirstSample ? <WaitingChart automatic={automatic} /> : !probeHasSamples && nodeNeedsV3 ? (
+              <GlassCard>
+                <GlassEmptyState
+                  icon={Radar}
+                  title={nodeCaps?.status === "legacy" ? "升级 v3 独立守护以启用三网质量探针" : "尚未部署 v3 遥测与三网探针守护"}
+                  description="v3 守护独立于 sing-box 与成员账本运行，30 秒无缝采集 CPU/内存/吞吐/内核 TCP 重传，并自动控制月探针流量 < 20 MB、VPS 硬盘占用 ≤ 4 MiB。"
+                >
+                  <div className="row">
+                    <GlassButton variant="primary" onClick={() => openDeployModal([node.id])}>
+                      <Rocket size={15} />
+                      一键经 SSH 原子部署 v3 守护
+                    </GlassButton>
+                    <GlassButton onClick={() => setTargetDrawerOpen(true)}>
+                      <SlidersHorizontal size={15} />
+                      预先编辑三网目标
+                    </GlassButton>
+                  </div>
+                </GlassEmptyState>
+              </GlassCard>
+            ) : probeFrame && (probeHasSamples || nodeCaps?.status === "ready") ? (
+              <>
+                <GlassProbeChart
+                  frame={probeFrame}
+                  focus={probeFocus}
+                  onFocusChange={setProbeFocus}
+                  onOpenTargets={() => setTargetDrawerOpen(true)}
+                  onPlotWidthChange={handleProbePlotWidth}
+                />
+              </>
+            ) : (
+              <GlassCard>
+                <GlassEmptyState
+                  icon={Radar}
+                  title={syncingProbe ? "正在读取三网质量探针数据…" : "v3 探针已就绪，等待首轮采样（≤ 60s）"}
+                  description="你可以直接打开目标抽屉运行 3 秒即时对比测速，或稍后刷新。"
+                >
+                  <GlassButton variant="primary" onClick={() => setTargetDrawerOpen(true)}>
+                    <SlidersHorizontal size={15} />
+                    打开目标设置与 3 秒测速
+                  </GlassButton>
+                </GlassEmptyState>
+              </GlassCard>
             )}
           </div>
-
-          {storageHealth && (
-            <GlassCard className="toolbar between probe-storage-strip">
-              <span className="row probe-storage-items">
-                <Database size={14} /> v3 探针存储 {formatBytes(storageHealth.v3ProbeBytes)}
-                <span>保留 {storageHealth.retentionDays} 天</span>
-                <span>最近写入 {storageHealth.v3ProbeLastWriteSec
-                  ? formatRelativeAge(storageHealth.v3ProbeLastWriteSec * 1000)
-                  : storageHealth.lastWriteAgeSec != null ? storageHealth.lastWriteAgeSec + " 秒前" : "—"}</span>
-                {probeFrame?.storage && <span>本月探针流量 {formatBytes(probeFrame.storage.budget.usedBytes)} / {formatBytes(probeFrame.storage.budget.limitBytes)}</span>}
-              </span>
-              <GlassButton variant="ghost" onClick={() => openAudit({ section: "maintenance" }, node.id)}>
-                管理 <ArrowRight size={14} />
-              </GlassButton>
-            </GlassCard>
-          )}
-          {probeAllUnreachable && (
-            <GlassNoticeBanner
-              tone="warn"
-              message="当前三网探针目标全部不可达（可能为目标端禁 Ping、防火墙拦截或端口未开放），建议切换目标并运行 3 秒对比测速。"
-              actionLabel="目标设置与测速"
-              onRetry={() => setTargetDrawerOpen(true)}
-            />
-          )}
-
-          {frame.awaitingFirstSample ? <WaitingChart automatic={automatic} /> : !probeHasSamples && nodeNeedsV3 ? (
-            <GlassCard>
-              <GlassEmptyState
-                icon={Radar}
-                title={nodeCaps?.status === "legacy" ? "升级 v3 独立守护以启用三网质量探针" : "尚未部署 v3 遥测与三网探针守护"}
-                description="v3 守护独立于 sing-box 与成员账本运行，30 秒无缝采集 CPU/内存/吞吐/内核 TCP 重传，并自动控制月探针流量 < 20 MB、VPS 硬盘占用 ≤ 4 MiB。"
-              >
-                <div className="row">
-                  <GlassButton variant="primary" onClick={() => openDeployModal([node.id])}>
-                    <Rocket size={15} />
-                    一键经 SSH 原子部署 v3 守护
-                  </GlassButton>
-                  <GlassButton onClick={() => setTargetDrawerOpen(true)}>
-                    <SlidersHorizontal size={15} />
-                    预先编辑三网目标
-                  </GlassButton>
-                </div>
-              </GlassEmptyState>
-            </GlassCard>
-          ) : probeFrame && (probeHasSamples || nodeCaps?.status === "ready") ? (
-            <>
-              <GlassProbeChart
-                frame={probeFrame}
-                focus={probeFocus}
-                onFocusChange={setProbeFocus}
-                onPlotWidthChange={handleProbePlotWidth}
-              />
-            </>
-          ) : (
-            <GlassCard>
-              <GlassEmptyState
-                icon={Radar}
-                title={syncingProbe ? "正在读取三网质量探针数据…" : "v3 探针已就绪，等待首轮采样（≤ 60s）"}
-                description="你可以直接打开目标抽屉运行 3 秒即时对比测速，或稍后刷新。"
-              >
-                <GlassButton variant="primary" onClick={() => setTargetDrawerOpen(true)}>
-                  <SlidersHorizontal size={15} />
-                  打开目标设置与 3 秒测速
-                </GlassButton>
-              </GlassEmptyState>
-            </GlassCard>
-          )}
-        </div>
+        </ProbePanel>
       ) : (
         node && (
           <>
@@ -1334,7 +966,7 @@ export default function OverviewView() {
                     {staleBadge}
                   </div>
                   <div className="row history-toolbar-right">
-                    <GlassTriCarrierPill pill={nodePill} compact onClick={() => setMode("probe")} />
+                    {probeEnabled && <GlassTriCarrierPill pill={nodePill} compact onClick={() => setMode("probe")} />}
                     {nodeNeedsV3 && (
                       <GlassButton variant="ghost" onClick={() => openDeployModal([node.id])}>
                         <Rocket size={14} />
@@ -1384,7 +1016,7 @@ export default function OverviewView() {
                     onPlotWidthChange={handleTelemetryPlotWidth}
                   />
                 </div>
-                <MembersPreview data={data} node={node} />
+                <MembersPreview node={node} />
               </>
             ) : (
               (loading || !error) && (
@@ -1399,7 +1031,7 @@ export default function OverviewView() {
         )
       )}
 
-      {node && (
+      {node && probeEnabled && (
         <GlassProbeTargetDrawer
           key={node.id}
           open={targetDrawerOpen}
@@ -1417,7 +1049,7 @@ export default function OverviewView() {
 
       <AgentDeployModal
         open={deployOpen && !deployMinimized}
-        nodes={nodes}
+        nodes={probeNodes}
         initialNodeIds={deployInitialIds}
         activeJob={deployJob}
         onJobChange={setDeployJob}

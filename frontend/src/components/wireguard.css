@@ -1,0 +1,59 @@
+.mesh-nodes,
+.mesh-checks {
+  display: grid;
+  gap: var(--gap);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--mesh-card-min)), 1fr));
+  align-items: start;
+}
+.mesh-panel,
+.mesh-node,
+.mesh-interface,
+.mesh-check,
+.mesh-peer dd {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.mesh-panel .row {
+  flex-wrap: wrap;
+}
+.mesh-panel h2,
+.mesh-panel h3 {
+  font-size: var(--fs-title);
+}
+.mesh-meta,
+.mesh-peer dl,
+.mesh-check small {
+  color: var(--muted);
+  font-size: var(--fs-sm);
+}
+.mesh-interface {
+  padding: var(--gap);
+  border: 1px solid var(--line);
+  background: var(--accent-soft);
+  border-radius: var(--mesh-radius);
+}
+.mesh-peer dl {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: calc(var(--gap) / 3) var(--gap);
+  margin: calc(var(--gap) / 2) 0 0;
+}
+.mesh-peer dd {
+  margin: 0;
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.mesh-checks {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, var(--mesh-check-min)), 1fr));
+  align-items: stretch;
+}
+.mesh-check {
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: calc(var(--gap) / 2);
+  padding: var(--gap);
+  font-size: var(--fs-sm);
+  border-radius: var(--mesh-radius);
+  background: var(--track);
+}

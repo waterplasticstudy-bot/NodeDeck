@@ -81,6 +81,43 @@
   min-width: 0;
   font-size: 12px;
 }
+.assets-machine-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--fs-title);
+}
+.assets-machine-details {
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  font-size: var(--fs-sm);
+}
+.assets-machine-details p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.assets-machine-specs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin: 0;
+}
+.assets-machine-specs dt {
+  margin-bottom: 2px;
+  color: var(--muted);
+  font-size: var(--fs-caption);
+}
+.assets-machine-specs dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.assets-machine-network {
+  display: grid;
+  gap: 5px;
+  overflow-wrap: anywhere;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
 :root[data-layout="compact"] .assets-accounts {
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }

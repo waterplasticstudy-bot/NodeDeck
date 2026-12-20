@@ -82,6 +82,17 @@ pub const SUBSCRIPTION_FETCH_TIMEOUT_MS: u64 = 12_000;
 pub const SUBSCRIPTION_USER_AGENT: &str = "clash-verge/v2.0.0";
 pub const HOP_PROBE_SAMPLE_COUNT: u8 = 3;
 pub const HOP_PROBE_TIMEOUT_MS: u64 = 12_000;
+/// Interactive diagnostics only. Remote trace runs at most two queries per hop.
+pub const TRACE_HOPS: usize = 24;
+pub const TRACE_WAIT_MS: u64 = 1_000;
+pub const TRACE_RPC_TIMEOUT_MS: u64 = 58_000;
+pub const TRACE_DEFAULT_EGRESS: &str = "eth0";
+pub const MESH_RPC_TIMEOUT_MS: u64 = 25_000;
+pub const WG_EXPECTED_MTU: u32 = 1320;
+pub const WG_DF_PAYLOAD: u32 = WG_EXPECTED_MTU - 28;
+/// Local sanitized telemetry limits, included in the shared 4 MiB budget.
+pub const HEALTH_EVENT_LIMIT: usize = 180;
+pub const DIRECT_HISTORY_LIMIT: usize = 60;
 
 /// PTY 终端背压与帧合并参数（防止高吞吐输出阻塞 UI 或内存膨胀）
 pub const PTY_CHANNEL_CAPACITY: usize = 128;
@@ -151,7 +162,9 @@ pub const SUPPORTED_INBOUND_PROTOS: &[&str] = &[
 pub const TLS_INBOUND_PROTOS: &[&str] = &["hysteria2", "tuic", "anytls", "trojan", "vmess"];
 pub const SS2022_DEFAULT_METHOD: &str = "2022-blake3-aes-128-gcm";
 pub const TOPOLOGY_ROLES: &[&str] = &["", "front", "landing", "standalone"];
-pub const TRAFFIC_BILLING_MODES: &[&str] = &["", "bidirectional", "unidirectional"];
+pub const TRAFFIC_BILLING_MODES: &[&str] = &["", "bidirectional", "unidirectional", "max_direction"];
+/// Non-sensitive provider inventory kept in flattened configuration extras.
+pub const ASSET_DETAILS_KEY: &str = "assetDetails";
 
 /// 从零搭建向导与官方安装源常量
 pub const ACME_DATA_DIR: &str = "/var/lib/sing-box/acme";
@@ -611,6 +624,8 @@ pub const MEMBER_SHARING_MAX_TRUSTED_CIDRS: usize = 32;
 
 /// v3 独立遥测守护与三网探针协议版本、存储上限及窗口网格（全仓与远端同源）。
 pub const REMOTE_TELEMETRY_SCHEMA_VERSION: u32 = 3;
+/// Linux IFNAMSIZ excludes one terminating NUL byte from usable names.
+pub const PROBE_INTERFACE_MAX_BYTES: usize = 15;
 /// v3 受管目录 `/var/lib/nodedeck/` 总字节硬上限（4 MiB，包含账本、热/温/冷时序与元数据预留）。
 pub const REMOTE_V3_MAX_BYTES: u64 = 4 * 1024 * 1024;
 /// v3 独立系统采样守护默认周期（秒），对齐 15 分钟 30 秒实时桶。
@@ -622,6 +637,8 @@ pub const TELEMETRY_PLOT_MIN_POINTS: usize = 48;
 pub const TELEMETRY_PLOT_MAX_POINTS: usize = 240;
 
 /// 三网主动探针月流量预算与默认发包周期（十进制 20,000,000 B / 31 天硬上限）。
+/// Equal-width recent-history cells used by probe and fleet heat strips.
+pub const PROBE_HEAT_SLOT_COUNT: usize = 20;
 pub const PROBE_MONTHLY_BUDGET_BYTES: u64 = 20_000_000;
 pub const PROBE_ACTIVE_BUDGET_CAP_BYTES: u64 = 18_900_000;
 pub const PROBE_STEADY_BUDGET_BYTES: u64 = 17_200_000;

@@ -1,0 +1,53 @@
+.fleet-view { min-width: 0; }
+.fleet-nodes { display: grid; gap: var(--page-gap); min-width: 0; }
+.fleet-nodes-cards {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, max(var(--fleet-card-min), calc(50% - var(--fleet-card-gap)))), 1fr));
+}
+.fleet-node { display: grid; min-width: 0; gap: var(--fleet-card-gap); position: relative; }
+.fleet-node-head { display: grid; min-width: 0; gap: var(--fleet-panel-gap); }
+.fleet-node-name { display: flex; align-items: flex-start; gap: var(--fleet-panel-gap); min-width: 0; text-align: left; }
+.fleet-flag { flex-shrink: 0; font-size: var(--fleet-header-icon); line-height: 1; }
+.fleet-node-name > strong { font-size: var(--fs-title); overflow-wrap: anywhere; white-space: normal; }
+.fleet-node-tags { flex-wrap: wrap; color: var(--muted); font-size: var(--fs-caption); min-width: 0; }
+.fleet-node-tags > span { overflow-wrap: anywhere; }
+.fleet-node-address { font-family: var(--mono); font-size: var(--fs-sm); overflow-wrap: anywhere; }
+.fleet-node-health { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fleet-panel-gap); min-width: 0; }
+.fleet-node-health .glass-pill { max-width: 100%; white-space: normal; }
+.fleet-node-resources { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--fleet-card-gap); }
+.fleet-resource { min-width: 0; display: grid; gap: var(--fleet-panel-gap); font-size: var(--fs-sm); }
+.fleet-resource > .row { gap: var(--fleet-panel-gap); }
+.fleet-resource small { overflow-wrap: anywhere; }
+.fleet-node-network { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--fleet-card-gap); align-items: center; min-width: 0; }
+.fleet-node .fleet-live { width: auto; display: flex; align-items: flex-start; min-width: 0; }
+.fleet-node .fleet-rates { flex-wrap: wrap; justify-content: flex-start; white-space: normal; }
+.fleet-node .fleet-peak { max-width: min(var(--drawer-width), 100%); white-space: normal; }
+.fleet-node .fleet-live .glass-sparkline { display: block; max-width: 100%; }
+.fleet-node-probes { min-width: 0; }
+.fleet-heat-action { display: grid; gap: var(--fleet-panel-gap); text-align: left; min-width: 0; width: 100%; border-radius: var(--control-radius); }
+.fleet-peer-summary { display: flex; flex-wrap: wrap; gap: var(--fleet-panel-gap); font-size: var(--fs-sm); }
+.fleet-peer-summary > strong { width: 100%; }
+.fleet-node-links, .fleet-node-footer { display: flex; flex-wrap: wrap; gap: var(--fleet-panel-gap); align-items: center; min-width: 0; }
+.fleet-node-footer { color: var(--muted); font-size: var(--fs-caption); }
+.fleet-node-footer .glass-btn { margin-inline-start: auto; }
+.fleet-nodes-list .fleet-node {
+  grid-template-columns: minmax(var(--fleet-name-min), 1.3fr) minmax(var(--fleet-status-min), 1fr) minmax(var(--fleet-list-probe-min), 1.6fr) minmax(var(--fleet-status-min), 1fr);
+  align-items: center;
+}
+.fleet-nodes-list .fleet-node-head { grid-column: 1; grid-row: 1; }
+.fleet-nodes-list .fleet-node-health { grid-column: 2; grid-row: 1; }
+.fleet-nodes-list .fleet-node-resources { display: none; }
+.fleet-nodes-list .fleet-node-probes { grid-column: 3; grid-row: 1 / span 2; }
+.fleet-nodes-list .fleet-node-network { grid-column: 4; grid-row: 1 / span 2; grid-template-columns: minmax(0, 1fr); }
+.fleet-nodes-list .fleet-node-links { grid-column: 2; grid-row: 2; }
+.fleet-nodes-list .fleet-node-footer { grid-column: 1; grid-row: 2; }
+.fleet-node[data-risk="high"] { border-color: var(--danger); }
+.fleet-events { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--fleet-card-gap); }
+.fleet-events > li { padding-block: var(--fleet-panel-gap); border-block-start: 1px solid var(--line); overflow-wrap: anywhere; }
+.fleet-events time { margin-inline-start: var(--fleet-panel-gap); color: var(--muted); font-size: var(--fs-caption); }
+.fleet-events p { margin-block-end: 0; }
+:root[data-layout="compact"] .fleet-nodes-list .fleet-node,
+:root[data-layout="mobile"] .fleet-nodes-list .fleet-node { grid-template-columns: minmax(0, 1fr); }
+:root[data-layout="compact"] .fleet-nodes-list .fleet-node > *,
+:root[data-layout="mobile"] .fleet-nodes-list .fleet-node > * { grid-column: 1; grid-row: auto; }
+:root[data-layout="mobile"] .fleet-summary .fleet-pills { flex-wrap: wrap; overflow: visible; }
+:root[data-layout="mobile"] .fleet-node-network { grid-template-columns: minmax(0, 1fr); }

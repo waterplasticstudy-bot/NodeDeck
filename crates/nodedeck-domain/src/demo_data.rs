@@ -163,6 +163,8 @@ pub fn demo_probe_policy() -> ProbePolicy {
         preset: "triDefault".into(),
         primary: None,
         cadence_mode: ProbeCadenceMode::Budget20m,
+        dual_protocol: false,
+        comparison_targets: Tri::default(),
         baseline_rtt_ms: PROBE_DEFAULT_BASELINE_RTT_MS,
         catalog: vec![
             mk("demo_ct", Carrier::Ct, "电信演示探测点", "华东 CT", "192.0.2.101"),
@@ -175,6 +177,8 @@ pub fn demo_probe_policy() -> ProbePolicy {
             cm: Some("demo_cm".into()),
         },
         overrides: std::collections::BTreeMap::new(),
+        egress_interfaces: std::collections::BTreeMap::new(),
+        probe_node_ids: None,
         approved_endpoints: Vec::new(),
         extra: std::collections::BTreeMap::new(),
     }
@@ -412,16 +416,9 @@ pub fn demo_raw_probes(
     let seed: u64 = node_id.bytes().fold(29u64, |a, b| a.wrapping_mul(37).wrapping_add(u64::from(b)));
 
     let effective = crate::probe_policy::resolve_effective_targets(policy, node_id);
-    let step_ms = if spec.bucket_ms <= 60_000 {
-        30_000u64
-    } else if spec.bucket_ms <= 300_000 {
-        60_000u64
-    } else if spec.bucket_ms <= 900_000 {
-        180_000u64
-    } else {
-        600_000u64
-    };
-
+    let comparison = crate::probe_policy::resolve_comparison_targets(policy, node_id);
+    // All supported cadences are whole multiples of a telemetry slot, even on 7d.
+    let step_ms = crate::constants::TELEMETRY_SLOT_MS;
     let mut attempts = Vec::new();
     let mut kernels = Vec::new();
     let start_with_pre = spec.start_ms.saturating_sub(step_ms);
@@ -439,49 +436,54 @@ pub fn demo_raw_probes(
             (Carrier::Cu, if is_main { 138.0 } else { 146.0 }, 2.6),
             (Carrier::Cm, if is_main { 165.0 } else { 174.0 }, 6.8),
         ] {
-            let Some(target) = effective.get(carrier) else {
-                continue;
-            };
-            let ver = compute_target_version(target);
-            let is_ct_peak_loss = is_main
-                && carrier == Carrier::Ct
-                && (0.46..=0.78).contains(&rel)
-                && seq.is_multiple_of(2);
-            let is_cm_single_drop = is_main && carrier == Carrier::Cm && seq == (total_steps * 4 / 5);
-            let (outcome, rtt_us) = if is_ct_peak_loss || is_cm_single_drop {
-                (AttemptOutcome::Timeout, None)
-            } else {
-                let peak_bump = if carrier == Carrier::Ct && (0.58..=0.82).contains(&rel) {
-                    24.0 * (((rel - 0.58) / 0.24) * std::f64::consts::PI).sin().max(0.0)
-                } else if carrier == Carrier::Cm && rel >= 0.70 {
-                    11.0 * (((rel - 0.70) / 0.30).min(1.0) * std::f64::consts::FRAC_PI_2).sin()
+            for target in [effective.get(carrier), comparison.get(carrier)].into_iter().flatten() {
+                let interval_ms = crate::probe_policy::effective_interval_ms(target, policy.cadence_mode);
+                if !t.is_multiple_of(interval_ms) {
+                    continue;
+                }
+                let round = t / interval_ms;
+                let ver = compute_target_version(target);
+                let is_ct_peak_loss = is_main
+                    && carrier == Carrier::Ct
+                    && (0.46..=0.78).contains(&rel)
+                    && round.is_multiple_of(2);
+                let is_cm_single_drop = is_main && carrier == Carrier::Cm
+                    && round == (spec.start_ms + spec.window_ms * 4 / 5) / interval_ms;
+                let (outcome, rtt_us) = if is_ct_peak_loss || is_cm_single_drop {
+                    (AttemptOutcome::Timeout, None)
                 } else {
-                    0.0
+                    let peak_bump = if carrier == Carrier::Ct && (0.58..=0.82).contains(&rel) {
+                        24.0 * (((rel - 0.58) / 0.24) * std::f64::consts::PI).sin().max(0.0)
+                    } else if carrier == Carrier::Cm && rel >= 0.70 {
+                        11.0 * (((rel - 0.70) / 0.30).min(1.0) * std::f64::consts::FRAC_PI_2).sin()
+                    } else {
+                        0.0
+                    };
+                    let rtt = (base_ms
+                        + peak_bump
+                        + phase.sin() * jitter_amp
+                        + (phase * 1.7).cos() * (jitter_amp * 0.55))
+                        .max(12.0);
+                    (AttemptOutcome::Ok, Some((rtt * 1000.0).round() as u64))
                 };
-                let rtt = (base_ms
-                    + peak_bump
-                    + phase.sin() * jitter_amp
-                    + (phase * 1.7).cos() * (jitter_amp * 0.55))
-                    .max(12.0);
-                (AttemptOutcome::Ok, Some((rtt * 1000.0).round() as u64))
-            };
 
-            attempts.push(ProbeAttempt {
-                carrier_seq: None,
-                session_epoch: None,
-                carrier,
-                t_ms: t,
-                seq,
-                outcome,
-                rtt_us,
-                target_version: ver,
-                endpoint_epoch: "ep-demo-1".into(),
-                effective_proto: target.proto,
-                family: if target.host.contains(':') { "v6" } else { "v4" }.into(),
-                interval_ms: step_ms,
-                precision_ms: Some(0.1),
-                is_trial: false,
-            });
+                attempts.push(ProbeAttempt {
+                    carrier_seq: Some(round),
+                    session_epoch: Some("demo".into()),
+                    carrier,
+                    t_ms: t,
+                    seq,
+                    outcome,
+                    rtt_us,
+                    target_version: ver,
+                    endpoint_epoch: "ep-demo-1".into(),
+                    effective_proto: target.proto,
+                    family: if target.host.contains(':') { "v6" } else { "v4" }.into(),
+                    interval_ms,
+                    precision_ms: Some(0.1),
+                    is_trial: false,
+                });
+            }
         }
 
         // Linux 内核 TCP 重传（常态 0.12%，在 40%–45% 区间出现 3.5% 重传尖峰且三网健康，展示精准解耦）

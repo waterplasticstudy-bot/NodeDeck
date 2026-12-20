@@ -11,7 +11,7 @@ use nodedeck_core::service::{
 };
 use nodedeck_core::ssh_client::SshTarget;
 use nodedeck_core::telemetry_store::{
-    now_ms, CachedNodeTelemetry, TelemetryCacheSnapshot, TelemetrySample,
+    now_ms, HealthEvent, HealthEventKind, CachedNodeTelemetry, TelemetryCacheSnapshot, TelemetrySample,
 };
 use nodedeck_core::terminal::{PtyEvent, PtySessionInfo};
 use nodedeck_core::tunnel::TunnelInfo;
@@ -59,6 +59,7 @@ use std::sync::LazyLock;
 use uuid::Uuid;
 
 mod operations;
+mod diagnostics;
 
 static MEMBER_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(MEMBER_NAME_PATTERN).expect("valid member name pattern"));
@@ -122,6 +123,7 @@ pub struct DemoState {
     sub_generation: u64,
     cache_generation: u64,
     overview_epochs: HashMap<String, u64>,
+    health_events: Vec<HealthEvent>,
 }
 
 impl Default for DemoState {
@@ -147,6 +149,10 @@ impl Default for DemoState {
             sub_generation: 0,
             cache_generation: 0,
             overview_epochs: HashMap::new(),
+            health_events: [HealthEventKind::Recovered, HealthEventKind::Offline, HealthEventKind::Loss]
+                .into_iter().enumerate().map(|(index, kind)| HealthEvent {
+                    node_id: MAIN_VPS_NODE_ID.into(), at_ms: now_ms().saturating_sub(60_000 * (index as u64 + 1)), kind,
+                }).collect(),
         }
     }
 }
@@ -322,6 +328,8 @@ impl DemoState {
         Ok(LocalLinkLatency {
             node_id: node_id.into(),
             ssh_rtt_ms: Some(DEMO_LATENCY_MS as f64),
+            direct_bypass_verified: include_tcp.unwrap_or(self.config.monitoring.tcp_handshake_probe),
+            direct_note: None,
             tcp_handshake_ms: include_tcp
                 .unwrap_or(self.config.monitoring.tcp_handshake_probe)
                 .then_some(DEMO_LATENCY_MS as f64 + 2.0),
@@ -413,6 +421,19 @@ impl DemoState {
         overview["monotonicSec"] = json!(now_ms() as f64 / 1000.0);
         overview["serverTimeSec"] = json!(now_ms() as f64 / 1000.0);
         overview["cpuSource"] = json!("jiffies");
+        if !node_id.starts_with("nat_") {
+            overview["wgRttMs"] = json!(if node_id == MAIN_VPS_NODE_ID { 18.4 } else { 21.7 });
+        }
+        if node.audit["enabled"] == false {
+            overview["memberLive"] = Value::Null;
+        } else {
+            overview["memberLive"] = json!({
+                "uploadTotal": node.audit["uploadTotal"],
+                "downloadTotal": node.audit["downloadTotal"],
+                "totalConnections": node.audit["totalActiveConnections"],
+                "members": node.audit["userSummary"],
+            });
+        }
         if let Some(members) = overview.get("memberLive").and_then(|ml| ml.get("members")) {
             let relays = extract_relay_ips(&self.config, node_id);
             let assessed = assess_all_members_sharing_with_context(
@@ -477,6 +498,7 @@ impl DemoState {
                     node_id: info.id.clone(),
                     updated_at_ms: now.saturating_sub(15_000),
                     audit_updated_at_ms: Some(now.saturating_sub(15_000)),
+                    member_sampled_at_ms: sharing.as_ref().map(|_| now.saturating_sub(15_000)),
                     last_error: None,
                     last_error_at_ms: None,
                     storage_health: ov.get("storageHealth").cloned(),
@@ -485,6 +507,7 @@ impl DemoState {
                     overview: Some(ov),
                     sharing,
                     samples,
+                    ..Default::default()
                 },
             );
         }
@@ -494,6 +517,7 @@ impl DemoState {
             updated_at_ms: now,
             cache_bytes: 0,
             nodes: nodes_map,
+            health_events: self.health_events.clone(),
         };
         snapshot.cache_bytes = if snapshot.nodes.is_empty() {
             0
@@ -514,6 +538,7 @@ impl DemoState {
             self.node_info(id)?;
         }
         self.cache_generation += 1;
+        self.health_events.retain(|event| target.is_some_and(|id| event.node_id != id));
         self.telemetry_frames
             .retain(|_, frame| target.is_some_and(|id| frame.meta.node_id != id));
         self.probe_frames
@@ -1080,7 +1105,7 @@ impl DemoState {
             &attempts,
             &kernels,
             &spec,
-            self.config.probe_policy.baseline_rtt_ms,
+            &self.config.probe_policy,
             &query.node_id,
             &binding_id,
             &query.request_id,
@@ -1127,7 +1152,7 @@ impl DemoState {
                 &attempts,
                 &kernels,
                 &spec,
-                self.config.probe_policy.baseline_rtt_ms,
+                &self.config.probe_policy,
                 &nid,
                 &binding_id,
                 "demo-fleet",
@@ -1161,6 +1186,9 @@ impl DemoState {
             None
         };
         Ok(TargetSnapshot {
+            estimated_monthly_bytes: nodedeck_domain::probe_policy::estimate_policy_monthly_probe_bytes(
+                &self.config.probe_policy, node_id,
+            ),
             node_id: node_id.to_string(),
             policy: self.config.probe_policy.clone(),
             effective,
@@ -1242,7 +1270,7 @@ impl DemoState {
             &base_att,
             &base_k,
             &baseline_spec,
-            self.config.probe_policy.baseline_rtt_ms,
+            &self.config.probe_policy,
             &req.node_id,
             &req.binding_id,
             "demo-base",
@@ -1484,6 +1512,13 @@ impl DemoState {
 
 fn rebuild_demo_user_summary(snapshot: &mut Value) {
     let mut summary: serde_json::Map<String, Value> = serde_json::Map::new();
+    if let Some(users) = snapshot["configuredUsers"].as_array() {
+        for name in users.iter().filter_map(Value::as_str) {
+            summary.insert(name.into(), json!({
+                "activeConnections": 0, "upload": 0, "download": 0, "sourceIPs": [], "suspiciousHosts": []
+            }));
+        }
+    }
     let mut total = 0usize;
     if let Some(rows) = snapshot["connections"].as_array() {
         total = rows.len();

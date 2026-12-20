@@ -1,0 +1,32 @@
+.glass-segmented-bar,
+.heat-slots {
+  display: grid;
+  grid-template-columns: repeat(var(--matrix-count), minmax(0, 1fr));
+  gap: var(--matrix-gap);
+  min-width: 0;
+}
+.glass-segmented-bar > i,
+.heat-slots > i {
+  display: block;
+  height: var(--matrix-slot-height);
+  min-width: 0;
+  border-radius: var(--matrix-slot-radius);
+  background: var(--matrix-empty);
+}
+[data-heat="good"] { --heat: var(--matrix-good); }
+[data-heat="yellow"] { --heat: var(--matrix-yellow); }
+[data-heat="orange"] { --heat: var(--matrix-orange); }
+[data-heat="danger"] { --heat: var(--matrix-danger); }
+.glass-segmented-bar > i[data-heat],
+.heat-slots > i[data-heat] { background: var(--heat, var(--matrix-empty)); }
+.glass-probe-heat {
+  display: grid;
+  grid-template-columns: var(--matrix-label-width) minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--matrix-column-gap);
+  min-width: 0;
+  font-size: var(--fs-caption);
+}
+.heat-carrier { font-weight: 650; overflow-wrap: anywhere; }
+.heat-metric { min-width: 0; display: grid; gap: var(--matrix-gap); }
+.heat-metric > span { font-variant-numeric: tabular-nums; color: var(--muted); }

@@ -39,6 +39,11 @@ if not os.path.isfile(f"{SINGBOX_DIR}/config.json") and os.path.isfile("/usr/loc
 CONFIG_PATH = f"{SINGBOX_DIR}/config.json"        # sing-box 主配置文件
 DISABLED_USERS_PATH = f"{SINGBOX_DIR}/disabled_users.json"  # 已暂停成员归档文件
 BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
+WG_LATENCY_MAX_AGE_SEC = 300                 # Low-frequency private tunnel sample freshness.
+ROUTE_MAX_HOPS = 24                           # One interactive trace, two packets per hop.
+ROUTE_TIMEOUT_SEC = 54
+WG_DF_PAYLOAD = 1292
+WG_PRIVATE_CIDRS = tuple(ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"))
 MAX_BACKUP_KEEP = 10                             # 自动滚动保留的备份份数
 MAX_BACKUP_VIEW = 12                             # 前端界面展示的最近备份条数
 SECURITY_CACHE_TTL_SEC = 300                      # 安全体检（UFW/fail2ban/last）缓存秒数
@@ -74,6 +79,7 @@ CERT_DIR = "/etc/sing-box/certs"
 ACME_DATA_DIR = "/var/lib/sing-box/acme"
 DEFAULT_WS_PATH = "/nodedeck"
 DOMAIN_PATTERN = r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+PROBE_INTERFACE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
 CONFIG_LOCK_DEPTH = 0                         # 单线程 RPC 的可重入配置事务锁，与 POSIX 路径一致
 LEDGER_DIR = "/var/lib/nodedeck"                 # 持久化成员流量账本目录
 LEDGER_JSON_PATH = "/var/lib/nodedeck/traffic_ledger.json"  # 持久化流量账本文件
@@ -123,10 +129,12 @@ SUSPICIOUS_LOCATION_RE = re.compile(
 )
 
 _CPU_LOCK = threading.Lock()
+_VNSTAT_LOCK = threading.Lock()
 _MAINTENANCE_LOCK = threading.Lock()
 AGENT_EPOCH = uuid.uuid4().hex
 CPU_HISTORY_TTL_SEC = 90
 STORAGE_CACHE_TTL_SEC = 30
+VNSTAT_CACHE_TTL_SEC = 120
 CONTROL_TIMEOUT_SEC = 1.2
 V3_MAX_BYTES = 4 * 1024 * 1024
 
@@ -242,87 +250,124 @@ def get_sb_ver():
     return STATE["sb_ver"]
 
 
-def get_wg_tunnel_info():
-    """只读采集本机 WireGuard 接口与 Peer 运行摘要（绝不读取或回传私钥）。"""
+def _wg_fields(interface, field):
+    output, _, rc = run_cmd(["wg", "show", interface, field], timeout=3)
+    if rc:
+        return None
+    return output
+
+
+def _wg_interfaces():
     if not shutil.which("wg"):
-        return None
-    out, _, rc = run_cmd(["wg", "show", "all", "dump"], timeout=3)
-    if rc != 0 or not out:
-        return None
+        return []
+    # `wg show interfaces` is the documented interface inventory form.
+    output, _, rc = run_cmd(["wg", "show", "interfaces"], timeout=3)
+    if rc:
+        return []
+    return [name for name in output.split() if PROBE_INTERFACE_PATTERN.fullmatch(name)]
+
+
+def get_wg_tunnel_info(light=False):
+    """Query only public WG fields. Secret-bearing dump output is never requested."""
     now_sec = int(time.time())
-    ifaces = {}
-    order = []
-    for raw in out.splitlines():
-        cols = raw.split("\t")
-        if len(cols) == 5:
-            # iface, private_key(丢弃), public_key, listen_port, fwmark
-            name = cols[0].strip()
-            if not name:
+    interfaces = []
+    for name in _wg_interfaces():
+        if light:
+            # A background poll needs only the interface and peer handshake ages.
+            handshakes = _wg_fields(name, "latest-handshakes")
+            if handshakes is None:
                 continue
-            try:
-                listen_port = int(cols[3]) if cols[3].isdigit() else 0
-            except Exception:
-                listen_port = 0
-            ifaces[name] = {
-                "name": name,
-                "listenPort": listen_port,
-                "peers": [],
-            }
-            order.append(name)
-        elif len(cols) >= 9:
-            # iface, peer_pub, psk(丢弃), endpoint, allowed_ips, latest_handshake, rx, tx, keepalive
-            name = cols[0].strip()
-            if name not in ifaces:
-                continue
-            endpoint = "" if cols[3] in ("", "(none)") else cols[3].strip()
-            ep_host, ep_port = "", 0
-            if endpoint:
-                m = re.match(r"^\[?([^\]\s]+)\]?:(\d+)$", endpoint)
-                if m:
-                    ep_host, ep_port = m.group(1), int(m.group(2))
-            allowed_ips = [x.strip() for x in cols[4].split(",") if x.strip()]
-            hs = int(cols[5]) if cols[5].isdigit() else 0
-            rx = int(cols[6]) if cols[6].isdigit() else 0
-            tx = int(cols[7]) if cols[7].isdigit() else 0
-            ifaces[name]["peers"].append(
-                {
-                    "publicKeyPrefix": cols[1][:8],
-                    "endpoint": endpoint,
-                    "endpointHost": ep_host,
-                    "endpointPort": ep_port,
-                    "allowedIps": allowed_ips,
-                    "latestHandshake": hs,
-                    "handshakeAgeSec": max(0, now_sec - hs) if hs > 0 else None,
-                    "rxBytes": rx,
-                    "txBytes": tx,
-                }
-            )
-    if not order:
+            peers = []
+            for line in handshakes.splitlines():
+                columns = line.split()
+                if len(columns) == 2 and columns[1].isdigit():
+                    timestamp = int(columns[1])
+                    peers.append({"latestHandshake": timestamp,
+                                  "handshakeAgeSec": max(0, now_sec - timestamp) if timestamp else None})
+            interfaces.append({"name": name, "peers": peers})
+            continue
+        fields = {}
+        failed = False
+        for field in ("public-key", "listen-port", "endpoints", "allowed-ips", "latest-handshakes", "transfer"):
+            output = _wg_fields(name, field)
+            if output is None:
+                failed = True
+                break
+            fields[field] = output
+        if failed:
+            continue
+        peers = {}
+        for field in ("endpoints", "allowed-ips", "latest-handshakes", "transfer"):
+            for line in fields[field].splitlines():
+                columns = line.split()
+                if len(columns) < 2:
+                    continue
+                key, values = columns[0], columns[1:]
+                peer = peers.setdefault(key, {"publicKeyPrefix": key[:8], "endpoint": "", "endpointHost": "",
+                    "endpointPort": 0, "allowedIps": [], "latestHandshake": 0, "handshakeAgeSec": None,
+                    "rxBytes": 0, "txBytes": 0})
+                if field == "endpoints":
+                    endpoint = "" if values[0] == "(none)" else values[0]
+                    match = re.fullmatch(r"(?:\[([0-9a-fA-F:.]+)\]|([0-9.]+)):(\d{1,5})", endpoint)
+                    if match and 0 < int(match[3]) <= 65535:
+                        try:
+                            address = ipaddress.ip_address(match[1] or match[2])
+                        except ValueError:
+                            continue
+                        peer["endpointHost"] = str(address)
+                        peer["endpointPort"] = int(match[3])
+                        peer["endpoint"] = endpoint
+                elif field == "allowed-ips":
+                    for value in values:
+                        try:
+                            peer["allowedIps"].append(str(ipaddress.ip_network(value.rstrip(","), strict=False)))
+                        except ValueError:
+                            pass
+                elif field == "latest-handshakes" and values[0].isdigit():
+                    handshake = int(values[0])
+                    peer["latestHandshake"] = handshake
+                    peer["handshakeAgeSec"] = max(0, now_sec - handshake) if handshake else None
+                elif field == "transfer" and len(values) == 2 and all(value.isdigit() for value in values):
+                    peer["rxBytes"], peer["txBytes"] = map(int, values)
+        port = fields["listen-port"]
+        interfaces.append({"name": name, "publicKeyPrefix": fields["public-key"][:8],
+            "listenPort": int(port) if port.isdigit() else 0, "peers": list(peers.values())})
+    if not interfaces:
         return None
-    iface_list = [ifaces[n] for n in order]
-    all_peers = [p for iface in iface_list for p in iface["peers"]]
-    is_client_full = any("0.0.0.0/0" in p["allowedIps"] for p in all_peers)
-    role = (
-        "client_full_tunnel"
-        if is_client_full
-        else ("server" if any(i["listenPort"] > 0 for i in iface_list) else "peer")
-    )
-    primary = iface_list[0]
-    first_peer = primary["peers"][0] if primary["peers"] else None
-    return {
-        "active": True,
-        "role": role,
-        "interface": primary["name"],
-        "listenPort": primary["listenPort"],
-        "endpoint": first_peer["endpoint"] if first_peer else "",
-        "endpointHost": first_peer["endpointHost"] if first_peer else "",
-        "endpointPort": first_peer["endpointPort"] if first_peer else 0,
-        "handshakeAgeSec": first_peer["handshakeAgeSec"] if first_peer else None,
-        "rxBytes": sum(p["rxBytes"] for p in all_peers),
-        "txBytes": sum(p["txBytes"] for p in all_peers),
-        "peerCount": len(all_peers),
-        "interfaces": iface_list,
-    }
+    peers = [peer for interface in interfaces for peer in interface["peers"]]
+    primary = interfaces[0]
+    first = primary["peers"][0] if primary["peers"] else {}
+    if light:
+        return {"active": True, "interface": primary["name"], "interfaces": interfaces,
+                "handshakeAgeSec": first.get("handshakeAgeSec"), "peerCount": len(peers)}
+    full = any("0.0.0.0/0" in peer["allowedIps"] or "::/0" in peer["allowedIps"] for peer in peers)
+    return {"active": True, "role": "client_full_tunnel" if full else "server" if any(i["listenPort"] for i in interfaces) else "peer",
+        "interface": primary["name"], "listenPort": primary["listenPort"], "endpoint": first.get("endpoint", ""),
+        "endpointHost": first.get("endpointHost", ""), "endpointPort": first.get("endpointPort", 0),
+        "handshakeAgeSec": first.get("handshakeAgeSec"), "rxBytes": sum(p["rxBytes"] for p in peers),
+        "txBytes": sum(p["txBytes"] for p in peers), "peerCount": len(peers), "interfaces": interfaces}
+
+
+def recent_wg_latency():
+    try:
+        with open(os.path.join(LEDGER_DIR, "v3", "metrics_history.jsonl"), "rb") as stream:
+            stream.seek(max(0, os.fstat(stream.fileno()).st_size - 8192))
+            lines = stream.readlines()
+        for line in reversed(lines):
+            try:
+                row = json.loads(line)
+                if not 0 <= time.time() - row["t"] <= WG_LATENCY_MAX_AGE_SEC:
+                    return None
+                measurement = row.get("wireguard")
+                value = measurement.get("rttMs") if isinstance(measurement, dict) else None
+                if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf"):
+                    return value
+                return None
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+    except OSError:
+        pass
+    return None
 
 
 def get_conntrack_info():
@@ -344,38 +389,36 @@ def get_conntrack_info():
 
 
 def get_vnstat_monthly(iface):
-    """可选调用 vnstat 采集跨重启本月网卡累计流量（120 秒缓存，未装或无样本时返回 None）。"""
+    """轻采与完整采集共享同一份网卡月统计，月初立即失效。"""
     if not iface or not shutil.which("vnstat"):
         return None
-    now = time.time()
-    if iface == STATE["vnstat_iface"] and (now - STATE["vnstat_ts"]) < 120:
-        return STATE["vnstat_data"]
+    with _VNSTAT_LOCK:
+        now = time.time()
+        month = time.localtime(now)[:2]
+        cached_at = STATE["vnstat_ts"]
+        if (iface == STATE["vnstat_iface"] and 0 <= now - cached_at < VNSTAT_CACHE_TTL_SEC
+                and time.localtime(cached_at)[:2] == month):
+            return STATE["vnstat_data"]
+        result = _read_vnstat_monthly(iface, month)
+        STATE.update(vnstat_iface=iface, vnstat_ts=now, vnstat_data=result)
+        return result
+
+
+def _read_vnstat_monthly(iface, month):
     out, _, rc = run_cmd(["vnstat", "-i", iface, "--json", "m", "1"], timeout=3)
-    result = None
-    if rc == 0 and out:
-        try:
-            payload = json.loads(out)
-            ifaces = payload.get("interfaces") or []
-            months = ((ifaces[0].get("traffic") or {}).get("month") or []) if ifaces else []
-            if months:
-                cur = months[-1]
-                rx = int(cur.get("rx", 0) or 0)
-                tx = int(cur.get("tx", 0) or 0)
-                if rx > 0 or tx > 0:
-                    dt = cur.get("date") or {}
-                    result = {
-                        "rxBytes": rx,
-                        "txBytes": tx,
-                        "year": int(dt.get("year", 0) or 0),
-                        "month": int(dt.get("month", 0) or 0),
-                        "source": "vnstat",
-                    }
-        except Exception:
-            result = None
-    STATE["vnstat_iface"] = iface
-    STATE["vnstat_ts"] = now
-    STATE["vnstat_data"] = result
-    return result
+    if rc != 0 or not out:
+        return None
+    try:
+        entry = json.loads(out)["interfaces"][0]["traffic"]["month"][-1]
+        date = entry["date"]
+        if (int(date["year"]), int(date["month"])) != month:
+            return None
+        rx, tx = int(entry["rx"]), int(entry["tx"])
+        if rx < 0 or tx < 0:
+            return None
+        return {"rxBytes": rx, "txBytes": tx, "year": month[0], "month": month[1], "source": "vnstat"}
+    except (KeyError, IndexError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def _is_virtual_iface(name):
@@ -899,6 +942,8 @@ def handle_overview(params):
     if not light and cfg_summary["clashApiEnabled"]:
         try:
             audit = handle_audit({})
+            if "apiError" in audit or not audit.get("enabled"):
+                raise ValueError("Member connections unavailable")
             member_live = {
                 "uploadTotal": audit.get("uploadTotal", 0),
                 "downloadTotal": audit.get("downloadTotal", 0),
@@ -908,7 +953,7 @@ def handle_overview(params):
         except Exception:
             member_live = None
 
-    wg_tunnel = None if light else get_wg_tunnel_info()
+    wg_tunnel = get_wg_tunnel_info(light=light)
     config_exists = os.path.isfile(CONFIG_PATH)
     return {
         "light": light,
@@ -959,7 +1004,7 @@ def handle_overview(params):
             "udpStats": get_udp_stats(),
             "tcpStates": None if light else get_tcp_states(),
             "conntrack": get_conntrack_info(),
-            "monthlyBilled": None if light else get_vnstat_monthly(iface),
+            "monthlyBilled": get_vnstat_monthly(iface),
         },
         "singbox": {
             "installed": config_exists,
@@ -974,6 +1019,7 @@ def handle_overview(params):
             "config": cfg_summary,
         },
         "wgTunnel": wg_tunnel,
+        "wgRttMs": recent_wg_latency(),
         "memberLive": member_live,
         "storageHealth": _overview_storage_health(light),
         "security": None if light else get_security_info(force=bool(params.get("forceSecurity"))),
@@ -1596,6 +1642,8 @@ def handle_audit(_params):
                 req.add_header("Authorization", f"Bearer {secret}")
             with urllib.request.urlopen(req, timeout=4) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
+            if "connections" not in data or not isinstance(data["connections"], (list, type(None))):
+                raise ValueError("Invalid connection list")
             out["uploadTotal"] = data.get("uploadTotal", 0)
             out["downloadTotal"] = data.get("downloadTotal", 0)
             norm_conns, ip_sets, susp_sets = [], {}, {}
@@ -3565,6 +3613,353 @@ def handle_telemetry_page(params):
     }
 
 
+def _trace_destination(host):
+    if not isinstance(host, str) or len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9:.\-]+", host):
+        raise ValueError("路由目标无效")
+    try:
+        address = ipaddress.ip_address(host)
+        addresses = [str(address)]
+    except ValueError:
+        addresses = list(dict.fromkeys(info[4][0] for info in socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)))
+    if not addresses or any(not _v3_is_globally_routable(address) for address in addresses):
+        raise ValueError("路由目标解析为非公网地址，已拒绝")
+    return addresses[0]
+
+
+def _parse_route_output(output, mtr=False):
+    hops = []
+    for line in output.splitlines():
+        fields = line.split()
+        if not fields:
+            continue
+        match = re.fullmatch(r"(\d+)(?:\.\|--)?", fields[0])
+        if not match or not 1 <= int(match[1]) <= ROUTE_MAX_HOPS:
+            continue
+        address = None
+        for field in fields[1:]:
+            try:
+                address = str(ipaddress.ip_address(field))
+                break
+            except ValueError:
+                continue
+        samples = []
+        if mtr and len(fields) >= 6:
+            try:
+                samples = [float(fields[5])]
+            except ValueError:
+                pass
+        else:
+            for index, field in enumerate(fields[:-1]):
+                if fields[index + 1] == "ms":
+                    try:
+                        samples.append(float(field))
+                    except ValueError:
+                        pass
+        samples = sorted(value for value in samples if 0 <= value < float("inf"))
+        hops.append({"hop": int(match[1]), "ip": address,
+                     "rttMs": samples[len(samples) // 2] if samples and address else None})
+    return hops
+
+
+def handle_route_trace(params):
+    interface = params.get("egressInterface") or "eth0"
+    if probe_interface_error(interface):
+        return {"hops": [], "note": "回程出口网卡无效、无权限或不存在"}
+    target = _trace_destination(params.get("host"))
+    if shutil.which("mtr"):
+        command = ["mtr", "-n", "-c", "2", "-r", "-m", str(ROUTE_MAX_HOPS), "-I", interface, target]
+        mtr = True
+    elif shutil.which("traceroute"):
+        command = ["traceroute", "-n", "-q", "2", "-w", "1", "-m", str(ROUTE_MAX_HOPS), "-i", interface, target]
+        mtr = False
+    else:
+        return {"hops": [], "note": "未安装 mtr 或 traceroute，可在远端自行安装后重试"}
+    output, _, code = run_cmd(command, timeout=ROUTE_TIMEOUT_SEC)
+    hops = _parse_route_output(output, mtr)
+    return {"hops": hops, "note": None if code == 0 and hops else "路由追踪超时、被过滤或权限不足，已保留可用跳点"}
+
+
+def _project_mesh_bindings_python(cfg):
+    """Pure Python fallback when jq is absent; emits ONLY interface names and detour booleans."""
+    all_out = [o for o in (cfg.get("outbounds") or []) if isinstance(o, dict)]
+    by_tag = {o.get("tag"): o for o in all_out if isinstance(o.get("tag"), str) and o.get("tag")}
+
+    def resolve_binding(obj, seen):
+        detour = obj.get("detour")
+        if isinstance(detour, str) and detour:
+            if detour in seen:
+                return {"interface": None, "detour": True}
+            nxt = by_tag.get(detour)
+            if nxt is not None:
+                inner = resolve_binding(nxt, seen | {detour})
+                return {"interface": inner["interface"], "detour": True}
+            return {"interface": None, "detour": True}
+        iface = obj.get("bind_interface")
+        return {"interface": iface if isinstance(iface, str) else None, "detour": False}
+
+    def collect_business(obj, seen):
+        otype = obj.get("type")
+        if otype in ("selector", "urltest"):
+            rows = []
+            for tag in (obj.get("outbounds") or []):
+                if not isinstance(tag, str):
+                    continue
+                if tag in seen:
+                    rows.append({"interface": None, "detour": True})
+                elif tag in by_tag:
+                    rows.extend(collect_business(by_tag[tag], seen | {tag}))
+            return rows
+        if otype not in ("block", "dns"):
+            return [resolve_binding(obj, set())]
+        return []
+
+    route = cfg.get("route") if isinstance(cfg.get("route"), dict) else {}
+    final_tag = route.get("final") if isinstance(route.get("final"), str) else ""
+    routed = set()
+
+    def scan_routed(node):
+        if isinstance(node, dict):
+            ob = node.get("outbound")
+            if isinstance(ob, str):
+                routed.add(ob)
+            for v in node.values():
+                scan_routed(v)
+        elif isinstance(node, list):
+            for v in node:
+                scan_routed(v)
+
+    scan_routed(route.get("rules") or [])
+    outbound_rows = []
+    for idx, ob in enumerate(all_out):
+        tag = ob.get("tag")
+        if (not final_tag and idx == 0) or (final_tag and tag == final_tag) or (tag in routed):
+            outbound_rows.extend(collect_business(ob, set()))
+
+    dns_cfg = cfg.get("dns") if isinstance(cfg.get("dns"), dict) else {}
+    dns_rows = [resolve_binding(s, set()) for s in (dns_cfg.get("servers") or []) if isinstance(s, dict)]
+
+    reality_rows = []
+    for item in [x for x in (cfg.get("inbounds") or []) if isinstance(x, dict)] + all_out:
+        tls = item.get("tls") if isinstance(item.get("tls"), dict) else {}
+        rel = tls.get("reality") if isinstance(tls.get("reality"), dict) else {}
+        hs = rel.get("handshake")
+        if isinstance(hs, dict):
+            iface = hs.get("bind_interface")
+            reality_rows.append({"interface": iface if isinstance(iface, str) else None, "detour": False})
+
+    return {"outbound": outbound_rows, "dns": dns_rows, "reality": reality_rows}
+
+
+def _read_mesh_bindings():
+    if not os.path.isfile(CONFIG_PATH):
+        return None
+    source = None
+    if shutil.which("jq"):
+        # jq emits only interface names and a boolean. Tags, UUIDs and key material
+        # never enter the Python process or the SSH response.
+        projection = r"""
+    def binding($all; $seen):
+      if (.detour? // "") != "" then
+        .detour as $tag |
+        if ($seen | index($tag)) != null then {interface:null,detour:true}
+        else [$all[] | select(.tag? == $tag)] as $next |
+          if ($next|length) == 1 then ($next[0] | binding($all; $seen + [$tag]) | .detour = true)
+          else {interface:null,detour:true} end end
+      else {interface:(.bind_interface? // null),detour:false} end;
+    def business($all; $seen):
+      if .type == "selector" or .type == "urltest" then
+        (.outbounds // [])[] as $tag |
+        if ($seen | index($tag)) != null then {interface:null,detour:true}
+        else $all[] | select(.tag? == $tag) | business($all; $seen + [$tag]) end
+      elif .type != "block" and .type != "dns" then binding($all; [])
+      else empty end;
+    (.outbounds // []) as $all |
+    (.route.final? // "") as $final |
+    [(.route.rules // []) | .. | objects | .outbound? | strings] as $routed |
+    {outbound: [($all | to_entries[]) | .key as $idx | .value |
+       .tag as $tag |
+       select(($final == "" and $idx == 0) or ($final != "" and $tag == $final) or
+              ($routed | index($tag)) != null) | business($all; [])],
+     dns: [(.dns.servers // [])[] | binding($all; [])],
+     reality: [((.inbounds // []) + $all)[] | .tls.reality.handshake? | select(type == "object") | {interface:(.bind_interface? // null),detour:false}]}
+    """
+        output, _, code = run_cmd(["jq", "-c", projection, CONFIG_PATH], timeout=3)
+        if code == 0:
+            try:
+                source = json.loads(output)
+            except (ValueError, TypeError):
+                source = None
+    if source is None:
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+                raw_cfg = json.load(f)
+            if isinstance(raw_cfg, dict):
+                source = _project_mesh_bindings_python(raw_cfg)
+        except (OSError, ValueError, TypeError):
+            return None
+    try:
+        clean = {}
+        for group in ("outbound", "dns", "reality"):
+            clean[group] = []
+            for row in source[group]:
+                interface = row.get("interface")
+                if not isinstance(interface, str) or not PROBE_INTERFACE_PATTERN.fullmatch(interface):
+                    interface = None
+                clean[group].append({"interface": interface, "detour": row.get("detour") is True})
+        return clean
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return None
+
+
+def _infer_full_tunnel_wg_gateway(iface_name):
+    """For full-tunnel WG clients (0.0.0.0/0, local 10.x.y.z/32), infer private .1 gateway."""
+    if not shutil.which("ip"):
+        return None
+    out, _, code = run_cmd(["ip", "-4", "-o", "addr", "show", "dev", iface_name], timeout=3)
+    if code != 0:
+        return None
+    m = re.search(r"\binet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)", out)
+    if not m:
+        return None
+    try:
+        addr = ipaddress.IPv4Address(m.group(1))
+    except ValueError:
+        return None
+    if not any(addr in private for private in WG_PRIVATE_CIDRS):
+        return None
+    octets = addr.packed
+    if octets[3] <= 1:
+        return None
+    return f"{octets[0]}.{octets[1]}.{octets[2]}.1"
+
+
+def _private_wg_host(interfaces):
+    for interface in interfaces:
+        for peer in interface["peers"]:
+            for cidr in peer["allowedIps"]:
+                try:
+                    network = ipaddress.ip_network(cidr, strict=False)
+                except ValueError:
+                    continue
+                if network.version == 4 and network.num_addresses == 1 and any(network.network_address in private for private in WG_PRIVATE_CIDRS):
+                    return interface["name"], str(network.network_address)
+    for interface in interfaces:
+        for peer in interface["peers"]:
+            if "0.0.0.0/0" in peer.get("allowedIps", []):
+                gw = _infer_full_tunnel_wg_gateway(interface["name"])
+                if gw:
+                    return interface["name"], gw
+    return None
+
+
+def _has_tcp_mss(rules, name, direction, mtu):
+    for line in rules.splitlines():
+        fields = line.split()
+        if fields[:2] != ["-A", "FORWARD"] or "!" in fields:
+            continue
+        pairs = set(zip(fields, fields[1:]))
+        if ("-j", "TCPMSS") not in pairs or (direction, name) not in pairs:
+            continue
+        if "--clamp-mss-to-pmtu" in fields:
+            return True
+        values = [value for flag, value in pairs if flag == "--set-mss" and value.isdigit()]
+        if values and mtu is None:
+            return None
+        if any(0 < int(value) <= mtu - 40 for value in values):
+            return True
+    return False
+
+
+def _effective_wg_mtu(name, link_mtu, peers):
+    """Honor per-peer route MTU clamping when all active /32 peers clamp to 1320."""
+    if not shutil.which("ip") or link_mtu == 1320:
+        return link_mtu
+    peer_hosts = set()
+    for peer in peers:
+        for cidr in peer.get("allowedIps", []):
+            if cidr.endswith("/32"):
+                peer_hosts.add(cidr[:-3])
+    if not peer_hosts:
+        return link_mtu
+    out, _, code = run_cmd(["ip", "-j", "route", "show", "dev", name], timeout=3)
+    if code != 0:
+        return link_mtu
+    try:
+        routes = json.loads(out)
+        clamped = {}
+        for r in routes:
+            dst = r.get("dst", "")
+            metrics = r.get("metrics") or []
+            mtu_val = next((m.get("mtu") for m in metrics if isinstance(m, dict) and "mtu" in m), None)
+            if dst in peer_hosts and isinstance(mtu_val, int):
+                clamped[dst] = mtu_val
+        if len(clamped) == len(peer_hosts) and len(set(clamped.values())) == 1:
+            return next(iter(clamped.values()))
+    except (ValueError, TypeError, KeyError):
+        pass
+    return link_mtu
+
+
+def handle_wg_inspect(params):
+    tunnel = get_wg_tunnel_info()
+    interfaces = tunnel["interfaces"] if tunnel else []
+    route, _, route_code = run_cmd(["ip", "-j", "route", "show", "default"], timeout=3)
+    try:
+        routes = json.loads(route) if route_code == 0 else []
+        default_interface = next((row["dev"] for row in routes if PROBE_INTERFACE_PATTERN.fullmatch(row.get("dev", ""))), None)
+    except (ValueError, TypeError, KeyError):
+        default_interface = None
+    probing, _, code = run_cmd(["sysctl", "-n", "net.ipv4.tcp_mtu_probing"], timeout=3)
+    mtu_probing = int(probing) if code == 0 and probing in ("0", "1", "2") else None
+    fwd_raw, _, fwd_code = run_cmd(["sysctl", "-n", "net.ipv4.ip_forward"], timeout=3)
+    ip_forward = (fwd_raw.strip() == "1") if fwd_code == 0 else None
+    mss, _, mss_code = run_cmd(["iptables", "-t", "mangle", "-S"], timeout=3) if shutil.which("iptables") else ("", "", 1)
+    for interface in interfaces:
+        name = interface["name"]
+        link, _, lcode = run_cmd(["ip", "-j", "link", "show", "dev", name], timeout=3)
+        try:
+            link_mtu = int(json.loads(link)[0]["mtu"]) if lcode == 0 else None
+        except (ValueError, TypeError, KeyError, IndexError):
+            link_mtu = None
+        eff_mtu = _effective_wg_mtu(name, link_mtu, interface.get("peers", []))
+        interface["mtu"] = eff_mtu
+        has_full_tunnel_peer = any("0.0.0.0/0" in p.get("allowedIps", []) for p in interface.get("peers", []))
+        if mss_code:
+            mss_in = mss_out = None
+        else:
+            mss_out = _has_tcp_mss(mss, name, "-o", eff_mtu)
+            mss_in = _has_tcp_mss(mss, name, "-i", eff_mtu)
+            if mss_in is False and default_interface:
+                # Standard NAT gateway clamps outbound LAN/WG -> WAN via -o <default_interface>.
+                mss_in = _has_tcp_mss(mss, default_interface, "-o", eff_mtu)
+            # Non-forwarding full-tunnel endpoints originate sockets directly on mtu 1320 + PMTU probing.
+            if (mss_in is False or mss_out is False) and ip_forward is False and has_full_tunnel_peer and eff_mtu == 1320 and (mtu_probing or 0) >= 1:
+                mss_in = True
+                mss_out = True
+        interface["mssIn"] = mss_in
+        interface["mssOut"] = mss_out
+    singbox_present = os.path.isfile(CONFIG_PATH)
+    bindings = _read_mesh_bindings() if singbox_present else None
+    note = None
+    if not interfaces:
+        note = "WireGuard 接口不可用，部分检查证据缺失"
+    elif singbox_present and bindings is None:
+        note = "引擎配置读取失败，部分检查证据缺失"
+    result = {"interfaces": interfaces, "defaultInterface": default_interface, "mtuProbing": mtu_probing,
+              "singboxPresent": singbox_present, "bindings": bindings, "dfResult": None, "note": note}
+    if params.get("testDf") is True:
+        target = _private_wg_host(interfaces)
+        result["dfResult"] = "unavailable"
+        if not target or not shutil.which("ping"):
+            result["note"] = "DF 自检需要单主机 IPv4 私网对端与 ping 工具"
+        if target and shutil.which("ping"):
+            interface, address = target
+            command = ["ping", "-n", "-c", "1", "-W", "2", "-I", interface, "-M", "do", "-s", str(WG_DF_PAYLOAD), address]
+            _, _, code = run_cmd(command, timeout=3)
+            result["dfResult"] = "passed" if code == 0 else "failed"
+    return result
+
+
 def handle_probe_targets_get(_params):
     tpath = os.path.join(LEDGER_DIR, "probe_targets.json")
     if not os.path.isfile(tpath) or os.path.islink(tpath):
@@ -3576,30 +3971,73 @@ def handle_probe_targets_get(_params):
     return {"exists": True, "targets": data}
 
 
+def probe_interface_error(interface):
+    """Return probe status 5/11 when an explicit interface cannot be used."""
+    if interface is None or interface == "":
+        return 0
+    if not isinstance(interface, str) or not PROBE_INTERFACE_PATTERN.fullmatch(interface):
+        return 11
+    try:
+        socket.if_nametoindex(interface)
+    except PermissionError:
+        return 5
+    except (OSError, AttributeError):
+        return 11
+    return 0
+
+
 def handle_targets_apply(params):
     payload = params.get("payload")
     if not isinstance(payload, dict):
         raise ValueError("缺少有效探针目标配置")
+    egress_interface = payload.get("egressInterface")
+    if probe_interface_error(egress_interface):
+        raise ValueError("探针出口网卡无效或不存在")
+    if egress_interface or payload.get("dualProtocol") is True:
+        # Older daemons silently ignore the binding and probe over the default route.
+        import hashlib
+        with open("/usr/local/bin/nodedeck-telemetry.py", "rb") as daemon:
+            if hashlib.sha256(daemon.read()).hexdigest() != params.get("requiredDaemonSha"):
+                raise ValueError("请先更新 v3 探针守护，再应用指定出口网卡或双协议策略")
     encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
     if len(encoded.encode("utf-8")) > 16384:
         raise ValueError("探针目标配置超过 16 KiB 上限")
-    targets = payload.get("targets") or {}
-    for carrier in ("ct", "cu", "cm"):
-        t = targets.get(carrier)
-        if t is None:
-            continue
-        if not isinstance(t, dict):
-            raise ValueError(f"{carrier} 目标格式无效")
-        host = str(t.get("host") or "").strip()
-        if not host or len(host) > 253:
-            raise ValueError(f"{carrier} 目标主机无效")
-        try:
-            ipaddress.ip_address(host)
-            if not _v3_is_globally_routable(host):
-                raise ValueError(f"{carrier} 目标为非公网保留地址，已拒绝")
-        except ValueError as exc:
-            if "非公网" in str(exc):
-                raise
+    if not isinstance(payload.get("dualProtocol", False), bool):
+        raise ValueError("双协议开关格式无效")
+    primary = payload.get("targets") or {}
+    comparison = payload.get("comparisonTargets") or {}
+    for targets in (primary, comparison):
+        if not isinstance(targets, dict):
+            raise ValueError("探针目标映射格式无效")
+        for carrier in ("ct", "cu", "cm"):
+            target = targets.get(carrier)
+            if target is None:
+                continue
+            if not isinstance(target, dict):
+                raise ValueError(f"{carrier} 目标格式无效")
+            host = target.get("host")
+            if not isinstance(host, str) or not host or len(host) > 253 or not re.fullmatch(r"[A-Za-z0-9:.\-]+", host):
+                raise ValueError(f"{carrier} 目标主机无效")
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                if not _v3_is_globally_routable(host):
+                    raise ValueError(f"{carrier} 目标为非公网保留地址，已拒绝")
+            proto = target.get("proto")
+            port = target.get("port")
+            if proto not in ("icmp", "tcping") or (proto == "icmp" and port is not None) or (proto == "tcping" and (type(port) is not int or not 1 <= port <= 65535)):
+                raise ValueError(f"{carrier} 目标协议或端口无效")
+            timeout = target.get("timeoutMs", 1000)
+            if type(timeout) is not int or timeout not in (500, 800, 1000):
+                raise ValueError(f"{carrier} 探针超时范围无效")
+    if payload.get("dualProtocol"):
+        for carrier in ("ct", "cu", "cm"):
+            main = primary.get(carrier)
+            second = comparison.get(carrier)
+            if (main is None) != (second is None) or (main and main["proto"] == second["proto"]):
+                raise ValueError(f"{carrier} 双协议目标必须成对且协议不同")
     os.makedirs(LEDGER_DIR, mode=0o700, exist_ok=True)
     tpath = os.path.join(LEDGER_DIR, "probe_targets.json")
     if os.path.islink(tpath):
@@ -3626,6 +4064,8 @@ def handle_probe_once(params):
     import select
 
     candidates = params.get("candidates") or {}
+    egress_interface = params.get("egressInterface")
+    interface_error = probe_interface_error(egress_interface)
     deadline_ms = max(800, min(4000, int(params.get("deadlineMs") or 3500)))
     rounds = 5
     deadline = time.monotonic() + deadline_ms / 1000.0
@@ -3638,7 +4078,12 @@ def handle_probe_once(params):
         attempts = []
         completed = 0
         # 解析并检查所有返回 IP 均为全球可路由公网地址（防 DNS Rebinding）
-        resolved_ip, fam, dns_code = None, None, 0
+        resolved_ip, fam, dns_code = None, None, interface_error
+        if interface_error:
+            return carrier, {
+                "completed": 1, "pending": rounds - 1, "partial": True,
+                "attempts": [{"seq": 1, "tMs": int(time.time() * 1000), "code": interface_error, "rttUs": None, "family": "unknown"}],
+            }
         try:
             ip = ipaddress.ip_address(host)
             if not _v3_is_globally_routable(str(ip)):
@@ -3678,7 +4123,10 @@ def handle_probe_once(params):
                     code = 6
                 else:
                     t_s = max(1, int((min(tmo_ms, int(remain * 1000)) + 999) // 1000))
-                    cmd = [ping_bin, "-n", "-c", "1", "-s", "16", "-W", str(t_s), "-6" if fam == socket.AF_INET6 else "-4", resolved_ip]
+                    cmd = [ping_bin, "-n", "-c", "1", "-s", "16", "-W", str(t_s), "-6" if fam == socket.AF_INET6 else "-4"]
+                    if egress_interface:
+                        cmd.extend(["-I", egress_interface])
+                    cmd.append(resolved_ip)
                     env = dict(os.environ)
                     env["LC_ALL"] = "C"
                     try:
@@ -3694,6 +4142,8 @@ def handle_probe_once(params):
                                 code = 9
                         elif "permission" in out.lower() or "not permitted" in out.lower():
                             code = 5
+                        elif egress_interface and pr.returncode > 1:
+                            code = 11
                         else:
                             code = 1
                     except subprocess.TimeoutExpired:
@@ -3707,6 +4157,10 @@ def handle_probe_once(params):
                     sock = None
                     try:
                         sock = socket.socket(fam, socket.SOCK_STREAM)
+                        if egress_interface:
+                            if not hasattr(socket, "SO_BINDTODEVICE"):
+                                raise OSError("SO_BINDTODEVICE unavailable")
+                            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, egress_interface.encode("ascii") + b"\0")
                         sock.setblocking(False)
                         addr = (resolved_ip, port, 0, 0) if fam == socket.AF_INET6 else (resolved_ip, port)
                         t0 = time.monotonic_ns()
@@ -3735,6 +4189,8 @@ def handle_probe_once(params):
                             code = 3
                         else:
                             code = 11
+                    except PermissionError:
+                        code = 5
                     except OSError:
                         code = 11
                     finally:
@@ -3854,6 +4310,8 @@ HANDLERS = {
     "ledger_manage": handle_ledger_manage,
     "history": handle_history,
     "probe_tcp_hop": handle_probe_tcp_hop,
+    "route_trace": handle_route_trace,
+    "wg_inspect": handle_wg_inspect,
     "telemetry_caps": handle_telemetry_caps,
     "telemetry_page": handle_telemetry_page,
     "probe_targets_get": handle_probe_targets_get,

@@ -1346,12 +1346,40 @@ impl Default for ProbeThresholds {
     }
 }
 
+/// A bounded, equally spaced visual summary. Empty slots retain a timestamp.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeHeatSlot {
+    pub t: u64,
+    pub rtt_ms: Option<f64>,
+    pub loss_pct: Option<f64>,
+    pub sent: u32,
+    pub recv: u32,
+}
+
+/// Protocol-isolated data keeps ICMP and TCP RTT and loss from being mixed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeProtocolFrame {
+    #[serde(default)]
+    pub gaps: Vec<GapSpan>,
+    pub buckets: Vec<ProbeBucket>,
+    pub events: Vec<ProbeEvent>,
+    pub carriers: Tri<CarrierSummary>,
+    pub draw_indices: Tri<Vec<usize>>,
+    pub heat_slots: Tri<Vec<ProbeHeatSlot>>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProbeFrame {
     #[serde(flatten)]
     pub meta: FrameMeta,
     pub buckets: Vec<ProbeBucket>,
+    #[serde(default)]
+    pub protocols: BTreeMap<String, ProbeProtocolFrame>,
+    #[serde(default)]
+    pub heat_slots: Tri<Vec<ProbeHeatSlot>>,
     pub events: Vec<ProbeEvent>,
     pub scores: Tri<Option<u8>>,
     pub carriers: Tri<CarrierSummary>,
@@ -1392,6 +1420,25 @@ pub fn compute_probe_score(
     (score, grade.to_string())
 }
 
+// Count absent rounds on the probe schedule, independent of display buckets.
+// A 30 s wake-up delay on a 60 s legacy schedule is still a single round.
+fn missed_probe_rounds(previous: &ProbeAttempt, current: &ProbeAttempt) -> u64 {
+    let step = previous.interval_ms.max(current.interval_ms).max(1_000);
+    let elapsed = current.t_ms.saturating_sub(previous.t_ms);
+    let skipped = match (previous.carrier_seq, current.carrier_seq) {
+        (Some(a), Some(b)) if previous.session_epoch == current.session_epoch => {
+            b.saturating_sub(a).saturating_sub(1)
+        }
+        _ => 0,
+    };
+    if elapsed <= step {
+        return 0;
+    }
+    // Only count missing sequence numbers that can fit in the measured time span.
+    let elapsed_rounds = elapsed.saturating_add(step / 2).saturating_sub(1) / step;
+    skipped.min(elapsed / step).max(elapsed_rounds.saturating_sub(1))
+}
+
 fn jitter_pair_source(previous: &ProbeAttempt, current: &ProbeAttempt) -> Option<&'static str> {
     if previous.outcome != AttemptOutcome::Ok
         || current.outcome != AttemptOutcome::Ok
@@ -1404,6 +1451,7 @@ fn jitter_pair_source(previous: &ProbeAttempt, current: &ProbeAttempt) -> Option
         || previous.effective_proto != current.effective_proto
         || previous.family != current.family
         || current.t_ms <= previous.t_ms
+        || missed_probe_rounds(previous, current) > 0
     {
         return None;
     }
@@ -1724,6 +1772,61 @@ pub fn aggregate_probes(
     attempts: &[ProbeAttempt],
     kernel: &[KernelInterval],
     spec: &BucketSpec,
+    policy: &ProbePolicy,
+    node_id: &str,
+    binding_id: &str,
+    request_id: &str,
+    frame_id: &str,
+    plot_width_px: u16,
+    source: DataSource,
+    confirmed_gaps: &[GapSpan],
+    last_sync_at_ms: Option<u64>,
+    stale: bool,
+    warnings: Vec<String>,
+    storage: Option<StorageV3>,
+) -> ProbeFrame {
+    let targets = crate::probe_policy::resolve_effective_targets(policy, node_id);
+    let primary_protocols = targets.map_ref(|carrier, target| {
+        target.as_ref().map(|t| t.proto).or_else(|| {
+            // Historical data from a disabled slot may have no current policy.
+            attempts.iter().filter(|a| !a.is_trial && a.carrier == carrier && a.t_ms <= spec.as_of_ms)
+                .max_by_key(|a| (a.t_ms, a.seq)).map(|a| a.effective_proto)
+        })
+    });
+    let aggregate = |rows: &[&ProbeAttempt]| {
+        aggregate_single_protocol(rows, kernel, spec, policy.baseline_rtt_ms, node_id,
+            binding_id, request_id, frame_id, plot_width_px, source, confirmed_gaps,
+            last_sync_at_ms, stale, warnings.clone(), storage.clone())
+    };
+    let primary_rows: Vec<_> = attempts.iter()
+        .filter(|a| *primary_protocols.get(a.carrier) == Some(a.effective_proto))
+        .collect();
+    let mut frame = aggregate(&primary_rows);
+    if policy.dual_protocol {
+        for (proto, name) in [(ProbeProto::Icmp, "icmp"), (ProbeProto::Tcping, "tcping")] {
+            let rows: Vec<_> = attempts.iter().filter(|a| a.effective_proto == proto).collect();
+            if rows.is_empty() {
+                continue;
+            }
+            let layer = aggregate(&rows);
+            frame.protocols.insert(name.into(), ProbeProtocolFrame {
+                gaps: layer.meta.gaps,
+                buckets: layer.buckets,
+                events: layer.events,
+                carriers: layer.carriers,
+                draw_indices: layer.draw_indices,
+                heat_slots: layer.heat_slots,
+            });
+        }
+    }
+    frame
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_single_protocol(
+    attempts: &[&ProbeAttempt],
+    kernel: &[KernelInterval],
+    spec: &BucketSpec,
     baseline_ms: u16,
     node_id: &str,
     binding_id: &str,
@@ -1743,14 +1846,14 @@ pub fn aggregate_probes(
 
     // 过滤非试测的正式试次并按时间与序号排序
     let mut scheduled: Vec<&ProbeAttempt> = attempts
-        .iter()
+        .iter().copied()
         .filter(|a| !a.is_trial && a.t_ms >= spec.start_ms && a.t_ms < spec.end_ms && a.t_ms <= spec.as_of_ms)
         .collect();
     scheduled.sort_by(|a, b| a.t_ms.cmp(&b.t_ms).then_with(|| a.seq.cmp(&b.seq)));
 
     // Preserve the latest predecessor, including failures, so gaps never bridge errors.
     let mut pre_ok: Tri<Option<&ProbeAttempt>> = Tri::default();
-    for a in attempts.iter().filter(|a| !a.is_trial && a.t_ms < spec.start_ms) {
+    for a in attempts.iter().copied().filter(|a| !a.is_trial && a.t_ms < spec.start_ms) {
         let slot = pre_ok.get_mut(a.carrier);
         if slot.is_none_or(|cur| a.t_ms > cur.t_ms || (a.t_ms == cur.t_ms && a.seq > cur.seq)) {
             *slot = Some(a);
@@ -2029,6 +2132,21 @@ pub fn aggregate_probes(
     .flatten()
     .reduce(f64::min);
 
+    let mut probe_gaps = confirmed_gaps.to_vec();
+    for carrier in Carrier::ALL {
+        for pair in per_window.get(carrier).windows(2) {
+            let step = pair[0].interval_ms.max(pair[1].interval_ms).max(1_000);
+            if pair[0].target_version == pair[1].target_version
+                && missed_probe_rounds(pair[0], pair[1]) > 0
+            {
+                probe_gaps.push(GapSpan {
+                    from: pair[0].t_ms.saturating_add(step), to: pair[1].t_ms,
+                    reason: Some(GapReason::CollectionFailed), tracks: vec![carrier.as_str().into()],
+                    evidence: GapEvidence::Inferred,
+                });
+            }
+        }
+    }
     let meta = FrameMeta {
         schema_version: 3,
         node_id: node_id.to_string(),
@@ -2043,7 +2161,7 @@ pub fn aggregate_probes(
         bucket_ms: spec.bucket_ms,
         source,
         sources: Vec::new(),
-        gaps: confirmed_gaps.to_vec(),
+        gaps: probe_gaps,
         stale,
         partial: spec.as_of_ms < spec.end_ms,
         coverage_pct: min_cov,
@@ -2053,8 +2171,11 @@ pub fn aggregate_probes(
         storage,
     };
 
+    let heat_slots = build_probe_heat_slots(&per_window, spec);
     ProbeFrame {
         meta,
+        protocols: BTreeMap::new(),
+        heat_slots,
         buckets,
         events,
         scores,
@@ -2064,6 +2185,20 @@ pub fn aggregate_probes(
         tcp_current_pct,
         thresholds,
     }
+}
+
+fn build_probe_heat_slots(attempts: &Tri<Vec<&ProbeAttempt>>, spec: &BucketSpec) -> Tri<Vec<ProbeHeatSlot>> {
+    let slots = crate::constants::PROBE_HEAT_SLOT_COUNT;
+    let width = spec.window_ms.div_ceil(slots as u64);
+    attempts.map_ref(|_, rows| (0..slots).map(|index| {
+        let from = spec.start_ms + index as u64 * width;
+        let until = from.saturating_add(width).min(spec.end_ms);
+        let items: Vec<&ProbeAttempt> = rows.iter().copied().filter(|a| a.t_ms >= from && a.t_ms < until).collect();
+        let sample = summarize_attempts(&items, None);
+        ProbeHeatSlot { t: from, rtt_ms: sample.as_ref().and_then(|s| s.rtt_avg),
+            loss_pct: sample.as_ref().and_then(|s| s.loss_pct),
+            sent: sample.as_ref().map_or(0, |s| s.sent), recv: sample.as_ref().map_or(0, |s| s.recv) }
+    }).collect())
 }
 
 fn summarize_carrier_window(
@@ -2081,12 +2216,13 @@ fn summarize_carrier_window(
         .copied()
         .filter(|a| a.target_version == active_ver)
         .collect();
-    let interval = active_attempts
-        .last()
-        .map(|a| a.interval_ms.max(1_000))
-        .unwrap_or(240_000);
-    let elapsed = spec.as_of_ms.saturating_sub(spec.start_ms).min(spec.window_ms);
-    let expected = ((elapsed / interval) as u32).max(1);
+    // Account for each cadence segment and the two incomplete window edges.
+    let first = active_attempts[0];
+    let last = active_attempts[active_attempts.len() - 1];
+    let before = first.t_ms.saturating_sub(spec.start_ms) / first.interval_ms.max(1_000);
+    let after = spec.as_of_ms.saturating_sub(last.t_ms).saturating_sub(1) / last.interval_ms.max(1_000);
+    let missed: u64 = active_attempts.windows(2).map(|pair| missed_probe_rounds(pair[0], pair[1])).sum();
+    let expected = (active_attempts.len() as u64 + before + after + missed) as u32;
     summarize_carrier(&active_attempts, baseline_ms, expected)
 }
 
@@ -2294,6 +2430,7 @@ pub struct AgentCaps {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TargetSnapshot {
+    pub estimated_monthly_bytes: u64,
     pub node_id: String,
     pub policy: ProbePolicy,
     pub effective: Tri<Option<ProbeTarget>>,
@@ -2353,6 +2490,8 @@ pub struct FleetCarrierPill {
     pub score: Option<u8>,
     pub stale: bool,
     pub spark5m: Vec<SparkPoint>,
+    #[serde(default)]
+    pub heat_slots: Vec<ProbeHeatSlot>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2611,6 +2750,7 @@ pub fn build_fleet_pill(
             score: summary.score,
             stale: frame.meta.stale || carrier_stale,
             spark5m,
+            heat_slots: frame.heat_slots.get(carrier).clone(),
         }
     };
 
@@ -2831,7 +2971,7 @@ mod tests {
         failure.outcome = AttemptOutcome::Timeout;
         failure.rtt_us = None;
         current.t_ms = spec.start_ms + 1_000;
-        let aggregate = |rows: &[ProbeAttempt]| aggregate_probes(rows, &[], &spec, 80, "demo", "binding", "req", "frame", 500,
+        let aggregate = |rows: &[ProbeAttempt]| aggregate_probes(rows, &[], &spec, &ProbePolicy::default(), "demo", "binding", "req", "frame", 500,
             DataSource::Remote, &[], None, false, Vec::new(), None);
         assert_eq!(aggregate(&[before.clone(), failure.clone(), current.clone()]).buckets[0].ct.as_ref().unwrap().pair_count, 0);
         before.t_ms = spec.start_ms + 1_000;
@@ -2920,7 +3060,7 @@ mod tests {
             },
         ];
         let pf = aggregate_probes(
-            &[], &kernels, &spec, 80, "vps_main", "b1", "r1", "f1", 506,
+            &[], &kernels, &spec, &ProbePolicy::default(), "vps_main", "b1", "r1", "f1", 506,
             DataSource::Remote, &[], None, false, vec![], None,
         );
         assert_eq!(pf.buckets[0].tcp_retrans_pct, Some(0.35));

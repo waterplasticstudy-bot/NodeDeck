@@ -48,7 +48,7 @@ export interface DomainConstants {
 }
 
 export interface NodePool {
-  nodes: (M.ManagedNode & { expiry: M.ExpiryMeta })[]
+  nodes: (M.ManagedNode & { expiry: M.ExpiryMeta; monthlyCost: number; flag: string })[]
   cost: M.CostSummary
 }
 
@@ -113,6 +113,10 @@ export interface IpcCommands {
   fetch_subscription_snapshot: Command<{ subUrl: string; useProxy: boolean }, Subscription>
   fetch_overview: Command<{ nodeId: string; light?: boolean; force?: boolean }, M.Overview>
   set_monitoring_config: Command<{ monitoring: M.MonitoringConfig }, M.AppConfig>
+  run_bidirectional_route_trace: Command<{ nodeId: string; carrier: M.Carrier }, M.BidirectionalRouteTrace>
+  inspect_wireguard_mesh: Command<{ testNodeId?: string }, M.MeshNode[]>
+  get_health_events: Command<void, M.HealthEvent[]>
+  clear_health_events: Command<void, void>
   get_local_link_latency: Command<{ nodeId: string; includeTcp?: boolean }, M.LocalLinkLatency>
   prune_remote_history: Command<{ nodeId: string; scope: "metrics" | "probes" | "all" }, M.PruneRemoteResult>
   load_telemetry_cache: Command<void, M.TelemetryCacheSnapshot>
@@ -131,7 +135,7 @@ export interface IpcCommands {
   get_agent_deploy_job: Command<{ jobId: string }, M.DeployJob>
   cancel_agent_deploy: Command<{ jobId: string }, M.DeployJob>
   retry_agent_deploy: Command<{ jobId: string; nodeIds: string[]; clientRequestId: string }, M.DeployJob>
-  set_telemetry_subscription: Command<{ nodeId: string | null; page: "detail" | "probe" | "fleet" | "other"; generation: number }, { generation: number }>
+  set_telemetry_subscription: Command<{ nodeId: string | null; page: "detail" | "probe" | "fleet" | "mesh" | "other"; generation: number }, { generation: number }>
   run_ipcheck: Command<{ nodeId: string }, M.IpCheckResult>
   fetch_nat_exits: Command<{ nodeId: string }, M.NatExits>
   switch_nat_exit: Command<{ nodeId: string; code: string }, M.NatExits>

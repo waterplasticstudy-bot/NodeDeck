@@ -274,10 +274,19 @@ pub struct ProbePolicy {
     pub preset: String,
     pub primary: Option<Carrier>,
     pub cadence_mode: ProbeCadenceMode,
+    /// Enable a second independently scheduled protocol per carrier.
+    pub dual_protocol: bool,
+    pub comparison_targets: Tri<Option<ProbeTarget>>,
     pub baseline_rtt_ms: u16,
     pub catalog: Vec<CatalogTarget>,
     pub defaults: Tri<Option<String>>,
     pub overrides: BTreeMap<String, Tri<ProbeSlot>>,
+    /// Linux probe interface by node. Missing entries follow the system route.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub egress_interfaces: BTreeMap<String, String>,
+    /// Explicit probe participants. Omitted for older installations that monitor all nodes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub probe_node_ids: Option<Vec<String>>,
     pub approved_endpoints: Vec<ApprovedEndpoint>,
     #[serde(flatten, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, Value>,
@@ -292,10 +301,14 @@ impl Default for ProbePolicy {
             preset: "triDefault".to_string(),
             primary: None,
             cadence_mode: ProbeCadenceMode::Budget20m,
+            dual_protocol: false,
+            comparison_targets: Tri::default(),
             baseline_rtt_ms: PROBE_DEFAULT_BASELINE_RTT_MS,
             catalog: Vec::new(),
             defaults: Tri::default(),
             overrides: BTreeMap::new(),
+            egress_interfaces: BTreeMap::new(),
+            probe_node_ids: None,
             approved_endpoints: Vec::new(),
             extra: BTreeMap::new(),
         }
@@ -592,6 +605,7 @@ pub struct AppConfig {
     pub ui_accent: String,
     pub ui_compact: bool,
     pub ui_member_view: String,
+    pub ui_fleet_view: String,
     pub poll_interval_sec: u64,
     pub term_font_size: f32,
     pub term_right_click_paste: bool,
@@ -665,6 +679,7 @@ impl Default for AppConfig {
             ui_accent: "blue".to_string(),
             ui_compact: false,
             ui_member_view: "list".to_string(),
+            ui_fleet_view: "cards".to_string(),
             poll_interval_sec: DEFAULT_POLL_INTERVAL_SEC,
             term_font_size: crate::constants::DEFAULT_TERM_FONT,
             term_right_click_paste: true,
@@ -705,7 +720,9 @@ pub struct ManagedNode {
     pub plan: String,
     pub portal_url: String,
     pub notes: String,
+    /// Provider-verified asset metadata; persisted losslessly through config extras.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_details: Option<Value>,
     pub engine_profile: EngineProfileConfig,
     pub exit_adapter: ExitAdapterConfig,
 }
-

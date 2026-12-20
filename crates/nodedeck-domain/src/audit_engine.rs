@@ -8,7 +8,7 @@ use crate::constants::{
     MEMBER_SHARING_WINDOW_SEC, SUSPICIOUS_LOCATION_DOMAINS, UNATTRIBUTED_MEMBER_LABEL,
 };
 use crate::model::{AppConfig, MemberPolicy};
-use crate::node_pool::normalize_node_pool;
+use crate::node_pool::{normalize_node_pool, valid_import_host};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -422,6 +422,8 @@ pub struct MemberIpEntry {
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct MemberSharingAssessment {
+    /// A connection may lack a usable public source IP, especially behind a relay.
+    pub has_active_connections: bool,
     pub user: String,
     /// "high" | "observing" | "recent_shared" | "same_pool" | "roaming" | "dual_stack" | "trusted" | "relay_only" | "normal" | "offline"
     pub risk_level: String,
@@ -624,13 +626,21 @@ pub fn ip_matches_cidr(ip_str: &str, cidr: &str) -> bool {
 pub fn extract_relay_ips(config: &AppConfig, current_node_id: &str) -> BTreeSet<String> {
     let mut relays = BTreeSet::new();
     for node in normalize_node_pool(config) {
-        if node.id == current_node_id {
+        let front = node.topology_role == "front";
+        if node.id == current_node_id || !(front || node.is_primary) {
             continue;
         }
-        if node.topology_role == "front" || node.is_primary {
-            if let Some((ip, _, _, _)) = normalize_source_ip_with_pool(&node.host) {
-                relays.insert(ip);
+        // 域名前置机沿用资产中登记的 IPv4，避免在每次审计时做网络解析。
+        let host = node.host.trim();
+        let address = canonical_ip(host).or_else(|| {
+            if !front || !valid_import_host(host) {
+                return None;
             }
+            let raw = node.asset_details.as_ref()?.get("ipv4")?.as_str()?;
+            raw.trim().parse::<Ipv4Addr>().ok().map(IpAddr::V4)
+        });
+        if let Some(ip) = address.filter(|ip| !is_ignored_source_ip(*ip)) {
+            relays.insert(ip.to_string());
         }
     }
     relays
@@ -943,6 +953,12 @@ pub fn assess_all_members_sharing_with_context(
             }
         }
 
+        let has_active_connections = conns_by_user.contains_key(user.as_str())
+            || user_summary
+                .and_then(|summary| summary.get(&user))
+                .and_then(|row| row.get("activeConnections"))
+                .and_then(Value::as_u64)
+                .is_some_and(|count| count > 0);
         let active_ips: Vec<String> = active_ips_set.into_iter().collect();
         let evaluated_vec: Vec<String> = evaluated_active_ips.into_iter().collect();
         let excluded_relay_ips: Vec<String> = excluded_relay_set.into_iter().collect();
@@ -1104,6 +1120,7 @@ pub fn assess_all_members_sharing_with_context(
         out.insert(
             user.clone(),
             MemberSharingAssessment {
+                has_active_connections,
                 user,
                 risk_level,
                 risk_label,
@@ -1159,7 +1176,9 @@ pub fn summarize_node_sharing(
 ) -> NodeSharingSummary {
     let mut summary = NodeSharingSummary::default();
     for item in assessments.values() {
-        if !item.active_ips.is_empty() {
+        if item.user != crate::constants::UNATTRIBUTED_MEMBER_LABEL
+            && (item.has_active_connections || !item.active_ips.is_empty())
+        {
             summary.online_members += 1;
         }
         match item.risk_level.as_str() {
@@ -1192,6 +1211,29 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn relay_ips_prefer_connection_ip_and_only_fall_back_for_domain_fronts() {
+        let cfg: AppConfig = serde_json::from_value(json!({
+            "natNodes": [
+                {"id":"a", "topologyRole":"front", "publicIp":"192.0.2.1", "assetDetails":{"ipv4":"192.0.2.99"}},
+                {"id":"b", "topologyRole":"front", "publicIp":"198.51.100.2"},
+                {"id":"c", "topologyRole":"front", "publicIp":"relay.example.com", "assetDetails":{"ipv4":"203.0.113.3"}},
+                {"id":"d", "topologyRole":"standalone", "publicIp":"example.com", "assetDetails":{"ipv4":"192.0.2.4"}},
+                {"id":"e", "topologyRole":"front", "publicIp":"example.com", "assetDetails":{"ipv4":"192.0.2.5:22"}},
+                {"id":"f", "topologyRole":"front", "publicIp":"example.com"},
+                {"id":"g", "topologyRole":"front", "publicIp":"bad host", "assetDetails":{"ipv4":"192.0.2.7"}}
+            ]
+        })).unwrap();
+        let mut expected = BTreeSet::from([
+            "192.0.2.1".to_owned(),
+            "198.51.100.2".to_owned(),
+            "203.0.113.3".to_owned(),
+        ]);
+        assert_eq!(extract_relay_ips(&cfg, "landing"), expected);
+        expected.remove("203.0.113.3");
+        assert_eq!(extract_relay_ips(&cfg, "c"), expected);
+    }
+
+    #[test]
     fn pruning_idless_connections_preserves_distinct_ports() {
         let mut tracker = AuditTracker::default();
         let conns = (0..=AUDIT_RECENT_LIMIT)
@@ -1205,6 +1247,18 @@ mod tests {
         let retained = tracker.merge_recent("demo", &[], 1100);
         assert_eq!(retained.len(), AUDIT_RECENT_LIMIT);
         assert!(retained.iter().all(|row| row.ended));
+    }
+
+    #[test]
+    fn online_count_includes_missing_ip_but_excludes_unattributed_connections() {
+        let summary = json!({
+            "Alice": {"activeConnections": 2},
+            "Bob": {"activeConnections": 0},
+            "未标注": {"activeConnections": 4, "sourceIPs": ["192.0.2.7"]}
+        });
+        let assessed = assess_all_members_sharing(&[], &[], Some(&summary), None, 1_765_900_000);
+        assert!(assessed["Alice"].has_active_connections);
+        assert_eq!(summarize_node_sharing(&assessed).online_members, 1);
     }
 
     #[test]

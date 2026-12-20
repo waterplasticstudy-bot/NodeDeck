@@ -73,6 +73,26 @@ export interface TrafficSnapshot {
   source: string;
 }
 
+export interface AssetDetails {
+  cpuCores?: number;
+  memoryMB?: number;
+  diskGB?: number;
+  ipv4?: string;
+  os?: string;
+  connection?: string;
+  billingLabel?: string;
+  usedGB?: number;
+  remainingGB?: number;
+  capturedAt?: string;
+  resetDate?: string;
+  serviceProtocol?: string;
+  serviceName?: string;
+  quotaLabel?: string;
+  quotaUnit?: "GB";
+  hostname?: string;
+  trafficNote?: string;
+}
+
 export interface EngineProfileConfig {
   engineHint: string;
   panelUrl: string;
@@ -89,6 +109,7 @@ export interface ExitAdapterConfig {
 }
 
 export interface NatNodeConfig {
+  assetDetails?: AssetDetails | null;
   id: string;
   name: string;
   nodeRole: string;
@@ -156,6 +177,7 @@ export interface MemberPolicy {
 }
 
 export interface AppConfig {
+  assetDetails?: AssetDetails | null;
   probePolicy: ProbePolicy;
   monitoring: MonitoringConfig;
   name: string;
@@ -199,6 +221,7 @@ export interface AppConfig {
   uiTheme: string;
   uiAccent: string;
   uiCompact: boolean;
+  uiFleetView?: 'cards' | 'list';
   uiMemberView?: 'list' | 'cards' | string;
   pollIntervalSec: number;
   termFontSize: number;
@@ -207,6 +230,7 @@ export interface AppConfig {
 }
 
 export interface ManagedNode {
+  assetDetails?: AssetDetails | null;
   id: string;
   isPrimary: boolean;
   nodeRole: string;
@@ -567,8 +591,72 @@ export interface NodeUsersResult {
   inbounds: SingboxInbound[];
 }
 
+export interface RouteHop {
+  hop: number;
+  ip: string | null;
+  rttMs: number | null;
+  label: string | null;
+}
+
+export interface RouteLeg {
+  target: string;
+  hops: RouteHop[];
+  summary: string;
+  tunDetected: boolean | null;
+  note: string | null;
+}
+
+export interface BidirectionalRouteTrace {
+  nodeId: string;
+  carrier: Carrier;
+  endpoint: string;
+  outbound: RouteLeg;
+  inbound: RouteLeg;
+}
+
+export interface HealthEvent {
+  nodeId: string;
+  atMs: number;
+  kind: "loss" | "retrans" | "offline" | "recovered" | "handshake" | "memberRisk";
+}
+
+export interface MeshPeer {
+  publicKeyPrefix: string;
+  endpoint: string;
+  allowedIps: string[];
+  latestHandshake: number;
+  handshakeAgeSec: number | null;
+  rxBytes: number;
+  txBytes: number;
+  linkedNodeId: string | null;
+}
+
+export interface MeshInterface {
+  name: string;
+  publicKeyPrefix: string;
+  mtu: number | null;
+  peers: MeshPeer[];
+  mssIn: boolean | null;
+  mssOut: boolean | null;
+}
+
+export interface MeshBinding { interface: string | null; detour: boolean }
+
+export interface MeshNode {
+  nodeId: string;
+  note: string | null;
+  interfaces: MeshInterface[];
+  defaultInterface: string | null;
+  mtuProbing: number | null;
+  bindings: { outbound: MeshBinding[]; dns: MeshBinding[]; reality: MeshBinding[] } | null;
+  dfResult: "passed" | "failed" | "unavailable" | null;
+  checks: { kind: "handshake" | "mtu" | "mss" | "outbound" | "dns" | "reality"; status: "good" | "warn" | "bad" }[];
+}
+
 export interface LocalLinkLatency {
   nodeId: string;
+  directBypassVerified: boolean;
+  directNote: string | null;
   sshRttMs: number | null;
   tcpHandshakeMs: number | null;
   measuredAtSec: number | null;
@@ -582,6 +670,7 @@ export interface PruneRemoteResult {
 }
 
 export interface Overview {
+  wgRttMs?: number | null;
   iface?: string;
   agentEpoch?: string;
   monotonicSec?: number;
@@ -775,6 +864,7 @@ export type SharingRiskLevel =
   | 'offline';
 
 export interface MemberSharingAssessment {
+  hasActiveConnections?: boolean;
   user: string;
   riskLevel: SharingRiskLevel;
   riskLabel: string;
@@ -875,9 +965,11 @@ export interface TelemetrySample {
 }
 
 export interface CachedNodeTelemetry {
+  directHistory?: { atMs: number; ms: number }[];
   nodeId: string;
   updatedAtMs: number;
   auditUpdatedAtMs?: number | null;
+  memberSampledAtMs?: number | null;
   lastError?: string | null;
   lastErrorAtMs?: number | null;
   overview?: Overview | null;
@@ -920,6 +1012,7 @@ export interface NodeHistoryResult {
 }
 
 export interface AuditSnapshot {
+  apiError?: string | null;
   installed?: boolean;
   enabled?: boolean;
   controller?: string;
@@ -1340,7 +1433,26 @@ export interface ProbeThresholds {
   retransDanger: number;
 }
 
+export interface ProbeHeatSlot {
+  t: number;
+  rttMs: number | null;
+  lossPct: number | null;
+  sent: number;
+  recv: number;
+}
+
+export interface ProbeProtocolFrame {
+  gaps: GapSpan[];
+  buckets: ProbeBucket[];
+  events: ProbeEvent[];
+  carriers: Tri<CarrierSummary>;
+  drawIndices: Tri<number[]>;
+  heatSlots: Tri<ProbeHeatSlot[]>;
+}
+
 export interface ProbeFrame extends FrameMeta {
+  protocols: Partial<Record<ProbeProto, ProbeProtocolFrame>>;
+  heatSlots: Tri<ProbeHeatSlot[]>;
   buckets: ProbeBucket[];
   events: ProbeEvent[];
   scores: Tri<number | null>;
@@ -1378,6 +1490,8 @@ export interface ApprovedEndpoint {
 }
 
 export interface ProbePolicy {
+  dualProtocol?: boolean;
+  comparisonTargets?: Tri<ProbeTarget | null>;
   version: number;
   revision: string;
   enabled: boolean;
@@ -1389,6 +1503,8 @@ export interface ProbePolicy {
   defaults: Tri<string | null>;
   overrides: Record<string, Tri<ProbeSlot>>;
   approvedEndpoints: ApprovedEndpoint[];
+  egressInterfaces?: Record<string, string>;
+  probeNodeIds?: string[];
 }
 
 export interface MonitoringConfig {
@@ -1433,6 +1549,7 @@ export interface AgentCaps {
 }
 
 export interface TargetSnapshot {
+  estimatedMonthlyBytes: number;
   nodeId: string;
   policy: ProbePolicy;
   effective: Tri<ProbeTarget | null>;
@@ -1466,6 +1583,7 @@ export interface SaveTargetsResult {
 }
 
 export interface FleetCarrierPill {
+  heatSlots?: ProbeHeatSlot[];
   state: ProbeState;
   rttAvg: number | null;
   jitterMs: number | null;

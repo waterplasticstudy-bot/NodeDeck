@@ -2,14 +2,108 @@ import assert from "node:assert/strict"
 import test from "node:test"
 import { uiConfig } from "../src/config/uiConfig.ts"
 import {
-  demoPresetRegions, matchPresetFromDraft, presetDraft, probeLossSpans, snapshotToDraft,
+  comparisonDraft, demoPresetRegions, hasProbeOverride, isProbeNode, matchPresetFromDraft, presetDraft,
+  probeCadenceText, probeLossSpans, probeSavePolicy, snapshotToDraft, probeStepMs, splitProbePoints,
 } from "../src/utils/probePresentation.ts"
 
 const regions = demoPresetRegions(uiConfig.probePresetRegions)
 const sh = regions.find((region) => region.id === "sh")
 const policy = { enabled: true, preset: "preset:gd:tcping", overrides: {} }
 
-test("reopen and restore all eight presets from effective targets, including legacy custom saves", () => {
+test("15 minute curves follow actual 60s and 240s cadence and retain real gaps", () => {
+  for (const intervalMs of [60_000, 240_000]) {
+    const points = Array.from({ length: 4 }, (_, i) => ({ t: i * intervalMs }))
+    const frame = { bucketMs: 30_000, carriers: { ct: { sample: { intervalMs } } },
+      buckets: points.map((p) => ({ ...p, ct: { intervalMs } })) }
+    const step = probeStepMs(frame, "ct")
+    assert.equal(step, intervalMs)
+    assert.equal(splitProbePoints(points, [], step, "ct").length, 1)
+    assert.equal(splitProbePoints([...points, { t: 7 * intervalMs }], [], step, "ct").length, 2)
+    assert.equal(splitProbePoints(points, [{ from: intervalMs, to: 2 * intervalMs, tracks: ["ct"] }], step, "ct").length, 2)
+  }
+})
+
+test("six regional presets and their demo mappings remain distinct", () => {
+  assert.equal(regions.length, 6)
+  assert.deepEqual(regions.slice(0, 2).map((region) => region.id), ["js", "jx"])
+  for (const proto of ["icmp", "tcping"]) {
+    assert.equal(new Set(regions.map((region) => region[proto].ct.host)).size, 6)
+    for (const region of regions) {
+      assert.match(region[proto].ct.host, /^192\.0\.2\./)
+      assert.match(region[proto].cu.host, /^198\.51\.100\./)
+      assert.match(region[proto].cm.host, /^203\.0\.113\./)
+    }
+  }
+})
+
+test("dual protocol saves retain independent endpoints and single-node edits preserve global settings", () => {
+  const snap = { nodeId: "first", policy: { ...policy, catalog: [], defaults: { ct: null, cu: null, cm: null },
+    approvedEndpoints: [], overrides: {} }, effective: {} }
+  const primary = presetDraft(sh, "icmp")
+  const comparison = comparisonDraft(snap, regions, primary)
+  assert.deepEqual(comparison, presetDraft(sh, "tcping"))
+  const next = probeSavePolicy(snap, "global", primary, regions, "budget20m", false, ["first"],
+    { enabled: true, draft: comparison })
+  assert.equal(next.dualProtocol, true)
+  assert.equal(next.comparisonTargets.ct.proto, "tcping")
+  assert.equal(next.comparisonTargets.ct.host, sh.tcping.ct.host)
+  const disabled = probeSavePolicy({ ...snap, policy: next }, "global", primary, regions, "budget20m", false,
+    ["first"], { enabled: false, draft: comparison })
+  assert.equal(disabled.dualProtocol, false)
+  assert.deepEqual(disabled.comparisonTargets, { ct: null, cu: null, cm: null })
+  const restored = comparisonDraft({ ...snap, policy: next }, regions, primary)
+  assert.deepEqual(restored, comparison)
+  const local = probeSavePolicy({ ...snap, policy: next }, "node", primary, regions, "budget20m", false, ["first"],
+    { enabled: false, draft: comparison })
+  assert.equal(local.dualProtocol, true)
+  assert.deepEqual(local.comparisonTargets, next.comparisonTargets)
+  assert.deepEqual(snap.policy.catalog, [])
+})
+
+test("global and node edits reopen their own targets, with the gateway excluded", () => {
+  const lines = ["first", "second", "third"]
+  const initial = {
+    ...policy, probeNodeIds: lines, egressInterfaces: { first: "eth0" },
+    defaults: { ct: null, cu: null, cm: null }, approvedEndpoints: [], catalog: [],
+  }
+  const snap = { nodeId: "first", policy: initial, effective: {} }
+  const save = (scope, draft, follow = false) => {
+    snap.policy = probeSavePolicy(snap, scope, draft, regions, "highFreq60s", follow, lines)
+    snap.effective = Object.fromEntries(["ct", "cu", "cm"].map((key) => {
+      const slot = snap.policy.overrides.first?.[key]
+      const id = slot?.mode === "use" ? slot.id : snap.policy.defaults[key]
+      return [key, snap.policy.catalog.find((entry) => entry.id === id)?.target ?? null]
+    }))
+  }
+  assert.equal(isProbeNode(initial, "gateway"), false)
+  assert.equal(isProbeNode(policy, "legacy"), true)
+  for (const region of regions) {
+    for (const proto of ["icmp", "tcping"]) {
+      const global = presetDraft(region, proto)
+      const local = presetDraft(region, proto === "icmp" ? "tcping" : "icmp")
+      save("global", global)
+      save("node", local)
+      assert.deepEqual(snapshotToDraft(snap, regions).draft, local)
+      assert.deepEqual(snapshotToDraft(snap, regions, "global").draft, global)
+      assert.equal(snap.policy.preset, `preset:${region.id}:${proto}`)
+      assert.equal(hasProbeOverride(snap.policy, "second"), false)
+      save("node", local, true)
+      assert.equal(hasProbeOverride(snap.policy, "first"), false)
+      assert.deepEqual(snapshotToDraft(snap, regions).draft, global)
+      save("node", local)
+      save("global", global)
+      assert.equal(snapshotToDraft(snap, regions).scoped, false)
+      assert.deepEqual(snapshotToDraft(snap, regions).draft, global)
+      assert.equal(snap.policy.egressInterfaces.first, "eth0")
+      assert.equal(snap.policy.catalog.length, 6)
+    }
+  }
+  assert.equal(probeCadenceText(presetDraft(sh, "icmp"), "highFreq60s"), "ICMP 每 60 秒")
+  assert.equal(probeCadenceText(presetDraft(sh, "tcping"), "highFreq60s"), "TCPing 每 60 秒")
+  assert.deepEqual(initial.overrides, {})
+})
+
+test("reopen and restore all six regions and both protocols, including legacy custom saves", () => {
   for (const region of regions) {
     for (const proto of ["icmp", "tcping"]) {
       const effective = structuredClone(region[proto])
@@ -40,14 +134,25 @@ test("node overrides and disabled carriers win over global metadata", () => {
   const legacy = snapshotToDraft({ nodeId: "first", policy, effective: {} }, regions)
   assert.deepEqual(matchPresetFromDraft(legacy.draft, regions), { regionId: "gd", proto: "tcping" })
   const draft = presetDraft(sh, "tcping")
-  draft.cu.port = "443"
+  draft.cu.port = String(Number(sh.tcping.cu.port) + 1)
   assert.equal(matchPresetFromDraft(draft, regions), "custom")
-  draft.cu.port = "80"
+  draft.cu.port = sh.tcping.cu.port
   draft.cm.proto = "icmp"
   assert.equal(matchPresetFromDraft(draft, regions), "custom")
   const icmp = presetDraft(sh, "icmp")
   icmp.cm.port = "80"
   assert.deepEqual(matchPresetFromDraft(icmp, regions), { regionId: "sh", proto: "icmp" })
+})
+
+test("east China TCP presets retain HTTPS ports in the demo and restored draft", () => {
+  const draft = presetDraft(sh, "tcping")
+  assert.deepEqual(Object.values(draft).map((target) => target.port), ["443", "443", "443"])
+  const effective = Object.fromEntries(Object.entries(sh.tcping).map(([carrier, target]) => [
+    carrier, { ...target, port: Number(target.port) },
+  ]))
+  const restored = snapshotToDraft({ nodeId: "first", policy, effective }, regions)
+  assert.deepEqual(restored.draft, draft)
+  assert.deepEqual(matchPresetFromDraft(restored.draft, regions), { regionId: "sh", proto: "tcping" })
 })
 
 test("loss bars use one half-open slot per carrier and promote stronger events", () => {

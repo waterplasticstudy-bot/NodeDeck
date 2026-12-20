@@ -9,7 +9,7 @@ import type {
   MemberPolicy,
   MemberSharingAssessment,
 } from "../types/ipc"
-import { formatRate } from "./format"
+import { formatDateTime, formatRate } from "./format"
 import { getSharingMeta, isOnlineAssessment, type SharingRiskMeta } from "./sharing"
 
 export interface MemberPoolGroup {
@@ -23,6 +23,8 @@ export interface MemberPoolGroup {
 export interface MemberViewModel {
   name: string
   online: boolean
+  presence: keyof typeof memberPresence
+  lastSeenMs: number
   activeConns: number
   upBps: number
   downBps: number
@@ -49,6 +51,49 @@ export interface MemberViewModel {
   activePools: string[]
   poolGroups: MemberPoolGroup[]
   suspiciousHosts: string[]
+}
+
+export const memberPresence = {
+  active: { label: "活跃", tone: "good" },
+  idle: { label: "空闲", tone: "warn" },
+  online: { label: "在线", tone: "good" },
+  offline: { label: "离线", tone: "neutral" },
+  unknown: { label: "状态未知", tone: "neutral" },
+} as const
+
+export const unattributedMember = "未标注"
+
+export function memberActivity(member: MemberViewModel) {
+  if (member.presence === "unknown") return "等待有效采样"
+  if (!member.online) return member.lastSeenMs ? `上次活跃 ${formatDateTime(member.lastSeenMs)}` : "暂无活跃记录"
+  const count = member.activeConns ? `${member.activeConns} 条连接` : "连接数未知"
+  return member.activeIps.length ? `${count} · ${member.activeIps.length} IP` : count
+}
+
+export function memberRate(member: MemberViewModel) {
+  if (!member.online) return { text: "—", idle: true }
+  if (member.presence === "idle") return { text: "暂无传输", idle: true }
+  if (member.presence === "online" && (member.rateState === "ok" || member.rateState === "idle")) {
+    return { text: "速率待采样", idle: true }
+  }
+  return formatCalmRate(member.upBps, member.downBps, member.rateState)
+}
+
+export function memberRiskLabel(member: MemberViewModel) {
+  if (member.presence === "unknown") return "待检测"
+  if (member.risk.level === "offline") return member.online ? "来源未知" : "—"
+  return member.risk.shortLabel
+}
+
+export function summarizeMembers(members: MemberViewModel[], available: boolean) {
+  const named = members.filter((member) => member.name !== unattributedMember)
+  const online = named.filter((member) => member.online).length
+  const alerts = named.filter((member) => member.risk.tone === "warn" || member.risk.isRedAnchor)
+  const firstAlert = alerts.find((member) => member.risk.isRedAnchor) ?? alerts[0]
+  return {
+    label: available ? `${online} / ${named.length} 人在线` : memberPresence.unknown.label,
+    online, firstAlert, alertCount: alerts.length,
+  }
 }
 
 /** 解析单节点单成员的有效月度配额：显式不限开关优先于全局同名回退。 */
@@ -147,6 +192,7 @@ export function buildMemberModels(
   snapshot: AuditSnapshot | null | undefined,
   config: AppConfig | null | undefined,
   nodeId: string,
+  available = Boolean(snapshot && snapshot.enabled !== false && snapshot.apiError == null),
 ): MemberViewModel[] {
   if (!snapshot) return []
   const names = new Set<string>()
@@ -156,8 +202,13 @@ export function buildMemberModels(
   for (const name of Object.keys(snapshot.ledger?.users ?? {})) if (name) names.add(name)
 
   const connByUser = new Map<string, FlaggedConnection[]>()
+  const lastSeen = new Map<string, number>()
+  for (const conn of snapshot.recent ?? []) {
+    if (conn.ended && conn.lastSeenMs > (lastSeen.get(conn.user) ?? 0)) lastSeen.set(conn.user, conn.lastSeenMs)
+  }
   for (const conn of snapshot.connections ?? []) {
-    const key = conn.user || "未标注"
+    if (!available || conn.ended) continue
+    const key = conn.user || unattributedMember
     names.add(key)
     const list = connByUser.get(key)
     if (list) list.push(conn)
@@ -170,7 +221,7 @@ export function buildMemberModels(
     const ledgerRow = snapshot.ledger?.users?.[name]
     const summaryRow = snapshot.userSummary?.[name]
     const conns = connByUser.get(name) ?? []
-    const activeConns = summaryRow?.activeConnections ?? conns.length
+    const activeConns = available ? Math.max(summaryRow?.activeConnections ?? 0, conns.length) : 0
     const rate = snapshot.rates?.users?.[name]
     const upBps = rate?.upBps ?? 0
     const downBps = rate?.downBps ?? 0
@@ -180,8 +231,21 @@ export function buildMemberModels(
     const todayBytes = (ledgerRow?.todayUp ?? 0) + (ledgerRow?.todayDown ?? 0)
     const totalBytes = Math.max(monthBytes, (ledgerRow?.totalUp ?? 0) + (ledgerRow?.totalDown ?? 0))
     const assessment = snapshot.memberSharing?.[name] ?? fallbackAssessment(name)
-    const risk = getSharingMeta(assessment.riskLevel)
-    const online = isOnlineAssessment(assessment, activeConns)
+    const risk = getSharingMeta(available ? assessment.riskLevel : undefined)
+    const online = available && isOnlineAssessment(assessment, activeConns)
+    let presence: MemberViewModel["presence"] = available ? "offline" : "unknown"
+    if (online) {
+      presence = "online"
+      if (rate && (rateState === "ok" || rateState === "idle")) {
+        if (upBps + downBps > 0) presence = "active"
+        else if (!snapshot.truncated || activeConns === conns.length) presence = "idle"
+      }
+    }
+    const recentIps = assessment.recentIps?.length ? assessment.recentIps : ledgerRow?.recentIps ?? []
+    const lastSeenMs = recentIps.reduce((latest, entry) => {
+      const time = entry.lastSeen * 1000
+      return time > latest && time <= Date.now() ? time : latest
+    }, lastSeen.get(name) ?? 0)
     const policy = config?.memberPolicies?.find((p) => p.nodeId === nodeId && p.name === name)
     const { quotaGb, unlimited } = resolveMemberQuota(config, nodeId, name)
     const quotaBytes = quotaGb ? quotaGb * 1024 ** 3 : 0
@@ -198,6 +262,8 @@ export function buildMemberModels(
     return {
       name,
       online,
+      presence,
+      lastSeenMs,
       activeConns,
       upBps,
       downBps,
@@ -216,10 +282,10 @@ export function buildMemberModels(
       risk,
       policy,
       connections: conns,
-      activeIps: assessment.activeIps?.length ? assessment.activeIps : summaryRow?.sourceIPs ?? [],
-      activeSubnets: assessment.activeSubnets ?? [],
-      activePools: assessment.activePoolPrefixes ?? [],
-      poolGroups: groupIpsByPool(assessment.recentIps ?? [], assessment.trustedCidrs ?? []),
+      activeIps: online ? (assessment.activeIps?.length ? assessment.activeIps : summaryRow?.sourceIPs ?? []) : [],
+      activeSubnets: online ? assessment.activeSubnets ?? [] : [],
+      activePools: online ? assessment.activePoolPrefixes ?? [] : [],
+      poolGroups: groupIpsByPool(available ? recentIps : recentIps.map((ip) => ({ ...ip, active: false })), assessment.trustedCidrs ?? []),
       suspiciousHosts: summaryRow?.suspiciousHosts ?? [],
     }
   })
@@ -244,10 +310,11 @@ export function buildMemberModels(
     }
   })
 
-  // 默认排序：高风险置顶 → 观察/同池 → 在线 → 本月流量降序 → 名称字典序
+  // 先按连接状态分组，历史告警不会挤掉当前在线成员。
   return models.sort((a, b) => {
-    if (a.risk.rank !== b.risk.rank) return a.risk.rank - b.risk.rank
     if (a.online !== b.online) return a.online ? -1 : 1
+    if (a.risk.rank !== b.risk.rank) return a.risk.rank - b.risk.rank
+    if (!a.online && a.lastSeenMs !== b.lastSeenMs) return b.lastSeenMs - a.lastSeenMs
     if (a.monthBytes !== b.monthBytes) return b.monthBytes - a.monthBytes
     return a.name.localeCompare(b.name, "zh-CN")
   })

@@ -1,6 +1,6 @@
 //! 高性能缓存配置存储与事务引擎（RwLock 内存缓存 + NODEDECK_DATA_DIR 隔离 + Windows 重试原子替换）
 
-use nodedeck_domain::constants::{CONFIG_FILE_NAME, ENV_DATA_DIR, EXPORTS_SUBDIR, PROFILES_SUBDIR};
+use nodedeck_domain::constants::{ASSET_DETAILS_KEY, CONFIG_FILE_NAME, ENV_DATA_DIR, EXPORTS_SUBDIR, PROFILES_SUBDIR};
 #[cfg(target_os = "macos")]
 use nodedeck_domain::constants::MAC_APP_DATA_DIR_NAME;
 #[cfg(target_os = "windows")]
@@ -251,6 +251,7 @@ pub fn clear_primary_binding(cfg: &mut AppConfig) {
     cfg.port_bandwidth_mbps = 0;
     cfg.billing_cycle = "monthly".to_string();
     cfg.primary_node_metadata = None;
+    cfg.extra.remove(ASSET_DETAILS_KEY);
 }
 
 pub fn preserve_inherited_ssh_keys(
@@ -312,7 +313,10 @@ pub fn promote_primary_binding(
             }
             ts += 1;
         };
-        let prev_meta = cfg.primary_node_metadata.as_deref().cloned().unwrap_or_default();
+        let mut prev_meta = cfg.primary_node_metadata.as_deref().cloned().unwrap_or_default();
+        if let Some(details) = cfg.extra.get(ASSET_DETAILS_KEY) {
+            prev_meta.extra.insert(ASSET_DETAILS_KEY.into(), details.clone());
+        }
         cfg.nat_nodes[index] = NatNodeConfig {
             id: id.clone(),
             name: cfg.name.clone(),
@@ -405,6 +409,14 @@ pub fn promote_primary_binding(
     cfg.monthly_quota_gb = node.monthly_quota_gb;
     cfg.traffic_billing_mode = node.traffic_billing_mode.clone();
     cfg.port_bandwidth_mbps = node.port_bandwidth_mbps;
+    match node.extra.get(ASSET_DETAILS_KEY) {
+        Some(details) => {
+            cfg.extra.insert(ASSET_DETAILS_KEY.into(), details.clone());
+        }
+        None => {
+            cfg.extra.remove(ASSET_DETAILS_KEY);
+        }
+    }
     cfg.primary_node_metadata = Some(Box::new(node));
     Ok(demoted)
 }
