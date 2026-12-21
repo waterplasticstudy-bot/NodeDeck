@@ -67,9 +67,9 @@ body::before {
 .segmented {
   position: relative; display: inline-grid; grid-template-columns: repeat(var(--count), 1fr);
   align-items: stretch; padding: 3px; gap: 0; border-radius: var(--pill-radius);
-  background: color-mix(in srgb, var(--muted) 9%, var(--surface));
+  background: var(--segmented-bg);
   border: 1px solid var(--line);
-  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.04);
+  box-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
 }
 .segment-thumb {
   position: absolute; inset: 3px auto 3px 3px; width: calc((100% - 6px) / var(--count)); border-radius: inherit;
@@ -84,7 +84,8 @@ body::before {
   display: inline-flex; align-items: center; gap: 6px; width: fit-content; max-width: 100%;
   white-space: nowrap; line-height: 1.4; border-radius: var(--pill-radius); padding: 3px 9px;
   font-size: var(--fs-caption); font-weight: 600; color: var(--tone-ink, var(--tone));
-  background: color-mix(in srgb, var(--tone) 10%, transparent);
+  background: var(--pill-bg);
+  box-shadow: inset 0 0 0 1px var(--pill-border);
 }
 .pulse, .pill-dot, .nav-status { display: inline-block; width: 6px; height: 6px; border-radius: var(--pill-radius); background: var(--tone); flex-shrink: 0; }
 .pulse { animation: breathe var(--pulse) ease-out infinite; }
@@ -103,7 +104,7 @@ body::before {
 .empty-state { display: grid; justify-items: center; text-align: center; gap: 8px; padding: 32px var(--gap); }
 .empty-state p { max-width: 36em; }
 .icon-tile { display: inline-grid; place-items: center; width: 46px; height: 46px; border-radius: var(--control-radius); color: var(--accent-ink); background: var(--accent-soft); }
-.notice { color: var(--tone); background: color-mix(in srgb, var(--tone) 8%, var(--surface)); border: 1px solid color-mix(in srgb, var(--tone) 18%, transparent); padding: 11px 14px; border-radius: var(--control-radius); font-size: 13px; }
+.notice { color: var(--notice-ink); background: var(--notice-bg); border: 1px solid var(--notice-border); padding: 11px 14px; border-radius: var(--control-radius); font-size: 13px; }
 .notice > span, .toast > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .modal {
   padding: 0; border: none; width: min(570px, var(--modal-max-width)); max-width: var(--modal-max-width);

@@ -281,8 +281,11 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
   const storageButton = <StorageBadge health={frame.storageHealth} manage={() => openAudit({ section: "maintenance" }, item.id)} />
   const links = <>
     <GlassPill title={direct?.directNote ?? (lastDirect ? formatTime(lastDirect.atMs) : undefined)}>
-      {labels.direct} {direct?.directNote ? labels.directUnverified : direct?.directBypassVerified
-        ? formatRtt(direct.tcpHandshakeMs) : lastDirect ? labels.cached + " " + formatRtt(lastDirect.ms) : labels.pending}
+      {labels.direct} {direct?.directNote
+        ? (item.topologyRole === "landing" ? labels.directLandingIsolated : labels.directUnverified)
+        : direct?.directBypassVerified
+          ? formatRtt(direct.tcpHandshakeMs)
+          : lastDirect ? labels.cached + " " + formatRtt(lastDirect.ms) : labels.pending}
     </GlassPill>
     <GlassPill>{labels.tunnel} {formatRtt(wg.rttMs)}</GlassPill>
   </>

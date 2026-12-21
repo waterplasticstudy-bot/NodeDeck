@@ -625,6 +625,22 @@ export default function AuditView() {
                 />
               )}
 
+              {data?.enabled === false ? (
+                <GlassNoticeBanner
+                  tone="warn"
+                  message={uiConfig.audit.auditDisabledHint}
+                  actionLabel={uiConfig.audit.enableAuditAction}
+                  onRetry={busy ? undefined : () => void toggleAudit()}
+                />
+              ) : data && !ledgerActive ? (
+                <GlassNoticeBanner
+                  tone="accent"
+                  message={uiConfig.audit.ledgerDisabledHint}
+                  actionLabel={uiConfig.audit.enableLedgerAction}
+                  onRetry={busy ? undefined : () => void toggleLedger(false)}
+                />
+              ) : null}
+
               {!data && loading ? (
                 <div className="stack" style={{ gap: 10 }}>
                   <GlassSkeleton height="64px" />

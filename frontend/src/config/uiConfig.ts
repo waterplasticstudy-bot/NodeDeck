@@ -166,6 +166,13 @@ export const uiConfig = {
     movePrev: "前移", // 多列卡片网格前移按钮文案
     moveNext: "后移", // 多列卡片网格后移按钮文案
   },
+  // 流量与审计页快捷引导文案（未开启本地审计或未装账本守护时在成员页直接提示）
+  audit: {
+    auditDisabledHint: "当前节点尚未开启本地连接审计（仅监听 127.0.0.1，公网零暴露），开启后可实时查看吞吐、在线成员与连接明细。",
+    enableAuditAction: "开启连接审计",
+    ledgerDisabledHint: "当前节点尚未启用持久化流量账本守护，启用后可累计今日/本月分成员流量与 24h 来源轨迹。",
+    enableLedgerAction: "安装并开启守护",
+  },
   mesh: {
     title: "隧道与内网", inspect: "只读体检", refresh: "重新体检", loading: "正在读取隧道状态…",
     empty: "暂无可体检的节点", noInterface: "未发现 WireGuard 接口", peer: "对端", noPeers: "暂无对端",
@@ -236,6 +243,7 @@ export const uiConfig = {
       direct: "本机 TCP",
       cached: "上次",
       directUnverified: "直连绕行未验证",
+      directLandingIsolated: "白名单隔离",
       tunnel: "WG 隧道",
       pending: "待检测",
       noProbe: "未启用三网探测",
