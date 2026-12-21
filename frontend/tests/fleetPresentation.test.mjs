@@ -4,7 +4,8 @@ import { uiConfig } from "../src/config/uiConfig.ts"
 import {
   calibrationBytesForInput, deriveResetDay, detectDistro, formatBandwidth,
   formatUptimeCompact, heatLevel, isWireguardGateway, latestFleetRates as readRates, moveFleetId,
-  orderFleetNodes, recentHeatSlots, reorderFleetIds, summarizeFleetTotals, wireguardSummary,
+  moveGroupedFleetId, orderFleetItems, orderFleetNodes, recentHeatSlots, reorderFleetBlock,
+  reorderFleetIds, reorderGroupedFleetIds, summarizeFleetTotals, wireguardSummary,
 } from "../src/utils/fleetPresentation.ts"
 
 const latestFleetRates = (samples, overview) => readRates(samples, overview, uiConfig.fleet.maxRateGapMs)
@@ -99,10 +100,34 @@ test("fleet totals and reset day derivation handle empty and mixed nodes", () =>
 test("fleet layout ordering preserves unknown additions, prunes removed nodes and supports filtered reordering", () => {
   const list = [{ id: "a" }, { id: "b" }, { id: "c" }, { id: "d" }]
   assert.deepEqual(orderFleetNodes(list, ["c", "gone", "a"]).map((x) => x.id), ["c", "a", "b", "d"])
+  assert.deepEqual(
+    orderFleetItems([{ nodeId: "a" }, { nodeId: "b" }, { nodeId: "c" }], (x) => x.nodeId, ["c", "gone"]).map((x) => x.nodeId),
+    ["c", "a", "b"],
+  )
   assert.deepEqual(reorderFleetIds(["a", "b", "c", "d"], "d", "b"), ["a", "d", "b", "c"])
   // Only a and c are visible under a group filter; moving c backward swaps relative to a without losing b/d
   assert.deepEqual(moveFleetId(["a", "b", "c", "d"], "c", -1, ["a", "c"]), ["c", "a", "b", "d"])
   assert.deepEqual(moveFleetId(["a", "b", "c", "d"], "a", -1, ["a", "c"]), ["a", "b", "c", "d"])
+})
+
+test("grouped fleet reordering moves within groups and lifts/drops whole provider blocks across boundaries", () => {
+  const all = ["r1", "p1", "hidden", "y1", "g1", "g2"]
+  const groups = [["r1"], ["p1"], ["y1"], ["g1", "g2"]]
+  // Moving within a multi-card group swaps inside the group
+  assert.deepEqual(moveGroupedFleetId(all, groups, "g2", -1), ["r1", "p1", "hidden", "y1", "g2", "g1"])
+  // Moving the first card of a group backward lifts the whole group before the previous provider
+  assert.deepEqual(moveGroupedFleetId(all, groups, "g1", -1), ["r1", "p1", "hidden", "g1", "g2", "y1"])
+  // Moving a single-card group forward places it after the entire next group
+  assert.deepEqual(moveGroupedFleetId(all, groups, "y1", 1), ["r1", "p1", "hidden", "g1", "g2", "y1"])
+  // Boundary no-op
+  assert.deepEqual(moveGroupedFleetId(all, groups, "r1", -1), all)
+  assert.deepEqual(moveGroupedFleetId(all, groups, "g2", 1), all)
+  // Cross-group drag moves the whole source block without losing hidden nodes
+  assert.deepEqual(reorderGroupedFleetIds(all, groups, "g2", "p1"), ["r1", "g1", "g2", "p1", "hidden", "y1"])
+  assert.deepEqual(reorderGroupedFleetIds(all, groups, "r1", "g1"), ["p1", "hidden", "y1", "g1", "g2", "r1"])
+  assert.deepEqual(reorderGroupedFleetIds(all, groups, "g2", "g1"), ["r1", "p1", "hidden", "y1", "g2", "g1"])
+  // Direct block helper guards invalid inputs
+  assert.deepEqual(reorderFleetBlock(all, ["g1", "g2"], "g1", false), all)
 })
 
 test("calibration byte helper converts decimal/binary units and rejects invalid values", () => {

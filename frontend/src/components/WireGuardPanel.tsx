@@ -1,11 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react"
+import { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { ArrowRight, Network, RefreshCw, ShieldCheck } from "lucide-react"
 import { useApp, useResource } from "../context/AppContext"
 import { uiConfig } from "../config/uiConfig"
+import { useCardReorder, type CardReorderItem } from "../hooks/useCardReorder"
 import { api } from "../services/api"
 import type { MeshBinding, MeshNode } from "../types/ipc"
 import { errorMessage, formatBytes } from "../utils/format"
-import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill } from "./glass"
+import { orderFleetItems } from "../utils/fleetPresentation"
+import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill, GlassReorderControls } from "./glass"
 import "./wireguard.css"
 
 const text = uiConfig.mesh
@@ -18,20 +20,37 @@ function bindingsText(bindings: MeshBinding[]) {
   }).join(" · ")
 }
 
-function MeshCard({ row, names, testing, inspect }: {
+function MeshCard({ row, names, testing, inspect, itemOrder, showReorder }: {
   row: MeshNode
   names: Map<string, string>
   testing: string | null
   inspect: (nodeId: string) => void
+  itemOrder: CardReorderItem
+  showReorder: boolean
 }) {
   const result = row.dfResult
-  return <GlassCard className="mesh-node stack">
+  const label = names.get(row.nodeId) || row.nodeId
+  return <GlassCard className="mesh-node stack" {...itemOrder.cardProps}>
     <div className="toolbar between">
-      <h3 className="row"><Network size={16} />{names.get(row.nodeId)}</h3>
-      <GlassButton variant="ghost" disabled={!row.interfaces.length || testing !== null}
-        loading={testing === row.nodeId} onClick={() => inspect(row.nodeId)}>
-        <ShieldCheck size={15} />{text.df}
-      </GlassButton>
+      <h3 className="row"><Network size={16} />{label}</h3>
+      <div className="row">
+        <GlassButton variant="ghost" disabled={!row.interfaces.length || testing !== null}
+          loading={testing === row.nodeId} onClick={() => inspect(row.nodeId)}>
+          <ShieldCheck size={15} />{text.df}
+        </GlassButton>
+        {showReorder && (
+          <GlassReorderControls
+            itemLabel={label}
+            orientation="horizontal"
+            canMovePrev={itemOrder.canMovePrev}
+            canMoveNext={itemOrder.canMoveNext}
+            onMovePrev={itemOrder.movePrev}
+            onMoveNext={itemOrder.moveNext}
+            onHandleDragStart={itemOrder.handleDragStart}
+            onHandleDragEnd={itemOrder.handleDragEnd}
+          />
+        )}
+      </div>
     </div>
     <div className="mesh-meta row">
       <span>{text.defaultInterface} <b>{row.defaultInterface || text.unavailable}</b></span>
@@ -75,12 +94,32 @@ function MeshCard({ row, names, testing, inspect }: {
 }
 
 export function WireGuardPanel() {
-  const { nodes } = useApp()
-  const nodeKey = JSON.stringify(nodes.map((node) => [node.id, node.host, node.sshPort]))
+  const { config, nodes, updatePreferences } = useApp()
+  const nodeKey = JSON.stringify(
+    [...nodes]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((node) => [node.id, node.host, node.sshPort]),
+  )
   const resource = useResource(() => api.inspectWireguardMesh({}), [nodeKey], {
     localOnly: true, cacheKey: "wireguard:" + nodeKey, staleMs: uiConfig.monitoring.remoteSyncMs,
   })
-  const rows = resource.data ?? []
+  const rows = useMemo(
+    () => orderFleetItems(resource.data ?? [], (row) => row.nodeId, config.uiFleetOrder),
+    [resource.data, config.uiFleetOrder],
+  )
+  const allNodeIds = useMemo(() => {
+    const ids = nodes.map((node) => node.id)
+    for (const row of rows) {
+      if (!ids.includes(row.nodeId)) ids.push(row.nodeId)
+    }
+    return ids
+  }, [nodes, rows])
+  const visibleIds = rows.map((row) => row.nodeId)
+  const reorder = useCardReorder({
+    allIds: allNodeIds,
+    onCommit: (uiFleetOrder) => updatePreferences({ uiFleetOrder }),
+    enabled: rows.length > 1,
+  })
   const [testing, setTesting] = useState<string | null>(null)
   const [error, setError] = useState("")
   const generation = useRef(0)
@@ -110,7 +149,17 @@ export function WireGuardPanel() {
     {(error || resource.error) && <GlassNoticeBanner message={error || resource.error} onRetry={() => void inspect()} />}
     {!rows.length && !error && <GlassEmptyState icon={Network} title={testing === null && !resource.loading ? text.empty : text.loading} />}
     <div className="mesh-nodes">
-      {rows.map((row) => <MeshCard key={row.nodeId} row={row} names={names} testing={testing} inspect={inspect} />)}
+      {rows.map((row) => (
+        <MeshCard
+          key={row.nodeId}
+          row={row}
+          names={names}
+          testing={testing}
+          inspect={inspect}
+          itemOrder={reorder.item(row.nodeId, visibleIds)}
+          showReorder={rows.length > 1}
+        />
+      ))}
     </div>
   </div>
 }

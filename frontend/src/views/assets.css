@@ -86,6 +86,14 @@
   overflow-wrap: anywhere;
   font-size: var(--fs-title);
 }
+.assets-machine-head {
+  align-items: flex-start;
+  gap: 8px;
+}
+.assets-card-tools {
+  flex-shrink: 0;
+  gap: 6px;
+}
 .assets-machine-details {
   display: grid;
   gap: 12px;

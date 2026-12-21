@@ -10,6 +10,7 @@
 .users-add-form select, .users-add-form input { width: 100%; min-width: 0; box-sizing: border-box; }
 .glass-card.users-node { padding: 0; overflow: hidden; }
 .users-node-header { padding: 18px 22px; display: flex; justify-content: space-between; align-items: center; gap: var(--gap); background: var(--surface); border-bottom: 1px solid var(--line); }
+.users-node-tools { flex-shrink: 0; gap: 8px; }
 .users-heading { min-width: 0; }
 .users-heading h3 { margin-bottom: 4px; }
 .users-heading p { margin: 0; display: flex; gap: 9px; align-items: center; font-size: var(--fs-sm); color: var(--muted); }

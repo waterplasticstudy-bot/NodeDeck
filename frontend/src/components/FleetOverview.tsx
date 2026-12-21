@@ -1,4 +1,4 @@
-import { memo, useEffect, useState, type DragEvent } from "react"
+import { memo, useEffect, useState } from "react"
 import {
   ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ArrowUpDown, CalendarDays, Clock3, Columns2, Cpu, Database,
   GripVertical, HardDrive, LayoutGrid, MemoryStick, Radar, RefreshCw, RotateCcw, Rocket, Server,
@@ -14,6 +14,7 @@ import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp } from "../context/AppContext"
 import { useNodeFrame, useTelemetryCache } from "../context/nodeFrameStore"
 import { useFreshMemberNodes } from "../hooks/useMemberAudit"
+import { useCardReorder, type CardReorderItem } from "../hooks/useCardReorder"
 import { api } from "../services/api"
 import type { ExpiryMeta, HopLatency, ManagedNode, Overview, StorageHealth, TelemetrySample } from "../types/ipc"
 import { formatBytes, formatRate, formatRelativeAge, formatRtt, formatTime, formatUptime, errorMessage, metrics, rttTone } from "../utils/format"
@@ -22,7 +23,7 @@ import { isProbeNode } from "../utils/probePresentation"
 import { totalTraffic } from "../utils/overviewTraffic"
 import {
   detectDistro, formatBandwidth, formatUptimeCompact, isWireguardGateway,
-  latestFleetRates, moveFleetId, orderFleetNodes, reorderFleetIds, summarizeFleetTotals, wireguardSummary,
+  latestFleetRates, summarizeFleetTotals, wireguardSummary,
 } from "../utils/fleetPresentation"
 import "./FleetOverview.css"
 const percentText = (value: number) => Number(value.toFixed(1)) + "%"
@@ -215,14 +216,10 @@ interface LayoutHandlers {
   span: "normal" | "wide"
   canMovePrev: boolean
   canMoveNext: boolean
-  dragging: boolean
-  dropTarget: boolean
-  onMove: (delta: -1 | 1) => void
+  onMovePrev: () => void
+  onMoveNext: () => void
   onToggleSpan: () => void
-  onDragStart: (event: DragEvent<HTMLDivElement>) => void
-  onDragOver: (event: DragEvent<HTMLDivElement>) => void
-  onDrop: (event: DragEvent<HTMLDivElement>) => void
-  onDragEnd: () => void
+  cardProps: CardReorderItem["cardProps"]
 }
 
 const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }: {
@@ -299,10 +296,10 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
         <span>{item.name}</span>
       </span>
       <div className="row">
-        <GlassButton variant="ghost" disabled={!layout.canMovePrev} aria-label={labels.movePrev} title={labels.movePrev} onClick={() => layout.onMove(-1)}>
+        <GlassButton variant="ghost" disabled={!layout.canMovePrev} aria-label={labels.movePrev} title={labels.movePrev} onClick={layout.onMovePrev}>
           <ArrowLeft size={13} />{labels.movePrev}
         </GlassButton>
-        <GlassButton variant="ghost" disabled={!layout.canMoveNext} aria-label={labels.moveNext} title={labels.moveNext} onClick={() => layout.onMove(1)}>
+        <GlassButton variant="ghost" disabled={!layout.canMoveNext} aria-label={labels.moveNext} title={labels.moveNext} onClick={layout.onMoveNext}>
           {labels.moveNext}<ArrowRight size={13} />
         </GlassButton>
         {viewMode === "cards" && (
@@ -320,14 +317,8 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
   ) : null
   const dragProps = layout.editing
     ? {
-        draggable: true,
-        onDragStart: layout.onDragStart,
-        onDragOver: layout.onDragOver,
-        onDrop: layout.onDrop,
-        onDragEnd: layout.onDragEnd,
+        ...layout.cardProps,
         "data-editing": "true",
-        "data-dragging": layout.dragging ? "true" : undefined,
-        "data-drop-target": layout.dropTarget ? "true" : undefined,
       }
     : {}
   if (viewMode === "cards") {
@@ -468,8 +459,6 @@ export function FleetOverview({
   const [eventsOpen, setEventsOpen] = useState(false)
   const [editingLayout, setEditingLayout] = useState(false)
   const [onlyExpiring, setOnlyExpiring] = useState(false)
-  const [dragId, setDragId] = useState<string | null>(null)
-  const [dropId, setDropId] = useState<string | null>(null)
   const fleetView = config.uiFleetView === "list" ? "list" : "cards"
   const cardScale = config.uiFleetCardScale === "compact" || config.uiFleetCardScale === "wide"
     ? config.uiFleetCardScale
@@ -484,7 +473,7 @@ export function FleetOverview({
   const { busy, run } = useAction()
   const [showHopModal, setShowHopModal] = useState(false)
   const targets = nodes.filter((item) => item.host).map((item) => item.id)
-  const targetsKey = JSON.stringify(targets)
+  const targetsKey = JSON.stringify([...targets].sort())
   useEffect(() => {
     if (!automatic) return
     let stopped = false
@@ -504,11 +493,10 @@ export function FleetOverview({
     }, "全部节点检测与三网摘要已更新")
   }
 
-  const orderedNodes = orderFleetNodes(nodes, config.uiFleetOrder)
-  const orderedIds = orderedNodes.map((item) => item.id)
+  const orderedIds = nodes.map((item) => item.id)
   const metaById = new Map(pool.nodes.map((entry) => [entry.id, entry]))
 
-  const rows = orderedNodes.map((item) => {
+  const rows = nodes.map((item) => {
     const cached = telemetryCache.nodes[item.id]
     const ov = cached?.overview
     const risk = summarizeNodeRisk(freshNodes.has(item.id) ? cached?.sharing ?? ov?.sharingSummary : null)
@@ -542,6 +530,13 @@ export function FleetOverview({
   function commitOrder(nextOrder: string[]) {
     updatePreferences({ uiFleetOrder: nextOrder })
   }
+
+  const reorder = useCardReorder({
+    allIds: orderedIds,
+    onCommit: commitOrder,
+    enabled: editingLayout,
+    wholeCardDrag: true,
+  })
 
   function toggleCardSpan(nodeId: string) {
     const next = { ...cardSpans }
@@ -685,46 +680,28 @@ export function FleetOverview({
           className={"fleet-nodes fleet-nodes-" + fleetView}
           data-scale={cardScale}
         >
-          {visibleRows.map(({ item }, idx) => (
-            <FleetRow
-              key={item.id}
-              item={item}
-              viewMode={fleetView}
-              busy={Boolean(busy)}
-              fresh={freshNodes.has(item.id)}
-              layout={{
-                editing: editingLayout,
-                span: cardSpans[item.id] === "wide" ? "wide" : "normal",
-                canMovePrev: idx > 0,
-                canMoveNext: idx < visibleRows.length - 1,
-                dragging: dragId === item.id,
-                dropTarget: dropId === item.id && dragId !== null && dragId !== item.id,
-                onMove: (delta) => commitOrder(moveFleetId(orderedIds, item.id, delta, visibleIds)),
-                onToggleSpan: () => toggleCardSpan(item.id),
-                onDragStart: (event) => {
-                  setDragId(item.id)
-                  event.dataTransfer.effectAllowed = "move"
-                  event.dataTransfer.setData("text/plain", item.id)
-                },
-                onDragOver: (event) => {
-                  event.preventDefault()
-                  event.dataTransfer.dropEffect = "move"
-                  if (dropId !== item.id) setDropId(item.id)
-                },
-                onDrop: (event) => {
-                  event.preventDefault()
-                  const from = dragId || event.dataTransfer.getData("text/plain")
-                  if (from && from !== item.id) commitOrder(reorderFleetIds(orderedIds, from, item.id))
-                  setDragId(null)
-                  setDropId(null)
-                },
-                onDragEnd: () => {
-                  setDragId(null)
-                  setDropId(null)
-                },
-              }}
-            />
-          ))}
+          {visibleRows.map(({ item }) => {
+            const itemOrder = reorder.item(item.id, visibleIds)
+            return (
+              <FleetRow
+                key={item.id}
+                item={item}
+                viewMode={fleetView}
+                busy={Boolean(busy)}
+                fresh={freshNodes.has(item.id)}
+                layout={{
+                  editing: editingLayout,
+                  span: cardSpans[item.id] === "wide" ? "wide" : "normal",
+                  canMovePrev: itemOrder.canMovePrev,
+                  canMoveNext: itemOrder.canMoveNext,
+                  onMovePrev: itemOrder.movePrev,
+                  onMoveNext: itemOrder.moveNext,
+                  onToggleSpan: () => toggleCardSpan(item.id),
+                  cardProps: itemOrder.cardProps,
+                }}
+              />
+            )
+          })}
         </div>
       ) : (
         <GlassEmptyState

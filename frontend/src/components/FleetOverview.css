@@ -29,8 +29,6 @@
 }
 .fleet-node { display: grid; min-width: 0; gap: var(--fleet-card-gap); position: relative; }
 .fleet-node[data-editing="true"] { cursor: grab; }
-.fleet-node[data-dragging="true"] { opacity: 0.52; }
-.fleet-node[data-drop-target="true"] { outline: 2px dashed var(--accent); outline-offset: 2px; }
 .fleet-wall-card {
   grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto auto auto 1fr auto;

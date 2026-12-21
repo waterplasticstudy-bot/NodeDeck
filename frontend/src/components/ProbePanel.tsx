@@ -3,11 +3,12 @@ import { Activity, ArrowRight, Copy, RefreshCw, Route } from "lucide-react"
 import { uiConfig } from "../config/uiConfig"
 import { useApp, useResource } from "../context/AppContext"
 import { useNodeFrame } from "../context/nodeFrameStore"
+import { useCardReorder } from "../hooks/useCardReorder"
 import { api } from "../services/api"
 import type { Carrier, FleetPacketLossReport, ManagedNode, PacketLossLeg, ProbeProto, WindowId } from "../types/ipc"
 import { errorMessage, formatRtt } from "../utils/format"
 import { collapseTrailingHops, isProbeNode, packetLossBucketView, protocolFrame, recommendedLines } from "../utils/probePresentation"
-import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill, GlassSegmented } from "./glass"
+import { GlassButton, GlassCard, GlassEmptyState, GlassNoticeBanner, GlassPill, GlassReorderControls, GlassSegmented } from "./glass"
 import { GlassProbeComparisonChart } from "./glass/Charts"
 import "./probe-panel.css"
 
@@ -31,12 +32,17 @@ function LinkStages({ node }: { node: ManagedNode }) {
 }
 
 function ProbeComparison({ windowId, onWindowChange }: { windowId: WindowId; onWindowChange: (window: WindowId) => void }) {
-  const { nodes, config, frameStore, automatic, windowVisible } = useApp()
+  const { nodes, config, frameStore, automatic, windowVisible, updatePreferences } = useApp()
   const [carrier, setCarrier] = useState<Carrier>("ct")
   const [proto, setProto] = useState<ProbeProto | "primary">("primary")
   const text = uiConfig.probeUi
   const ids = nodes.filter((node) => node.host && isProbeNode(config.probePolicy, node.id))
-  const nodeKey = JSON.stringify([config.probePolicy.revision, ids.map((node) => [node.id, node.name, node.host, node.servicePort])])
+  const nodeKey = JSON.stringify([
+    config.probePolicy.revision,
+    [...ids]
+      .sort((a, b) => a.id.localeCompare(b.id))
+      .map((node) => [node.id, node.name, node.host, node.servicePort]),
+  ])
   const subscribe = useCallback((listener: () => void) => {
     const stops = ids.map(node => frameStore.subscribe(node.id, listener))
     return () => stops.forEach(stop => stop())
@@ -61,6 +67,12 @@ function ProbeComparison({ windowId, onWindowChange }: { windowId: WindowId; onW
   })
   const current = rowsFor(windowId)
   const rows = current.length ? current : rowsFor(lastWindow.current)
+  const visibleIds = rows.map(({ node }) => node.id)
+  const reorder = useCardReorder({
+    allIds: nodes.map((item) => item.id),
+    onCommit: (uiFleetOrder) => updatePreferences({ uiFleetOrder }),
+    enabled: rows.length > 1,
+  })
   useEffect(() => { if (current.length) lastWindow.current = windowId }, [windowId, current.length])
   const recommended = recommendedLines(rows)
   useEffect(() => {
@@ -96,8 +108,23 @@ function ProbeComparison({ windowId, onWindowChange }: { windowId: WindowId; onW
         {rows.map(({ node, frame }) => {
           const sample = frame.carriers[carrier].sample
           const link = frameStore.get(node.id).localLinkLatency
-          return <GlassCard key={node.id} className="stack">
-            <h3>{node.name}{sample && " · " + sample.effectiveProto.toUpperCase()}</h3>
+          const itemOrder = reorder.item(node.id, visibleIds)
+          return <GlassCard key={node.id} className="stack" {...itemOrder.cardProps}>
+            <div className="row between">
+              <h3>{node.name}{sample && " · " + sample.effectiveProto.toUpperCase()}</h3>
+              {rows.length > 1 && (
+                <GlassReorderControls
+                  itemLabel={node.name}
+                  orientation="horizontal"
+                  canMovePrev={itemOrder.canMovePrev}
+                  canMoveNext={itemOrder.canMoveNext}
+                  onMovePrev={itemOrder.movePrev}
+                  onMoveNext={itemOrder.moveNext}
+                  onHandleDragStart={itemOrder.handleDragStart}
+                  onHandleDragEnd={itemOrder.handleDragEnd}
+                />
+              )}
+            </div>
             <dl className="probe-comparison-facts">
               <div><dt>{text.average}</dt><dd>{formatRtt(sample?.rttAvg)}</dd></div>
               <div><dt>{text.p95}</dt><dd>{formatRtt(sample?.rttP95)}</dd></div>

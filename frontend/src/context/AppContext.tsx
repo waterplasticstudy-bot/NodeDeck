@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -36,6 +37,7 @@ import SetupWizardModal from "../components/SetupWizardModal"
 import RemotePanelModal from "../components/RemotePanelModal"
 import { accents, uiConfig } from "../config/uiConfig"
 import { errorMessage } from "../utils/format"
+import { orderFleetNodes } from "../utils/fleetPresentation"
 import { RefreshContext, ViewCacheContext } from "./resources"
 import { ViewCache } from "./viewCache"
 import { NodeFrameStore, useNodeFrame } from "./nodeFrameStore"
@@ -109,12 +111,19 @@ function appearance(config: AppConfig): Preferences {
 function useSessionState(session: Session, switchMode: (preferences: Preferences) => Promise<void>) {
   const { meta, constants } = session
   const [pool, setPool] = useState(session.pool)
-  const nodes: ManagedNode[] = pool.nodes
   const [config, setConfig] = useState(session.config)
+  const nodes = useMemo(
+    () => orderFleetNodes(pool.nodes, config.uiFleetOrder),
+    [pool.nodes, config.uiFleetOrder],
+  )
+  const orderedPool: NodePool = useMemo(() => ({ ...pool, nodes }), [pool, nodes])
   const [exportTarget, setExportTarget] = useState<{ nodeId: string; tag: string; publicKey?: string }>()
   const changingMode = useRef(false)
   const [page, setPage] = useState<Page>("overview")
-  const [nodeId, setNodeId] = useState(nodes.find((item) => item.host)?.id ?? nodes[0]?.id)
+  const [nodeId, setNodeId] = useState(() => {
+    const initial = orderFleetNodes(session.pool.nodes, session.config.uiFleetOrder)
+    return initial.find((item) => item.host)?.id ?? initial[0]?.id
+  })
   const node = nodes.find((item) => item.id === nodeId)
   const [auditIntent, setAuditIntent] = useState<AuditIntent>()
   const [usersSearchPrefill, setUsersSearchPrefill] = useState("")
@@ -171,12 +180,13 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
 
   const commitSnapshot = useCallback(async (saved: AppConfig) => {
     const nextPool = await api.domainNormalizePool({ config: saved })
+    const nextOrdered = orderFleetNodes(nextPool.nodes, saved.uiFleetOrder)
     setPool(nextPool)
     setConfig((previous) => ({ ...saved, ...appearance(previous) }))
     setNodeId((previous) =>
-      nextPool.nodes.some((item) => item.id === previous && item.host)
+      nextOrdered.some((item) => item.id === previous && item.host)
         ? previous
-        : (nextPool.nodes.find((item) => item.host)?.id ?? nextPool.nodes[0]?.id),
+        : (nextOrdered.find((item) => item.host)?.id ?? nextOrdered[0]?.id),
     )
     return saved
   }, [])
@@ -258,7 +268,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   const [frameStore] = useState(() => new NodeFrameStore(session.telemetryCache))
   const [viewCache] = useState(() => new ViewCache())
   useEffect(() => { void frameStore.reload(true).catch(() => undefined) }, [frameStore])
-  const bindingKeys = new Map(nodes.map((item) => [item.id,
+  const bindingKeys = new Map(pool.nodes.map((item) => [item.id,
     JSON.stringify([item.host, item.sshPort, item.sshUser, item.sshKeyPath])]))
   const previousBindings = useRef(bindingKeys)
   const bindingsKey = JSON.stringify([...bindingKeys])
@@ -279,7 +289,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
   const idleInterval = Math.min(limits.maxIdleSec, Math.max(limits.minIdleSec,
     monitoring.idleIntervalSec || limits.defaultIdleSec, unfocusedThrottled ? uiConfig.timing.unfocusedPollSec : 0))
   const automatic = !switching && windowVisible && activeInterval > 0
-  const eligible = nodes.filter((item) => item.host && (fleet || item.id === nodeId ||
+  const eligible = pool.nodes.filter((item) => item.host && (fleet || item.id === nodeId ||
     !monitoring.backgroundNodeIds.length || monitoring.backgroundNodeIds.includes(item.id)))
   const maxNodes = Math.max(1, Math.min(limits.frameCapacity, monitoring.maxMonitoredNodes || limits.defaultNodeLimit))
   const idleIds = eligible.filter((item) => item.id !== nodeId).map((item) => item.id)
@@ -511,7 +521,7 @@ function useSessionState(session: Session, switchMode: (preferences: Preferences
     saveMemberConfig,
     saveProbeTargets,
     constants,
-    pool,
+    pool: orderedPool,
     saveConfig,
     reloadConfig,
     changePrimary,

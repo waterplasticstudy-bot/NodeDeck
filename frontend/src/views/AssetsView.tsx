@@ -19,17 +19,20 @@ import {
 } from "lucide-react"
 import { useAction, useApp } from "../context/AppContext"
 import { useNodeFrame } from "../context/nodeFrameStore"
+import { useCardReorder } from "../hooks/useCardReorder"
 import { api } from "../services/api"
 import { uiConfig } from "../config/uiConfig"
 import type { AppConfig, ManagedNode, ProviderAccountConfig, TcpPingResult } from "../types/ipc"
 import { formatBytes, formatDateTime, formatRtt, rttTone } from "../utils/format"
 import { assetFacts, assetTcpProbe } from "../utils/assetDetails"
+import { moveGroupedFleetId, orderFleetNodes, reorderGroupedFleetIds } from "../utils/fleetPresentation"
 import {
   GlassButton,
   GlassCard,
   GlassEmptyState,
   GlassPill,
   GlassProgressBar,
+  GlassReorderControls,
   GlassSegmented,
 } from "../components/glass"
 import AccountEditorModal from "../components/AccountEditorModal"
@@ -106,7 +109,7 @@ function MachineDetails({ node }: { node: ManagedNode }) {
   )
 }
 export default function AssetsView() {
-  const { config, pool, saveConfig, changePrimary, confirm, meta } = useApp()
+  const { config, pool, saveConfig, updatePreferences, changePrimary, confirm, meta } = useApp()
   const { busy, run } = useAction()
   const [account, setAccount] = useState<ProviderAccountConfig | null>()
   const [paste, setPaste] = useState(false)
@@ -124,6 +127,37 @@ export default function AssetsView() {
       ),
   )
   const providers = grouped ? [...new Set(nodes.map((node) => node.providerName || "未分组服务商"))] : ["全部机器"]
+  const providerGroups = providers.map((provider) => ({
+    provider,
+    items: nodes.filter((node) => !grouped || (node.providerName || "未分组服务商") === provider),
+  }))
+  const groupIdMatrix = providerGroups.map((group) => group.items.map((item) => item.id))
+  const displayedNodeIds = groupIdMatrix.flat()
+  const allNodeIds = pool.nodes.map((item) => item.id)
+  const machineReorder = useCardReorder({
+    allIds: allNodeIds,
+    onCommit: (uiFleetOrder) => updatePreferences({ uiFleetOrder }),
+    enabled: displayedNodeIds.length > 1,
+    resolveDrop: grouped
+      ? (ids, fromId, toId) => reorderGroupedFleetIds(ids, groupIdMatrix, fromId, toId)
+      : undefined,
+    resolveMove: grouped
+      ? (ids, id, delta) => moveGroupedFleetId(ids, groupIdMatrix, id, delta)
+      : undefined,
+  })
+  const accountIds = config.providerAccounts.map((item) => item.id)
+  const accountReorder = useCardReorder({
+    allIds: accountIds,
+    enabled: accountIds.length > 1 && !busy,
+    onCommit: (nextIds) => {
+      void run("reorder-accounts", async () => {
+        await saveConfig((current) => ({
+          ...current,
+          providerAccounts: orderFleetNodes(current.providerAccounts, nextIds),
+        }))
+      })
+    },
+  })
   function openAccount(item: ProviderAccountConfig | null, isPaste = false) {
     setPaste(isPaste)
     setAccount(item)
@@ -250,13 +284,29 @@ export default function AssetsView() {
         {config.providerAccounts.map((item) => {
           const snapshot = item.trafficSnapshot
           const warn = (snapshot?.percent ?? 0) >= uiConfig.thresholds.trafficWarnPct
+          const itemOrder = accountReorder.item(item.id, accountIds)
           return (
-            <GlassCard key={item.id} className="assets-account stack">
+            <GlassCard key={item.id} className="assets-account stack" {...itemOrder.cardProps}>
               <div className="row between">
                 <span className="assets-avatar" data-swatch={item.accentColor}>
                   <Building2 size={23} />
                 </span>
-                <GlassPill>{billing[item.billingCycle] || item.billingCycle}</GlassPill>
+                <div className="row assets-card-tools">
+                  <GlassPill>{billing[item.billingCycle] || item.billingCycle}</GlassPill>
+                  {accountIds.length > 1 && (
+                    <GlassReorderControls
+                      itemLabel={item.name}
+                      orientation="horizontal"
+                      disabled={!!busy}
+                      canMovePrev={itemOrder.canMovePrev}
+                      canMoveNext={itemOrder.canMoveNext}
+                      onMovePrev={itemOrder.movePrev}
+                      onMoveNext={itemOrder.moveNext}
+                      onHandleDragStart={itemOrder.handleDragStart}
+                      onHandleDragEnd={itemOrder.handleDragEnd}
+                    />
+                  )}
+                </div>
               </div>
               <div>
                 <h3 className="truncate" title={item.name}>
@@ -422,21 +472,35 @@ export default function AssetsView() {
           {grouped ? "切换平铺" : "按厂家分组"}
         </GlassButton>
       </GlassCard>
-      {providers.map((provider) => (
+      {providerGroups.map(({ provider, items }) => (
         <section className="stack" key={provider}>
           {grouped && <h3 className="muted">{provider}</h3>}
           <div className="assets-machines">
-            {nodes
-              .filter((node) => !grouped || (node.providerName || "未分组服务商") === provider)
-              .map((node) => (
-                <GlassCard key={node.id} className="assets-machine stack">
-                  <div className="row between">
+            {items.map((node) => {
+              const itemOrder = machineReorder.item(node.id, displayedNodeIds)
+              return (
+                <GlassCard key={node.id} className="assets-machine stack" {...itemOrder.cardProps}>
+                  <div className="row between assets-machine-head">
                     <h3 className="assets-machine-name" title={node.name}>
                       {node.name}
                     </h3>
-                    <GlassPill tone={node.isPrimary ? "accent" : "neutral"}>
-                      {node.isPrimary ? "主 VPS" : node.nodeRole === "vps" ? "VPS" : "NAT"}
-                    </GlassPill>
+                    <div className="row assets-card-tools">
+                      <GlassPill tone={node.isPrimary ? "accent" : "neutral"}>
+                        {node.isPrimary ? "主 VPS" : node.nodeRole === "vps" ? "VPS" : "NAT"}
+                      </GlassPill>
+                      {displayedNodeIds.length > 1 && (
+                        <GlassReorderControls
+                          itemLabel={node.name}
+                          orientation="horizontal"
+                          canMovePrev={itemOrder.canMovePrev}
+                          canMoveNext={itemOrder.canMoveNext}
+                          onMovePrev={itemOrder.movePrev}
+                          onMoveNext={itemOrder.moveNext}
+                          onHandleDragStart={itemOrder.handleDragStart}
+                          onHandleDragEnd={itemOrder.handleDragEnd}
+                        />
+                      )}
+                    </div>
                   </div>
                   <div className="toolbar between">
                     <LastConnection id={node.id} />
@@ -482,7 +546,8 @@ export default function AssetsView() {
                     </GlassButton>
                   </div>
                 </GlassCard>
-              ))}
+              )
+            })}
           </div>
         </section>
       ))}

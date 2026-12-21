@@ -128,9 +128,13 @@ export function summarizeFleetTotals(items: Array<{
   }
 }
 
-export function orderFleetNodes<T extends { id: string }>(nodes: T[], order?: readonly string[] | null): T[] {
-  if (!order?.length) return [...nodes]
-  const byId = new Map(nodes.map((node) => [node.id, node]))
+export function orderFleetItems<T>(
+  items: readonly T[],
+  getId: (item: T) => string,
+  order?: readonly string[] | null,
+): T[] {
+  if (!order?.length) return [...items]
+  const byId = new Map(items.map((item) => [getId(item), item]))
   const ordered: T[] = []
   const seen = new Set<string>()
   for (const id of order) {
@@ -140,10 +144,15 @@ export function orderFleetNodes<T extends { id: string }>(nodes: T[], order?: re
       seen.add(id)
     }
   }
-  for (const node of nodes) {
-    if (!seen.has(node.id)) ordered.push(node)
+  for (const item of items) {
+    const id = getId(item)
+    if (!seen.has(id)) ordered.push(item)
   }
   return ordered
+}
+
+export function orderFleetNodes<T extends { id: string }>(nodes: T[], order?: readonly string[] | null): T[] {
+  return orderFleetItems(nodes, (node) => node.id, order)
 }
 
 export function reorderFleetIds(allIds: readonly string[], fromId: string, toId: string): string[] {
@@ -155,6 +164,62 @@ export function reorderFleetIds(allIds: readonly string[], fromId: string, toId:
   const [moved] = next.splice(fromIdx, 1)
   next.splice(toIdx, 0, moved!)
   return next
+}
+
+export function reorderFleetBlock(
+  allIds: readonly string[],
+  movingIds: readonly string[],
+  targetId: string,
+  after = false,
+): string[] {
+  const movingSet = new Set(movingIds)
+  if (!movingSet.size || !targetId || movingSet.has(targetId)) return [...allIds]
+  const moving = allIds.filter((id) => movingSet.has(id))
+  if (!moving.length) return [...allIds]
+  const remaining = allIds.filter((id) => !movingSet.has(id))
+  const targetIdx = remaining.indexOf(targetId)
+  if (targetIdx < 0) return [...allIds]
+  remaining.splice(after ? targetIdx + 1 : targetIdx, 0, ...moving)
+  return remaining
+}
+
+export function reorderGroupedFleetIds(
+  allIds: readonly string[],
+  groups: readonly (readonly string[])[],
+  fromId: string,
+  toId: string,
+): string[] {
+  if (!fromId || !toId || fromId === toId) return [...allIds]
+  const fromGroupIdx = groups.findIndex((group) => group.includes(fromId))
+  const toGroupIdx = groups.findIndex((group) => group.includes(toId))
+  if (fromGroupIdx < 0 || toGroupIdx < 0 || fromGroupIdx === toGroupIdx) {
+    return reorderFleetIds(allIds, fromId, toId)
+  }
+  const fromGroup = groups[fromGroupIdx]!
+  const toGroup = groups[toGroupIdx]!
+  const movingDown = fromGroupIdx < toGroupIdx
+  const anchorId = movingDown ? toGroup[toGroup.length - 1]! : toGroup[0]!
+  return reorderFleetBlock(allIds, fromGroup, anchorId, movingDown)
+}
+
+export function moveGroupedFleetId(
+  allIds: readonly string[],
+  groups: readonly (readonly string[])[],
+  id: string,
+  delta: -1 | 1,
+): string[] {
+  const groupIdx = groups.findIndex((group) => group.includes(id))
+  if (groupIdx < 0) return [...allIds]
+  const group = groups[groupIdx]!
+  const pos = group.indexOf(id)
+  const targetPos = pos + delta
+  if (targetPos >= 0 && targetPos < group.length) {
+    return moveFleetId(allIds, id, delta, group)
+  }
+  const neighbor = groups[groupIdx + delta]
+  if (!neighbor?.length) return [...allIds]
+  const anchorId = delta > 0 ? neighbor[neighbor.length - 1]! : neighbor[0]!
+  return reorderFleetBlock(allIds, group, anchorId, delta > 0)
 }
 
 export function moveFleetId(

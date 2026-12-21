@@ -158,6 +158,14 @@ export const uiConfig = {
     resourceWarnPct: 80, // CPU、内存或磁盘达到此占用百分比时提示偏高
     resourceDangerPct: 100, // 资源耗尽或达到流量配额
   },
+  // 全站卡片拖拽与按钮排序的统一提示与无障碍文案
+  reorder: {
+    dragHint: "拖动调整卡片顺序", // 排序手柄悬停与读屏提示
+    moveUp: "上移", // 纵向卡片列表上移按钮文案
+    moveDown: "下移", // 纵向卡片列表下移按钮文案
+    movePrev: "前移", // 多列卡片网格前移按钮文案
+    moveNext: "后移", // 多列卡片网格后移按钮文案
+  },
   mesh: {
     title: "隧道与内网", inspect: "只读体检", refresh: "重新体检", loading: "正在读取隧道状态…",
     empty: "暂无可体检的节点", noInterface: "未发现 WireGuard 接口", peer: "对端", noPeers: "暂无对端",

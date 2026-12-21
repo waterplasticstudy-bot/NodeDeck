@@ -1,5 +1,18 @@
-import type { ButtonHTMLAttributes, ComponentProps, CSSProperties, ReactNode } from "react"
-import { CheckCircle2, CircleAlert, Inbox, LoaderCircle, RefreshCw, type LucideIcon } from "lucide-react"
+import type { ButtonHTMLAttributes, ComponentProps, CSSProperties, DragEvent, ReactNode } from "react"
+import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
+  CheckCircle2,
+  CircleAlert,
+  GripVertical,
+  Inbox,
+  LoaderCircle,
+  RefreshCw,
+  type LucideIcon,
+} from "lucide-react"
+import { uiConfig } from "../../config/uiConfig"
 import { clampPct } from "../../utils/format"
 
 export type Tone = "neutral" | "accent" | "good" | "warn" | "danger"
@@ -183,6 +196,74 @@ export function GlassNoticeBanner({
           {actionLabel}
         </GlassButton>
       )}
+    </div>
+  )
+}
+
+export interface ReorderControlsProps {
+  itemLabel: string
+  canMovePrev: boolean
+  canMoveNext: boolean
+  orientation?: "vertical" | "horizontal"
+  handleDraggable?: boolean
+  onMovePrev: () => void
+  onMoveNext: () => void
+  onHandleDragStart?: (event: DragEvent<HTMLElement>) => void
+  onHandleDragEnd?: () => void
+  disabled?: boolean
+  className?: string
+}
+
+export function GlassReorderControls({
+  itemLabel,
+  canMovePrev,
+  canMoveNext,
+  orientation = "vertical",
+  handleDraggable = true,
+  onMovePrev,
+  onMoveNext,
+  onHandleDragStart,
+  onHandleDragEnd,
+  disabled = false,
+  className = "",
+}: ReorderControlsProps) {
+  const labels = uiConfig.reorder
+  const PrevIcon = orientation === "horizontal" ? ArrowLeft : ArrowUp
+  const NextIcon = orientation === "horizontal" ? ArrowRight : ArrowDown
+  const prevText = orientation === "horizontal" ? labels.movePrev : labels.moveUp
+  const nextText = orientation === "horizontal" ? labels.moveNext : labels.moveDown
+  return (
+    <div className={"glass-reorder " + className} data-disabled={disabled ? "true" : undefined}>
+      <span
+        className="glass-reorder-handle"
+        draggable={handleDraggable && !disabled}
+        title={labels.dragHint}
+        aria-label={`${itemLabel} · ${labels.dragHint}`}
+        onDragStart={handleDraggable && !disabled ? onHandleDragStart : undefined}
+        onDragEnd={handleDraggable && !disabled ? onHandleDragEnd : undefined}
+      >
+        <GripVertical size={14} aria-hidden="true" />
+      </span>
+      <button
+        type="button"
+        className="glass-reorder-btn"
+        disabled={disabled || !canMovePrev}
+        title={prevText}
+        aria-label={`${itemLabel} ${prevText}`}
+        onClick={onMovePrev}
+      >
+        <PrevIcon size={13} aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        className="glass-reorder-btn"
+        disabled={disabled || !canMoveNext}
+        title={nextText}
+        aria-label={`${itemLabel} ${nextText}`}
+        onClick={onMoveNext}
+      >
+        <NextIcon size={13} aria-hidden="true" />
+      </button>
     </div>
   )
 }

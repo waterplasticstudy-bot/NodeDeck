@@ -1,5 +1,5 @@
 import { useTelemetryCache } from "../context/nodeFrameStore"
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import {
   Activity,
   Check,
@@ -23,9 +23,11 @@ import {
   GlassEmptyState,
   GlassNoticeBanner,
   GlassPill,
+  GlassReorderControls,
   GlassSegmented,
 } from "../components/glass"
 import { useAction, useApp } from "../context/AppContext"
+import { useCardReorder } from "../hooks/useCardReorder"
 import { useProtocolScan } from "../hooks/useProtocolScan"
 import { api } from "../services/api"
 import {
@@ -36,6 +38,7 @@ import {
 } from "../services/memberActions"
 import type { InboundUser, JsonValue, NodeUsersResult, SingboxInbound } from "../types/ipc"
 import { useFreshMemberNodes } from "../hooks/useMemberAudit"
+import { orderFleetItems } from "../utils/fleetPresentation"
 import { memberPresence } from "../utils/members"
 import { formatBytes, formatTime } from "../utils/format"
 import "./users.css"
@@ -65,10 +68,12 @@ function cachedMemberLive(
 
 export default function UsersView() {
   const {
+    config,
     nodes,
     frameStore,
     usersSearchPrefill,
     clearUsersSearchPrefill,
+    updatePreferences,
     confirm,
     openShare,
     openAudit,
@@ -89,7 +94,17 @@ export default function UsersView() {
     clearUsersSearchPrefill()
   }, [usersSearchPrefill, clearUsersSearchPrefill])
 
-  const rows = data ?? []
+  const rows = useMemo(
+    () => orderFleetItems(data ?? [], (row) => row.nodeId, config.uiFleetOrder),
+    [data, config.uiFleetOrder],
+  )
+  const allNodeIds = useMemo(() => {
+    const ids = nodes.map((item) => item.id)
+    for (const row of rows) {
+      if (!ids.includes(row.nodeId)) ids.push(row.nodeId)
+    }
+    return ids
+  }, [nodes, rows])
   const targets = rows.flatMap((row) =>
     row.ok
       ? row.inbounds.flatMap((inbound, index) =>
@@ -113,6 +128,12 @@ export default function UsersView() {
           .includes(query),
       )
     )
+  })
+  const visibleNodeIds = filtered.map((row) => row.nodeId)
+  const reorder = useCardReorder({
+    allIds: allNodeIds,
+    onCommit: (uiFleetOrder) => updatePreferences({ uiFleetOrder }),
+    enabled: filtered.length > 1,
   })
   const memberCount = rows.reduce(
     (total, row) => total + row.inbounds.reduce((sum, inbound) => sum + inbound.usersDetail.length, 0),
@@ -337,8 +358,9 @@ export default function UsersView() {
         const node = nodes.find((item) => item.id === row.nodeId)
         const cached = telemetryCache.nodes[row.nodeId]
         const matchesNode = !query || `${row.nodeName} ${row.host}`.toLocaleLowerCase().includes(query)
+        const itemOrder = reorder.item(row.nodeId, visibleNodeIds)
         return (
-          <GlassCard key={row.nodeId} className="users-node">
+          <GlassCard key={row.nodeId} className="users-node" {...itemOrder.cardProps}>
             <div className="users-node-header">
               <div className="row users-heading">
                 <Server size={21} />
@@ -353,7 +375,21 @@ export default function UsersView() {
                   </p>
                 </div>
               </div>
-              {!row.ok && <GlassPill tone="danger" dot>节点不可用</GlassPill>}
+              <div className="row users-node-tools">
+                {!row.ok && <GlassPill tone="danger" dot>节点不可用</GlassPill>}
+                {filtered.length > 1 && (
+                  <GlassReorderControls
+                    itemLabel={row.nodeName}
+                    orientation="vertical"
+                    canMovePrev={itemOrder.canMovePrev}
+                    canMoveNext={itemOrder.canMoveNext}
+                    onMovePrev={itemOrder.movePrev}
+                    onMoveNext={itemOrder.moveNext}
+                    onHandleDragStart={itemOrder.handleDragStart}
+                    onHandleDragEnd={itemOrder.handleDragEnd}
+                  />
+                )}
+              </div>
             </div>
             <div className="users-node-content">
               {!row.ok && (
