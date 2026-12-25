@@ -1,0 +1,9 @@
+{
+  "name": "nodedeck-mobile-probe",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "preview": "node tests/preview.mjs"
+  }
+}

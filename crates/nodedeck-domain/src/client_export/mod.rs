@@ -1,4 +1,4 @@
-//! 纯本地三形态离线客户端配置生成器与结构护栏（替代 2,448 行 JS，支持 11 协议、3 格式、4 场景模板与完整自检）
+//! 离线客户端配置生成器与结构护栏（11 协议、3 格式、4 个默认场景与独立双栈实验）。
 
 use crate::constants::{
     CORE_CN_FALLBACK_DOMAINS, DEFAULT_SNI, DEFAULT_WG_CLIENT_IP, EXPORT_AI_CORE_DOMAINS,
@@ -61,6 +61,8 @@ pub struct ExportNodeCtx {
     pub ws_path: String,
     pub ws_host: String,
     pub client_ip: String,
+    /// 主入口资产配置的公网 IPv6。仅独立双栈 TUN 实验布局读取。
+    pub public_ipv6: String,
     pub dialer_proxy: String,
     pub direct_landing: bool,
 }
@@ -177,7 +179,23 @@ pub const EXPORT_SCENARIO_TEMPLATES: &[ScenarioTemplate] = &[
         default_outbound_mode: "airport",
         allow_group_airport_select: false,
     },
+    ScenarioTemplate {
+        id: "experimental_dual_stack_tun",
+        label: "实验 · 双栈入口 + TUN 极限防漏",
+        format: "standalone_yaml",
+        standalone_layout: crate::constants::EXPORT_DUAL_STACK_TUN_LAYOUT,
+        landing_access_mode: "direct",
+        default_outbound_mode: "landing",
+        allow_group_airport_select: false,
+    },
 ];
+
+impl ExportOptions {
+    fn dual_stack_tun(&self) -> bool {
+        self.format == "standalone_yaml"
+            && self.standalone_layout == crate::constants::EXPORT_DUAL_STACK_TUN_LAYOUT
+    }
+}
 
 pub fn resolve_mrs_mirror(id: &str) -> &'static str {
     MRS_MIRRORS
@@ -247,19 +265,38 @@ pub fn validate_export_draft(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> Ex
     if opts.format == "all_platform_yaml" && opts.front_sub_url.trim().is_empty() {
         warnings.push("未填写前置机场订阅链接，将生成占位模板".into());
     }
-    for c in ctxs {
-        if c.host.trim().is_empty() {
-            warnings.push(format!("节点 {} 缺少服务器地址", c.node_name));
+    let mut node_count = ctxs.len();
+    if opts.dual_stack_tun() {
+        match dual_stack_entries(ctxs, opts) {
+            Ok(entries) => {
+                node_count = entries.len();
+                if node_count == 2 {
+                    warnings.push("主入口缺少有效公网 IPv6，已退回双入口 IPv4".into());
+                }
+            }
+            Err(message) => errors.push(message.into()),
         }
-        if c.proto == "vless" && c.public_key.trim().is_empty() {
-            warnings.push(format!("VLESS 节点 {} 未填写 Reality 公钥", c.node_name));
+        if ctxs
+            .iter()
+            .any(|c| c.proto == "vless" && c.public_key.trim().is_empty())
+        {
+            warnings.push("VLESS 入口未填写 Reality 公钥".into());
+        }
+    } else {
+        for c in ctxs {
+            if c.host.trim().is_empty() {
+                warnings.push(format!("节点 {} 缺少服务器地址", c.node_name));
+            }
+            if c.proto == "vless" && c.public_key.trim().is_empty() {
+                warnings.push(format!("VLESS 节点 {} 未填写 Reality 公钥", c.node_name));
+            }
         }
     }
     ExportValidation {
         ok: errors.is_empty(),
         errors,
         warnings,
-        node_count: ctxs.len(),
+        node_count,
     }
 }
 
@@ -313,6 +350,18 @@ pub fn build_export_preview(
     nodes: &[ExportNodeCtx],
     options: &ExportOptions,
 ) -> Result<ExportPreview, crate::model::CoreError> {
+    let mut preview = render_checked_export(nodes, options)?;
+    if options.dual_stack_tun() {
+        preview.content = redact_dual_stack_preview(&preview.content);
+    }
+    Ok(preview)
+}
+
+// 始终先校验完整成品。只有预览路径可对内容脱敏，文件和剪贴板取完整内容。
+fn render_checked_export(
+    nodes: &[ExportNodeCtx],
+    options: &ExportOptions,
+) -> Result<ExportPreview, crate::model::CoreError> {
     let validation = validate_export_draft(nodes, options);
     let render = match options.format.as_str() {
         "all_platform_yaml" => build_all_platform_yaml,
@@ -338,7 +387,7 @@ pub fn build_export_preview(
 
 pub fn render_export_item(item: &ExportBatchItem) -> Result<String, crate::model::CoreError> {
     validate_export_filename(&item.filename)?;
-    let preview = build_export_preview(&item.nodes, &item.options)?;
+    let preview = render_checked_export(&item.nodes, &item.options)?;
     let errors = preview
         .validation
         .errors

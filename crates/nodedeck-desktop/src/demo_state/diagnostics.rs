@@ -2,6 +2,7 @@ use super::{
     normalize_node_pool, now_ms, resolve_effective_targets, Carrier, CoreError, DemoState,
     HealthEvent,
 };
+use nodedeck_core::service::relay_health::{RelayHealth, RelayStatus};
 use nodedeck_domain::constants::{
     DEFAULT_SERVICE_PORT, MAIN_VPS_NODE_ID, PACKET_LOSS_PUBLIC_SIZES, PACKET_LOSS_WG_SIZES,
     WG_EXPECTED_MTU,
@@ -48,6 +49,15 @@ fn demo_packet_leg(
 }
 
 impl DemoState {
+    pub fn inspect_relay_health(&self, node_id: &str, landing_id: &str) -> Result<RelayHealth, CoreError> {
+        self.node_info(node_id)?;
+        self.node_info(landing_id)?;
+        Ok(RelayHealth {
+            status: if node_id == landing_id { RelayStatus::Listening } else { RelayStatus::Ok },
+            checked_at: now_ms(),
+        })
+    }
+
     pub fn get_health_events(&self) -> Result<Vec<HealthEvent>, CoreError> {
         Ok(self.health_events.clone())
     }

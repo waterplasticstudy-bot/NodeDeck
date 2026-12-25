@@ -182,13 +182,11 @@ restart_sb() {
 check_sb_cfg() {
   SB_BIN=$(find_sb_bin)
   [ -z "$SB_BIN" ] && echo "ERROR: 未找到 sing-box 可执行文件" >&2 && return 1
-  TARGET="$1"
   RELAY_CFG="$(dirname "$SB_CFG")/relay.json"
-  if [ -f "$RELAY_CFG" ]; then
-    "$SB_BIN" check -c "$TARGET" -c "$RELAY_CFG"
-  else
-    "$SB_BIN" check -c "$TARGET"
-  fi
+  set -- check -c "$1"
+  if [ -f "$RELAY_CFG" ]; then set -- "$@" -c "$RELAY_CFG"; fi
+  # 解析失败时核心可能输出原始字段，诊断和恢复都只返回明确的校验状态。
+  "$SB_BIN" "$@" >/dev/null 2>&1 || { echo "ERROR: sing-box 配置校验失败" >&2; return 1; }
 }
 
 SB_CFG=$(resolve_sb_cfg "$SB_CFG")

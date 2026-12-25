@@ -40,7 +40,9 @@ SINGBOX_DIR = "/etc/sing-box"
 if not os.path.isfile(f"{SINGBOX_DIR}/config.json") and os.path.isfile("/usr/local/etc/sing-box/config.json"):
     SINGBOX_DIR = "/usr/local/etc/sing-box"
 CONFIG_PATH = f"{SINGBOX_DIR}/config.json"        # sing-box 主配置文件
-DISABLED_USERS_PATH = f"{SINGBOX_DIR}/disabled_users.json"  # 已暂停成员归档文件
+# sing-box -C 会把目录中的每个 .json 当配置合并。新归档使用非配置后缀。
+DISABLED_USERS_PATH = f"{SINGBOX_DIR}/disabled_users.archive"
+LEGACY_DISABLED_USERS_FILE = "disabled_users.json"
 BACKUP_PREFIX = "config.json.bak."               # 自动备份文件前缀
 WG_LATENCY_MAX_AGE_SEC = 300                 # Low-frequency private tunnel sample freshness.
 ROUTE_MAX_HOPS = 24                           # One interactive trace, two packets per hop.
@@ -97,7 +99,13 @@ ACME_DATA_DIR = "/var/lib/sing-box/acme"
 DEFAULT_WS_PATH = "/nodedeck"
 DOMAIN_PATTERN = r"(?=.{1,253}\Z)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 PROBE_INTERFACE_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,14}\Z")
-CONFIG_LOCK_DEPTH = 0                         # 单线程 RPC 的可重入配置事务锁，与 POSIX 路径一致
+_CONFIG_LOCK = threading.RLock()               # 串行化同一个 RPC 进程中的配置事务
+_CONFIG_TRANSACTION = threading.local()        # 仅持锁线程的嵌套调用可复用跨进程目录锁
+# 与 describe_singbox_rule 的展示字段对齐。只允许指定字段承载同类型扁平数组。
+_RULE_LIST_FIELDS = ("protocol", "network", "port", "domain_suffix", "auth_user")
+_RULE_VIEW_FIELDS = ("action", "outbound", "ip_is_private", "strategy") + _RULE_LIST_FIELDS
+_CONFIG_FIELD_TYPES = {"port": int, "listen_port": int, "ip_is_private": bool}
+_MEMBER_FIELDS = ("name", "username", "uuid", "flow")
 LEDGER_DIR = "/var/lib/nodedeck"                 # 持久化成员流量账本目录
 LEDGER_JSON_PATH = "/var/lib/nodedeck/traffic_ledger.json"  # 持久化流量账本文件
 LEDGER_FALLBACK_JSON_PATH = "/etc/sing-box/traffic_ledger.json"  # POSIX 账本兼容路径
@@ -525,7 +533,7 @@ def get_iface(route_path="/proc/net/route", dev_path="/proc/net/dev"):
 
 
 def _is_antichina_rule(rule):
-    if not isinstance(rule, dict):
+    if not isinstance(rule, dict) or "auth_user" in rule:
         return False
     if rule.get("action") != "reject" and rule.get("outbound") != "block":
         return False
@@ -542,13 +550,25 @@ def is_antichina_enabled(sc):
     return any(_is_antichina_rule(rule) for rule in sc.get("route", {}).get("rules", []))
 
 
-def load_disabled_users():
-    if not os.path.exists(DISABLED_USERS_PATH):
-        return []
+def _disabled_users_path():
+    legacy = os.path.join(SINGBOX_DIR, LEGACY_DISABLED_USERS_FILE)
+    if not os.path.lexists(DISABLED_USERS_PATH) and os.path.lexists(legacy):
+        return legacy
+    return DISABLED_USERS_PATH
+
+
+def load_disabled_users(strict=False):
     try:
-        with open(DISABLED_USERS_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
-    except Exception:
+        with open(_disabled_users_path(), "r", encoding="utf-8") as f:
+            users = json.load(f)
+        if not isinstance(users, list) or not all(isinstance(item, dict) for item in users):
+            raise ValueError("暂停成员归档格式无效")
+        return users
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise RuntimeError("无法读取暂停成员归档，已取消修改") from exc
         return []
 
 
@@ -577,25 +597,40 @@ def _protect_ssh_before_ufw():
     if not ports:
         raise RuntimeError("无法确认活跃 SSH 端口，已阻断 UFW 变更")
     for port in sorted(ports):
-        out, err, rc = run_cmd(["ufw", "allow", f"{port}/tcp"], timeout=10)
+        _, _, rc = run_cmd(["ufw", "allow", f"{port}/tcp"], timeout=10)
         if rc:
-            raise RuntimeError("SSH 端口放行失败：" + (err or out))
+            raise RuntimeError(f"SSH 端口 {port}/tcp 放行失败（退出码 {rc}）")
     return ports
+
+
+def _check_singbox_config(path, timeout):
+    check = [resolve_singbox_bin(), "check", "-c", path]
+    relay = os.path.join(SINGBOX_DIR, "relay.json")
+    included = "主配置"
+    if os.path.lexists(relay):
+        if not os.path.isfile(relay):
+            raise RuntimeError("relay.json 文件不可用，已取消操作")
+        check.extend(["-c", relay])
+        included += "和 relay.json"
+    # 校验器的标准错误可能含原始配置值。RPC 只报告失败阶段和退出码。
+    _, _, rc = run_cmd(check, timeout=timeout)
+    if rc:
+        raise RuntimeError(f"sing-box {included}校验未通过（退出码 {rc}），已取消操作")
 
 
 def _restart_singbox():
     if shutil.which("systemctl"):
-        out, err, rc = run_cmd(["systemctl", "reload-or-restart", "sing-box"], timeout=30)
+        _, _, rc = run_cmd(["systemctl", "reload-or-restart", "sing-box"], timeout=30)
         if not rc:
             _, _, rc = run_cmd(["systemctl", "is-active", "--quiet", "sing-box"], timeout=5)
     elif shutil.which("rc-service"):
-        out, err, rc = run_cmd(["rc-service", "sing-box", "restart"], timeout=30)
+        _, _, rc = run_cmd(["rc-service", "sing-box", "restart"], timeout=30)
         if not rc:
             _, _, rc = run_cmd(["rc-service", "sing-box", "status"], timeout=5)
     else:
         raise RuntimeError("未找到 systemd 或 OpenRC 服务")
     if rc:
-        raise RuntimeError("sing-box 重载失败：" + (err or out))
+        raise RuntimeError(f"sing-box 重载或状态检查失败（退出码 {rc}）")
 
 
 def _apply_ufw(ssh_ports, add, remove, acme, undo):
@@ -611,9 +646,9 @@ def _apply_ufw(ssh_ports, add, remove, acme, undo):
         rule = f"{port}/{transport}"
         allow = ["ufw", "allow", rule]
         delete = ["ufw", "delete", "allow", rule]
-        out, err, rc = run_cmd(allow if adding else delete, timeout=10)
+        out, _, rc = run_cmd(allow if adding else delete, timeout=10)
         if rc:
-            raise RuntimeError("UFW 变更失败：" + (err or out))
+            raise RuntimeError(f"UFW {rule} 变更失败（退出码 {rc}）")
         if "Skipping" not in out and ("Rule added" in out or "Rules updated" in out or "Rule deleted" in out):
             undo.append(delete if adding else allow)
 
@@ -621,22 +656,45 @@ def _apply_ufw(ssh_ports, add, remove, acme, undo):
 def _serialized_config(function):
     @functools.wraps(function)
     def wrapped(*args, **kwargs):
-        global CONFIG_LOCK_DEPTH
-        outer = CONFIG_LOCK_DEPTH == 0
-        lock_path = CONFIG_PATH + ".nodedeck-lock"
-        if outer:
+        with _CONFIG_LOCK:
+            if getattr(_CONFIG_TRANSACTION, "active", False):
+                return function(*args, **kwargs)
+            lock_path = CONFIG_PATH + ".nodedeck-lock"
             try:
                 os.mkdir(lock_path, 0o700)
             except FileExistsError as exc:
                 raise RuntimeError("配置正在被其他操作修改，请稍后重试") from exc
-        CONFIG_LOCK_DEPTH += 1
-        try:
-            return function(*args, **kwargs)
-        finally:
-            CONFIG_LOCK_DEPTH -= 1
-            if outer:
+            _CONFIG_TRANSACTION.active = True
+            try:
+                return function(*args, **kwargs)
+            finally:
+                _CONFIG_TRANSACTION.active = False
                 os.rmdir(lock_path)
     return wrapped
+
+
+@contextlib.contextmanager
+def _rollback_step(failures, step):
+    """独立尝试各项恢复，汇总失败阶段，避免把证书或命令输出复制到 RPC 错误。"""
+    try:
+        yield
+    except Exception as exc:
+        failures.append(f"{step}（{type(exc).__name__}）")
+
+
+def _rollback_ufw(undo, failures):
+    with _rollback_step(failures, "UFW SSH 端口保护"):
+        active_ssh = _protect_ssh_before_ufw()
+        for command in reversed(undo):
+            rule = command[-1]
+            with _rollback_step(failures, f"UFW {rule}"):
+                port, transport = rule.split("/")
+                if command[1] == "delete" and transport == "tcp" and int(port) in active_ssh:
+                    failures.append(f"UFW {rule}（保留活跃 SSH 端口）")
+                    continue
+                _, _, rc = run_cmd(command, timeout=10)
+                if rc:
+                    failures.append(f"UFW {rule}（退出码 {rc}）")
 
 
 @_serialized_config
@@ -658,25 +716,18 @@ def atomic_apply_config(
     config_owner = os.stat(CONFIG_PATH)
     temp_path = None
     undo_ufw = []
-    disabled_before = None
-    if disabled_users is not None and os.path.exists(DISABLED_USERS_PATH):
-        with open(DISABLED_USERS_PATH, "rb") as handle:
-            disabled_before = handle.read()
+    rollback_failures = []
     try:
-        with _certificate_transaction(certificate_args or {}):
+        with _certificate_transaction(certificate_args or {}, rollback_failures):
             fd, temp_path = tempfile.mkstemp(prefix=".config-", dir=SINGBOX_DIR)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(sc, f, indent=2, ensure_ascii=False)
                 f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
             os.chmod(temp_path, 0o600)
             os.chown(temp_path, config_owner.st_uid, config_owner.st_gid)
-            check = [resolve_singbox_bin(), "check", "-c", temp_path]
-            relay = os.path.join(SINGBOX_DIR, "relay.json")
-            if os.path.isfile(relay):
-                check.extend(["-c", relay])
-            out, err, rc = run_cmd(check, timeout=30)
-            if rc:
-                raise RuntimeError("sing-box 配置校验未通过，已取消修改：" + (err or out))
+            _check_singbox_config(temp_path, timeout=30)
             acme = (certificate_args or {}).get("certMode") == "acme_native"
             if not skip_ufw and (ufw_port_add or ufw_port_del or acme) and shutil.which("ufw"):
                 ssh_ports = _protect_ssh_before_ufw()
@@ -685,46 +736,43 @@ def atomic_apply_config(
             replaced = True
             _restart_singbox()
             if disabled_users is not None:
-                with open(DISABLED_USERS_PATH, "w", encoding="utf-8") as f:
-                    json.dump(disabled_users, f, indent=2, ensure_ascii=False)
-                    f.write("\n")
-                os.chmod(DISABLED_USERS_PATH, 0o600)
-    except Exception:
+                # 最后才用同目录 0600 临时文件原子提交，任何前置失败均保留原归档。
+                try:
+                    _put_control(_disabled_users_path(), disabled_users)
+                except OSError as exc:
+                    raise RuntimeError("暂停成员归档写入失败") from exc
+    except Exception as exc:
         if undo_ufw:
-            with contextlib.suppress(Exception):
-                active_ssh = _protect_ssh_before_ufw()
-                for command in reversed(undo_ufw):
-                    if int(command[-1].split("/")[0]) not in active_ssh:
-                        run_cmd(command, timeout=10)
+            _rollback_ufw(undo_ufw, rollback_failures)
         if replaced:
-            fd, restore_path = tempfile.mkstemp(prefix=".restore-", dir=SINGBOX_DIR)
-            os.close(fd)
-            shutil.copy2(bak_path, restore_path)
-            os.chown(restore_path, config_owner.st_uid, config_owner.st_gid)
-            os.replace(restore_path, CONFIG_PATH)
-            with contextlib.suppress(Exception):
-                _restart_singbox()
-        if disabled_users is not None:
-            if disabled_before is None:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(DISABLED_USERS_PATH)
-            else:
-                with open(DISABLED_USERS_PATH, "wb") as handle:
-                    handle.write(disabled_before)
+            with _rollback_step(rollback_failures, "主配置恢复"):
+                fd, restore_path = tempfile.mkstemp(prefix=".restore-", dir=SINGBOX_DIR)
+                try:
+                    os.close(fd)
+                    shutil.copy2(bak_path, restore_path)
+                    os.chown(restore_path, config_owner.st_uid, config_owner.st_gid)
+                    os.replace(restore_path, CONFIG_PATH)
+                finally:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(restore_path)
+                with _rollback_step(rollback_failures, "恢复后重载 sing-box"):
+                    _restart_singbox()
+        if rollback_failures:
+            raise RuntimeError(
+                f"{exc}。回滚失败：{'、'.join(rollback_failures)}。请检查服务及备份 {bak_path}"
+            ) from exc
         raise
     finally:
         if temp_path:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(temp_path)
 
-    backups = sorted(
-        f for f in os.listdir(SINGBOX_DIR) if f.startswith(BACKUP_PREFIX)
-    )
-    for old in backups[:-MAX_BACKUP_KEEP]:
-        try:
-            os.remove(os.path.join(SINGBOX_DIR, old))
-        except Exception:
-            pass
+    # 保留期清理失败不改变已提交的事务结果。
+    with contextlib.suppress(OSError):
+        backups = sorted(f for f in os.listdir(SINGBOX_DIR) if f.startswith(BACKUP_PREFIX))
+        for old in backups[:-MAX_BACKUP_KEEP]:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(SINGBOX_DIR, old))
 
     return bak_path
 
@@ -1106,59 +1154,38 @@ def handle_overview(params):
     }
 
 
+def _member_config_snapshot():
+    # 同进程并发扫描不能在主配置已替换、归档尚未提交或回滚时读到半份状态。
+    with _CONFIG_LOCK:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f), load_disabled_users()
+
+
 def handle_users(_params):
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        sc = json.load(f)
+    sc, disabled = _member_config_snapshot()
     inb = sc["inbounds"][0]
-    tls = inb.get("tls", {})
-    reality = tls.get("reality", {})
-    short_ids = reality.get("short_id", [])
-    sid = (
-        short_ids[0]
-        if isinstance(short_ids, list) and short_ids
-        else (short_ids if isinstance(short_ids, str) else "")
-    )
     return {
-        "listenPort": inb.get("listen_port", DEFAULT_LISTEN_PORT),
-        "sni": tls.get("server_name", DEFAULT_SNI),
-        "shortId": sid,
-        "activeUsers": inb.get("users", []),
-        "disabledUsers": load_disabled_users(),
+        "listenPort": _config_display_fields(inb, ("listen_port",)).get("listen_port", DEFAULT_LISTEN_PORT),
+        "sni": _inbound_text(inb, "tls", "server_name") or DEFAULT_SNI,
+        "shortId": _inbound_text(inb, "tls", "reality", "short_id"),
+        "activeUsers": [_config_display_fields(user, _MEMBER_FIELDS + ("password",)) for user in inb.get("users", [])],
+        "disabledUsers": [_config_display_fields(user, _MEMBER_FIELDS + ("disabledAt",)) for user in disabled],
         "antiChinaEnabled": is_antichina_enabled(sc),
     }
 
 
-def sync_user_audit_rules(sc):
-    rules = sc.setdefault("route", {}).setdefault("rules", [])
-    rules[:] = [
-        r
-        for r in rules
-        if not (
-            isinstance(r.get("auth_user"), list)
-            and len(r.get("auth_user")) == 1
-            and r.get("outbound") == "direct"
-            and set(r.keys()) == {"auth_user", "outbound"}
-        )
-    ]
-    ca = sc.get("experimental", {}).get("clash_api", {})
-    if ca and ca.get("external_controller"):
-        seen = set()
-        for inb in sc.get("inbounds", []):
-            for user in inb.get("users", []):
-                uname = user.get("name") or user.get("username")
-                if uname and uname not in seen:
-                    seen.add(uname)
-                    rules.append({"auth_user": [uname], "outbound": "direct"})
-
-
+# 审计只读取连接 metadata 和既有 auth_user。旧规则没有归属标记，无法与手工
+# 规则区分；成员、入站及审计操作均不得按标签或规则形状增删、重排路由。
+@_serialized_config
 def handle_mutate(args):
     action = args["action"]
     with open(CONFIG_PATH, "r", encoding="utf-8") as f:
         sc = json.load(f)
-    disabled = load_disabled_users()
+    disabled_changed = False
     if action.endswith("_user"):
         if not sc.get("inbounds"):
             raise ValueError("配置中没有可管理的入站")
+        disabled = load_disabled_users(strict=True)
         users = sc["inbounds"][0].setdefault("users", [])
     result_msg = "操作成功"
     extra = {}
@@ -1173,7 +1200,7 @@ def handle_mutate(args):
         if any(u.get("uuid") == uid for u in users) or any(
             u.get("uuid") == uid for u in disabled
         ):
-            raise ValueError(f"UUID {uid} 已存在")
+            raise ValueError("成员 UUID 已存在")
         users.append({"name": name, "uuid": uid, "flow": args.get("flow") or DEFAULT_VLESS_FLOW})
         result_msg = f"已新增成员 {name}"
         extra = {"name": name, "uuid": uid}
@@ -1187,6 +1214,7 @@ def handle_mutate(args):
         removed = users.pop(idx)
         removed["disabledAt"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         disabled.append(removed)
+        disabled_changed = True
         result_msg = f"已暂停成员 {removed.get('name', uid)}"
     elif action == "resume_user":
         uid = args["uuid"]
@@ -1194,6 +1222,7 @@ def handle_mutate(args):
         if idx < 0:
             raise ValueError("未找到该已暂停成员")
         restored = disabled.pop(idx)
+        disabled_changed = True
         restored.pop("disabledAt", None)
         restored.setdefault("flow", DEFAULT_VLESS_FLOW)
         users.append(restored)
@@ -1211,6 +1240,7 @@ def handle_mutate(args):
             if idx2 < 0:
                 raise ValueError("未找到该成员")
             removed = disabled.pop(idx2)
+            disabled_changed = True
             result_msg = f"已彻底删除已暂停成员 {removed.get('name', uid)}"
     elif action == "edit_user":
         uid = args["uuid"]
@@ -1229,7 +1259,7 @@ def handle_mutate(args):
             if any(u.get("uuid") == new_uid for u in users) or any(
                 u.get("uuid") == new_uid for u in disabled
             ):
-                raise ValueError(f"UUID {new_uid} 已存在")
+                raise ValueError("成员 UUID 已存在")
             target["uuid"] = new_uid
         result_msg = f"已更新成员「{target.get('name', uid)}」"
     elif action == "toggle_antichina":
@@ -1278,8 +1308,7 @@ def handle_mutate(args):
     else:
         raise ValueError(f"未知操作: {action}")
 
-    sync_user_audit_rules(sc)
-    bak_path = atomic_apply_config(sc, disabled_users=disabled)
+    bak_path = atomic_apply_config(sc, disabled_users=disabled if disabled_changed else None)
     return {
         "ok": True,
         "message": result_msg,
@@ -2040,12 +2069,52 @@ def _normalize_ss2022_user_psk(raw, key_len):
     return part
 
 
+def _config_display_fields(source, fields):
+    """只投影已知展示字段。不能将嵌套对象、未知扩展或任意请求头透传给客户端。"""
+    result = {}
+    if isinstance(source, dict):
+        for key in fields:
+            value = source.get(key)
+            kind = _CONFIG_FIELD_TYPES.get(key, str)
+            if type(value) is kind or (
+                key in _RULE_LIST_FIELDS and isinstance(value, list) and all(type(item) is kind for item in value)
+            ):
+                result[key] = value
+    return result
+
+
+def _config_display_view(sc):
+    # rawJson、出站、路由说明和 DNS 共用同一份投影，不回退到原文。
+    route = sc.get("route") or {}
+    route_view = _config_display_fields(route, ("final",))
+    route_view["rules"] = [_config_display_fields(rule, _RULE_VIEW_FIELDS) for rule in route.get("rules", [])]
+    return {
+        "inbounds": [_config_display_fields(item, ("type", "tag", "listen_port")) for item in sc.get("inbounds", [])],
+        "outbounds": [_config_display_fields(item, ("type", "tag")) for item in sc.get("outbounds", [])],
+        "route": route_view,
+        "dns": _config_display_fields(sc.get("dns"), ("final", "strategy")),
+        "log": _config_display_fields(sc.get("log"), ("level",)),
+    }
+
+
+def _inbound_text(source, *path):
+    """仅复制分享字段的字符串值，兼容 Reality 短 ID 和 WebSocket Host 列表。"""
+    for key in path:
+        if not isinstance(source, dict):
+            return ""
+        source = source.get(key)
+    if path[-1] in ("short_id", "Host") and isinstance(source, list) and source:
+        source = source[0]
+    return source if isinstance(source, str) else ""
+
+
 def _extract_users_detail(raw_inb):
     detail = []
     itype = raw_inb.get("type", "")
-    server_pwd = raw_inb.get("password", "")
+    server_pwd = _inbound_text(raw_inb, "password")
     if isinstance(raw_inb.get("users"), list) and raw_inb["users"]:
-        for u in raw_inb["users"]:
+        for user in raw_inb["users"]:
+            u = _config_display_fields(user, _MEMBER_FIELDS + ("password",))
             raw_upwd = u.get("password") or ""
             client_pwd = (
                 f"{server_pwd}:{raw_upwd}"
@@ -2063,10 +2132,11 @@ def _extract_users_detail(raw_inb):
                 }
             )
     elif itype == "shadowsocks" and server_pwd:
+        username = _inbound_text(raw_inb, "tag") or "ss-user"
         detail.append(
             {
-                "name": raw_inb.get("tag", "ss-user"),
-                "username": raw_inb.get("tag", "ss-user"),
+                "name": username,
+                "username": username,
                 "uuid": "",
                 "password": server_pwd,
                 "userPassword": server_pwd,
@@ -2093,57 +2163,41 @@ def handle_sb_config(_params):
             "rawJson": "",
             "wgTunnel": wg_tunnel,
         }
-    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
-        sc = json.load(f)
-    sanitized = json.loads(json.dumps(sc))
+    sc, disabled = _member_config_snapshot()
+    sanitized = _config_display_view(sc)
     inbounds_view = []
-    for idx, inb in enumerate(sanitized.get("inbounds", [])):
-        if inb.get("tls", {}).get("reality", {}).get("private_key"):
-            inb["tls"]["reality"]["private_key"] = "***已隐藏（仅保存在VPS）***"
-        raw_inb = sc["inbounds"][idx]
-        reality_raw = raw_inb.get("tls", {}).get("reality", {})
-        handshake_raw = reality_raw.get("handshake", {}) if isinstance(reality_raw, dict) else {}
-        sids = reality_raw.get("short_id", []) if isinstance(reality_raw, dict) else []
-        sid = (
-            sids[0]
-            if isinstance(sids, list) and sids
-            else (sids if isinstance(sids, str) else "")
-        )
+    # 单节点分享与导出只从结构化入站读取所需凭据，与上面的展示投影隔离。
+    for idx, raw_inb in enumerate(sc.get("inbounds", [])):
+        inb = sanitized["inbounds"][idx]
         users_detail = _extract_users_detail(raw_inb)
         # 暂停列表由主入站维护，保留 UUID 供界面恢复，导出器跳过停用项。
         if idx == 0 and raw_inb.get("type") == "vless":
-            users_detail.extend(dict(user, enabled=False) for user in load_disabled_users())
+            users_detail.extend(
+                dict(_config_display_fields(user, _MEMBER_FIELDS), enabled=False)
+                for user in disabled
+            )
         inbounds_view.append(
             {
                 "index": idx,
-                "tag": raw_inb.get("tag", f"inbound-{idx}"),
-                "type": raw_inb.get("type", ""),
-                "listenPort": raw_inb.get("listen_port"),
-                "sni": raw_inb.get("tls", {}).get("server_name", ""),
-                "shortId": sid,
-                "transport": raw_inb.get("transport", {}).get("type", ""),
-                "wsPath": raw_inb.get("transport", {}).get("path", ""),
-                "wsHost": raw_inb.get("transport", {}).get("headers", {}).get("Host", ""),
-                "handshakeBindInterface": handshake_raw.get("bind_interface", "") if isinstance(handshake_raw, dict) else "",
-                "handshakeInet4Bind": handshake_raw.get("inet4_bind_address", "") if isinstance(handshake_raw, dict) else "",
-                "maxTimeDifference": reality_raw.get("max_time_difference", "") if isinstance(reality_raw, dict) else "",
-                "method": raw_inb.get("method", ""),
-                "password": raw_inb.get("password", ""),
+                "tag": inb.get("tag", f"inbound-{idx}"),
+                "type": inb.get("type", ""),
+                "listenPort": inb.get("listen_port"),
+                "sni": _inbound_text(raw_inb, "tls", "server_name"),
+                "shortId": _inbound_text(raw_inb, "tls", "reality", "short_id"),
+                "transport": _inbound_text(raw_inb, "transport", "type"),
+                "wsPath": _inbound_text(raw_inb, "transport", "path"),
+                "wsHost": _inbound_text(raw_inb, "transport", "headers", "Host"),
+                "handshakeBindInterface": _inbound_text(raw_inb, "tls", "reality", "handshake", "bind_interface"),
+                "handshakeInet4Bind": _inbound_text(raw_inb, "tls", "reality", "handshake", "inet4_bind_address"),
+                "maxTimeDifference": _inbound_text(raw_inb, "tls", "reality", "max_time_difference"),
+                "method": _inbound_text(raw_inb, "method"),
+                "password": _inbound_text(raw_inb, "password"),
                 "userCount": len(users_detail),
-                "users": [u["name"] or u["username"] or u["uuid"] for u in users_detail],
+                "users": [u.get("name") or u.get("username") or u.get("uuid", "") for u in users_detail],
                 "usersDetail": users_detail,
                 "isPrimary": idx == 0,
             }
         )
-        if inb.get("password"):
-            inb["password"] = "***已隐藏***"
-        if isinstance(inb.get("users"), list):
-            for u in inb["users"]:
-                if u.get("password"):
-                    u["password"] = "***已隐藏***"
-    if sanitized.get("experimental", {}).get("clash_api", {}).get("secret"):
-        sanitized["experimental"]["clash_api"]["secret"] = "***已隐藏***"
-
     backups = sorted(
         (f for f in os.listdir(SINGBOX_DIR) if f.startswith(BACKUP_PREFIX)),
         reverse=True,
@@ -2154,10 +2208,10 @@ def handle_sb_config(_params):
         "configPath": CONFIG_PATH,
         "inbounds": inbounds_view,
         "antichina": is_antichina_enabled(sc),
-        "outbounds": sanitized.get("outbounds", []),
-        "rules": sanitized.get("route", {}).get("rules", []),
-        "dns": sanitized.get("dns", {}),
-        "log": sanitized.get("log", {}),
+        "outbounds": sanitized["outbounds"],
+        "rules": sanitized["route"]["rules"],
+        "dns": sanitized["dns"],
+        "log": sanitized["log"],
         "backups": backups[:MAX_BACKUP_VIEW],
         "rawJson": json.dumps(sanitized, indent=2, ensure_ascii=False) if _params.get("includeRaw", True) else "",
         "wgTunnel": wg_tunnel,
@@ -2214,7 +2268,7 @@ def _tls_config(args, existing=None):
 
 
 @contextlib.contextmanager
-def _certificate_transaction(args):
+def _certificate_transaction(args, rollback_failures):
     previous = []
     try:
         if args.get("certMode") == "acme_native":
@@ -2247,7 +2301,6 @@ def _certificate_transaction(args):
                     stat = os.stat(path)
                     with open(path, "rb") as handle:
                         old = handle.read()
-                previous.append((path, old, stat))
                 fd, temp = tempfile.mkstemp(prefix=".cert-", dir=CERT_DIR)
                 try:
                     with os.fdopen(fd, "w", encoding="ascii", newline="\n") as handle:
@@ -2257,22 +2310,28 @@ def _certificate_transaction(args):
                     os.chmod(temp, 0o600)
                     os.chown(temp, owner.st_uid, owner.st_gid)
                     os.replace(temp, path)
+                    previous.append((path, old, stat))
                 finally:
                     with contextlib.suppress(FileNotFoundError):
                         os.unlink(temp)
         yield
     except Exception:
         for path, old, stat in reversed(previous):
-            if old is None:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(path)
-            else:
+            with _rollback_step(rollback_failures, "证书恢复 " + os.path.basename(path)):
+                if old is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)
+                    continue
                 fd, temp = tempfile.mkstemp(prefix=".restore-", dir=CERT_DIR)
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(old)
-                os.chmod(temp, stat.st_mode & 0o777)
-                os.chown(temp, stat.st_uid, stat.st_gid)
-                os.replace(temp, path)
+                try:
+                    with os.fdopen(fd, "wb") as handle:
+                        handle.write(old)
+                    os.chmod(temp, stat.st_mode & 0o777)
+                    os.chown(temp, stat.st_uid, stat.st_gid)
+                    os.replace(temp, path)
+                finally:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(temp)
         raise
 
 
@@ -2318,12 +2377,12 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
         ref_handshake = ref_reality.get("handshake", {}) if isinstance(ref_reality.get("handshake"), dict) else {}
         priv_key = ref_reality.get("private_key", "")
         if not priv_key:
-            out, err, rc = run_cmd([resolve_singbox_bin(), "generate", "reality-keypair"], timeout=10)
+            out, _, rc = run_cmd([resolve_singbox_bin(), "generate", "reality-keypair"], timeout=10)
             keys = dict(line.split(":", 1) for line in out.splitlines() if ":" in line)
             priv_key = keys.get("PrivateKey", "").strip()
             public_key = keys.get("PublicKey", "").strip()
             if rc or not priv_key or not public_key:
-                raise RuntimeError("Reality 密钥生成失败：" + (err or "输出格式无效"))
+                raise RuntimeError("Reality 密钥生成失败或输出格式无效")
             args["_generatedPublicKey"] = public_key
         sids = ref_reality.get("short_id", [])
         if isinstance(sids, list) and sids:
@@ -2518,7 +2577,6 @@ def handle_sb_inbound_mutate(args):
                 if any(u.get("name") == uname for u in users):
                     raise ValueError(f"用户 {uname} 已存在")
                 users.append({"name": uname, "uuid": uid, "flow": DEFAULT_VLESS_FLOW})
-            sync_user_audit_rules(sc)
             msg = f"已更新 VLESS 节点「{tag}」用户「{uname}」"
         elif itype in TLS_INBOUND_PROTOS:
             users = inb.setdefault("users", [])
@@ -2540,7 +2598,6 @@ def handle_sb_inbound_mutate(args):
                     target["password"] = pwd or secrets.token_hex(16)
             if creating:
                 users.append(target)
-            sync_user_audit_rules(sc)
             msg = f"已更新 {itype.upper()} 节点「{tag}」用户「{uname}」"
         elif itype in ("socks", "http", "mixed"):
             users = inb.setdefault("users", [])
@@ -2580,7 +2637,6 @@ def handle_sb_inbound_mutate(args):
                     if any(u.get("name") == uname for u in users):
                         raise ValueError(f"用户 {uname} 已存在")
                     users.append({"name": uname, "password": _normalize_ss2022_user_psk(pwd, klen)})
-                sync_user_audit_rules(sc)
                 msg = f"已更新 SS-2022 EIH 节点「{tag}」用户「{uname}」"
             else:
                 if pwd:
@@ -2604,7 +2660,6 @@ def handle_sb_inbound_mutate(args):
         if len(new_users) == len(users):
             raise ValueError(f"未找到用户 {uname}")
         inb["users"] = new_users
-        sync_user_audit_rules(sc)
         msg = f"已从节点「{tag}」移除用户「{uname}」"
     elif op == "delete":
         tag = args["tag"]
@@ -2655,10 +2710,10 @@ def handle_service(params):
             start_new_session=True,
         )
         return {"output": "sing-box 正在平滑重启，2 秒后自动恢复连接", "restarting": True}
-    if act == "reload":
-        out, err, rc = run_cmd([resolve_singbox_bin(), "check", "-c", CONFIG_PATH], timeout=8)
-        if rc != 0:
-            raise RuntimeError(err or out)
+    if act in ("check", "reload"):
+        _check_singbox_config(CONFIG_PATH, timeout=8)
+        if act == "check":
+            return {"output": "配置语法 100% 校验通过"}
         subprocess.Popen(
             ["bash", "-c", "sleep 0.3 && systemctl reload-or-restart sing-box"],
             stdout=subprocess.DEVNULL,
@@ -2666,11 +2721,6 @@ def handle_service(params):
             start_new_session=True,
         )
         return {"output": "配置语法校验通过，sing-box 正在重新加载", "restarting": True}
-    if act == "check":
-        out, err, rc = run_cmd([resolve_singbox_bin(), "check", "-c", CONFIG_PATH], timeout=8)
-        if rc != 0:
-            raise RuntimeError(err or out)
-        return {"output": "配置语法 100% 校验通过"}
     if act == "ports":
         out, _, _ = run_cmd(["ss", "-tulnp"], timeout=5)
         return {"output": out}
@@ -3260,10 +3310,13 @@ def _put_control(path, body):
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(body, f)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, path)
-    finally:
+    except Exception:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
+        raise
 
 
 @contextlib.contextmanager

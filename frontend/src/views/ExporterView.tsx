@@ -31,7 +31,10 @@ import {
   type Picked,
   type Selection,
 } from "./exportDraft"
-import { alignMember, moveSelection, optionsFromPreset, presetFromDraft, selectionFromPreset, validExportFilename } from "./exportWorkflow"
+import {
+  alignMember, changeExportFilename, dualStackLayout, dualStackSuffix, isDualStackTun,
+  moveSelection, optionsFromPreset, presetFromDraft, selectionFromPreset, validExportFilename,
+} from "./exportWorkflow"
 import "./exporter.css"
 
 const text = uiConfig.exporter.text
@@ -45,11 +48,13 @@ function EndpointPicker({
   choice,
   change,
   move,
+  directOnly,
 }: {
   entry: Endpoint
   choice?: Picked
   change: (value?: Picked) => void
   move: (direction: number) => void
+  directOnly: boolean
 }) {
   const { node, inbound, label } = entry
   const keyRequired = usesReality(inbound) && !inboundPublicKey(node, inbound)
@@ -61,6 +66,7 @@ function EndpointPicker({
           <label key={role} className="check-row">
             <input
               type="checkbox"
+              disabled={directOnly && role === "front" && choice?.role !== "front"}
               checked={choice?.role === role}
               aria-label={(role === "landing" ? "落地 " : "直连前置 ") + label}
               onChange={(event) =>
@@ -100,7 +106,7 @@ function EndpointPicker({
           >
             <option value="inherit">{text.inheritAccess}</option>
             <option value="direct">{text.direct}</option>
-            <option value="chained">{text.chained}</option>
+            <option value="chained" disabled={directOnly}>{text.chained}</option>
           </select>
         )}
         <GlassButton aria-label={label + " " + text.up} onClick={() => move(-1)}>{text.up}</GlassButton>
@@ -187,6 +193,8 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
   const { preview, previousPreview, error, retry } = usePreview(draft)
   const { format } = options
   const standalone = format === "standalone_yaml"
+  const experiment = isDualStackTun(options)
+  const displayedPreview = preview ?? (experiment ? undefined : previousPreview)
   const hybrid = format === "all_platform_yaml"
   const subscriptions = config.providerAccounts.filter((item) => item.subscriptionUrl)
   const validFilename = validExportFilename(filename, suffix(format))
@@ -208,7 +216,8 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
     const invalid: typeof batchResults = []
     const items = batchMembers.flatMap(member => {
       const current = createDraft(entries, alignMember(choices, member), options, sources.map(item => item.host))
-      const name = batchTemplate.replaceAll("{member}", member).replaceAll("{device}", options.devicePreset) + suffix(format)
+      const stem = batchTemplate.replaceAll("{member}", member).replaceAll("{device}", options.devicePreset)
+      const name = stem + (experiment ? dualStackSuffix : "") + suffix(format)
       if (!current.request || !validExportFilename(name, suffix(format))) {
         invalid.push({ filename: name, error: current.problem || text.invalidTemplate })
         return []
@@ -220,12 +229,15 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
   }
 
   function update(patch: Partial<ExportOptions>) {
-    if (patch.format && patch.format !== format)
-      setFilename(
-        (previous) =>
-          (previous.replace(/\.(yaml|js)$/i, "") || uiConfig.exporter.baseName) + suffix(patch.format!),
-      )
-    setOptions((previous) => ({ ...previous, ...patch }))
+    const next = { ...options, ...patch }
+    if (isDualStackTun(next) !== experiment) {
+      setPresetId("")
+      setPresetName("")
+      if (isDualStackTun(next)) next.landingAccessMode = "direct"
+    }
+    if (next.format !== format || isDualStackTun(next) !== experiment)
+      setFilename(previous => changeExportFilename(previous, options, next, uiConfig.exporter.baseName))
+    setOptions(next)
   }
   function template({
     format,
@@ -264,9 +276,14 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
     setSelected(next)
   }
   function output(action: "copy" | "save" | "saveAs") {
-    if (!preview || (action !== "copy" && !validFilename)) return
-    const content = preview.content
+    const request = draft.request
+    if (!preview || !request || (action !== "copy" && !validFilename)) return
     void run(action, async () => {
+      const content = experiment
+        ? await api.domainRenderExportItem({
+            item: { ...request, filename: action === "copy" ? uiConfig.exporter.baseName + dualStackSuffix + ".yaml" : filename },
+          })
+        : preview.content
       if (action === "copy") {
         await navigator.clipboard.writeText(content)
         toast("成品已复制")
@@ -356,6 +373,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
                   <option value="minimal">极简</option>
                   <option value="standard">标准</option>
                   <option value="dual_landing">双落地分流</option>
+                  <option value={dualStackLayout}>双栈入口 + TUN 极限防漏（实验）</option>
                 </select>
               </label>
             ) : null}
@@ -363,6 +381,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
                 落地接入
                 <select
                   value={options.landingAccessMode}
+                  disabled={experiment}
                   onChange={(event) => update({ landingAccessMode: event.target.value })}
                 >
                   <option value="direct">{text.direct}</option>
@@ -433,8 +452,8 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           </div>
           <div className="toolbar export-switches">
             {toggle("includeCnFallbackDirect", "国内兜底直连")}
-            {format !== "bettbox_js" && toggle("includeOpsChannel", "运维通道")}
-            {(options.includeOpsChannel || format === "bettbox_js") &&
+            {!experiment && format !== "bettbox_js" && toggle("includeOpsChannel", "运维通道")}
+            {!experiment && (options.includeOpsChannel || format === "bettbox_js") &&
               toggle("includeAllManagedIps", "包含全部托管 IP")}
             {hybrid && (
               <>
@@ -444,6 +463,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
               </>
             )}
           </div>
+          {experiment && <GlassNoticeBanner message={text.dualStackGuide} />}
           <div className="section-heading">
             <h3>
               <Layers3 size={17} />
@@ -472,6 +492,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
               <EndpointPicker
                 key={entry.id}
                 entry={entry}
+                directOnly={experiment}
                 choice={choices[entry.id]}
                 change={(value) => changeEntry(entry.id, value)}
                 move={direction => setSelected(moveSelection(choices, entry.id, direction))}
@@ -589,14 +610,14 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           {warnings.map((warning) => (
             <GlassNoticeBanner key={warning} message={warning} tone="warn" />
           ))}
-          {preview || previousPreview ? (
+          {displayedPreview ? (
             <textarea
               className="export-code"
               aria-label="成品预览"
               spellCheck={false}
               readOnly
               wrap="off"
-              value={(preview ?? previousPreview)!.content}
+              value={displayedPreview.content}
             />
           ) : (
             <div className="export-code export-idle">

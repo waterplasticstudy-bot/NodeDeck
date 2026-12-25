@@ -6,7 +6,16 @@ use std::process::Command;
 
 #[test]
 fn remote_agent_python_regressions() {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/remote_agent_regressions.py");
+    run_python_regressions("remote_agent_regressions.py");
+}
+
+#[test]
+fn relay_health_python_regressions() {
+    run_python_regressions("relay_health.py");
+}
+
+fn run_python_regressions(name: &str) {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join(name);
     let configured = std::env::var("NODEDECK_TEST_PYTHON").ok();
     let interpreters = configured
         .iter()

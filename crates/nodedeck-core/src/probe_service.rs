@@ -581,7 +581,10 @@ impl ProbeService {
                     outcome,
                     rtt_us,
                     target_version: t_ver,
-                    endpoint_epoch: epoch.clone(),
+                    endpoint_epoch: row.get("ep").and_then(|v| v.get(carrier.as_str()))
+                        .and_then(Value::as_str)
+                        .filter(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                        .map_or_else(|| epoch.clone(), |s| format!("{epoch}{s}")),
                     effective_proto: proto,
                     family: fam,
                     interval_ms: interval,
@@ -1105,7 +1108,29 @@ impl ProbeService {
         query: TelemetryQuery,
     ) -> Result<ProbeFrame, CoreError> {
         let cfg = load_config_async().await;
-        self.fetch_probe_history_with_config(query, &cfg).await
+        let token = self.cache_token();
+        let sync_summary = query.mode == QueryMode::Sync && query.window == WindowId::M15;
+        let frame = self.fetch_probe_history_with_config(query, &cfg).await?;
+        // The 15-minute view already read both streams. Reuse its frame without an extra SSH call.
+        if sync_summary && !frame.meta.stale {
+            let nid = frame.meta.node_id.clone();
+            let binding = &frame.meta.binding_id;
+            let cache = load_telemetry_cache_async().await;
+            if let Some(caps) = cache.nodes.get(&nid).and_then(|c| c.agent_caps.as_ref())
+                .filter(|c| c.status == "ready" && Self::caps_match(c, &nid, binding, &cfg.probe_policy.revision))
+            {
+                self.ensure_cache_token(token)?;
+                let pill = build_fleet_pill(&nid, binding, &frame, caps.clone(), None);
+                let _ = tokio::task::spawn_blocking(move || {
+                    record_probe_summary_snapshot(&nid, Some(pill), None, token.0);
+                }).await;
+            }
+        }
+        Ok(frame)
+    }
+
+    fn caps_match(caps: &AgentCaps, node: &str, binding: &str, revision: &str) -> bool {
+        caps.node_id == node && caps.binding_id == binding && caps.desired_revision == revision
     }
 
     async fn fetch_probe_history_with_config(
@@ -1263,13 +1288,17 @@ impl ProbeService {
             let mut pills = Vec::with_capacity(dedup_ids.len());
             for nid in dedup_ids {
                 let binding_id = Self::binding_id_for(&cfg, &nid);
-                if let Some(p) = cache.nodes.get(&nid).and_then(|c| c.probe_summary.clone()) {
+                let valid = |caps: &AgentCaps| Self::caps_match(caps, &nid, &binding_id, &cfg.probe_policy.revision);
+                if let Some(mut p) = cache.nodes.get(&nid).and_then(|c| c.probe_summary.as_ref())
+                    .filter(|p| p.node_id == nid && p.binding_id == binding_id && valid(&p.caps)).cloned()
+                {
+                    p.refresh_freshness(as_of);
                     pills.push(p);
                 } else {
                     let caps = cache
                         .nodes
                         .get(&nid)
-                        .and_then(|c| c.agent_caps.clone())
+                        .and_then(|c| c.agent_caps.as_ref()).filter(|c| valid(c)).cloned()
                         .unwrap_or_else(|| {
                             Self::offline_caps(&nid, &binding_id, &cfg.probe_policy.revision, "unknown")
                         });
@@ -1353,7 +1382,8 @@ impl ProbeService {
         let mut caps = cache
             .nodes
             .get(node_id)
-            .and_then(|c| c.agent_caps.clone())
+            .and_then(|c| c.agent_caps.as_ref())
+            .filter(|c| Self::caps_match(c, node_id, &binding_id, &cfg.probe_policy.revision)).cloned()
             .unwrap_or_else(|| Self::offline_caps(node_id, &binding_id, &cfg.probe_policy.revision, "unknown"));
         let mut sync_error = None;
         let mut applied = None;
@@ -2506,6 +2536,68 @@ mod v22_tests {
             .unwrap();
         assert!(empty.carriers.ct.sample.is_none());
     }
+    #[tokio::test]
+    async fn summary_cache_checks_age_binding_revision_and_write_order() {
+        if !in_isolated_cache_process("summary_cache_checks_age_binding_revision_and_write_order") {
+            return;
+        }
+        let service = Arc::new(ProbeService::new(Arc::new(PersistentSshClient::new())));
+        let cfg = crate::config_store::update_config(|c| c.host = "192.0.2.1".into()).unwrap();
+        let node = MAIN_VPS_NODE_ID;
+        let binding = ProbeService::binding_id_for(&cfg, node);
+        let revision = &cfg.probe_policy.revision;
+        let caps = ProbeService::offline_caps(node, &binding, revision, "ready");
+        let now = now_ms();
+        let spec = bucket_spec(WindowId::M15, now);
+        let frame = aggregate_probes(&[], &[], &spec, &cfg.probe_policy, node, &binding, "req", "pf",
+            180, DataSource::Local, &[], None, false, vec![], None);
+        let mut pill = build_fleet_pill(node, &binding, &frame, caps, None);
+        pill.carriers.ct.stale = false;
+        pill.carriers.ct.last_at_ms = Some(now);
+        pill.carriers.ct.loss_pct = Some(50.0);
+        pill.tcp_retrans_peak_pct = Some(8.0);
+        let read = async || service.fetch_fleet_probe_summary(vec![node.into()], "cacheOnly")
+            .await.unwrap().remove(0);
+        let save = |p: FleetPill| record_probe_summary_snapshot(node, Some(p.clone()), Some(p.caps), cache_generation());
+        let mut expired = pill.clone();
+        expired.as_of_ms -= nodedeck_domain::constants::PROBE_SUMMARY_MAX_AGE_MS;
+        save(expired.clone());
+        let old = read().await;
+        assert!(old.stale && old.carriers.ct.stale);
+        assert_eq!(old.as_of_ms, expired.as_of_ms);
+        assert!(old.max_loss_pct.is_none() && old.tcp_retrans_peak_pct.is_none());
+        save(pill.clone());
+        save(expired);
+        let latest = read().await;
+        assert_eq!(latest.as_of_ms, now);
+        assert_eq!(latest.max_loss_pct, Some(50.0));
+        let mut future = pill.clone();
+        future.as_of_ms = now + 600_000;
+        future.refresh_freshness(now);
+        assert!(future.stale && future.max_loss_pct.is_none());
+        let mut invalid = pill.clone();
+        invalid.caps.desired_revision = "unrelated".into();
+        save(invalid);
+        assert_eq!(read().await.caps.status, "unknown");
+        pill.binding_id = "foreign".into();
+        pill.caps.binding_id = pill.binding_id.clone();
+        save(pill);
+        let foreign = read().await;
+        assert_eq!(foreign.binding_id, binding);
+        assert!(foreign.stale && foreign.max_loss_pct.is_none());
+    }
+
+    #[test]
+    fn per_carrier_endpoint_epochs_keep_legacy_rows_and_break_cross_address_jitter() {
+        let rows = [json!({"t":100,"e":9,"ep":{"ct":"111111111111","cu":"not-a-token"},
+                           "x":[[0,12000],[0,1000],null]}),
+                    json!({"t":160,"e":9,"ep":{"ct":"222222222222"},"x":[[0,85000],null,null]})];
+        let decoded = ProbeService::decode_probe_rows(&rows, &Tri::default(), Default::default(), 0);
+        assert_eq!(decoded[1].endpoint_epoch, "e9");
+        assert_ne!(decoded[0].endpoint_epoch, decoded[2].endpoint_epoch);
+        assert!(summarize_attempts(&[&decoded[0], &decoded[2]], None).unwrap().jitter_ms.is_none());
+    }
+
     #[test]
     fn decoding_preserves_recorded_protocol_and_interval() {
         let rows = vec![json!({"t":1800000000,"q":1,"r":"r1","x":[[0,10000],null,null],

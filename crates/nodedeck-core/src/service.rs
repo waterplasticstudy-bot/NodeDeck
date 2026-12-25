@@ -323,6 +323,8 @@ pub struct PruneRemoteResult {
 
 mod diagnostics;
 mod overview;
+/// Read-only, role-checked health checks for direct SS-2022 relay pairs.
+pub mod relay_health;
 use overview::OverviewPipeline;
 
 pub struct NodeDeckCore {

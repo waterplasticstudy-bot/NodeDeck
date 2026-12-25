@@ -15,7 +15,7 @@ import type {
 } from "../types/ipc"
 import { errorMessage } from "../utils/format"
 import { exportNode } from "../utils/share"
-import { memberId, selectedMember } from "./exportWorkflow"
+import { isDualStackTun, memberId, selectedMember } from "./exportWorkflow"
 export { memberId } from "./exportWorkflow"
 
 export interface Endpoint {
@@ -95,16 +95,25 @@ export function createDraft(
 ): Draft {
   const nodes: ExportNodeCtx[] = []
   const frontCtxs: ExportNodeCtx[] = []
+  const experiment = isDualStackTun(options)
   if (!entries.length) return { problem: "未同步到有效协议，请检查节点后重试" }
   for (const [id, choice] of Object.entries(choices)) {
     const entry = entries.find((candidate) => candidate.id === id)
     if (!entry) return { problem: "已选入站已失效，请移除失效项或重新同步" }
     try {
-      const context = endpointNode(entry, choice)
+      const context: ExportNodeCtx = endpointNode(entry, choice)
+      if (experiment) {
+        if (choice.role === "front" || choice.access === "chained")
+          return { problem: uiConfig.exporter.text.dualStackDirect }
+        const details = entry.node.assetDetails
+        if (!/^\d+(\.\d+){3}$/.test(context.host.trim()) && typeof details?.ipv4 === "string")
+          context.host = details.ipv4.trim()
+        if (!nodes.length && typeof details?.ipv6 === "string") context.publicIpv6 = details.ipv6.trim()
+      }
       if (choice.role === "landing") nodes.push(context)
       else frontCtxs.push(context)
     } catch (error) {
-      return { problem: entry.label + " · " + errorMessage(error) }
+      return { problem: experiment ? errorMessage(error) : entry.label + " · " + errorMessage(error) }
     }
   }
   if (!nodes.length) return { problem: "请至少选择一个落地入站" }
@@ -117,7 +126,7 @@ export function createDraft(
   if (options.format === "all_platform_yaml" && !httpUrl(frontSubUrl))
     return { problem: "请填写有效的 HTTP(S) 前置订阅地址" }
   if (options.testUrl.trim() && !httpUrl(options.testUrl.trim())) return { problem: "测速地址需要使用 HTTP(S)" }
-  const includeOpsChannel = options.devicePreset === "desktop_ops" || (!["mobile_cn", "desktop_daily"].includes(options.devicePreset) && options.includeOpsChannel)
+  const includeOpsChannel = !experiment && (options.devicePreset === "desktop_ops" || (!["mobile_cn", "desktop_daily"].includes(options.devicePreset) && options.includeOpsChannel))
   const extraManagedIps = includeOpsChannel && (options.includeAllManagedIps || options.devicePreset === "desktop_ops") ? [...new Set(hosts)] : []
   return {
     request: {
@@ -163,7 +172,7 @@ export function usePreview(draft: Draft) {
           throw new Error(errors.join(" · ") || "成品未通过结构自检")
         const next = { draft, preview }
         setResult(next)
-        viewCache?.set("export-preview", next)
+        if (!isDualStackTun(request.options)) viewCache?.set("export-preview", next)
       } catch (reason) {
         if (active) setResult({ draft, error: errorMessage(reason) })
       }

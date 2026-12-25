@@ -347,6 +347,14 @@ export default function MachineEditorModal({ node, onClose }: { node?: ManagedNo
           />
         </label>
         <label>
+          {uiConfig.assets.publicIpv6Label}
+          <input
+            spellCheck={false}
+            value={draft.assetDetails?.ipv6 || ""}
+            onChange={(e) => field("assetDetails", { ...draft.assetDetails, ipv6: e.target.value.trim() })}
+          />
+        </label>
+        <label>
           CPU 核数
           <input
             type="number"

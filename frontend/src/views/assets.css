@@ -41,7 +41,7 @@
   display: grid;
   place-items: center;
   background: color-mix(in srgb, var(--solid) 13%, transparent);
-  color: light-dark(var(--solid), color-mix(in srgb, var(--solid) 55%, white));
+  color: light-dark(var(--solid), color-mix(in srgb, var(--solid) 55%, var(--fixed-white)));
   border-radius: var(--control-radius);
 }
 .assets-traffic {

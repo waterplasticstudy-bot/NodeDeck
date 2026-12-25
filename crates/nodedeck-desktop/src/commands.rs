@@ -9,6 +9,7 @@ use nodedeck_core::{
     dns_check::DnsVerifyReport,
     provision::{InstallReport, InstallSingboxRequest, PreflightReport},
     service::{
+        relay_health::{relay_groups, RelayHealth},
         LocalLinkLatency, NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult,
         PruneRemoteResult,
     },
@@ -19,7 +20,7 @@ use nodedeck_core::{
 };
 use nodedeck_domain::{
     client_export::{
-        build_export_preview, ExportNodeCtx, ExportOptions,
+        build_export_preview, render_export_item, ExportNodeCtx, ExportOptions,
         EXPORT_SCENARIO_TEMPLATES,
     },
     constants::*,
@@ -115,6 +116,7 @@ fn domain_get_constants() -> DomainConstants {
 #[tauri::command]
 fn domain_normalize_pool(config: AppConfig) -> NodePool {
     let pool = normalize_node_pool(&config);
+    let relay_groups = relay_groups(&pool);
     let cost = cost_for_pool(&config, &pool);
     let nodes = pool
         .into_iter()
@@ -125,7 +127,7 @@ fn domain_normalize_pool(config: AppConfig) -> NodePool {
             EvaluatedNode { node, expiry, monthly_cost, flag }
         })
         .collect();
-    NodePool { nodes, cost }
+    NodePool { nodes, relay_groups, cost }
 }
 
 #[tauri::command]
@@ -169,6 +171,12 @@ fn domain_build_export_preview(
     options: ExportOptions,
 ) -> IpcResult<ExportPreview> {
     build_export_preview(&nodes, &options)
+}
+
+/// Only called for an explicit copy or save. Preview IPC never returns experimental credentials.
+#[tauri::command]
+fn domain_render_export_item(item: ExportBatchItem) -> IpcResult<String> {
+    render_export_item(&item)
 }
 
 #[tauri::command]
@@ -423,6 +431,13 @@ async fn run_fleet_packet_loss_test(
     count: u8,
 ) -> IpcResult<FleetPacketLossReport> {
     dispatch!(state, run_fleet_packet_loss_test(carrier, count))
+}
+
+#[tauri::command]
+async fn inspect_relay_health(
+    state: Desktop<'_>, node_id: String, landing_id: String,
+) -> IpcResult<RelayHealth> {
+    dispatch!(state, inspect_relay_health(&node_id, &landing_id))
 }
 
 #[tauri::command]
@@ -1098,6 +1113,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         domain_describe_rules,
         domain_build_share_link_and_qr,
         domain_build_export_preview,
+        domain_render_export_item,
         load_config,
         save_config,
         save_member_quota,
@@ -1113,6 +1129,7 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         run_bidirectional_route_trace,
         run_fleet_packet_loss_test,
         inspect_wireguard_mesh,
+        inspect_relay_health,
         get_health_events,
         clear_health_events,
         prune_remote_history,

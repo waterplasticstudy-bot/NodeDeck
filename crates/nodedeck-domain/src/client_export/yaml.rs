@@ -1,4 +1,13 @@
 use super::*;
+use crate::constants::{
+    EXPORT_DIRECT_PAIR_INTERVAL_SEC, EXPORT_DIRECT_PAIR_TIMEOUT_MS,
+    EXPORT_DIRECT_PAIR_TOLERANCE_MS, EXPORT_DUAL_STACK_CN_IM_DOMAINS, EXPORT_DUAL_STACK_DNS_HIJACK,
+    EXPORT_DUAL_STACK_ENTRIES, EXPORT_DUAL_STACK_EXTRA_STUN_DOMAINS,
+    EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS, EXPORT_DUAL_STACK_PRIVATE_CIDRS4,
+    EXPORT_DUAL_STACK_PRIVATE_CIDRS6, EXPORT_DUAL_STACK_TUN_INET6_ADDRESS,
+    EXPORT_DUAL_STACK_TUN_MARKER, EXPORT_FAKE_IP_RANGE6, GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
+};
+use crate::probe_policy::is_globally_routable_ip;
 
 /// 将单节点上下文构建为标准 Mihomo Proxy 对象（唯一真源）
 pub fn build_proxy_object(ctx: &ExportNodeCtx, display_name: &str, dialer: Option<&str>) -> Value {
@@ -36,6 +45,7 @@ pub fn build_proxy_object(ctx: &ExportNodeCtx, display_name: &str, dialer: Optio
             }
             obj.insert("servername".into(), json!(sni));
             obj.insert("client-fingerprint".into(), json!("chrome"));
+            obj.insert("packet-encoding".into(), json!("xudp"));
             if !ctx.public_key.is_empty() || !ctx.short_id.is_empty() {
                 obj.insert(
                     "reality-opts".into(),
@@ -205,6 +215,7 @@ pub(super) fn render_proxy_yaml_block(proxy: &Value) -> String {
         "udp-relay-mode",
         "alpn",
         "udp",
+        "packet-encoding",
         "ip-version",
         "dialer-proxy",
     ];
@@ -366,6 +377,36 @@ pub(super) fn direct_domains(opts: &ExportOptions, domains: &[String]) -> Vec<St
     result
 }
 
+fn append_custom_rules(rules: &mut Vec<String>, opts: &ExportOptions, airport: &str) {
+    for (raw, target) in [
+        (&opts.custom_reject_domains, "REJECT"),
+        (&opts.custom_direct_domains, "DIRECT"),
+        (&opts.custom_exit_domains, GROUP_LANDING),
+    ] {
+        for domain in normalize_domain_lines(raw) {
+            rules.push(format!("DOMAIN-SUFFIX,{domain},{target}"));
+        }
+    }
+    for route in &opts.app_routes {
+        let target = match route.target_mode.as_str() {
+            "airport" => airport,
+            "direct" => "DIRECT",
+            _ => GROUP_LANDING,
+        };
+        for (kind, entries) in [
+            ("PROCESS-NAME", &route.processes),
+            ("DOMAIN-KEYWORD", &route.keywords),
+        ] {
+            for entry in clean_route_entries(entries) {
+                rules.push(format!("{kind},{entry},{target}"));
+            }
+        }
+        for domain in clean_route_entries(&route.domains).filter_map(normalize_domain) {
+            rules.push(format!("DOMAIN-SUFFIX,{domain},{target}"));
+        }
+    }
+}
+
 /// 三种输出共用首条命中顺序。布局只决定可用分组和选配服务。
 pub(super) fn export_rules(
     opts: &ExportOptions,
@@ -416,33 +457,7 @@ pub(super) fn export_rules(
     rules.push("RULE-SET,private_ip,DIRECT,no-resolve".into());
 
     // 2. 显式覆写优先，去重时保留第一次匹配。
-    for (raw, target) in [
-        (&opts.custom_reject_domains, "REJECT"),
-        (&opts.custom_direct_domains, "DIRECT"),
-        (&opts.custom_exit_domains, GROUP_LANDING),
-    ] {
-        for domain in normalize_domain_lines(raw) {
-            rules.push(format!("DOMAIN-SUFFIX,{domain},{target}"));
-        }
-    }
-    for route in &opts.app_routes {
-        let target = match route.target_mode.as_str() {
-            "airport" => airport,
-            "direct" => "DIRECT",
-            _ => GROUP_LANDING,
-        };
-        for (kind, entries) in [
-            ("PROCESS-NAME", &route.processes),
-            ("DOMAIN-KEYWORD", &route.keywords),
-        ] {
-            for entry in clean_route_entries(entries) {
-                rules.push(format!("{kind},{entry},{target}"));
-            }
-        }
-        for domain in clean_route_entries(&route.domains).filter_map(normalize_domain) {
-            rules.push(format!("DOMAIN-SUFFIX,{domain},{target}"));
-        }
-    }
+    append_custom_rules(&mut rules, opts, airport);
 
     // 3. 定位上报必须在 Apple 国内子集之前拦截。
     suffix_rules(&mut rules, EXPORT_ANTI_LOCATION_DOMAINS, "REJECT");
@@ -495,6 +510,14 @@ pub(super) fn host_cidr(ip: &IpAddr) -> String {
 }
 
 pub(super) fn dns_settings(opts: &ExportOptions, entry_domains: &[String]) -> Value {
+    dns_settings_with_ipv6(opts, entry_domains, false)
+}
+
+pub(super) fn dns_settings_with_ipv6(
+    opts: &ExportOptions,
+    entry_domains: &[String],
+    ipv6: bool,
+) -> Value {
     let mut filter: Vec<String> = EXPORT_FAKE_IP_FILTER_ENTRIES
         .iter()
         .map(|s| s.to_string())
@@ -509,15 +532,21 @@ pub(super) fn dns_settings(opts: &ExportOptions, entry_domains: &[String]) -> Va
             .iter()
             .map(|domain| format!("+.{domain}")),
     );
-    json!({
-        "enable": true, "ipv6": false, "respect-rules": true,
+    let mut obj = json!({
+        "enable": true, "ipv6": ipv6, "respect-rules": true,
         "enhanced-mode": "fake-ip", "fake-ip-range": EXPORT_FAKE_IP_RANGE,
         "fake-ip-filter-mode": "blacklist", "fake-ip-filter": filter,
         "default-nameserver": EXPORT_DNS_BOOTSTRAP,
         "proxy-server-nameserver": EXPORT_DNS_DOMESTIC,
         "direct-nameserver": EXPORT_DNS_DOMESTIC,
         "nameserver": EXPORT_DNS_OVERSEAS,
-    })
+    });
+    if ipv6 {
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("fake-ip-range6".into(), json!(EXPORT_FAKE_IP_RANGE6));
+        }
+    }
+    obj
 }
 
 /// 显式保留顺序，避免 JSON 对象按键排序将 cn 通配提前。
@@ -586,9 +615,10 @@ pub(super) fn render_dns_and_sniffer_yaml(
     direct_ips: &[IpAddr],
     entry_domains: &[String],
     managed_ips: &[IpAddr],
+    ipv6: bool,
 ) -> String {
-    let mut out = String::from("ipv6: false\n\ndns:\n");
-    let dns = dns_settings(opts, entry_domains);
+    let mut out = format!("ipv6: {ipv6}\n\ndns:\n");
+    let dns = dns_settings_with_ipv6(opts, entry_domains, ipv6);
     for (key, value) in dns.as_object().expect("DNS settings") {
         if value.is_array() {
             let _ = writeln!(out, "  {key}:");
@@ -652,6 +682,24 @@ pub(super) fn rule_providers(
         .collect()
 }
 
+/// 读取顶层和 AND / OR / NOT 子表达式中的规则集名，生成与自检共用。
+pub(super) fn rule_provider_keys(rule: &str) -> impl Iterator<Item = &str> {
+    rule.split('(').filter_map(|part| {
+        let rest = part.trim_start().strip_prefix("RULE-SET,")?;
+        rest.split([',', ')']).next().map(str::trim)
+    })
+}
+
+fn append_yaml_providers(out: &mut String, providers: BTreeMap<&str, RuleProvider>) {
+    out.push_str("rule-providers:\n");
+    for (key, provider) in providers {
+        let _ = writeln!(out,
+            "  {key}:\n    type: {}\n    behavior: {}\n    format: {}\n    url: {}\n    path: {}\n    interval: {}",
+            provider.kind, provider.behavior, provider.format, json_str(&provider.url), provider.path, provider.interval);
+    }
+    out.push_str("\nrules:\n");
+}
+
 pub(super) fn append_yaml_policy(
     out: &mut String,
     opts: &ExportOptions,
@@ -661,13 +709,7 @@ pub(super) fn append_yaml_policy(
     managed_ips: &[IpAddr],
     ops_target: &str,
 ) {
-    out.push_str("rule-providers:\n");
-    for (key, provider) in rule_providers(opts, layout) {
-        let _ = writeln!(out,
-            "  {key}:\n    type: {}\n    behavior: {}\n    format: {}\n    url: {}\n    path: {}\n    interval: {}",
-            provider.kind, provider.behavior, provider.format, json_str(&provider.url), provider.path, provider.interval);
-    }
-    out.push_str("\nrules:\n");
+    append_yaml_providers(out, rule_providers(opts, layout));
     for rule in export_rules(
         opts,
         layout,
@@ -684,6 +726,7 @@ pub(super) fn append_yaml_policy(
         direct_ips,
         entry_domains,
         managed_ips,
+        false,
     ));
 }
 
@@ -1011,8 +1054,259 @@ pub fn build_all_platform_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> 
     out
 }
 
-/// 2. 生成纯自建无订阅独立配置（minimal / standard / dual_landing）
+/// 只接受一对直连 IPv4，防止把前置或额外选中的节点当作第三条出口。
+pub(super) fn dual_stack_entries<'a>(
+    ctxs: &'a [ExportNodeCtx],
+    opts: &ExportOptions,
+) -> Result<Vec<(&'a ExportNodeCtx, IpAddr)>, &'static str> {
+    let [main, backup] = ctxs else {
+        return Err("双栈 TUN 实验需要且仅需要主、备两个 IPv4 入口");
+    };
+    if !opts.front_ctxs.is_empty()
+        || opts.landing_access_mode != "direct"
+        || ctxs.iter().any(|ctx| !ctx.dialer_proxy.is_empty())
+    {
+        return Err("双栈 TUN 实验只支持直连，请移除前置并将入口接入方式设为直连");
+    }
+    let ipv4 = |ctx: &ExportNodeCtx| {
+        ctx.host
+            .trim()
+            .parse::<std::net::Ipv4Addr>()
+            .map_err(|_| "请为两个入口填写已核实的公网 IPv4 地址")
+    };
+    let a = ipv4(main)?;
+    let b = ipv4(backup)?;
+    // 只有两个合成 IPv4 同时属于文档网段时才允许文档 IPv6。
+    let synthetic = a.is_documentation() && b.is_documentation();
+    if a == b
+        || (!main.node_id.is_empty() && main.node_id == backup.node_id)
+        || ![a, b]
+            .iter()
+            .all(|ip| is_globally_routable_ip(IpAddr::V4(*ip), synthetic))
+    {
+        return Err("请为主、备入口选择两台不同的公网 IPv4 主机");
+    }
+    let mut entries = vec![(main, IpAddr::V4(a)), (backup, IpAddr::V4(b))];
+    if let Ok(address) = main.public_ipv6.trim().parse::<std::net::Ipv6Addr>() {
+        let ip = IpAddr::V6(address);
+        if is_globally_routable_ip(ip, synthetic) {
+            entries.push((main, ip));
+        }
+    }
+    Ok(entries)
+}
+
+pub(super) fn dual_stack_stun_rule(port: &str) -> String {
+    // 国内域名和字面 IP 在此豁免，交给下方的国内直连规则。
+    format!("AND,((NETWORK,UDP),(DST-PORT,{port}),(NOT,((OR,((RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_cn_domain),(RULE-SET,microsoft_cn_domain)))))),REJECT")
+}
+
+fn dual_stack_tun_rules(entry_ips: &[IpAddr], opts: &ExportOptions) -> Vec<String> {
+    let mut rules = Vec::new();
+    for ip in entry_ips {
+        let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
+        rules.push(format!("{kind},{},DIRECT,no-resolve", host_cidr(ip)));
+    }
+    for cidr in EXPORT_DUAL_STACK_PRIVATE_CIDRS4 {
+        rules.push(format!("IP-CIDR,{cidr},DIRECT,no-resolve"));
+    }
+    for cidr in EXPORT_DUAL_STACK_PRIVATE_CIDRS6 {
+        rules.push(format!("IP-CIDR6,{cidr},DIRECT,no-resolve"));
+    }
+    rules.push("RULE-SET,private_domain,DIRECT".into());
+    rules.push("RULE-SET,private_ip,DIRECT,no-resolve".into());
+
+    suffix_rules(&mut rules, EXPORT_DUAL_STACK_CN_IM_DOMAINS, "DIRECT");
+    suffix_rules(&mut rules, EXPORT_CN_STUN_DOMAINS, "DIRECT");
+    suffix_rules(&mut rules, EXPORT_OVERSEAS_STUN_DOMAINS, "REJECT");
+    suffix_rules(&mut rules, EXPORT_DUAL_STACK_EXTRA_STUN_DOMAINS, "REJECT");
+    for port in EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS {
+        rules.push(dual_stack_stun_rule(port));
+    }
+
+    // 显式分流只能在入口、局域网、国内语音与 STUN 护栏之后生效。
+    if opts.device_preset == "mobile_cn" {
+        suffix_rules(
+            &mut rules,
+            crate::constants::EXPORT_MOBILE_DIRECT_DOMAINS,
+            "DIRECT",
+        );
+    }
+    append_custom_rules(&mut rules, opts, GROUP_LANDING);
+    suffix_rules(&mut rules, EXPORT_ANTI_LOCATION_DOMAINS, "REJECT");
+    if opts.include_cn_fallback_direct {
+        suffix_rules(&mut rules, CORE_CN_FALLBACK_DOMAINS, "DIRECT");
+    }
+    rules.push(format!(
+        "DOMAIN-SUFFIX,{EXPORT_GOOGLE_CN_DOMAIN},{GROUP_LANDING}"
+    ));
+    rules.push(format!("RULE-SET,github_domain,{GROUP_LANDING}"));
+    rules.push(format!("RULE-SET,proxy_domain,{GROUP_LANDING}"));
+    rules.push("RULE-SET,apple_cn_domain,DIRECT".into());
+    rules.push("RULE-SET,microsoft_cn_domain,DIRECT".into());
+    rules.push("RULE-SET,cn_domain,DIRECT".into());
+    rules.push("RULE-SET,cn_ip,DIRECT,no-resolve".into());
+    rules.push(format!("MATCH,{GROUP_LANDING}"));
+    dedupe_rules(rules)
+}
+
+fn build_dual_stack_tun_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> String {
+    let Ok(entries) = dual_stack_entries(ctxs, opts) else {
+        return String::new();
+    };
+    let names = &EXPORT_DUAL_STACK_ENTRIES[..entries.len()];
+    let mut entry_ips = Vec::with_capacity(entries.len());
+    let mut out = String::with_capacity(16_384);
+    let _ = writeln!(
+        out,
+        "{EXPORT_DUAL_STACK_TUN_MARKER}\nmode: rule\nallow-lan: false\nlog-level: warning\nunified-delay: true\ntcp-concurrent: true\nfind-process-mode: {}\nkeep-alive-interval: {EXPORT_KEEP_ALIVE_INTERVAL_SEC}\nkeep-alive-idle: {EXPORT_KEEP_ALIVE_IDLE_SEC}\ngeodata-mode: false\ngeodata-loader: memconservative\n\ntun:\n  enable: true\n  stack: mixed\n  strict-route: true\n  auto-route: true\n  auto-detect-interface: true\n  dns-hijack:",
+        json_str(process_mode(opts))
+    );
+    for address in EXPORT_DUAL_STACK_DNS_HIJACK {
+        let _ = writeln!(out, "    - {}", json_str(address));
+    }
+    let _ = writeln!(out, "  inet6-address:\n    - \"{EXPORT_DUAL_STACK_TUN_INET6_ADDRESS}\"\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:");
+    for ((ctx, ip), name) in entries.into_iter().zip(names) {
+        let mut proxy = build_proxy_object(ctx, name, None);
+        // 固定实际拨号地址，VMess WS 的 SNI 和 Host 仍来自原入站。
+        proxy["server"] = json!(ip.to_string());
+        if ip.is_ipv6() {
+            proxy["ip-version"] = json!("ipv6-prefer");
+        }
+        entry_ips.push(ip);
+        out.push_str(&render_proxy_yaml_block(&proxy));
+        out.push_str("\n\n");
+    }
+
+    let test_url = if opts.test_url.trim().is_empty() {
+        MIHOMO_DELAY_TEST_URL
+    } else {
+        opts.test_url.trim()
+    };
+    out.push_str("proxy-groups:\n");
+    for (name, kind, interval) in [
+        (
+            GROUP_SELF_FALLBACK,
+            "fallback",
+            EXPORT_DIRECT_PAIR_INTERVAL_SEC,
+        ),
+        (GROUP_SELF_FAST, "url-test", EXPORT_URL_TEST_INTERVAL_SEC),
+    ] {
+        let _ = writeln!(
+            out,
+            "  - name: {}\n    type: {kind}\n    proxies:",
+            json_str(name)
+        );
+        for member in names {
+            let _ = writeln!(out, "      - {}", json_str(member));
+        }
+        let _ = writeln!(
+            out,
+            "    url: {}\n    interval: {interval}\n    timeout: {EXPORT_DIRECT_PAIR_TIMEOUT_MS}",
+            json_str(test_url)
+        );
+        if kind == "url-test" {
+            let _ = writeln!(
+                out,
+                "    tolerance: {EXPORT_DIRECT_PAIR_TOLERANCE_MS}\n    lazy: true\n"
+            );
+        } else {
+            out.push_str("    lazy: false\n\n");
+        }
+    }
+    append_select(
+        &mut out,
+        GROUP_LANDING,
+        &[GROUP_SELF_FALLBACK, GROUP_SELF_FAST],
+        false,
+    );
+
+    let rules = dual_stack_tun_rules(&entry_ips, opts);
+    let referenced: HashSet<_> = rules
+        .iter()
+        .flat_map(|rule| rule_provider_keys(rule))
+        .collect();
+    let mut providers = rule_providers(opts, Layout::Minimal);
+    providers.retain(|key, _| referenced.contains(key));
+    append_yaml_providers(&mut out, providers);
+    for rule in rules {
+        let _ = writeln!(out, "  - {}", json_str(&rule));
+    }
+    out.push('\n');
+    let domestic: Vec<_> = EXPORT_DUAL_STACK_CN_IM_DOMAINS
+        .iter()
+        .chain(EXPORT_CN_STUN_DOMAINS)
+        .map(|domain| domain.to_string())
+        .collect();
+    out.push_str(&render_dns_and_sniffer_yaml(
+        opts,
+        &entry_ips,
+        &domestic,
+        &[],
+        true,
+    ));
+    out
+}
+
+/// 仅处理生成器的结构化字段。保留节点、地址和规则供核对，屏蔽协议凭据与自定义测速 URL。
+pub(super) fn redact_dual_stack_preview(content: &str) -> String {
+    let Some((header, policy)) = content.split_once("rule-providers:\n") else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(content.len());
+    for line in header.lines() {
+        if let Some((key, _)) = line.split_once(": ") {
+            if matches!(
+                key.trim(),
+                "uuid"
+                    | "password"
+                    | "username"
+                    | "private-key"
+                    | "public-key"
+                    | "short-id"
+                    | "path"
+                    | "Host"
+                    | "url"
+            ) {
+                let _ = writeln!(out, "{key}: \"[redacted]\"");
+                continue;
+            }
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    out.push_str("rule-providers:\n");
+    out.push_str(policy);
+    out
+}
+
+fn distinct_hosts(first: &str, second: &str) -> bool {
+    let first = first.trim().trim_end_matches('.');
+    let second = second.trim().trim_end_matches('.');
+    if first.is_empty() || second.is_empty() {
+        return false;
+    }
+    match (first.parse::<IpAddr>(), second.parse::<IpAddr>()) {
+        (Ok(a), Ok(b)) => a.to_canonical() != b.to_canonical(),
+        _ => !first.eq_ignore_ascii_case(second),
+    }
+}
+
+fn is_direct_pair(ctxs: &[ExportNodeCtx], landings: &[Value]) -> bool {
+    let ([first, second], [a, b]) = (ctxs, landings) else {
+        return false;
+    };
+    // 按最终拨号方式判定继承直连，VMess WebSocket 的实际 server 还可能由 SNI 指定。
+    a.get("dialer-proxy").is_none()
+        && b.get("dialer-proxy").is_none()
+        && distinct_hosts(&first.host, &second.host)
+        && matches!((a["server"].as_str(), b["server"].as_str()), (Some(x), Some(y)) if distinct_hosts(x, y))
+}
+
+/// 2. 纯自建无订阅配置，双栈 TUN 仅在显式选择实验布局时启用。
 pub fn build_standalone_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> String {
+    if opts.dual_stack_tun() {
+        return build_dual_stack_tun_yaml(ctxs, opts);
+    }
     let effective = effective_options(opts);
     let opts = &effective;
     let CollectedProxies {
@@ -1070,9 +1364,10 @@ pub fn build_standalone_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
         append_select(&mut out, GROUP_FRONT, &fronts, false);
     }
     if has_direct_fb {
+        let direct_pair = !has_front && is_direct_pair(ctxs, &landing_list);
         for (name, kind) in [
-            (crate::constants::GROUP_SELF_FALLBACK, "fallback"),
-            (crate::constants::GROUP_SELF_FAST, "url-test"),
+            (GROUP_SELF_FALLBACK, "fallback"),
+            (GROUP_SELF_FAST, "url-test"),
         ] {
             let _ = write!(
                 out,
@@ -1082,19 +1377,26 @@ pub fn build_standalone_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
             for n in &landing_names {
                 let _ = writeln!(out, "      - {}", json_str(n));
             }
-            let _ = writeln!(out, "    url: {}\n    interval: {EXPORT_URL_TEST_INTERVAL_SEC}\n    tolerance: {EXPORT_URL_TEST_TOLERANCE_MS}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n", json_str(test_url));
+            if direct_pair {
+                let _ = writeln!(out, "    url: {}\n    interval: {EXPORT_DIRECT_PAIR_INTERVAL_SEC}\n    timeout: {EXPORT_DIRECT_PAIR_TIMEOUT_MS}", json_str(test_url));
+                if kind == "url-test" {
+                    let _ = writeln!(
+                        out,
+                        "    tolerance: {EXPORT_DIRECT_PAIR_TOLERANCE_MS}\n    lazy: true\n"
+                    );
+                } else {
+                    // 即使暂时没有流量，也要检查主线是否恢复。
+                    out.push_str("    lazy: false\n\n");
+                }
+            } else {
+                let _ = writeln!(out, "    url: {}\n    interval: {EXPORT_URL_TEST_INTERVAL_SEC}\n    tolerance: {EXPORT_URL_TEST_TOLERANCE_MS}\n    timeout: {EXPORT_FALLBACK_TIMEOUT_MS}\n    lazy: true\n", json_str(test_url));
+            }
         }
     }
     let fallback = if has_front { GROUP_FRONT } else { "DIRECT" };
     let mut members: Vec<_> = landing_names.iter().map(String::as_str).collect();
     if has_direct_fb {
-        members.splice(
-            0..0,
-            [
-                crate::constants::GROUP_SELF_FALLBACK,
-                crate::constants::GROUP_SELF_FAST,
-            ],
-        );
+        members.splice(0..0, [GROUP_SELF_FALLBACK, GROUP_SELF_FAST]);
     }
     if members.is_empty() {
         members.push(fallback);

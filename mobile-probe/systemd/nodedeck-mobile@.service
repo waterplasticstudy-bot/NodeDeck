@@ -1,0 +1,30 @@
+[Unit]
+Description=NodeDeck read-only mobile summary (%i)
+After=network-online.target
+ConditionPathExists=/etc/nodedeck-mobile/%i.env
+
+[Service]
+Type=oneshot
+User=nodedeck-probe
+Group=nodedeck-probe
+EnvironmentFile=/etc/nodedeck-mobile/%i.env
+ExecStart=/usr/bin/python3 -B -E -s /opt/nodedeck-mobile/report_snapshot.py --source %i --collect
+TimeoutStartSec=30s
+Restart=no
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/etc/companion-bot -/var/lib/companion-bot -/etc/sing-box -/etc/nodedeck-mobile
+LimitCORE=0
+MemoryHigh=64M
+MemoryMax=96M
+TasksMax=8

@@ -3,7 +3,7 @@
 .settings-grid fieldset { padding: 0; margin: 0; border: 0; }
 .settings-appearance .swatches button[aria-pressed="true"] { box-shadow: var(--soft-shadow); }
 .settings-appearance .compact-choice input { appearance: none; height: 20px; width: 34px; border-radius: var(--pill-radius); padding: 2px; margin: 0; background: var(--track); cursor: pointer; transition: background var(--fast); }
-.settings-appearance .compact-choice input::after { content: ""; display: block; background: white; width: 16px; height: 16px; border-radius: inherit; box-shadow: var(--soft-shadow); transition: transform var(--normal) var(--spring); }
+.settings-appearance .compact-choice input::after { content: ""; display: block; background: var(--fixed-white); width: 16px; height: 16px; border-radius: inherit; box-shadow: var(--thumb-shadow); transition: transform var(--normal) var(--spring); }
 .settings-appearance .compact-choice input:checked { background: var(--solid); }
 .settings-appearance .compact-choice input:checked::after { transform: translateX(14px); }
 .settings-appearance .segmented button { padding-inline: 5px; }

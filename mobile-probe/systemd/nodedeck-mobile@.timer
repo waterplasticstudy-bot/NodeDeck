@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh the NodeDeck mobile summary (%i)
+
+[Timer]
+OnActiveSec=15s
+OnUnitActiveSec=60s
+AccuracySec=1s
+Unit=nodedeck-mobile@%i.service
+
+[Install]
+WantedBy=timers.target

@@ -1,4 +1,4 @@
-/* 主题及语义色（克制清透的 iOS 26 / 鸿蒙 NEXT 晶透玻璃体系）。尺寸、时序和断点由 uiConfig 注入。 */
+/* 颜色与材质按用途分层。尺寸、动效时序和断点由 uiConfig 注入。 */
 :root {
   --fixed-white: #fff;
   --fixed-black: #000;
@@ -13,20 +13,20 @@
   color-scheme: light;
   --font: "Segoe UI Variable Display", "Segoe UI Variable Text", "HarmonyOS Sans SC", "MiSans", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
   --mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace;
-  --base: #e7ecf2;
-  --canvas-hi: #f2f5f9;
-  --canvas-lo: #dde4ee;
-  --ink: #1a2332;
-  --muted: #516075;
-  --line: rgba(15, 23, 42, 0.115);
-  --track: rgba(15, 23, 42, 0.11);
-  --good: #178358;
-  --good-ink: #0f6b47;
-  --warn: #b8620a;
+  --base: #f6f8f9;
+  --ink: #24323e;
+  --muted: #586979;
+  --line: rgba(40, 65, 74, 0.088);
+  --divider: 1px solid var(--line);
+  --track: #e9eff0;
+  /* 图形绿用于状态点和进度，亮底上的小字使用独立的深绿。 */
+  --good: #079964;
+  --good-ink: #08754a;
+  --warn: #ac5409;
   --warn-ink: #924b04;
-  --danger: #c83347;
+  --danger: #c33349;
   --danger-ink: #a52336;
-  --aqua: #0d8d81;
+  --aqua: #08776e;
   --series-2: #5b6b80;
   /* 三网运营商身份色与图表结构 Tokens（与告警语义色严格隔离） */
   --chart-mem: #475569;
@@ -55,7 +55,7 @@
   --probe-local-link: var(--ink);
   --storage-bar-bg: rgba(15, 23, 42, 0.09);
   --chart-ct: #4f5bd5;
-  --chart-cu: #0e9384;
+  --chart-cu: var(--aqua);
   --chart-cm: #b23bb8;
   --chart-net-down: var(--accent);
   --chart-net-up: var(--aqua);
@@ -70,28 +70,38 @@
   --probe-loss: var(--danger);
   --probe-score-good: var(--good);
   --probe-score-warn: var(--warn);
-  --panel: #f9fbfd;
-  --thumb: #ffffff;
-  --backdrop: rgba(15, 23, 42, 0.30);
-  --surface: rgba(235, 240, 247, 0.74);
-  --hover: rgba(255, 255, 255, 0.92);
-  --card-tint: linear-gradient(180deg, rgba(252, 253, 255, 0.93), rgba(246, 249, 253, 0.87));
-  --capsule-tint: linear-gradient(180deg, rgba(250, 252, 255, 0.94), rgba(242, 246, 251, 0.88));
-  --lip: rgba(255, 255, 255, 0.92);
-  --edge-hi: rgba(255, 255, 255, 0.95);
-  --edge-lo: rgba(15, 23, 42, 0.11);
-  --edge-mid: rgba(15, 23, 42, 0.07);
-  --shadow: 0 1px 2px rgba(15, 23, 42, 0.055), 0 10px 26px -12px rgba(15, 23, 42, 0.12);
-  --float-shadow: 0 2px 6px rgba(15, 23, 42, 0.065), 0 16px 34px -14px rgba(15, 23, 42, 0.15);
-  --soft-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.82), 0 1px 2px rgba(15, 23, 42, 0.055);
-  --pill-bg: color-mix(in srgb, var(--tone) 12%, transparent);
-  --pill-border: color-mix(in srgb, var(--tone) 18%, transparent);
-  --notice-bg: color-mix(in srgb, var(--tone) 8%, var(--panel));
-  --notice-border: color-mix(in srgb, var(--tone) 24%, transparent);
-  --notice-ink: var(--tone-ink, var(--tone));
-  --segmented-bg: color-mix(in srgb, var(--muted) 13%, var(--surface));
-  --accent: light-dark(#007aff, #0a84ff);
-  --solid: #007aff;
+  /* 日间以单层细边标明白卡轮廓。常驻内容无投影，覆盖内容的浮层保留柔影。 */
+  --panel: var(--fixed-white);
+  --surface: #f7f9fa;
+  --hover: #eff4f5;
+  --backdrop: rgba(23, 33, 45, 0.25);
+  --card-tint: var(--panel);
+  --card-filter: none;
+  --glass-edge: color-mix(in srgb, var(--muted) 22%, var(--panel));
+  --inset-border: none;
+  --capsule-tint: linear-gradient(180deg, rgba(253, 254, 254, 0.90), rgba(249, 250, 251, 0.86));
+  --capsule-filter: blur(var(--capsule-blur)) saturate(var(--glass-saturate));
+  --dock-tint: var(--card-tint);
+  --surface-shadow: none;
+  --card-shadow: var(--surface-shadow);
+  --inset-shadow: none;
+  --nav-shadow: none;
+  --float-shadow: 0 4px 18px -4px rgba(27, 40, 54, 0.14);
+  --overlay-shadow: var(--float-shadow);
+  --soft-shadow: none;
+  --field-shadow: none;
+  --well-shadow: none;
+  --brand-shadow: none;
+  --thumb: var(--fixed-white);
+  --thumb-shadow: none;
+  --segmented-bg: #f0f4f5;
+  --segmented-ink: var(--accent-ink);
+  --segmented-shadow: none;
+  --pill-fill: 6%;
+  --notice-surface: var(--panel);
+  --notice-stroke: 20%;
+  --skeleton-base: color-mix(in srgb, var(--muted) 10%, var(--panel));
+  --skeleton-light: color-mix(in srgb, var(--muted) 4%, var(--panel));
   --gap: var(--page-gap);
   --pad: calc(var(--gap) + 4px);
   --chart-height: var(--chart-normal);
@@ -102,10 +112,15 @@
   --fs-title: 15px;
   --fs-kpi: 22px;
   --rail-width: 3px;
-  --accent-ink: color-mix(in srgb, var(--accent) 88%, var(--ink));
-  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-ink: color-mix(in srgb, var(--accent) 85%, var(--ink));
+  --accent-soft: color-mix(in srgb, var(--accent) 8%, transparent);
   --accent-glow: color-mix(in srgb, var(--accent) 22%, transparent);
-  --primary: linear-gradient(180deg, color-mix(in srgb, var(--solid), white 8%), var(--solid));
+  --primary: var(--solid);
+  --primary-shadow: none;
+  --primary-hover-shadow: none;
+  --primary-hover-filter: brightness(0.94);
+  --selection-shadow: inset 0 0 0 1px var(--accent-glow);
+  --switch-shadow: var(--thumb-shadow);
   font: 400 14px/1.5 var(--font);
   font-variant-numeric: tabular-nums;
   font-synthesis: none;
@@ -151,31 +166,53 @@
   --hover: rgba(255, 255, 255, 0.085);
   --card-tint: linear-gradient(180deg, rgba(28, 32, 42, 0.82), rgba(20, 23, 31, 0.76));
   --capsule-tint: linear-gradient(180deg, rgba(32, 37, 49, 0.88), rgba(22, 26, 35, 0.82));
-  --lip: rgba(255, 255, 255, 0.09);
-  --edge-hi: rgba(255, 255, 255, 0.16);
-  --edge-lo: rgba(255, 255, 255, 0.06);
-  --edge-mid: rgba(255, 255, 255, 0.04);
-  --shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -12px rgba(0, 0, 0, 0.42);
+  --dock-tint: var(--card-tint), color-mix(in srgb, var(--panel) 88%, transparent);
+  --card-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  --glass-edge: linear-gradient(155deg, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.04) 36%, rgba(255, 255, 255, 0.06));
+  --inset-border: 1px solid var(--line);
+  --inset-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  --surface-shadow: 0 1px 2px rgba(0, 0, 0, 0.24), 0 10px 28px -12px rgba(0, 0, 0, 0.42);
+  --card-shadow: var(--inset-shadow), var(--surface-shadow);
   --float-shadow: 0 2px 8px rgba(0, 0, 0, 0.30), 0 16px 38px -14px rgba(0, 0, 0, 0.52);
-  --soft-shadow: inset 0 1px 0 var(--lip), 0 1px 3px rgba(0, 0, 0, 0.22);
-  --pill-bg: color-mix(in srgb, var(--tone) 10%, transparent);
-  --pill-border: transparent;
-  --notice-bg: color-mix(in srgb, var(--tone) 8%, var(--surface));
-  --notice-border: color-mix(in srgb, var(--tone) 18%, transparent);
-  --notice-ink: var(--tone);
+  --overlay-shadow: var(--inset-shadow), var(--float-shadow);
+  --nav-shadow: var(--overlay-shadow);
+  --soft-shadow: var(--inset-shadow), 0 1px 3px rgba(0, 0, 0, 0.22);
+  --thumb-shadow: var(--soft-shadow);
+  --switch-shadow: var(--surface-shadow);
+  --field-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.03);
+  --well-shadow: inset 0 1px 3px rgba(15, 23, 42, 0.04);
+  --brand-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
+  --pill-fill: 0%;
+  --notice-surface: var(--surface);
+  --notice-stroke: 18%;
   --segmented-bg: color-mix(in srgb, var(--muted) 9%, var(--surface));
+  --segmented-ink: var(--ink);
+  --segmented-shadow: inset 0 1px 2px rgba(15, 23, 42, 0.05);
+  --accent-ink: color-mix(in srgb, var(--accent) 88%, var(--ink));
   --accent-soft: color-mix(in srgb, var(--accent) 10%, transparent);
+  --primary: linear-gradient(180deg, color-mix(in srgb, var(--solid), var(--fixed-white) 8%), var(--solid));
+  --primary-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), 0 2px 8px -2px var(--accent-glow);
+  --primary-hover-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 4px 12px -2px var(--accent-glow);
+  --primary-hover-filter: brightness(1.06);
+  --selection-shadow: var(--soft-shadow), inset 0 0 0 1px var(--accent-glow);
 }
-[data-accent="teal"], [data-swatch="teal"] { --accent: light-dark(#0d9488, #2dd4bf); --solid: #0d9488; }
-[data-accent="purple"], [data-swatch="purple"] { --accent: light-dark(#6d4aff, #a78bfa); --solid: #6d4aff; }
-[data-accent="green"], [data-swatch="green"] { --accent: light-dark(#157a52, #4ade80); --solid: light-dark(#1a885c, #16a34a); }
-[data-accent="orange"], [data-swatch="orange"] { --accent: light-dark(#d97706, #fb923c); --solid: #ea580c; }
-[data-accent="slate"], [data-swatch="slate"] { --accent: light-dark(#475569, #94a3b8); --solid: #475569; }
-[data-swatch="blue"] { --solid: #007aff; }
+/* 日间填充与强调色共用同一色值，确保白字可读。夜间保留独立的实色按钮。 */
+:root, [data-swatch="blue"] { --accent: light-dark(#1469c9, #0a84ff); --solid: light-dark(var(--accent), #007aff); }
+[data-accent="teal"], [data-swatch="teal"] { --accent: light-dark(#08776e, #2dd4bf); --solid: light-dark(var(--accent), #0d9488); }
+[data-accent="purple"], [data-swatch="purple"] { --accent: light-dark(#6944e6, #a78bfa); --solid: light-dark(var(--accent), #6d4aff); }
+[data-accent="green"], [data-swatch="green"] { --accent: light-dark(#0e8042, #4ade80); --solid: light-dark(var(--accent), #16a34a); }
+[data-accent="orange"], [data-swatch="orange"] { --accent: light-dark(#b04e09, #fb923c); --solid: light-dark(var(--accent), #ea580c); }
+[data-accent="slate"], [data-swatch="slate"] { --accent: light-dark(#475569, #94a3b8); --solid: light-dark(var(--accent), #475569); }
+/* --tone 属于组件，在同一元素上计算派生色才能响应各自的状态。 */
+[data-tone] {
+  --pill-bg: color-mix(in srgb, var(--tone) var(--pill-fill), transparent);
+  --notice-bg: color-mix(in srgb, var(--tone) 8%, var(--notice-surface));
+  --notice-border: color-mix(in srgb, var(--tone) var(--notice-stroke), transparent);
+}
 [data-tone="good"] { --tone: var(--good); --tone-ink: var(--good-ink); }
 [data-tone="warn"] { --tone: var(--warn); --tone-ink: var(--warn-ink); }
 [data-tone="danger"] { --tone: var(--danger); --tone-ink: var(--danger-ink); }
-[data-tone="neutral"] { --tone: var(--muted); --tone-ink: var(--muted); }
+[data-tone="neutral"] { --tone: var(--muted); --tone-ink: var(--muted); --pill-bg: transparent; }
 [data-tone="accent"] { --tone: var(--accent-ink); --tone-ink: var(--accent-ink); }
 :root[data-wide] { --chart-height: var(--chart-wide); }
 :root[data-layout="compact"] { --sidebar-width: var(--sidebar-compact); }
@@ -184,11 +221,11 @@
 
 /* 公共矩阵与节点卡片语义尺寸、明暗主题色。 */
 :root {
-  --matrix-good: light-dark(#1fa36b, #46d99b);
+  --matrix-good: light-dark(#0c9f6a, #46d99b);
   --matrix-yellow: light-dark(#d49a16, #f4ce64);
   --matrix-orange: light-dark(#df6e1f, #ffa45f);
   --matrix-danger: light-dark(#dc4256, #ff8292);
-  --matrix-empty: light-dark(#cfd7e3, #68778b);
+  --matrix-empty: light-dark(#dce4e7, #68778b);
   --matrix-gap: 2px;
   --matrix-slot-height: 8px;
   --matrix-slot-radius: 2px;
@@ -210,11 +247,15 @@
   --fleet-header-icon: 20px;
   --fleet-status-size: 8px;
   --fleet-carrier-dot: 6px;
-  --fleet-tile-min: 134px;
+  /* 两种主题共用圆角分组。日间内卡透出白色面板，轮廓比外框更轻。 */
+  --fleet-tile-min: 128px;
   --fleet-probe-min: 184px;
-  --fleet-tile-bg: color-mix(in srgb, var(--muted) 7%, var(--surface));
+  --fleet-tile-bg: transparent;
+  --fleet-tile-border: 1px solid color-mix(in srgb, var(--muted) 18%, var(--panel));
   --fleet-tile-pad: 10px;
   --fleet-inline-gap: 4px;
+  --fleet-tile-inset: var(--fleet-panel-gap);
+  --fleet-metric-inset: var(--fleet-card-gap);
   --fleet-pill-inset: 6px;
   --fleet-tool-height: 28px;
   --fleet-distro-debian: var(--danger-ink);
@@ -225,7 +266,10 @@
   --thin-bar-radius: var(--pill-radius);
 }
 :root[data-theme="dark"] {
+  --fleet-tile-min: 134px;
   --fleet-tile-bg: color-mix(in srgb, var(--canvas-hi) 40%, var(--surface));
+  --fleet-tile-border: var(--inset-border);
+  --fleet-tile-inset: var(--fleet-tile-pad);
   --fleet-distro-debian: var(--danger);
   --fleet-distro-ubuntu: var(--matrix-orange);
   --fleet-distro-alpine: var(--chart-ct);

@@ -45,10 +45,10 @@
   display: grid;
   min-width: 0;
   gap: var(--fleet-panel-gap);
-  padding: var(--fleet-tile-pad) var(--fleet-card-gap);
+  padding: var(--fleet-tile-pad) var(--fleet-metric-inset);
   border-radius: var(--control-radius);
   background: var(--fleet-tile-bg);
-  border: 1px solid var(--line);
+  border: var(--fleet-tile-border);
   transition: border-color var(--fast), background-color var(--fast);
 }
 .carrier-card-heading, .carrier-card-reading {

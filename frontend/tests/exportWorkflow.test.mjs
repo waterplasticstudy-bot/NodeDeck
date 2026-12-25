@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { alignMember, moveSelection, validExportFilename, optionsFromPreset, presetFromDraft, selectionFromPreset, endpointNodeId, selectedMember } from "../src/views/exportWorkflow.ts"
+import { alignMember, changeExportFilename, isDualStackTun, moveSelection, validExportFilename, optionsFromPreset, presetFromDraft, selectionFromPreset, endpointNodeId, selectedMember } from "../src/views/exportWorkflow.ts"
 
 test("Unicode filenames are accepted and Windows traversal and device names rejected", () => {
   assert.equal(validExportFilename("纯自建三线-自用电脑(含运维).yaml", ".yaml"), true)
@@ -22,6 +22,17 @@ test("old presets retain defaults and explicit false flags", () => {
 })
 
 const defaults = { format: "standalone_yaml", devicePreset: "universal", standaloneLayout: "minimal", landingAccessMode: "direct", defaultOutboundMode: "landing", mrsMirrorId: "testingcf", includeOpsChannel: true, includeCnFallbackDirect: true }
+test("dual-stack TUN is opt-in, retains its preset and gets a separate filename", () => {
+  const experiment = { ...defaults, standaloneLayout: "dual_stack_tun" }
+  const saved = presetFromDraft("lab", "lab", "lab.yaml", experiment, {})
+  assert.equal(isDualStackTun(optionsFromPreset(saved, defaults)), true)
+  assert.equal(isDualStackTun(defaults), false)
+  assert.equal(isDualStackTun({ ...experiment, format: "bettbox_js" }), false)
+  const filename = changeExportFilename("电脑.yaml", defaults, experiment, "NodeDeck")
+  assert.equal(filename, "电脑-dual-stack-tun.yaml")
+  assert.equal(changeExportFilename(filename, experiment, defaults, "NodeDeck"), "电脑.yaml")
+  assert.equal(changeExportFilename("电脑.yaml", defaults, { ...defaults, format: "bettbox_js" }, "NodeDeck"), "电脑.js")
+})
 test("deserialized legacy empty options restore legal defaults without nesting preset metadata", () => {
   const old = { ...Object.fromEntries(Object.keys(defaults).map(key => [key, ""])), includeOps: false, includeCnFallbackDirect: null, id: "old", selection: { x: {} }, options: { unexpected: true } }
   const options = optionsFromPreset(old, defaults)

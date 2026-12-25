@@ -3,6 +3,7 @@
 use crate::constants::{
     PROBE_DEFAULT_BASELINE_RTT_MS, PROBE_JITTER_MIN_WINDOW_MS, PROBE_JITTER_MAX_WINDOW_MS, PROBE_LOSS_ALARM_PCT, PROBE_LOSS_BREAK_PCT,
     PROBE_LOSS_ON_LINE_PCT, PROBE_RETRANS_DANGER_PCT, PROBE_RETRANS_WARN_PCT,
+    PROBE_SUMMARY_MAX_AGE_MS, TELEMETRY_SLOT_MS,
     PROBE_SCORE_GRADE_A, PROBE_SCORE_GRADE_B, TELEMETRY_MAX_RATE_DELTA_SEC,
     TELEMETRY_PLOT_MAX_POINTS, TELEMETRY_PLOT_MIN_POINTS, TELEMETRY_REMOTE_FUTURE_MS, TELEMETRY_LOCAL_STITCH_GAP_MS,
 };
@@ -2497,6 +2498,39 @@ pub struct FleetPill {
     pub error: Option<Failure>,
 }
 
+impl FleetPill {
+    /// Reading a cached aggregate must never advance its observation time or revive an alert.
+    pub fn refresh_freshness(&mut self, now: u64) {
+        self.stale |= self.as_of_ms == 0 || self.as_of_ms > now
+            || now.saturating_sub(self.as_of_ms) >= PROBE_SUMMARY_MAX_AGE_MS
+            || self.caps.status != "ready" || self.error.is_some();
+        self.max_loss_pct = None;
+        self.worst_carrier = None;
+        for carrier in Carrier::ALL {
+            let sample = self.carriers.get_mut(carrier);
+            sample.stale |= self.stale || sample.last_at_ms.is_none_or(|last| {
+                last > now.saturating_add(TELEMETRY_SLOT_MS)
+                    || self.caps.effective_interval_ms.get(carrier).is_some_and(|interval| {
+                        now.saturating_sub(last) > interval.saturating_mul(2).saturating_add(TELEMETRY_SLOT_MS)
+                    })
+            });
+            if !sample.stale {
+                if let Some(loss) = sample.loss_pct {
+                    if self.max_loss_pct.is_none_or(|current| loss > current) {
+                        self.max_loss_pct = Some(loss);
+                        self.worst_carrier = Some(carrier);
+                    }
+                }
+            }
+        }
+        if self.stale {
+            self.tcp_retrans_pct = None;
+            self.tcp_retrans_peak_pct = None;
+            self.nic_drop_pct = None;
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TrialInput {
@@ -2722,7 +2756,7 @@ pub fn build_fleet_pill(
             })
             .collect();
         let interval = s.map(|x| x.interval_ms).unwrap_or(240_000);
-        let stale_limit = interval.saturating_mul(2).saturating_add(30_000);
+        let stale_limit = interval.saturating_mul(2).saturating_add(TELEMETRY_SLOT_MS);
         let carrier_stale = s
             .and_then(|x| x.last_at_ms)
             .is_none_or(|last| frame.meta.as_of_ms.saturating_sub(last) > stale_limit);
@@ -2748,20 +2782,6 @@ pub fn build_fleet_pill(
         cm: make_carrier(Carrier::Cm),
     };
 
-    let mut max_loss: Option<f64> = None;
-    let mut worst_carrier: Option<Carrier> = None;
-    for c in Carrier::ALL {
-        let pill = carriers.get(c);
-        if !pill.stale {
-            if let Some(loss) = pill.loss_pct {
-                if max_loss.is_none_or(|cur| loss > cur) {
-                    max_loss = Some(loss);
-                    worst_carrier = Some(c);
-                }
-            }
-        }
-    }
-
     let tcp_peak = frame
         .buckets
         .iter()
@@ -2773,20 +2793,22 @@ pub fn build_fleet_pill(
         .rev()
         .find_map(|b| b.nic_drop_pct);
 
-    FleetPill {
+    let mut pill = FleetPill {
         node_id: node_id.to_string(),
         binding_id: binding_id.to_string(),
         as_of_ms: frame.meta.as_of_ms,
         stale: frame.meta.stale,
         carriers,
-        max_loss_pct: max_loss,
-        worst_carrier,
+        max_loss_pct: None,
+        worst_carrier: None,
         tcp_retrans_pct: frame.tcp_current_pct,
         tcp_retrans_peak_pct: tcp_peak,
         nic_drop_pct: nic_pct,
         caps,
         error,
-    }
+    };
+    pill.refresh_freshness(frame.meta.as_of_ms);
+    pill
 }
 
 pub fn default_baseline_rtt_ms() -> u16 {

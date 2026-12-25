@@ -56,11 +56,12 @@
   background: transparent;
   transition: background-color var(--fast);
 }
-.member-row[data-risk="high"]::before { background: var(--danger); }
-.member-row[data-risk="observing"]::before,
-.member-row[data-risk="same_pool"]::before,
-.member-row[data-risk="recent_shared"]::before { background: var(--warn); }
-.member-row[data-selected="true"]::before { background: var(--accent); }
+/* 选中底色保留，风险竖线始终优先于强调色，防止绿色主题掩盖告警。 */
+:is(.member-row, .member-card)[data-selected="true"]::before { background: var(--accent); }
+:is(.member-row, .member-card)[data-risk="high"]::before { background: var(--danger); }
+:is(.member-row, .member-card):is([data-risk="observing"], [data-risk="same_pool"], [data-risk="recent_shared"])::before {
+  background: var(--warn);
+}
 
 .member-row[data-density="compact"] {
   min-height: var(--member-row-compact);
@@ -182,11 +183,11 @@
 .member-card:hover {
   transform: translateY(-1px);
   background: var(--hover);
-  box-shadow: var(--shadow);
+  box-shadow: var(--surface-shadow);
 }
 .member-card[data-selected="true"] {
   border-color: color-mix(in srgb, var(--accent) 46%, var(--line));
-  background: color-mix(in srgb, var(--accent) 7%, var(--card-tint));
+  background: color-mix(in srgb, var(--accent) 7%, var(--panel));
 }
 .member-card::before {
   content: "";
@@ -196,11 +197,6 @@
   border-radius: var(--pill-radius);
   background: transparent;
 }
-.member-card[data-risk="high"]::before { background: var(--danger); }
-.member-card[data-risk="observing"]::before,
-.member-card[data-risk="same_pool"]::before,
-.member-card[data-risk="recent_shared"]::before { background: var(--warn); }
-.member-card[data-selected="true"]::before { background: var(--accent); }
 
 .member-card-head {
   display: flex;

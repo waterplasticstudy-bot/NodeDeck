@@ -36,10 +36,11 @@ export function GlassCarrierMetricCard({ metric, carriers }: {
     {uiConfig.probeUi.carriers.map(({ value: carrier }) => {
       const name = config.carriersShort[carrier]
       const sample = carriers?.[carrier]
-      const slots = recentHeatSlots(sample?.heatSlots ?? [], config.slots)
+      const stale = sample?.stale && sample.lastAtMs != null
+      const slots = recentHeatSlots(stale ? [] : sample?.heatSlots ?? [], config.slots)
       return <span className="carrier-card-row" key={carrier} data-carrier={carrier}>
         <span className="carrier-card-reading">
-          <i aria-hidden="true" />{name}<b>{format(latency ? sample?.rttAvg : sample?.lossPct)}</b>
+          <i aria-hidden="true" />{name}<b>{stale ? config.labels.staleProbe : format(latency ? sample?.rttAvg : sample?.lossPct)}</b>
         </span>
         <span className="heat-slots" role="img" aria-label={name + " · " + label}>
           {slots.map((slot, index) => {
@@ -69,15 +70,15 @@ export function GlassSegmentedBar({ value, label, tone = "good" }: {
   </div>
 }
 
-export function GlassProbeHeatStrip({ label, rttMs, lossPct, slots = [] }: {
-  label: string; rttMs?: number | null; lossPct?: number | null; slots?: ProbeHeatSlot[]
+export function GlassProbeHeatStrip({ label, rttMs, lossPct, slots = [], stale }: {
+  label: string; rttMs?: number | null; lossPct?: number | null; slots?: ProbeHeatSlot[]; stale?: boolean
 }) {
   const config = uiConfig.fleet
-  const padded = recentHeatSlots(slots, config.slots)
+  const padded = recentHeatSlots(stale ? [] : slots, config.slots)
   return <div className="glass-probe-heat">
     <span className="heat-carrier">{label}</span>
     <div className="heat-metric">
-      <span>{formatRtt(rttMs)}</span>
+      <span>{stale ? config.labels.staleProbe : formatRtt(rttMs)}</span>
       <div className="heat-slots" role="img" aria-label={label + " · " + config.labels.latency}
         style={{ "--matrix-count": config.slots } as CSSProperties}>
         {padded.map((slot, index) => <i key={slot?.t ?? index} data-heat={heatLevel(slot?.rttMs, config.rttThresholdsMs)}
@@ -85,7 +86,7 @@ export function GlassProbeHeatStrip({ label, rttMs, lossPct, slots = [] }: {
       </div>
     </div>
     <div className="heat-metric">
-      <span>{lossPct == null ? "—" : Number(lossPct.toFixed(1)) + "%"}</span>
+      <span>{stale || lossPct == null ? "—" : Number(lossPct.toFixed(1)) + "%"}</span>
       <div className="heat-slots" role="img" aria-label={label + " · " + config.labels.loss}
         style={{ "--matrix-count": config.slots } as CSSProperties}>
         {padded.map((slot, index) => <i key={slot?.t ?? index} data-heat={heatLevel(slot?.lossPct, config.lossThresholdsPct)}

@@ -1,6 +1,6 @@
 //! Alpine NAT 127.0.0.1 零公网暴露实时连接统计与防外泄/定位域审计（单次 SSH 合并提速）
 
-use super::config::{apply_alpine_json, extract_users_detail, read_for_update, sync_alpine_auth_rules};
+use super::config::{apply_alpine_json, extract_users_detail, parse_singbox_config, read_for_update};
 use super::ssh::exec_alpine_script;
 use nodedeck_domain::model::NatNodeConfig;
 use nodedeck_domain::constants::{
@@ -32,49 +32,46 @@ pub async fn configure_alpine_audit(
 ) -> Result<Value, SshError> {
     let (mut sc, digest) = read_for_update(node, fallback_key_path).await?;
 
+    set_audit_enabled(&mut sc, enable)?;
+    apply_alpine_json(node, fallback_key_path, &sc, &digest).await?;
     let msg = if enable {
-        let secret = Uuid::new_v4().simple().to_string();
-        let addr = format!("127.0.0.1:{DEFAULT_NAT_CLASH_API_PORT}");
-        let root = sc
-            .as_object_mut()
-            .ok_or_else(|| SshError::new("JSON_ERR", "sing-box 配置根节点异常", None))?;
-        if !root.get("experimental").is_some_and(Value::is_object) {
-            root.insert("experimental".to_string(), json!({}));
-        }
-        let exp = root
-            .get_mut("experimental")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| SshError::new("JSON_ERR", "experimental 字段异常", None))?;
-        if !exp.get("clash_api").is_some_and(Value::is_object) {
-            exp.insert("clash_api".to_string(), json!({}));
-        }
-        let ca = exp
-            .get_mut("clash_api")
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| SshError::new("JSON_ERR", "clash_api 字段异常", None))?;
-        ca.insert("external_controller".to_string(), json!(addr));
-        if ca.get("secret").and_then(Value::as_str).unwrap_or("").is_empty() {
-            ca.insert("secret".to_string(), json!(secret));
-        }
         format!(
             "已为 {} 开启本机统计（仅监听 127.0.0.1:{DEFAULT_NAT_CLASH_API_PORT}，公网零暴露）",
             node.name
         )
     } else {
-        if let Some(exp) = sc.get_mut("experimental").and_then(Value::as_object_mut) {
-            exp.remove("clash_api");
-            if exp.is_empty() {
-                if let Some(root) = sc.as_object_mut() {
-                    root.remove("experimental");
-                }
-            }
-        }
         format!("已关闭 {} 本机统计接口", node.name)
     };
-
-    sync_alpine_auth_rules(&mut sc)?;
-    apply_alpine_json(node, fallback_key_path, &sc, &digest).await?;
     Ok(json!({ "ok": true, "message": msg }))
+}
+
+/// 审计归属从连接元数据与既有规则读取，开关只管理本地 Clash API。
+fn set_audit_enabled(sc: &mut Value, enable: bool) -> Result<(), SshError> {
+    let root = sc
+        .as_object_mut()
+        .ok_or_else(|| SshError::new("JSON_ERR", "sing-box 配置根节点异常", None))?;
+    if enable {
+        let exp = root
+            .entry("experimental")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| SshError::new("JSON_ERR", "experimental 字段异常", None))?;
+        let ca = exp
+            .entry("clash_api")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(|| SshError::new("JSON_ERR", "clash_api 字段异常", None))?;
+        let addr = format!("127.0.0.1:{DEFAULT_NAT_CLASH_API_PORT}");
+        ca.insert("external_controller".to_string(), json!(addr));
+        if ca.get("secret").and_then(Value::as_str).unwrap_or("").is_empty() {
+            ca.insert("secret".to_string(), json!(Uuid::new_v4().simple().to_string()));
+        }
+    } else if let Some(exp) = root.get_mut("experimental").and_then(Value::as_object_mut) {
+        if exp.remove("clash_api").is_some() && exp.is_empty() {
+            root.remove("experimental");
+        }
+    }
+    Ok(())
 }
 
 /// 单次 SSH 读取 NAT 配置、实时连接与持久化流量账本，并补齐疑似定位域名标注（与主 VPS 审计能力齐平）
@@ -265,8 +262,7 @@ pub async fn fetch_alpine_audit(
         }
     }
 
-    let sc: Value = serde_json::from_str(raw_cfg)
-        .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
+    let sc = parse_singbox_config(raw_cfg)?;
 
     let mut configured_users: Vec<String> = Vec::new();
     if let Some(inbs) = sc.get("inbounds").and_then(Value::as_array) {
@@ -848,4 +844,40 @@ echo ok
     );
     crate::alpine::ssh::exec_alpine_stdin_script(node, fallback_key_path, &script).await?;
     Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggling_audit_leaves_manual_routes_and_unknown_extensions_intact() {
+        let mut sc = json!({
+            "inbounds":[{"users":[{"name":"member"}]}],
+            "outbounds":[{"tag":"egress","type":"socks"}],
+            "route":{"final":"egress","rules":[
+                {"auth_user":["manual"],"outbound":"direct"},
+                {"outbound":"egress","auth_user":["member"],"custom":{"rules":[42]}}
+            ]},
+            "experimental":{"future_setting":{"enabled":true}}
+        });
+        let original = sc.clone();
+        set_audit_enabled(&mut sc, true).unwrap();
+        assert_eq!(sc["route"], original["route"]);
+        let api = sc["experimental"]["clash_api"].clone();
+        assert_eq!(api["external_controller"], format!("127.0.0.1:{DEFAULT_NAT_CLASH_API_PORT}"));
+        assert!(!api["secret"].as_str().unwrap().is_empty());
+        set_audit_enabled(&mut sc, true).unwrap();
+        assert_eq!(sc["experimental"]["clash_api"], api);
+        set_audit_enabled(&mut sc, false).unwrap();
+        assert_eq!(sc, original);
+
+        for mut sc in [json!({}), json!({"route":null}), json!({"route":{"rules":"future"}})] {
+            let original = sc.clone();
+            set_audit_enabled(&mut sc, true).unwrap();
+            assert_eq!(sc.get("route"), original.get("route"));
+            set_audit_enabled(&mut sc, false).unwrap();
+            assert_eq!(sc, original);
+        }
+    }
 }

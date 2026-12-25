@@ -1,4 +1,9 @@
 use super::*;
+use crate::constants::{
+    EXPORT_DUAL_STACK_CN_IM_DOMAINS, EXPORT_DUAL_STACK_DNS_HIJACK, EXPORT_DUAL_STACK_ENTRIES,
+    EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS, EXPORT_DUAL_STACK_TUN_INET6_ADDRESS,
+    EXPORT_DUAL_STACK_TUN_MARKER, EXPORT_FAKE_IP_RANGE6, GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
+};
 
 /// 仅解析本生成器的顶层 YAML 段，避免节点名称、注释或 DNS 文本冒充规则。
 pub(super) fn yaml_section<'a>(content: &'a str, header: &str) -> impl Iterator<Item = &'a str> {
@@ -66,8 +71,12 @@ pub(super) fn lint_rule_order(rules: &[String], errors: &mut Vec<String>) {
 #[derive(Default, Deserialize)]
 pub(super) struct ExportRefs {
     name: String,
+    #[serde(default)]
+    server: Option<String>,
     #[serde(rename = "dialer-proxy")]
     dialer: Option<String>,
+    #[serde(default)]
+    udp: Option<bool>,
     #[serde(default)]
     proxies: Vec<String>,
     #[serde(default, rename = "use")]
@@ -119,7 +128,9 @@ pub(super) fn yaml_refs(content: &str, section: &str) -> Vec<ExportRefs> {
             {
                 list = field;
                 match field {
+                    "server" => entry.server = Some(yaml_string(value)),
                     "dialer-proxy" => entry.dialer = Some(yaml_string(value)),
+                    "udp" => entry.udp = value.trim().parse::<bool>().ok(),
                     "proxies" => entry.proxies.extend(yaml_members(value)),
                     "use" => entry.uses.extend(yaml_members(value)),
                     _ => {}
@@ -218,14 +229,10 @@ pub(super) fn lint_references(
         if !EXPORT_BUILTIN_TARGETS.contains(&target) && !group_names.contains(target) {
             errors.push(format!("规则目标未定义：{target}"));
         }
-        // 逐一读取每个子表达式的首个字段，兼容任意深度的 AND / OR / NOT。
-        for part in rule.split('(') {
-            if let Some(rest) = part.trim_start().strip_prefix("RULE-SET,") {
-                let key = rest.split([',', ')']).next().unwrap_or_default().trim();
-                lint_retired_provider(key, errors);
-                if !providers.contains(key) && missing.insert(key) {
-                    errors.push(format!("RULE-SET,{key} 未在 rule-providers 中定义"));
-                }
+        for key in rule_provider_keys(rule) {
+            lint_retired_provider(key, errors);
+            if !providers.contains(key) && missing.insert(key) {
+                errors.push(format!("RULE-SET,{key} 未在 rule-providers 中定义"));
             }
         }
     }
@@ -331,6 +338,9 @@ pub(super) fn lint_provider_graph(
 }
 
 pub(super) fn lint_yaml(content: &str, errors: &mut Vec<String>) {
+    let experiment = content
+        .lines()
+        .any(|line| line == EXPORT_DUAL_STACK_TUN_MARKER);
     if content.contains('\t') {
         errors.push("YAML 包含非法 Tab 缩进".into());
     }
@@ -387,7 +397,9 @@ pub(super) fn lint_yaml(content: &str, errors: &mut Vec<String>) {
     );
     lint_provider_graph(content, &proxies, &groups, errors);
     let dns: Vec<_> = yaml_section(content, "\ndns:\n").collect();
-    if !content.lines().any(|line| line == "ipv6: false") || !dns.contains(&"  ipv6: false") {
+    if !experiment
+        && (!content.lines().any(|line| line == "ipv6: false") || !dns.contains(&"  ipv6: false"))
+    {
         errors.push("缺少顶层/DNS 双层 ipv6: false 护栏".into());
     }
     if !dns.contains(&"  respect-rules: true") {
@@ -434,6 +446,116 @@ pub(super) fn lint_yaml(content: &str, errors: &mut Vec<String>) {
         .any(|line| matches!(line.trim(), "- \"*.cn\"" | "- \"+.cn\""))
     {
         errors.push("fake-ip-filter 禁止通配整个 cn 后缀".into());
+    }
+    if experiment {
+        // 通用引用报错会回显节点名、策略键等外部文本。实验模式只返回固定诊断。
+        if !errors.is_empty() {
+            errors.clear();
+            errors.push("实验配置的 YAML、策略引用或 DNS 结构无效".into());
+        }
+        if !content.lines().any(|line| line == "ipv6: true") {
+            errors.push("实验防漏模式缺少顶层 ipv6: true".into());
+        }
+        let expected_range6 = format!("  fake-ip-range6: {EXPORT_FAKE_IP_RANGE6}");
+        if !dns.contains(&"  ipv6: true")
+            || !dns.contains(&"  enable: true")
+            || !dns.contains(&expected_range6.as_str())
+        {
+            errors.push("实验双栈防漏模式要求 DNS 已启用、ipv6: true 且配置隔离 fake-ip-range6".into());
+        }
+        lint_dual_stack_tun(content, &proxies, &groups, &rules, errors);
+    }
+}
+
+fn tun_list<'a>(tun: &[&'a str], field: &str) -> Vec<&'a str> {
+    tun.iter()
+        .skip_while(|line| **line != field)
+        .skip(1)
+        .map_while(|line| line.strip_prefix("    - "))
+        .map(|value| value.trim_matches('"'))
+        .collect()
+}
+
+fn lint_dual_stack_tun(
+    content: &str,
+    proxies: &[ExportRefs],
+    groups: &[ExportRefs],
+    rules: &[String],
+    errors: &mut Vec<String>,
+) {
+    if proxies.iter().any(|proxy| proxy.udp != Some(true)) {
+        errors.push("实验防漏模式要求全节点显式 udp: true".into());
+    }
+    let tun: Vec<_> = yaml_section(content, "\ntun:\n").collect();
+    for field in [
+        "  enable: true",
+        "  strict-route: true",
+        "  auto-route: true",
+        "  auto-detect-interface: true",
+    ] {
+        if !tun.contains(&field) {
+            errors.push(format!("实验防漏模式缺少 TUN 护栏 {}", field.trim()));
+        }
+    }
+    let hijack = tun_list(&tun, "  dns-hijack:");
+    if !EXPORT_DUAL_STACK_DNS_HIJACK
+        .iter()
+        .all(|endpoint| hijack.contains(endpoint))
+    {
+        errors.push("实验防漏模式 DNS 劫持必须同时覆盖 IPv4/IPv6".into());
+    }
+    if tun_list(&tun, "  inet6-address:") != [EXPORT_DUAL_STACK_TUN_INET6_ADDRESS] {
+        errors.push("实验防漏模式 inet6-address 必须是 ULA 数组".into());
+    }
+
+    let names: Vec<_> = proxies.iter().map(|proxy| proxy.name.as_str()).collect();
+    if !(2..=3).contains(&names.len())
+        || names != EXPORT_DUAL_STACK_ENTRIES[..names.len()]
+        || [GROUP_SELF_FALLBACK, GROUP_SELF_FAST].iter().any(|name| {
+            !groups
+                .iter()
+                .any(|group| group.name == *name && group.proxies == names)
+        })
+    {
+        errors.push("双栈入口和两组成员必须依次为主 IPv4、备 IPv4、可选主 IPv6".into());
+    }
+    for (index, proxy) in proxies.iter().enumerate() {
+        let Some(ip) = proxy
+            .server
+            .as_deref()
+            .and_then(|server| server.parse::<IpAddr>().ok())
+        else {
+            errors.push("双栈入口 server 必须为裸 IP 地址".into());
+            continue;
+        };
+        let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
+        let expected = format!("{kind},{},DIRECT,no-resolve", host_cidr(&ip));
+        if ip.is_ipv6() != (index == 2) || rules.get(index) != Some(&expected) {
+            errors.push("入口 IPv4 /32、IPv6 /128 必须在规则首部直连".into());
+        }
+    }
+    let position = |wanted: &str| rules.iter().position(|rule| rule == wanted);
+    let cn_domain = position("RULE-SET,cn_domain,DIRECT");
+    let cn_ip = position("RULE-SET,cn_ip,DIRECT,no-resolve");
+    let fallback = position(&format!("MATCH,{GROUP_LANDING}"));
+    if rules.iter().any(|rule| rule == "IP-CIDR6,::/0,REJECT,no-resolve")
+        || !matches!((cn_domain, cn_ip, fallback),
+            (Some(d), Some(ip), Some(last)) if d < ip && ip + 1 == last)
+    {
+        errors.push("国内直连与双栈最终出口顺序无效（禁止 ::/0 REJECT 阻断境外 IPv6）".into());
+    }
+    let first_stun = position(&format!(
+        "DOMAIN-SUFFIX,{},REJECT",
+        EXPORT_OVERSEAS_STUN_DOMAINS[0]
+    ));
+    if EXPORT_DUAL_STACK_CN_IM_DOMAINS.iter().any(|domain| {
+        let direct = position(&format!("DOMAIN-SUFFIX,{domain},DIRECT"));
+        !matches!((direct, first_stun), (Some(i), Some(s)) if i < s)
+    }) || EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS.iter().any(|port| {
+        let block = position(&dual_stack_stun_rule(port));
+        !matches!((first_stun, block, cn_domain), (Some(s), Some(i), Some(d)) if s < i && i < d)
+    }) {
+        errors.push("国内语音放行或境外 STUN 端口护栏无效".into());
     }
 }
 

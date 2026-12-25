@@ -91,6 +91,9 @@ pub const LOCAL_ROUTE_TTL_SEC: u64 = 60;
 pub const OUTBOUND_TRACE_TTL_SEC: u64 = 300;
 pub const LINK_SAMPLE_STAGGER_MS: u64 = 35;
 pub const MESH_RPC_TIMEOUT_MS: u64 = 25_000;
+/// Each relay request gets four seconds. The SSH deadline includes connection and child cleanup.
+pub const RELAY_REQUEST_TIMEOUT_SEC: u64 = 4;
+pub const RELAY_SSH_TIMEOUT_MS: u64 = 25_000;
 pub const WG_EXPECTED_MTU: u32 = 1320;
 pub const WG_DF_PAYLOAD: u32 = WG_EXPECTED_MTU - 28;
 /// 手动 ICMP 压测的公网 payload 档位，按小、中、大顺序发送。
@@ -150,11 +153,14 @@ pub const MAX_MIHOMO_RULES: usize = 400;
 pub const PROBE_TIMEOUT_MS: u64 = 6_000;
 pub const PROBE_USER_AGENT: &str = "Mozilla/5.0";
 
+/// Fixed HTTPS trace endpoints distinguish an IPv4 probe from one requiring DNS.
+pub const RELAY_TRACE_IP_URL: &str = "https://1.1.1.1/cdn-cgi/trace";
+pub const RELAY_TRACE_DOMAIN_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 pub const CONNECTIVITY_PROBES: &[(&str, &str, &str)] = &[
     ("gemini", "Gemini API", "https://generativelanguage.googleapis.com/"),
     ("claude", "Claude", "https://claude.ai/"),
     ("chatgpt", "ChatGPT", "https://chatgpt.com/"),
-    ("cloudflare", "Cloudflare", "https://1.1.1.1/cdn-cgi/trace"),
+    ("cloudflare", "Cloudflare", RELAY_TRACE_IP_URL),
     ("google", "Google 204", "https://www.gstatic.com/generate_204"),
 ];
 
@@ -391,6 +397,8 @@ pub const EXPORT_FAKE_IP_FILTER_ENTRIES: &[&str] = &[
 ];
 /// 虚拟地址池影响本机路由，改动前应检查地址段冲突。
 pub const EXPORT_FAKE_IP_RANGE: &str = "198.18.0.1/16";
+/// 双栈 TUN 实验模式 IPv6 Fake-IP 虚拟池（与 TUN ULA 段 fdfe:dcba:9877::1/126 隔离，避免网段冲突）。
+pub const EXPORT_FAKE_IP_RANGE6: &str = "fdfe:dcba:9876::/64";
 /// 强制识别关键服务，跳过局域网与证书敏感业务，避免错误改写目标。
 pub const EXPORT_SNIFFER_FORCE_DOMAINS: &[&str] = &["+.google.com", "+.youtube.com", "+.github.com"];
 pub const EXPORT_SNIFFER_SKIP_DOMAINS: &[&str] = &[
@@ -425,6 +433,59 @@ pub const EXPORT_URL_TEST_TOLERANCE_MS: u64 = 80;
 pub const EXPORT_FALLBACK_INTERVAL_SEC: u64 = 120;
 /// 故障转移组单次检查超时（毫秒）。
 pub const EXPORT_FALLBACK_TIMEOUT_MS: u64 = 3000;
+/// 纯自建双直连的故障转移和自动测速间隔（秒），决定主线恢复后的复查频率。
+pub const EXPORT_DIRECT_PAIR_INTERVAL_SEC: u64 = 60;
+/// 双直连单次探测超时（毫秒），超时的线路在本轮视为不可用。
+pub const EXPORT_DIRECT_PAIR_TIMEOUT_MS: u64 = 2000;
+/// 双直连仅在自动测速模式下按延迟差切换（毫秒），故障转移始终按顺序选线。
+pub const EXPORT_DIRECT_PAIR_TOLERANCE_MS: u64 = 250;
+
+/// 独立实验导出布局标识。默认导出不使用此布局。
+pub const EXPORT_DUAL_STACK_TUN_LAYOUT: &str = "dual_stack_tun";
+/// 实验配置标记供成品 lint 选择双栈 TUN 护栏，不改变旧 YAML 护栏。
+pub const EXPORT_DUAL_STACK_TUN_MARKER: &str = "# NodeDeck experiment: dual-stack-tun-leakproof-v1";
+/// 固定入口名称，按优先顺序同时用于测速、故障转移和成品校验。
+pub const EXPORT_DUAL_STACK_ENTRIES: [&str; 3] = ["Entry-A-v4", "Entry-B-v4", "Entry-A-v6"];
+/// 两个地址族的全部本机 DNS 查询均由 TUN 接管。
+pub const EXPORT_DUAL_STACK_DNS_HIJACK: [&str; 2] = ["0.0.0.0:53", "[::]:53"];
+/// Mihomo v1.19.35 的 TUN IPv6 ULA 地址必须以数组形式输出。
+pub const EXPORT_DUAL_STACK_TUN_INET6_ADDRESS: &str = "fdfe:dcba:9877::1/126";
+/// 实验模式直连的 IPv4 私网、回环、链路本地与多播段。
+pub const EXPORT_DUAL_STACK_PRIVATE_CIDRS4: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+/// 实验模式直连的 IPv6 回环、ULA、链路本地与多播段。
+pub const EXPORT_DUAL_STACK_PRIVATE_CIDRS6: &[&str] =
+    &["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
+/// 国内即时通讯域名必须先于境外 STUN 阻断，保留国内语音通话。
+pub const EXPORT_DUAL_STACK_CN_IM_DOMAINS: &[&str] = &[
+    "qq.com",
+    "wechat.com",
+    "weixin.com",
+    "weixin.qq.com",
+    "qpic.cn",
+    "qlogo.cn",
+    "gtimg.cn",
+    "tenpay.com",
+];
+/// 境外 STUN 常用 UDP 端口，范围项按 Mihomo DST-PORT 语法输出。
+pub const EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS: &[&str] = &["3478", "3479", "5349", "19302-19309"];
+/// 仅实验模式补充的 STUN 域名，避免更改默认模板的路由。
+pub const EXPORT_DUAL_STACK_EXTRA_STUN_DOMAINS: &[&str] = &[
+    "stun1.l.google.com",
+    "stun2.l.google.com",
+    "stun3.l.google.com",
+    "stun4.l.google.com",
+];
 
 /// 链式落地节点拨号和机场分流共用的入口。
 pub const GROUP_FRONT: &str = "前置代理";
@@ -696,6 +757,8 @@ pub const PROBE_TCP_V6_DEFAULT_INTERVAL_MS: u64 = 300_000;
 pub const PROBE_ICMP_DEFAULT_INTERVAL_MS: u64 = 60_000;
 /// 高频档（TCPing 60s，约 43 MB / 31 天，由用户显式勾选开启）。
 pub const PROBE_HIGH_FREQ_TCP_INTERVAL_MS: u64 = 60_000;
+/// 15 分钟摘要允许错过两次 60 秒同步和一个遥测槽，超时后仅作历史展示。
+pub const PROBE_SUMMARY_MAX_AGE_MS: u64 = 2 * PROBE_HIGH_FREQ_TCP_INTERVAL_MS + TELEMETRY_SLOT_MS;
 pub const PROBE_TCP_V4_EST_BYTES: u64 = 512;
 pub const PROBE_TCP_V6_EST_BYTES: u64 = 640;
 pub const PROBE_ICMP_EST_BYTES: u64 = 128;

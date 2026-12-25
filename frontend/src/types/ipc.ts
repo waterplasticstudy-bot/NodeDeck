@@ -48,6 +48,7 @@ export interface DomainConstants {
 }
 
 export interface NodePool {
+  relayGroups: M.RelayGroup[]
   nodes: (M.ManagedNode & { expiry: M.ExpiryMeta; monthlyCost: number; flag: string })[]
   cost: M.CostSummary
 }
@@ -57,6 +58,7 @@ export type ShareInput = Pick<M.NodeLinkInput, "proto" | "host" | "port"> & Part
 export interface ShareLink { link: string; qr: M.QrMatrix }
 export type ExportNodeInput = Pick<M.ExportNodeCtx, "proto" | "host" | "port"> & Partial<M.ExportNodeCtx>
 export type ExportInput = Pick<M.ExportOptions, "format"> & Partial<M.ExportOptions>
+export interface ExportBatchItem { filename: string; nodes: M.ExportNodeCtx[]; options: M.ExportOptions }
 export interface ExportPreview {
   content: string
   sizeBytes: number
@@ -121,6 +123,7 @@ export interface IpcCommands {
   domain_describe_rules: Command<{ rules: M.SingboxRule[] }, RuleDescription[]>
   domain_build_share_link_and_qr: Command<{ input: ShareInput }, ShareLink>
   domain_build_export_preview: Command<{ nodes: ExportNodeInput[]; options: ExportInput }, ExportPreview>
+  domain_render_export_item: Command<{ item: ExportBatchItem }, string>
   load_config: Command<void, M.AppConfig>
   save_config: Command<{ config: M.AppConfig }, M.AppConfig>
   save_member_quota: Command<{ nodeId: string; member: string; quotaGb?: number | null; unlimited: boolean }, M.AppConfig>
@@ -135,6 +138,7 @@ export interface IpcCommands {
   run_bidirectional_route_trace: Command<{ nodeId: string; carrier: M.Carrier; skipLocalOutbound?: boolean }, M.BidirectionalRouteTrace>
   run_fleet_packet_loss_test: Command<{ carrier: M.Carrier; count: number }, M.FleetPacketLossReport>
   inspect_wireguard_mesh: Command<{ testNodeId?: string }, M.MeshNode[]>
+  inspect_relay_health: Command<{ nodeId: string; landingId: string }, M.RelayHealth>
   get_health_events: Command<void, M.HealthEvent[]>
   clear_health_events: Command<void, void>
   get_local_link_latency: Command<{ nodeId: string; includeTcp?: boolean; forceRefresh?: boolean }, M.LocalLinkLatency>
@@ -186,7 +190,7 @@ export interface IpcCommands {
   probe_ssh_quick_fill: Command<{ target: M.SshTarget }, M.SshQuickFillResult>
   launch_ssh_key_wizard: Command<{ target: M.SshTarget }, M.SshWizardResult>
   save_export_presets: Command<{ presets: M.ExportPresetConfig[] }, M.AppConfig>
-  save_export_batch: Command<{ items: { filename: string; nodes: M.ExportNodeCtx[]; options: M.ExportOptions }[] }, { filename: string; path?: string; error?: string }[]>
+  save_export_batch: Command<{ items: ExportBatchItem[] }, { filename: string; path?: string; error?: string }[]>
   save_export_file: Command<{ filename: string; content: string }, string>
   open_exports_dir: Command<void, void>
   preflight_machine: Command<{ nodeId: string }, M.PreflightReport>

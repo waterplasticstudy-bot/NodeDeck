@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "observedAt": "2026-12-23T00:00:00.000Z",
+  "measuredAt": { "host": "2026-12-22T23:59:30.000Z" },
+  "health": "ok",
+  "host": { "cpuPct": 20.0, "rxMbps": 16.0, "txMbps": 24.0 },
+  "path": { "tcp443": { "ok": true }, "proxy204": { "ok": true }, "ipv4": { "ok": true }, "egress": "match" },
+  "carriers": [
+    { "id": "telecom", "success": 9, "tested": 10, "rttAvgMs": 12.5, "lastAt": "2026-12-23T00:00:00.000Z" }
+  ],
+  "dns": { "dot": "ok", "doh": "unknown", "failover": "unknown" },
+  "bot": { "process": "running", "restartCount": 2 }
+}

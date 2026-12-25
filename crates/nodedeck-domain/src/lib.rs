@@ -8,6 +8,7 @@ pub mod constants;
 pub mod demo_data;
 pub mod format;
 pub mod model;
+pub mod mobile_probe;
 pub mod node_pool;
 pub mod packet_loss;
 pub mod probe_policy;

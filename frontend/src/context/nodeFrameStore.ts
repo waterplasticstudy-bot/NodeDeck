@@ -1,4 +1,4 @@
-import { startTransition, useCallback, useSyncExternalStore } from "react"
+import { startTransition, useCallback, useEffect, useReducer, useSyncExternalStore } from "react"
 import { uiConfig } from "../config/uiConfig"
 import { api } from "../services/api"
 import type {
@@ -6,6 +6,7 @@ import type {
   TelemetryCacheSnapshot, TelemetryFrame, TelemetrySample, WindowId,
 } from "../types/ipc"
 import { errorMessage, metrics } from "../utils/format"
+import { latestProbeSummary, probeSummaryExpiry } from "./viewCache"
 
 const limits = uiConfig.monitoring
 type Listener = () => void
@@ -62,6 +63,7 @@ export class NodeFrameStore {
   private readonly listeners = new Map<string, Set<Listener>>()
   private readonly histories = new Map<string, { sync: boolean; promise: Promise<void> }>()
   private readonly requests = new Map<string, number>()
+  private readonly syncingPills = new Map<string, Promise<void>>()
   private readonly lru = new Set<string>()
   private serial = 0
   private active = ""
@@ -269,8 +271,22 @@ export class NodeFrameStore {
   }
 
   async fleet(ids: string[], mode: "sync" | "cacheOnly") {
-    const targets = ids.filter((id) => !this.get(id).awaitingFirstSample)
-    if (!targets.length) return
+    const unique = [...new Set(ids)].filter((id) => !this.get(id).awaitingFirstSample)
+    const pending = unique.map((id) => this.syncingPills.get(id))
+    const targets = unique.filter((id) => !this.syncingPills.has(id))
+    if (targets.length) {
+      const request = this.readPills(targets, mode)
+      if (mode === "sync") {
+        for (const id of targets) this.syncingPills.set(id, request)
+        try { await request } finally {
+          for (const id of targets) if (this.syncingPills.get(id) === request) this.syncingPills.delete(id)
+        }
+      } else await request
+    }
+    await Promise.all(pending)
+  }
+
+  private async readPills(targets: string[], mode: "sync" | "cacheOnly") {
     const tickets = new Map(targets.map((id) => [id, this.ticket(id, "pill")]))
     try {
       const pills = await api.fetchFleetProbeSummary({ nodeIds: targets, mode })
@@ -300,6 +316,7 @@ export class NodeFrameStore {
 
   invalidate(id: string, health?: StorageHealth | null) {
     this.cacheGeneration++
+    this.syncingPills.clear()
     this.histories.clear()
     this.polling.clear()
     for (const key of this.entries.keys()) {
@@ -331,6 +348,7 @@ export class NodeFrameStore {
     if (result.generation < this.remoteGeneration) return result
     this.remoteGeneration = result.generation
     this.cacheGeneration++
+    this.syncingPills.clear()
     this.histories.clear()
     this.polling.clear()
     for (const id of new Set([...this.entries.keys(), ...ids])) {
@@ -346,6 +364,21 @@ export class NodeFrameStore {
     this.publish(result)
     return result
   }
+}
+
+export function useProbeSummary(frame: NodeFrame, id: string, binding: string | undefined, revision: string) {
+  const [, redraw] = useReducer((n: number) => n + 1, 0)
+  const now = Date.now()
+  const latest = latestProbeSummary(frame.pill, frame.cached?.probeSummary, id, binding, revision, now)
+  const slack = limits.utcSlotSec * 1000
+  const result = latest && probeSummaryExpiry(latest, 2 * limits.probeSyncMs + slack, slack, now)
+  const next = result?.next
+  useEffect(() => {
+    if (next == null || !Number.isFinite(next)) return
+    const timer = window.setTimeout(redraw, Math.max(0, next - Date.now()))
+    return () => window.clearTimeout(timer)
+  }, [next])
+  return result?.pill
 }
 
 export function useNodeFrame(store: NodeFrameStore, id = "") {

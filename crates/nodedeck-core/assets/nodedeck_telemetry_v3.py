@@ -67,6 +67,8 @@ ICMP_INTERVAL_SEC = 60
 HIGH_FREQ_INTERVAL_SEC = 60
 DNS_CACHE_TTL_SEC = 300
 DNS_CACHE_MAX_ENTRIES = 128
+DNS_MAX_CANDIDATES = 16
+_ENDPOINT_SALT = os.urandom(16)  # Local to this daemon session, never written to disk.
 _DNS_CACHE = {}
 _DNS_CACHE_LOCK = threading.Lock()
 DNS_TIMEOUT_SEC = 2.0
@@ -210,41 +212,63 @@ def _resolve_addresses(host):
     return None
 
 
-def resolve_safe_ip(host, allow_demo=False, egress_interface=None):
+class _DnsPool:
+    """Hold the current address until a network failure or the next validated DNS refresh."""
+    def __init__(self, candidates):
+        self.expires = time.monotonic() + DNS_CACHE_TTL_SEC
+        self.candidates = candidates
+        self.cursor = 0
+
+    def select(self):
+        ip, family = self.candidates[self.cursor % len(self.candidates)]
+        return ip, family, CODE_OK, (self, self.cursor)
+
+
+def _resolve_endpoint(host, allow_demo, egress_interface, route):
     h = str(host or "").strip()
     if not h or len(h) > 253:
-        return None, None, CODE_DNS_ERROR
+        return None, None, CODE_DNS_ERROR, None
     try:
         ip = ipaddress.ip_address(h)
         if not is_globally_routable_ip(str(ip), allow_demo=allow_demo):
-            return None, None, CODE_DENIED
+            return None, None, CODE_DENIED, None
         fam = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
-        return str(ip), fam, CODE_OK
+        return str(ip), fam, CODE_OK, None
     except ValueError:
         pass
-    key = (h.lower(), egress_interface, allow_demo)
-    now = time.monotonic()
+    key = (h.lower(), egress_interface, allow_demo, route)
     with _DNS_CACHE_LOCK:
         cached = _DNS_CACHE.get(key)
-        if cached and now < cached[0]:
-            return cached[1], cached[2], CODE_OK
+        if cached and time.monotonic() < cached.expires:
+            return cached.select()
     infos = _resolve_addresses(h)
     if not infos:
-        return None, None, CODE_DNS_ERROR
-    picked = None
+        return None, None, CODE_DNS_ERROR, None
+    v4, v6 = [], []
     for fam, _stype, _proto, _canon, sockaddr in infos:
         cand = sockaddr[0]
+        # Check every answer, including duplicates and addresses beyond the pool limit.
         if not is_globally_routable_ip(cand, allow_demo=allow_demo):
-            return None, None, CODE_DENIED
-        if picked is None or (fam == socket.AF_INET and picked[1] != socket.AF_INET):
-            picked = (cand, fam)
-    if picked is None:
-        return None, None, CODE_DNS_ERROR
+            return None, None, CODE_DENIED, None
+        group = v4 if fam == socket.AF_INET else v6
+        if len(group) < DNS_MAX_CANDIDATES and (cand, fam) not in group:
+            group.append((cand, fam))
+    if not (v4 or v6) or _probe_cancelled():
+        return None, None, CODE_DNS_ERROR, None
     with _DNS_CACHE_LOCK:
-        if len(_DNS_CACHE) >= DNS_CACHE_MAX_ENTRIES:
-            _DNS_CACHE.pop(min(_DNS_CACHE, key=lambda item: _DNS_CACHE[item][0]))
-        _DNS_CACHE[key] = (now + DNS_CACHE_TTL_SEC, picked[0], picked[1])
-    return picked[0], picked[1], CODE_OK
+        # A concurrent lookup may have populated (and already advanced) this pool.
+        cached = _DNS_CACHE.get(key)
+        if cached and time.monotonic() < cached.expires:
+            return cached.select()
+        if key not in _DNS_CACHE and len(_DNS_CACHE) >= DNS_CACHE_MAX_ENTRIES:
+            _DNS_CACHE.pop(min(_DNS_CACHE, key=lambda item: _DNS_CACHE[item].expires))
+        pool = _DnsPool(v4 or v6)
+        _DNS_CACHE[key] = pool
+        return pool.select()
+
+
+def resolve_safe_ip(host, allow_demo=False, egress_interface=None):
+    return _resolve_endpoint(host, allow_demo, egress_interface, None)[:3]
 
 
 def probe_interface_error(interface):
@@ -377,18 +401,27 @@ def execute_single_probe(target, allow_demo=False, egress_interface=None):
     proto = target.get("proto", "tcping")
     port = target.get("port")
     timeout_ms = int(target.get("timeoutMs", 1000) or 1000)
-    ip_str, fam, rc = resolve_safe_ip(host, allow_demo=allow_demo, egress_interface=egress_interface)
+    if proto != "icmp" and (not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535):
+        return CODE_LOCAL_ERROR, None, "unknown"
+    route = ("icmp", None) if proto == "icmp" else ("tcping", port)
+    ip_str, fam, rc, selection = _resolve_endpoint(host, allow_demo, egress_interface, route)
     if rc != CODE_OK or ip_str is None:
         return rc, None, "unknown"
     fam_str = "v6" if fam == socket.AF_INET6 else "v4"
     if _probe_cancelled():
         return CODE_LOCAL_ERROR, None, fam_str
+    if selection is not None:
+        _PROBE_CONTEXT.endpoint = hashlib.blake2s(ip_str.encode(), key=_ENDPOINT_SALT, digest_size=6).hexdigest()
     if proto == "icmp":
         code, rtt_us = probe_icmp_ip(ip_str, fam, timeout_ms, egress_interface)
-        return code, rtt_us, fam_str
-    if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
-        return CODE_LOCAL_ERROR, None, fam_str
-    code, rtt_us = probe_tcping_ip(ip_str, fam, port, timeout_ms, egress_interface)
+    else:
+        code, rtt_us = probe_tcping_ip(ip_str, fam, port, timeout_ms, egress_interface)
+    # Preserve the attempted result and cost. Only the next scheduled round can switch.
+    if selection is not None and code in (CODE_TIMEOUT, CODE_UNREACHABLE, CODE_REFUSED):
+        pool, cursor = selection
+        with _DNS_CACHE_LOCK:
+            if not _probe_cancelled() and pool.cursor == cursor and len(pool.candidates) > 1:
+                pool.cursor += 1
     return code, rtt_us, fam_str
 
 
@@ -1416,9 +1449,11 @@ def probe_budget_scale(groups, cadence):
 
 def _execute_scheduled_probe(target, interface, cancel):
     _PROBE_CONTEXT.cancel = cancel
+    _PROBE_CONTEXT.endpoint = None
     try:
-        return execute_single_probe(target, False, interface)
+        return execute_single_probe(target, False, interface), _PROBE_CONTEXT.endpoint
     finally:
+        _PROBE_CONTEXT.endpoint = None
         _PROBE_CONTEXT.cancel = None
 
 
@@ -1490,7 +1525,9 @@ def run_scheduled_probes(targets_cfg, manifest, next_due, now_sec, cancel=None):
                         targets_cfg.get("egressInterface"), cancel)) for record, index, carrier, target, cost in jobs]
             for record, index, carrier, cost, future in futures:
                 try:
-                    code, rtt_us, family = future.result()
+                    (code, rtt_us, family), endpoint = future.result()
+                    if endpoint is not None:
+                        record.setdefault("ep", {})[carrier] = endpoint
                 except Exception:
                     code, rtt_us, family = CODE_LOCAL_ERROR, None, "unknown"
                 record["x"][index] = [code, rtt_us]

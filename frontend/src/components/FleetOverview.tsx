@@ -12,7 +12,8 @@ import { LocalCachePanel } from "./LocalCachePanel"
 import { FleetLive, StorageBadge, fleetRateSummary, storageSummary } from "./MonitorStatus"
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp } from "../context/AppContext"
-import { useNodeFrame, useTelemetryCache } from "../context/nodeFrameStore"
+import { useNodeFrame, useProbeSummary, useTelemetryCache } from "../context/nodeFrameStore"
+import { latestProbeSummary } from "../context/viewCache"
 import { useFreshMemberNodes } from "../hooks/useMemberAudit"
 import { useCardReorder, type CardReorderItem } from "../hooks/useCardReorder"
 import { api } from "../services/api"
@@ -205,7 +206,7 @@ function GatewayCards({ item, wg, health }: {
     <div>
       <strong>{labels.gatewayStatus}</strong>
       <span><em>{labels.gatewayMembers}</em></span>
-      <span><em>{labels.gatewayExit}</em><b>{exit || labels.missing}</b></span>
+      <span><em>{labels.gatewayExit}</em><b data-copyable>{exit || labels.missing}</b></span>
       <span><em>{labels.history}</em><b>{storageSummary(health).label}</b></span>
     </div>
   </div>
@@ -234,7 +235,7 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
   const traffic = ov ? totalTraffic(ov, item) : undefined
   const sharing = fresh ? cached?.sharing ?? ov?.sharingSummary : null
   const risk = summarizeNodeRisk(sharing)
-  const pill = frame.pill ?? cached?.probeSummary ?? null
+  const pill = useProbeSummary(frame, item.id, monitoring.bindingIds?.[item.id], config.probePolicy.revision)
   const probeEnabled = isProbeNode(config.probePolicy, item.id)
   const hasErr = Boolean(cached?.lastError)
   const gateway = (viewMode === "cards" || !hasErr) && isWireguardGateway(item, ov)
@@ -270,7 +271,10 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
   }
   async function scanOne() {
     setChecking(true)
-    try { await Promise.all([frameStore.poll(item.id, false, true), frameStore.link(item.id, true)]) }
+    try {
+      await Promise.all([frameStore.poll(item.id, false, true), frameStore.link(item.id, true)])
+      if (probeEnabled && !gateway && config.probePolicy.enabled) await frameStore.fleet([item.id], "sync")
+    }
     finally { setChecking(false) }
   }
   const memberButton = <button type="button" className="fleet-risk-btn" onClick={() =>
@@ -361,7 +365,7 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
           <GlassPill>{labels.monthlyPrice(nodeMeta?.monthlyCost)}</GlassPill>
           <GlassPill tone="accent"><span className="truncate" title={role}>{role}</span></GlassPill>
         </div>
-        {cached?.lastError && <p className="fleet-err">{cached.lastError}</p>}
+        {cached?.lastError && <p className="fleet-err" data-copyable>{cached.lastError}</p>}
       </div>
       <div className="fleet-card-resources">
         <CardResource icon={Cpu} name={labels.cpu} value={m?.cpu} caption={cpuCaption || labels.missing} />
@@ -396,8 +400,8 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
         <GlassPill>{item.isPrimary ? labels.primary : item.nodeRole.toUpperCase()}</GlassPill>
         <span>{ov?.os || ov?.system?.os || item.assetDetails?.os || "—"}</span>
       </div>
-      <span className="fleet-node-address">{item.assetDetails?.ipv4 || item.host || "—"}</span>
-      {cached?.lastError && <p className="fleet-err">{cached.lastError}</p>}
+      <span className="fleet-node-address" data-copyable>{item.assetDetails?.ipv4 || item.host || "—"}</span>
+      {cached?.lastError && <p className="fleet-err" data-copyable>{cached.lastError}</p>}
     </div>
     <div className="fleet-node-health">
       <GlassPill tone={statusTone} pulse={statusTone === "good"} dot>{statusText}</GlassPill>
@@ -436,8 +440,8 @@ const FleetRow = memo(function FleetRow({ item, busy, fresh, viewMode, layout }:
       </div> : probeEnabled ? <button type="button" className="fleet-heat-action" onClick={() => openNode("probe")}>
         {(["ct", "cu", "cm"] as const).map((carrier) => {
           const sample = pill?.carriers[carrier]
-          return <GlassProbeHeatStrip key={carrier} label={carrier.toUpperCase()} rttMs={sample?.rttAvg}
-            lossPct={sample?.lossPct} slots={sample?.heatSlots ?? []} />
+          return <GlassProbeHeatStrip key={carrier} label={carrier.toUpperCase()} stale={sample?.stale}
+            rttMs={sample?.rttAvg} lossPct={sample?.lossPct} slots={sample?.heatSlots ?? []} />
         })}
       </button> : <span className="muted">{labels.noProbe}</span>}
     </div>
@@ -503,7 +507,8 @@ export function FleetOverview({
     const cached = telemetryCache.nodes[item.id]
     const ov = cached?.overview
     const risk = summarizeNodeRisk(freshNodes.has(item.id) ? cached?.sharing ?? ov?.sharingSummary : null)
-    const pill = frameStore.get(item.id).pill ?? cached?.probeSummary
+    const pill = latestProbeSummary(frameStore.get(item.id).pill, cached?.probeSummary,
+      item.id, monitoring.bindingIds?.[item.id], config.probePolicy.revision)
     const rates = latestFleetRates(cached?.samples ?? [], ov, uiConfig.fleet.maxRateGapMs)
     const expiryUrgent = Boolean(metaById.get(item.id)?.expiry.urgent)
     return { item, cached, ov, risk, pill, rates, expiryUrgent }
@@ -562,7 +567,7 @@ export function FleetOverview({
 
   return (
     <div className="stack fleet-view" style={{ "--spark-hover": uiConfig.monitoring.sparklineHoverMs + "ms" } as React.CSSProperties}>
-      <GlassCard className="stack fleet-toolbar-card">
+      <GlassCard className="stack fleet-toolbar-card glass-readout">
         <div className="toolbar between fleet-summary">
           <div className="row fleet-pills">
             <GlassPill tone="accent">共 {nodes.length} 台托管节点</GlassPill>
@@ -680,7 +685,7 @@ export function FleetOverview({
 
       {visibleRows.length ? (
         <div
-          className={"fleet-nodes fleet-nodes-" + fleetView}
+          className={"glass-readout fleet-nodes fleet-nodes-" + fleetView}
           data-scale={cardScale}
         >
           {visibleRows.map(({ item }) => {

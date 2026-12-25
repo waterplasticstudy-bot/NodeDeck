@@ -3,8 +3,8 @@
 .probe-matrix { table-layout: fixed; width: 100%; border-collapse: collapse; font-size: var(--fs-sm); }
 .probe-matrix th, .probe-matrix td { overflow-wrap: anywhere; padding: calc(var(--gap) * .65); text-align: left; border-bottom: 1px solid var(--line); }
 .probe-matrix small { display: block; color: var(--muted); }
-.probe-matrix [data-best] { color: var(--good); background: var(--panel); }
-.probe-matrix [data-best] small { color: var(--good); }
+.probe-matrix [data-best] { color: var(--good-ink); background: var(--panel); }
+.probe-matrix [data-best] small { color: inherit; }
 .probe-link-stages { display: flex; align-items: center; flex-wrap: wrap; gap: var(--gap); }
 .probe-link-stages > div { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow-wrap: anywhere; }
 .probe-link-stages > svg { flex: none; color: var(--muted); }

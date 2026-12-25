@@ -1,6 +1,20 @@
 import type { ExportOptions, ExportPresetConfig, InboundUser } from "../types/ipc"
 import type { Endpoint, Picked, Selection } from "./exportDraft"
 
+export const dualStackLayout = "dual_stack_tun"
+export const dualStackSuffix = "-dual-stack-tun"
+
+export function isDualStackTun(options: ExportOptions) {
+  return options.format === "standalone_yaml" && options.standaloneLayout === dualStackLayout
+}
+
+export function changeExportFilename(filename: string, previous: ExportOptions, next: ExportOptions, baseName: string) {
+  let stem = filename.replace(/\.(yaml|js)$/i, "") || baseName
+  if (isDualStackTun(previous) && stem.endsWith(dualStackSuffix)) stem = stem.slice(0, -dualStackSuffix.length)
+  if (isDualStackTun(next) && !stem.endsWith(dualStackSuffix)) stem += dualStackSuffix
+  return stem + (next.format === "bettbox_js" ? ".js" : ".yaml")
+}
+
 export function memberId(user: InboundUser) {
   return user.name || user.username || ""
 }
@@ -51,7 +65,7 @@ export function optionsFromPreset(preset: ExportPresetConfig, defaults: ExportOp
   const enumeration = <T extends string>(value: T, valid: readonly string[], fallback: T) => valid.includes(value) ? value : fallback
   result.format = enumeration(result.format, ["standalone_yaml", "all_platform_yaml", "bettbox_js"], defaults.format)
   result.devicePreset = enumeration(result.devicePreset, ["universal", "desktop_ops", "desktop_daily", "mobile_cn"], defaults.devicePreset)
-  result.standaloneLayout = enumeration(result.standaloneLayout, ["minimal", "standard", "dual_landing"], defaults.standaloneLayout)
+  result.standaloneLayout = enumeration(result.standaloneLayout, ["minimal", "standard", "dual_landing", dualStackLayout], defaults.standaloneLayout)
   result.landingAccessMode = enumeration(result.landingAccessMode, ["direct", "chained", "direct_with_chain_backup"], defaults.landingAccessMode)
   result.defaultOutboundMode = enumeration(result.defaultOutboundMode, ["landing", "airport"], defaults.defaultOutboundMode)
   if (!result.mrsMirrorId) result.mrsMirrorId = defaults.mrsMirrorId

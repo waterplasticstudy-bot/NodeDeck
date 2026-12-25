@@ -1,3 +1,5 @@
+import type { FleetPill } from "../types/ipc"
+
 export interface ViewSnapshot<T> {
   data?: T
   error: string
@@ -9,6 +11,44 @@ const empty: ViewSnapshot<never> = { error: "", loading: false, updatedAt: 0 }
 
 export function isFreshAt(updatedAt: number, maxAgeMs: number, now = Date.now()) {
   return updatedAt > 0 && updatedAt <= now && now - updatedAt < maxAgeMs
+}
+
+/** A host poll does not refresh its independent 15-minute probe summary. */
+export function latestProbeSummary(
+  live: FleetPill | undefined, cached: FleetPill | null | undefined,
+  nodeId: string, bindingId: string | undefined, revision: string, now = Date.now(),
+) {
+  const valid = (p?: FleetPill | null): p is FleetPill => Boolean(p && p.nodeId === nodeId &&
+    p.caps.nodeId === nodeId && p.caps.bindingId === p.bindingId && (!bindingId || p.bindingId === bindingId) &&
+    p.caps.desiredRevision === revision && p.asOfMs > 0 && p.asOfMs <= now)
+  if (!valid(live)) return valid(cached) ? cached : undefined
+  return valid(cached) && cached.asOfMs > live.asOfMs ? cached : live
+}
+
+export function probeSummaryExpiry(pill: FleetPill, maxAge: number, slack: number, now: number) {
+  const expires = pill.asOfMs + maxAge
+  const stale = pill.stale || pill.caps.status !== "ready" || Boolean(pill.error) || !isFreshAt(pill.asOfMs, maxAge, now)
+  let next = stale ? Infinity : expires
+  let maxLossPct: number | null = null
+  let worstCarrier: FleetPill["worstCarrier"] = null
+  const carriers = { ...pill.carriers }
+  for (const id of ["ct", "cu", "cm"] as const) {
+    const row = carriers[id]
+    const step = pill.caps.effectiveIntervalMs[id]
+    const last = row.lastAtMs
+    const until = last && step ? last + 2 * step + slack + 1 : expires
+    if (stale || row.stale || !last || last > now + slack || now >= until) {
+      carriers[id] = { ...row, stale: true }
+      continue
+    }
+    next = Math.min(next, until)
+    if (row.lossPct != null && (maxLossPct == null || row.lossPct > maxLossPct)) {
+      maxLossPct = row.lossPct
+      worstCarrier = id
+    }
+  }
+  return { next, pill: { ...pill, stale, carriers, maxLossPct, worstCarrier,
+    tcpRetransPct: stale ? null : pill.tcpRetransPct, tcpRetransPeakPct: stale ? null : pill.tcpRetransPeakPct } }
 }
 
 /** Session-local SWR state. Clearing invalidates every in-flight response. */

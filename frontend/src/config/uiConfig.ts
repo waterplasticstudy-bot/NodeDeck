@@ -66,12 +66,15 @@ export const uiConfig = {
       batch: "批量多成员导出", filenameTemplate: "文件名模板", generateSave: "生成并保存", saved: "已保存", planSaved: "方案已保存", planDeleted: "方案已删除",
       invalidFilename: "文件名支持中文、括号与空格，请避开路径、控制字符及 Windows 保留名称，以 ",
       invalidTemplate: "文件名模板生成了无效名称", duplicateNames: "批量文件名重复", templateHelp: "使用 {member} 和 {device}，扩展名自动补全",
+        dualStackGuide: "按主、备顺序选择两个直连 IPv4 入站。主入口已核实的公网 IPv6 自动排第三。预览已隐藏凭据，复制和保存会生成完整配置。",
+        dualStackDirect: "实验模式需要两个直连入口，请移除前置和链式接入。",
     },
     chainFrontMarker: "__front__", // 与领域层 EXPORT_CHAIN_FRONT_MARKER 同步
     batchFilename: "{member}-{device}",
     baseName: "NodeDeck", // 自动生成文件名时的前缀，扩展名随形态变化
   },
   assets: {
+    publicIpv6Label: "已核实公网 IPv6（双栈实验选填，裸地址）",
     profileIdMaxLength: 36, // 与本机隔离浏览器档案标识上限一致，防止保存后无法启动
     cycle: {
       defaultTzOffsetMin: 480, // 默认东八区（UTC+8），与常见国内/美西商家北京时间账单日一致
@@ -118,8 +121,9 @@ export const uiConfig = {
     inspectorDockMinPx: 1180, // 主内容区达到此宽度时，成员检查抽屉采用右侧停靠模式，否则模态覆盖
   },
   glass: {
-    blurPx: 22, // 玻璃卡片的背景模糊半径
-    capsuleBlurPx: 28, // 导航、状态胶囊和浮层的背景模糊半径
+    blurPx: 22, // 夜间玻璃卡片与切换遮罩的背景模糊半径，日间内容卡不模糊
+    capsuleBlurPx: 28, // 浮层以及夜间导航和状态胶囊的背景模糊半径
+    backdropBlurPx: 8, // 模态弹窗和抽屉背后的遮罩模糊半径
     saturatePct: 120, // 克制的背景饱和度，保持清透水晶质感而不过曝发脏
     cardRadiusPx: 18, // 一级卡片和弹窗圆角
     sidebarRadiusPx: 24, // 悬浮导航外沿圆角
@@ -131,7 +135,8 @@ export const uiConfig = {
     springNormalMs: 280, // 滑块、弹窗与布局过渡（毫秒）
     springEase: "cubic-bezier(0.22, 1, 0.36, 1)", // 所有弹簧动画的缓动曲线
     spinMs: 900, // 加载图标旋转一周的毫秒数
-    pulseMs: 2200, // 在线状态呼吸周期（毫秒）
+    shimmerMs: 2200, // 首次加载时骨架高光扫过一次的毫秒数
+    pulseMs: 2200, // 夜间在线状态呼吸周期（毫秒），日间使用静态圆点
   },
   layout: {
     sidebarNormalPx: 252, // 桌面导航宽度
@@ -172,6 +177,21 @@ export const uiConfig = {
     enableAuditAction: "开启连接审计",
     ledgerDisabledHint: "当前节点尚未启用持久化流量账本守护，启用后可累计今日/本月分成员流量与 24h 来源轨迹。",
     enableLedgerAction: "安装并开启守护",
+  },
+  relayHealth: {
+    // 只在总览可见且启用自动轮询时发起，单位毫秒。与客户端选线频率无关。
+    intervalMs: 300_000,
+    title: "共用家宽", check: "检查出口", retry: "复测", loading: "检测中", idle: "未检测",
+    scope: "从入口验证 SS-2022 出口和域名访问。家宽端只检查服务与监听。",
+    shared: "多条入口都未通过。请检查共用家宽和检测目标，切换入口可能无法恢复。",
+    stop: "出口或路由与预期不符。请暂停需要固定出口的业务，核对中转配置。",
+    down: "家宽服务或监听异常。共用这个出口的线路可能同时受影响。",
+    status: {
+      ok: "出口与域名通过", listening: "TCP / UDP 在监听", serviceDown: "服务未运行",
+      listenerMissing: "监听不完整", routeMismatch: "业务路由待核", dnsMismatch: "DNS 路径待核",
+      exitMismatch: "实测出口不符", probeFailed: "出口请求失败", domainFailed: "IP 通过，域名请求失败",
+      unverified: "未能核实", unreachable: "远端检查失败", timeout: "检查超时",
+    },
   },
   mesh: {
     title: "隧道与内网", inspect: "只读体检", refresh: "重新体检", loading: "正在读取隧道状态…",
@@ -238,6 +258,7 @@ export const uiConfig = {
       noBandwidth: "—",
       monthlyPrice: (cost?: number) => "¥" + (cost == null ? "—" : Number(cost.toFixed(2))) + " / 月",
       triCarrier: "三网",
+      staleProbe: "已过期",
       openProbe: "查看三网探针",
       missing: "—",
       direct: "本机 TCP",
@@ -462,6 +483,7 @@ export function applyUiConfigCssVars() {
   const vars = {
     "glass-blur": glass.blurPx + "px",
     "capsule-blur": glass.capsuleBlurPx + "px",
+    "backdrop-blur": glass.backdropBlurPx + "px",
     "glass-saturate": glass.saturatePct + "%",
     radius: glass.cardRadiusPx + "px",
     "sidebar-radius": glass.sidebarRadiusPx + "px",
@@ -471,6 +493,7 @@ export function applyUiConfigCssVars() {
     normal: motion.springNormalMs + "ms",
     spring: motion.springEase,
     spin: motion.spinMs + "ms",
+    shimmer: motion.shimmerMs + "ms",
     pulse: motion.pulseMs + "ms",
     "sidebar-normal": layout.sidebarNormalPx + "px",
     "sidebar-compact": layout.sidebarCompactPx + "px",

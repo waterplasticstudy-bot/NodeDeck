@@ -1,6 +1,48 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { isFreshAt, ViewCache } from "../src/context/viewCache.ts"
+import { isFreshAt, latestProbeSummary, probeSummaryExpiry, ViewCache } from "../src/context/viewCache.ts"
+
+function summary(asOfMs) {
+  const sample = { stale: false, lastAtMs: asOfMs - 80_000, lossPct: 40 }
+  return {
+    nodeId: "a", bindingId: "bind", asOfMs, stale: false,
+    carriers: { ct: sample, cu: { ...sample, lossPct: 0, lastAtMs: asOfMs }, cm: { ...sample, lastAtMs: null } },
+    caps: { nodeId: "a", bindingId: "bind", status: "ready", desiredRevision: "r1", effectiveIntervalMs: { ct: 60_000, cu: 60_000, cm: null } },
+    maxLossPct: 40, worstCarrier: "ct", tcpRetransPeakPct: 12,
+  }
+}
+
+test("summary selects the newer bound observation and rejects future, foreign and obsolete data", () => {
+  const live = summary(100_000)
+  const disk = summary(120_000)
+  const pick = (a, b) => latestProbeSummary(a, b, "a", "bind", "r1", 140_000)
+  assert.equal(pick(live, disk), disk)
+  assert.equal(pick(disk, live), disk)
+  assert.equal(pick(summary(150_000), disk), disk)
+  assert.equal(pick({ ...live, nodeId: "b" }, { ...disk, bindingId: "b" }), undefined)
+  assert.equal(pick({ ...live, caps: { ...live.caps, desiredRevision: "r0" } }, undefined), undefined)
+})
+
+test("per-carrier expiry removes alerts, retains real zero and never renews the observation", () => {
+  const data = summary(200_000)
+  const read = now => probeSummaryExpiry(data, 150_000, 30_000, now)
+  const initial = read(200_000)
+  assert.equal(initial.pill.maxLossPct, 40)
+  assert.equal(initial.next, 270_001)
+  assert.equal(initial.pill.carriers.cm.stale, true)
+  const partial = read(initial.next)
+  assert.equal(partial.pill.carriers.ct.stale, true)
+  assert.equal(partial.pill.maxLossPct, 0)
+  assert.equal(partial.pill.worstCarrier, "cu")
+  const expired = read(350_000)
+  assert.equal(expired.pill.stale, true)
+  assert.equal(expired.pill.tcpRetransPeakPct, null)
+  assert.equal(expired.pill.maxLossPct, null)
+  assert.equal(expired.pill.worstCarrier, null)
+  assert.equal(expired.pill.asOfMs, data.asOfMs)
+  assert.equal(data.carriers.ct.stale, false)
+  assert.equal(probeSummaryExpiry({ ...data, error: {} }, 150_000, 30_000, 200_000).pill.stale, true)
+})
 
 test("telemetry and probe freshness survives revisiting a cached window", () => {
   const received = 10_000

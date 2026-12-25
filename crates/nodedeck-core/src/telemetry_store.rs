@@ -951,8 +951,15 @@ pub fn record_probe_summary_snapshot(
                 ..Default::default()
             });
         entry.node_id = node_id.to_string();
-        entry.updated_at_ms = now_ms();
-        if let Some(pill) = pill {
+        let now = now_ms();
+        if let Some(mut pill) = pill {
+            if entry.probe_summary.as_ref().is_some_and(|previous| {
+                previous.binding_id == pill.binding_id && previous.as_of_ms <= now
+                    && previous.as_of_ms > pill.as_of_ms
+            }) {
+                return;
+            }
+            pill.refresh_freshness(now);
             observe_health(
                 entry,
                 HealthEventKind::Loss,
@@ -970,6 +977,7 @@ pub fn record_probe_summary_snapshot(
             );
             entry.probe_summary = Some(pill);
         }
+        entry.updated_at_ms = now;
         if caps.is_some() {
             entry.agent_caps = caps;
         }

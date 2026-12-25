@@ -569,6 +569,7 @@ for (const changeRules of [true, false]) {
 
 #[test]
 fn remote_agent_scripts_are_strict_lf_and_concurrent() {
+    assert!(!include_str!("../assets/relay_health.py").contains('\r'));
     let py = include_str!("../assets/remote_agent.py");
     let sh = include_str!("../assets/remote_agent_alpine.sh");
     let v3_py = include_str!("../assets/nodedeck_telemetry_v3.py");

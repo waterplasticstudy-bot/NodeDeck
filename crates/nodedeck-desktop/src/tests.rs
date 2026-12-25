@@ -176,6 +176,10 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         let error = invoke(&window, "run_fleet_packet_loss_test", json!({"carrier":"ct", "count":count})).unwrap_err();
         assert_eq!(error["code"], "VALIDATION_ERROR");
     }
+    let relay = call("inspect_relay_health", json!({"nodeId":MAIN_VPS_NODE_ID,"landingId":MAIN_VPS_NODE_ID}));
+    assert_eq!(relay["status"], "listening");
+    assert!(relay["checkedAt"].is_u64());
+    assert_eq!(relay.as_object().unwrap().len(), 2);
     let mesh = call("inspect_wireguard_mesh", empty.clone());
     assert_eq!(mesh[0]["checks"].as_array().unwrap().len(), 6);
     assert!(mesh[0]["interfaces"][0]["peers"][0]["linkedNodeId"].is_string());
@@ -213,6 +217,7 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         13
     );
     let pool = call("domain_normalize_pool", json!({"config":cfg}));
+    assert!(pool["relayGroups"].is_array());
     assert!(pool["nodes"][0]["expiry"]["text"].is_string());
     assert_eq!(pool["cost"]["yearlyTotal"], 1536.0);
     assert_eq!(
@@ -238,6 +243,23 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
     );
     assert_eq!(invalid["validation"]["ok"], false);
     assert_eq!(invalid["sizeBytes"], 0);
+    let experiment = json!({
+        "nodes": [
+            {"proto":"trojan","host":"203.0.113.10","publicIpv6":"2001:db8:1::10","port":443,"password":"synthetic-main"},
+            {"proto":"trojan","host":"198.51.100.20","port":443,"password":"synthetic-backup"}
+        ],
+        "options":{"format":"standalone_yaml","standaloneLayout":"dual_stack_tun"}
+    });
+    let masked = call("domain_build_export_preview", experiment.clone());
+    assert_eq!(masked["lint"]["ok"], true);
+    assert!(!masked.to_string().contains("synthetic-"));
+    let mut item = experiment;
+    item["filename"] = json!("dual-stack-tun.yaml");
+    let rendered = call("domain_render_export_item", json!({"item":item}));
+    let yaml = rendered.as_str().unwrap();
+    assert_eq!(yaml.matches("synthetic-main").count(), 2);
+    assert_eq!(yaml.matches("synthetic-backup").count(), 1);
+    assert_eq!(masked["sizeBytes"], yaml.len());
     let export = call(
         "domain_build_export_preview",
         json!({"nodes":[{"proto":"socks","host":"192.0.2.1","port":1080,"nodeName":"演示"}],"options":{"format":"standalone_yaml"}}),
@@ -567,7 +589,7 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         .filter_map(|line| line.trim().split_once(": Command<").map(|(name, _)| name))
         .collect();
     assert_eq!(seen, declared);
-    assert_eq!(seen.len(), 88);
+    assert_eq!(seen.len(), 90);
     for name in seen {
         assert!(api.contains(&format!("bind(\"{name}\")")));
     }

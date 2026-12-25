@@ -174,21 +174,21 @@ async fn exec_alpine_script_once(
         .map_err(|e| SshError::new("SSH_ERROR", format!("读取 NAT SSH 输出失败: {e}"), None))?;
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((checked_agent_output(output)?, elapsed_ms))
+}
 
+fn checked_agent_output(output: std::process::Output) -> Result<String, SshError> {
     if !output.status.success() {
-        let msg = if !stderr.is_empty() {
-            stderr
-        } else if !stdout.is_empty() {
-            stdout
-        } else {
+        // 失败前 stdout 可能已包含部分配置、密钥对或审计数据。
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let msg = if stderr.trim().is_empty() {
             format!("远端命令返回非零状态 ({})", output.status)
+        } else {
+            stderr.trim().to_string()
         };
         return Err(SshError::new("ALPINE_SSH_ERR", msg, None));
     }
-
-    Ok((stdout, elapsed_ms))
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
 /// 私密配置与证书内容仅从 SSH stdin 传输，固定远端命令不含参数内容。
@@ -614,4 +614,39 @@ pub async fn probe_vps_capabilities_ssh(cfg: &AppConfig) -> Result<Value, SshErr
         &cfg.engine_profile.engine_hint,
         !cfg.engine_profile.panel_url.trim().is_empty(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt;
+    use std::process::{ExitStatus, Output};
+
+    #[test]
+    fn ssh_failure_never_echoes_partial_configuration() {
+        let failed = |stderr: &[u8]| {
+            checked_agent_output(Output {
+                status: ExitStatus::from_raw(256),
+                stdout: br#"{"password":"hidden-fixture"}"#.to_vec(),
+                stderr: stderr.to_vec(),
+            })
+            .unwrap_err()
+        };
+        let error = failed(b"  ");
+        assert_eq!(error.code, "ALPINE_SSH_ERR");
+        assert!(error.error.contains("非零状态"));
+        assert!(!format!("{error:?}").contains("hidden-fixture"));
+        let transient = failed(b"connection reset\n");
+        assert_eq!(transient.error, "connection reset");
+        assert!(is_transient_alpine_ssh_err(&transient));
+        let ok = checked_agent_output(Output {
+            status: ExitStatus::default(),
+            stdout: b"ok\n".to_vec(),
+            stderr: Vec::new(),
+        });
+        assert_eq!(ok.unwrap(), "ok");
+    }
 }

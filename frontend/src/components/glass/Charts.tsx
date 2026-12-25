@@ -53,7 +53,7 @@ export function GlassProbeComparisonChart({ rows, carrier }: {
     row.frame.buckets.map((bucket) => bucket[carrier]?.rttAvg ?? 0))), "ms")
   const xAt = (t: number) => plot.padLeft + (t - start) / Math.max(1, end - start) * Math.max(1, width - plot.padLeft - plot.padRight)
   const yAt = (ms: number) => plot.padTop + (1 - ms / max) * (plot.height - plot.padTop - plot.padBottom)
-  return <GlassCard className="stack">
+  return <GlassCard className="stack glass-readout">
     <h3>{config.compareTitle}</h3>
     <div className="toolbar">
       {rows.map((row, index) => <span key={row.node.id} className="row">
@@ -121,7 +121,7 @@ interface RingProps {
 
 export function GlassRingCard({ title, icon: Icon, percent, color, caption, status, tone }: RingProps) {
   return (
-    <GlassCard className="ring-card" style={{ "--ring": color } as CSSProperties}>
+    <GlassCard className="ring-card glass-readout" style={{ "--ring": color } as CSSProperties}>
       <div className="row between">
         <h3>{title}</h3>
         <GlassPill tone={tone}>{status}</GlassPill>
@@ -563,7 +563,7 @@ export function GlassTelemetryChart({
   const flipLeft = hoverX > size.width - 190
 
   return (
-    <GlassCard className="chart-card stack">
+    <GlassCard className="chart-card stack glass-readout">
       <div className="toolbar between chart-head">
         <h3 className="row">
           <Icon size={17} />
@@ -968,13 +968,13 @@ export function GlassTriCarrierPill({
   onClick?: () => void
 }) {
   const ready = pill?.caps.status === "ready"
-  const hasLoss = (pill?.maxLossPct ?? 0) >= 1
-  const hasRetrans = (pill?.tcpRetransPeakPct ?? 0) > 1
+  const hasLoss = ready && !pill.stale && (pill.maxLossPct ?? 0) >= 1
+  const hasRetrans = ready && !pill.stale && (pill.tcpRetransPeakPct ?? 0) > 1
   const content = (
     <>
       {CARRIER_META.map((c, idx) => {
         const item = pill?.carriers[c.id]
-        const unreachable = !item || item.rttAvg == null
+        const unreachable = !item || item.stale || item.rttAvg == null
         return (
           <span key={c.id} className="tri-pill-cell">
             {idx > 0 && <span className="tri-pill-sep" aria-hidden="true" />}
@@ -983,7 +983,7 @@ export function GlassTriCarrierPill({
               style={{ "--dot-color": `var(${c.colorVar})` } as CSSProperties}
             />
             <span className="tri-code">{c.short}</span>
-            <b className="tri-val">{item?.rttAvg != null ? Math.round(item.rttAvg) : "—"}</b>
+            <b className="tri-val">{!unreachable && item?.rttAvg != null ? Math.round(item.rttAvg) : "—"}</b>
           </span>
         )
       })}
@@ -998,6 +998,10 @@ export function GlassTriCarrierPill({
           重传 {pill!.tcpRetransPeakPct!.toFixed(1)}%
         </span>
       )}
+      {ready && (pill.stale || CARRIER_META.some((c) => {
+        const row = pill.carriers[c.id]
+        return row.stale && row.lastAtMs != null
+      })) && <span className="tri-pill-status muted">{uiConfig.fleet.labels.staleProbe}</span>}
       {!ready && pill && (
         <span className="tri-pill-status muted">
           {pill.caps.status === "legacy" ? "待升 v3" : pill.caps.status === "offline" ? "离线" : "未开探针"}
@@ -1164,7 +1168,7 @@ function ProbeChartLayer({
   const xTicks = [startMs, startMs + span / 2, endMs]
 
   return (
-    <GlassCard className="probe-board stack">
+    <GlassCard className="probe-board stack glass-readout">
       {/* 顶部三张等高运营商摘要块（点击即聚焦该运营商曲线） */}
       <div className="probe-summary-grid">
         {CARRIER_META.map((c) => {

@@ -12,7 +12,7 @@
 .terminal-tab-name { overflow: hidden; text-overflow: ellipsis; }
 .terminal-dot { width: 6px; height: 6px; background: var(--good); border-radius: var(--pill-radius); flex-shrink: 0; }
 .terminal-dot.exited { background: var(--muted); }
-.terminal-workspace { position: relative; display: flex; flex: 1; min-height: 300px; padding: 12px; overflow: hidden; border-radius: var(--radius); background: var(--terminal-surface); border: 1px solid var(--line); box-shadow: var(--shadow); }
+.terminal-workspace { position: relative; display: flex; flex: 1; min-height: 300px; padding: 12px; overflow: hidden; border-radius: var(--radius); background: var(--terminal-surface); border: 1px solid var(--line); box-shadow: var(--surface-shadow); }
 .terminal-pane { flex: 1; min-width: 0; min-height: 0; width: 100%; display: flex; }
 .terminal-pane[hidden] { display: none; }
 .terminal-host { width: 100%; min-width: 0; flex: 1; }

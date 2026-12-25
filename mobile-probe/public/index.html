@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <title>NodeDeck · 手机探针</title>
+  <link rel="stylesheet" href="/app.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <div class="brand">
+        <svg viewBox="0 0 36 36" width="32" height="32" aria-hidden="true">
+          <rect width="36" height="36" rx="10" fill="currentColor"/>
+          <path d="M6.5 19h5l3-9 6 16 3-10 2 3h4" fill="none" stroke="white" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round"/>
+        </svg>
+        <div><h1>NodeDeck</h1><span id="mode">手机探针 · 只读</span></div>
+      </div>
+      <button id="refresh" type="button" hidden aria-label="刷新">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+        刷新
+      </button>
+    </header>
+    <form id="auth" class="card" hidden>
+      <h2>查看运行状态</h2>
+      <p>输入个人查看令牌。本次会话结束后需要重新输入。</p>
+      <label for="viewer-token">查看令牌</label>
+      <input id="viewer-token" type="password" required autocomplete="off" spellcheck="false" maxlength="512">
+      <button type="submit">打开探针</button>
+    </form>
+    <div class="toolbar">
+      <div id="notice" role="status" aria-live="polite">正在读取…</div>
+      <div id="ranges" role="group" aria-label="历史时间范围" hidden></div>
+    </div>
+    <section id="cards" aria-label="运行状态"></section>
+    <footer hidden><span id="updated"></span><button id="logout" type="button">退出查看</button></footer>
+    <noscript>请启用 JavaScript 查看探针。</noscript>
+  </main>
+</body>
+</html>

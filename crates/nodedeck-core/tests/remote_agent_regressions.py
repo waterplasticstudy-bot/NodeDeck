@@ -15,7 +15,9 @@ import tempfile
 import unittest
 
 SOURCE = Path(__file__).resolve().parents[1] / "assets" / "remote_agent.py"
-TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
+SOURCE_TEXT = SOURCE.read_text(encoding="utf-8")
+DEFINITIONS = compile(SOURCE_TEXT.split("HANDLERS = {")[0], str(SOURCE), "exec")
+TREE = ast.parse(SOURCE_TEXT)
 FUNCTIONS = {node.name: node for node in TREE.body if isinstance(node, ast.FunctionDef)}
 DOMAINS = next(ast.literal_eval(node.value) for node in TREE.body
                if isinstance(node, ast.Assign)
@@ -25,11 +27,13 @@ DOMAINS = next(ast.literal_eval(node.value) for node in TREE.body
 def sandbox(root):
     # Load production definitions up to the stdin RPC dispatcher.
     ctx = {}
-    exec(compile(SOURCE.read_text(encoding="utf-8").split("HANDLERS = {")[0], str(SOURCE), "exec"), ctx)
+    exec(DEFINITIONS, ctx)
     ctx.update(LEDGER_DIR=str(root), LEDGER_JSON_PATH=str(root / "traffic_ledger.json"),
                LEDGER_FALLBACK_JSON_PATH=str(root / "fallback.json"),
                LEDGER_BIN_PATH=str(root / "ledger.py"), LEDGER_SH_BIN_PATH=str(root / "ledger.sh"),
                LEDGER_SERVICE_PATH=str(root / "ledger.service"), CONFIG_PATH=str(root / "config.json"),
+               SINGBOX_DIR=str(root), DISABLED_USERS_PATH=str(root / "disabled_users.archive"),
+               CERT_DIR=str(root / "certs"), ACME_DATA_DIR=str(root / "acme"),
                METRICS_HISTORY_PATH=str(root / "metrics_history.jsonl"),
                STORAGE_POLICY_PATH=str(root / "storage_policy.json"),
                run_cmd=lambda cmd, timeout=8: ("active", "", 0) if cmd[-1] == "nodedeck-telemetry" else ("", "", 1))
@@ -45,17 +49,16 @@ def make_daemon(root):
 
 
 def make_agent(config_path):
-    namespace = {"json": json, "os": os, "CONFIG_PATH": str(config_path),
-                 "SINGBOX_DIR": str(config_path.parent), "ANTI_CHINA_DOMAINS": DOMAINS,
-                 "BACKUP_PREFIX": "config.json.bak.", "MAX_BACKUP_VIEW": 12,
-                 "get_sb_ver": lambda: "sing-box version 1.12.14",
-                 "get_wg_tunnel_info": lambda: None,
-                 "load_disabled_users": lambda: [], "sync_user_audit_rules": lambda config: None}
-    selected = [FUNCTIONS[name] for name in ("_is_antichina_rule", "is_antichina_enabled",
-                                            "handle_mutate", "handle_sb_config")]
-    exec(compile(ast.Module(body=selected, type_ignores=[]), str(SOURCE), "exec"), namespace)
-    namespace["atomic_apply_config"] = lambda config, **kwargs: config_path.write_text(json.dumps(config), encoding="utf-8") or "demo-backup"
-    return namespace
+    # Keep real locking, temp files, backups, config parsing and rollback. Only host operations are stubbed.
+    ctx = sandbox(config_path.parent)
+    ctx.update(os=SimpleNamespace(**vars(os)), shutil=SimpleNamespace(**vars(ctx["shutil"])),
+               subprocess=SimpleNamespace(Popen=Mock(), DEVNULL=ctx["subprocess"].DEVNULL),
+               run_cmd=Mock(return_value=("", "", 0)),
+               resolve_singbox_bin=lambda: "sing-box", get_sb_ver=lambda: "sing-box version 1.12.14",
+               _restart_singbox=Mock())
+    ctx["os"].chown = Mock()
+    ctx["shutil"].which = lambda _name: None
+    return ctx
 
 
 class RemoteAgentRegressions(unittest.TestCase):
@@ -913,6 +916,308 @@ class RemoteAgentRegressions(unittest.TestCase):
 
 
 
+class ObservedConfigLock:
+    """Wake the test only once the second worker has actually encountered the held lock."""
+    def __init__(self, lock):
+        self.lock = lock
+        self.contended = threading.Event()
+
+    def __enter__(self):
+        if not self.lock.acquire(blocking=False):
+            self.contended.set()
+            self.lock.acquire()
+
+    def __exit__(self, *_args):
+        self.lock.release()
+
+
+class ConfigTransactionRegressions(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(prefix="nodedeck-config-")
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "config.json"
+        self.archive = self.root / "disabled_users.archive"
+        self.lock = self.root / "config.json.nodedeck-lock"
+        self.ctx = make_agent(self.path)
+        self.config = {
+            "inbounds": [{"type": "vless", "tag": "main", "listen_port": 8443,
+                          "users": [{"name": "Alice", "uuid": "a"}, {"name": "Bob", "uuid": "b"}]}],
+            "route": {"final": "managed", "rules": [
+                {"auth_user": ["Alice"], "outbound": "direct"},
+                {"auth_user": "Bob", "outbound": "managed"},
+                {"auth_user": ["Bob"], "domain_suffix": DOMAINS, "action": "reject"},
+                {"action": "sniff"},
+            ]},
+        }
+        self.path.write_text(json.dumps(self.config), encoding="utf-8")
+
+    def read_config(self):
+        return json.loads(self.path.read_text(encoding="utf-8"))
+
+    def test_pause_keeps_new_archives_out_of_config_directory_glob_and_honors_legacy_files(self):
+        self.ctx["handle_mutate"]({"action": "pause_user", "uuid": "a"})
+        self.assertTrue(self.archive.is_file())
+        self.assertEqual(list(self.root.glob("*.json")), [self.path])
+        legacy = self.root / "disabled_users.json"
+        self.archive.rename(legacy)
+        self.ctx["handle_mutate"]({"action": "resume_user", "uuid": "a"})
+        self.assertEqual(json.loads(legacy.read_text(encoding="utf-8")), [])
+        self.assertFalse(self.archive.exists())
+        self.assertEqual(len(self.read_config()["inbounds"][0]["users"]), 2)
+
+    def test_member_and_inbound_writers_read_under_one_reentrant_lock(self):
+        checking, release = threading.Event(), threading.Event()
+        lock = self.ctx["_CONFIG_LOCK"] = ObservedConfigLock(self.ctx["_CONFIG_LOCK"])
+
+        def check(_command, timeout):
+            checking.set()
+            self.assertTrue(release.wait(5))
+            return "", "", 0
+
+        self.ctx["run_cmd"].side_effect = check
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(self.ctx["handle_mutate"], {"action": "pause_user", "uuid": "a"})
+            try:
+                self.assertTrue(checking.wait(5))
+                self.assertTrue(self.lock.is_dir())
+                second = pool.submit(self.ctx["handle_sb_inbound_mutate"],
+                                     {"op": "upsert_user", "tag": "main", "username": "Cara", "password": "c"})
+                self.assertTrue(lock.contended.wait(5))
+                self.assertFalse(second.done())
+                self.assertEqual(self.ctx["run_cmd"].call_count, 1)
+            finally:
+                release.set()
+            self.assertTrue(first.result(5)["ok"])
+            self.assertTrue(second.result(5)["ok"])
+        self.assertFalse(self.lock.exists())
+        self.assertEqual([user["name"] for user in self.read_config()["inbounds"][0]["users"]], ["Bob", "Cara"])
+        self.assertEqual(self.ctx["load_disabled_users"]()[0]["name"], "Alice")
+        self.assertEqual(len(list(self.root.glob("config.json.bak.*"))), 2)
+
+    def test_existing_external_lock_stops_changes_before_loading_config(self):
+        self.lock.mkdir()
+        self.ctx["open"] = Mock(side_effect=AssertionError("read without owning lock"))
+        for handler, params in (("handle_mutate", {"action": "configure_audit", "enable": True}),
+                                ("handle_sb_inbound_mutate", {"op": "delete", "tag": "main"})):
+            with self.assertRaisesRegex(RuntimeError, "其他操作"):
+                self.ctx[handler](params)
+        self.assertTrue(self.lock.is_dir())
+        self.ctx["open"].assert_not_called()
+        self.ctx["run_cmd"].assert_not_called()
+
+    def test_member_reader_waits_for_archive_commit(self):
+        reloading, release = threading.Event(), threading.Event()
+        lock = self.ctx["_CONFIG_LOCK"] = ObservedConfigLock(self.ctx["_CONFIG_LOCK"])
+
+        def restart():
+            reloading.set()
+            self.assertTrue(release.wait(5))
+
+        self.ctx["_restart_singbox"].side_effect = restart
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            writer = pool.submit(self.ctx["handle_mutate"], {"action": "pause_user", "uuid": "a"})
+            try:
+                self.assertTrue(reloading.wait(5))
+                self.assertFalse(self.archive.exists())
+                reader = pool.submit(self.ctx["handle_sb_config"], {"includeRaw": False})
+                self.assertTrue(lock.contended.wait(5))
+                self.assertFalse(reader.done())
+            finally:
+                release.set()
+            self.assertTrue(writer.result(5)["ok"])
+            users = reader.result(5)["inbounds"][0]["usersDetail"]
+        self.assertEqual([(u["name"], u.get("enabled", True)) for u in users], [("Bob", True), ("Alice", False)])
+
+    def test_audit_and_member_operations_preserve_routes_including_manual_direct(self):
+        for request in ({"action": "configure_audit", "enable": True},
+                        {"action": "add_user", "name": "Cara", "uuid": "c"},
+                        {"action": "edit_user", "uuid": "c", "newName": "Dora"},
+                        {"action": "pause_user", "uuid": "c"},
+                        {"action": "resume_user", "uuid": "c"},
+                        {"action": "delete_user", "uuid": "c"},
+                        {"op": "upsert_user", "tag": "main", "username": "Eve"},
+                        {"op": "delete_user", "tag": "main", "username": "Eve"},
+                        {"action": "configure_audit", "enable": False},
+                        {"action": "toggle_antichina", "enable": False}):
+            with self.subTest(request=request):
+                fn = self.ctx["handle_mutate" if "action" in request else "handle_sb_inbound_mutate"]
+                self.assertTrue(fn(request)["ok"])
+                self.assertEqual(self.read_config()["route"], self.config["route"])
+        self.assertEqual(json.loads(self.archive.read_text(encoding="utf-8")), [])
+        self.path.write_text('{"inbounds":[]}', encoding="utf-8")
+        self.ctx["handle_mutate"]({"action": "configure_audit", "enable": True})
+        self.assertNotIn("route", self.read_config())
+
+    def test_invalid_archive_blocks_member_mutation_and_is_never_rewritten_by_audit(self):
+        before = self.path.read_bytes()
+        for data in (b"{", b"{}", b"[1]", b"\xff"):
+            self.archive.write_bytes(data)
+            with self.assertRaisesRegex(RuntimeError, "归档"):
+                self.ctx["handle_mutate"]({"action": "pause_user", "uuid": "a"})
+            self.assertEqual(self.path.read_bytes(), before)
+            self.assertEqual(self.archive.read_bytes(), data)
+        self.ctx["run_cmd"].assert_not_called()
+        self.ctx["handle_mutate"]({"action": "configure_audit", "enable": True})
+        self.assertEqual(self.archive.read_bytes(), b"\xff")
+        self.assertFalse(self.lock.exists())
+
+    def test_archive_replace_failure_rolls_back_config_and_keeps_original_bytes(self):
+        before = self.path.read_bytes()
+        original = b'[{"name":"Old", "uuid":"old"}]\n'
+        self.archive.write_bytes(original)
+        files = set(self.root.iterdir())
+
+        def replace(src, dst):
+            if Path(dst) == self.archive:
+                self.assertEqual(Path(src).parent, self.root)
+                self.assertEqual(self.archive.read_bytes(), original)
+                self.assertEqual([u["name"] for u in json.loads(Path(src).read_text(encoding="utf-8"))], ["Old", "Alice"])
+                raise PermissionError("private-test-marker")
+            os.replace(src, dst)
+
+        self.ctx["os"].replace = replace
+        with self.assertRaisesRegex(RuntimeError, "归档写入失败") as caught:
+            self.ctx["handle_mutate"]({"action": "pause_user", "uuid": "a"})
+        self.assertNotIn("private-test-marker", str(caught.exception))
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertEqual(self.archive.read_bytes(), original)
+        self.assertEqual(self.ctx["_restart_singbox"].call_count, 2)
+        self.assertEqual(set(self.root.iterdir()) - files, set(self.root.glob("config.json.bak.*")))
+
+    def test_relay_validation_for_manual_check_reload_and_atomic_apply_never_echoes_output(self):
+        check = self.ctx["run_cmd"]
+        self.ctx["handle_service"]({"action": "check"})
+        self.assertEqual(check.call_args.args[0], ["sing-box", "check", "-c", str(self.path)])
+        relay = self.root / "relay.json"
+        relay.write_text("{}", encoding="utf-8")
+        check.return_value = ("private-test-stdout", "private-test-stderr", 17)
+        for handler, params in (("handle_service", {"action": "check"}), ("handle_service", {"action": "reload"}),
+                                ("handle_mutate", {"action": "pause_user", "uuid": "a"})):
+            with self.assertRaisesRegex(RuntimeError, "relay.json.*17") as caught:
+                self.ctx[handler](params)
+            self.assertNotIn("private-test", str(caught.exception))
+            command = check.call_args.args[0]
+            self.assertEqual(command[:3], ["sing-box", "check", "-c"])
+            self.assertEqual(command[4:], ["-c", str(relay)])
+            if handler == "handle_service":
+                self.assertEqual(command[3], str(self.path))
+            else:
+                self.assertTrue(Path(command[3]).name.startswith(".config-"))
+        self.ctx["subprocess"].Popen.assert_not_called()
+        self.ctx["_restart_singbox"].assert_not_called()
+        self.assertEqual(self.read_config(), self.config)
+        self.assertFalse(self.archive.exists())
+        check.return_value = ("", "", 0)
+        self.assertTrue(self.ctx["handle_service"]({"action": "reload"})["restarting"])
+        self.ctx["subprocess"].Popen.assert_called_once()
+
+    def test_rollback_reports_firewall_and_reload_failures_and_keeps_backup(self):
+        self.ctx["shutil"].which = lambda name: name == "ufw"
+        self.ctx["_protect_ssh_before_ufw"] = Mock(return_value={22})
+        self.ctx["_restart_singbox"].side_effect = [RuntimeError("重载失败"), OSError("private-test-reload")]
+        reverted = []
+
+        def run(cmd, timeout):
+            if cmd[:2] == ["ufw", "delete"]:
+                reverted.append(cmd[-1])
+                return "", "private-test-firewall", 5
+            return "Rule added", "", 0
+
+        self.ctx["run_cmd"].side_effect = run
+        with self.assertRaisesRegex(RuntimeError, "重载失败.*回滚失败") as caught:
+            self.ctx["atomic_apply_config"]({"inbounds": []}, ufw_port_add=8443, ufw_proto_add="shadowsocks")
+        message = str(caught.exception)
+        self.assertEqual(set(reverted), {"8443/tcp", "8443/udp"})
+        for marker in ("8443/tcp", "8443/udp", "恢复后重载", "config.json.bak."):
+            self.assertIn(marker, message)
+        self.assertNotIn("private-test", message)
+        self.assertEqual(self.read_config(), self.config)
+        self.assertEqual(next(self.root.glob("config.json.bak.*")).read_bytes(), self.path.read_bytes())
+        self.assertFalse(self.lock.exists())
+
+    def test_failed_certificate_and_config_restore_are_reported_independently(self):
+        certs = self.root / "certs"
+        certs.mkdir()
+        cert = certs / "example.com.crt"
+        key = certs / "example.com.key"
+        cert.write_bytes(b"old public")
+        key.write_bytes(b"old private")
+        before = self.path.read_bytes()
+        args = {"certMode": "origin_pem", "domain": "example.com",
+                "certificatePem": "-----BEGIN CERTIFICATE-----\nYQ==\n-----END CERTIFICATE-----",
+                "keyPem": "-----BEGIN PRIVATE KEY-----\nYg==\n-----END PRIVATE KEY-----"}
+
+        def replace(src, dst):
+            if Path(src).name.startswith(".restore-") and Path(dst) in (key, self.path):
+                raise PermissionError("private-test-marker")
+            os.replace(src, dst)
+
+        self.ctx["os"].replace = replace
+        self.ctx["_restart_singbox"].side_effect = RuntimeError("重载失败")
+        with self.assertRaisesRegex(RuntimeError, "回滚失败") as caught:
+            self.ctx["atomic_apply_config"]({"inbounds": []}, certificate_args=args)
+        message = str(caught.exception)
+        self.assertIn("证书恢复", message)
+        self.assertIn("主配置恢复", message)
+        self.assertNotIn("private-test", message)
+        self.assertEqual(cert.read_bytes(), b"old public")
+        self.assertEqual(next(self.root.glob("config.json.bak.*")).read_bytes(), before)
+        self.assertEqual(list(self.root.rglob(".restore-*")), [])
+        self.ctx["_restart_singbox"].assert_called_once()
+
+    def test_safe_config_view_keeps_structured_export_and_drops_unknown_or_nested_secrets(self):
+        main = self.config["inbounds"][0]
+        main.update(tls={"server_name": "example.com", "key": ["private-test-tls"],
+                         "reality": {"private_key": "private-test-reality", "short_id": ["export-id"]}},
+                    transport={"type": "ws", "path": "/export", "headers": {
+                        "Host": ["example.com"], "Authorization": "private-test-header"}},
+                    password={"nested": "private-test-inbound"})
+        main["users"][0].update(uuid="export-uuid", future_option="private-test-user")
+        main["users"][1].update(password={"nested": "private-test-member"})
+        self.config["inbounds"].append({"type": "shadowsocks", "tag": "ss", "password": "export-server",
+                                        "users": [{"name": "Cara", "password": "export-member"}]})
+        self.config.update(outbounds=[{"type": "socks", "tag": "managed", "username": "private-test-username",
+                                      "password": "private-test-password", "uuid": "private-test-uuid",
+                                      "future_option": {"nested": ["private-test-nested"]}},
+                                     {"type": "direct", "tag": {"auth": "private-test-nonstring"}}],
+                           dns={"final": "resolver", "servers": [{"address": "https://example.com/private-test-dns"}]},
+                           log={"level": "warn", "output": "private-test-log"},
+                           experimental={"clash_api": {"secret": "private-test-clash"}},
+                           endpoints=[{"private_key": "private-test-endpoint"}])
+        self.config["route"]["rules"].append({"action": "reject", "port": [443], "network": "udp",
+                                             "domain_suffix": [{"token": "private-test-rule"}]})
+        self.path.write_text(json.dumps(self.config), encoding="utf-8")
+        self.archive.write_text('[{"name":"Old","uuid":"old","extension":"private-test-disabled"}]', encoding="utf-8")
+        members = self.ctx["handle_users"]({})
+        self.assertNotIn("private-test", json.dumps(members))
+        self.assertEqual(members["activeUsers"][0]["uuid"], "export-uuid")
+        self.assertEqual(members["disabledUsers"][0]["uuid"], "old")
+        for include in (True, False):
+            view = self.ctx["handle_sb_config"]({"includeRaw": include})
+            self.assertNotIn("private-test", json.dumps(view))
+            self.assertEqual(view["outbounds"], [{"type": "socks", "tag": "managed"}, {"type": "direct"}])
+            self.assertEqual(view["rules"][-1], {"action": "reject", "port": [443], "network": "udp"})
+            self.assertEqual(view["rules"][0], self.config["route"]["rules"][0])
+            self.assertEqual(view["dns"], {"final": "resolver"})
+            self.assertEqual(view["log"], {"level": "warn"})
+            self.assertNotIn("export-", view["rawJson"])
+            if include:
+                raw = json.loads(view["rawJson"])
+                self.assertEqual(raw["inbounds"][0], {"type": "vless", "tag": "main", "listen_port": 8443})
+                self.assertEqual(raw["outbounds"], view["outbounds"])
+                self.assertEqual(raw["route"], {"rules": view["rules"], "final": "managed"})
+            else:
+                self.assertEqual(view["rawJson"], "")
+            primary, ss = view["inbounds"]
+            self.assertEqual(primary["usersDetail"][0]["uuid"], "export-uuid")
+            self.assertFalse(primary["usersDetail"][-1]["enabled"])
+            self.assertEqual((primary["shortId"], primary["wsPath"], primary["wsHost"]), ("export-id", "/export", "example.com"))
+            self.assertEqual(ss["usersDetail"][0]["password"], "export-server:export-member")
+            self.assertEqual(ss["usersDetail"][0]["userPassword"], "export-member")
+        self.assertEqual(self.read_config(), self.config)
+
+
 class RevisionSevenRegressions(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory(prefix="nodedeck-revision7-")
@@ -1026,6 +1331,67 @@ class RevisionSevenRegressions(unittest.TestCase):
              patch.object(daemon.time, "monotonic", return_value=401):
             daemon.resolve_safe_ip("example.com", True, "eth0")
             resolve.assert_called_once()
+
+    def test_dns_advances_next_round_without_retries_or_extra_budget(self):
+        d = make_daemon(self.root)
+        target = {"host": "example.com", "port": 443, "proto": "tcping"}
+        cfg = {"enabled": True, "cadenceMode": "highFreq60s", "targets": {"ct": target}}
+        manifest = {"epoch": 1, "sessionEpoch": "test", "budgetResetAt": 99999}
+        answers = [(d.socket.AF_INET, 1, 6, "", (ip, 0)) for ip in ("192.0.2.1", "192.0.2.1", "192.0.2.2")]
+        answers.insert(0, (d.socket.AF_INET6, 1, 6, "", ("2001:db8::1", 0)))
+        due = {}
+        with patch.object(d, "_resolve_addresses", return_value=answers) as dns, \
+             patch.object(d, "is_globally_routable_ip", return_value=True), \
+             patch.object(d, "probe_tcping_ip", side_effect=[(d.CODE_TIMEOUT, None), (0, 1100), (0, 1300)]) as tcp:
+            rows = [d.run_scheduled_probes(cfg, manifest, due, t)[0] for t in (100, 160, 220)]
+            self.assertEqual([call.args[0] for call in tcp.call_args_list], ["192.0.2.1", "192.0.2.2", "192.0.2.2"])
+            self.assertEqual([r["x"][0] for r in rows], [[1, None], [0, 1100], [0, 1300]])
+            self.assertEqual([r["carrierSeq"]["ct"] for r in rows], [1, 2, 3])
+            self.assertNotEqual(rows[0]["ep"], rows[1]["ep"])
+            self.assertEqual(rows[1]["ep"], rows[2]["ep"])
+            self.assertNotIn("192.0.2.", json.dumps(rows))
+            self.assertEqual(manifest["highFrequencyUsedBytes"], 3 * d.TCP_V4_EST_BYTES)
+            dns.assert_called_once()
+
+    def test_dns_pool_scope_expiry_denial_and_local_errors(self):
+        d = make_daemon(self.root)
+        answers = [(d.socket.AF_INET, 1, 6, "", ("192.0.2." + n, 0)) for n in ("1", "2")]
+        def probe(port=443, iface="eth0"):
+            return d.execute_single_probe({"host": "example.com", "port": port}, True, iface)[0]
+        with patch.object(d, "_resolve_addresses", return_value=answers) as dns, \
+             patch.object(d, "probe_interface_error", return_value=0), \
+             patch.object(d.time, "monotonic", return_value=100) as clock, \
+             patch.object(d, "probe_tcping_ip", return_value=(d.CODE_LOCAL_ERROR, None)) as tcp:
+            self.assertEqual(probe(), d.CODE_LOCAL_ERROR)
+            tcp.return_value = (d.CODE_UNREACHABLE, None)
+            self.assertEqual(probe(), d.CODE_UNREACHABLE)
+            tcp.return_value = (0, 1234)
+            probe()
+            probe(8443)
+            probe(iface="eth1")
+            clock.return_value += d.DNS_CACHE_TTL_SEC
+            probe()
+            self.assertEqual([c.args[0][-1] for c in tcp.call_args_list], list("112111"))
+            dns.return_value = answers * d.DNS_MAX_CANDIDATES + [(d.socket.AF_INET, 1, 6, "", ("127.0.0.1", 0))]
+            self.assertEqual(probe(8443), d.CODE_DENIED)
+            dns.return_value = []
+            self.assertEqual(probe(8443), d.CODE_DNS_ERROR)
+            self.assertEqual(tcp.call_count, 6)
+
+    def test_dns_single_address_and_cancel_do_not_switch(self):
+        d = make_daemon(self.root)
+        answers = [(d.socket.AF_INET, 1, 6, "", ("192.0.2." + n, 0)) for n in ("1", "2")]
+        cancel = threading.Event()
+        def fail(*args):
+            cancel.set()
+            return d.CODE_TIMEOUT, None
+        with patch.object(d, "_resolve_addresses", side_effect=[answers, answers[:1]]), \
+             patch.object(d, "probe_tcping_ip", side_effect=fail) as tcp:
+            d._PROBE_CONTEXT.cancel = cancel
+            for port in (443, 443, 8443, 8443):
+                cancel.clear()
+                self.assertEqual(d.execute_single_probe({"host": "example.com", "port": port}, True)[0], d.CODE_TIMEOUT)
+            self.assertEqual([c.args[0] for c in tcp.call_args_list], ["192.0.2.1"] * 4)
 
     def test_submillisecond_icmp_and_tcp_two_second_linger(self):
         daemon = make_daemon(self.root)

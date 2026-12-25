@@ -42,13 +42,14 @@ import {
 } from "../components/glass"
 import { ProbePanel } from "../components/ProbePanel"
 import { WireGuardPanel } from "../components/WireGuardPanel"
+import { RelayHealthPanel } from "../components/RelayHealthPanel"
 import { LinkPill } from "../components/MonitorStatus"
 import { MemberList, MemberSummary } from "../components/members"
 import { AgentDeployModal, FloatingDeployPill, GlassProbeTargetDrawer } from "../components/ProbeOverlays"
 import { uiConfig } from "../config/uiConfig"
 import { useAction, useApp, useOverview, useResource } from "../context/AppContext"
-import { useNodeFrame } from "../context/nodeFrameStore"
-import { isFreshAt } from "../context/viewCache"
+import { useNodeFrame, useProbeSummary } from "../context/nodeFrameStore"
+import { isFreshAt, latestProbeSummary } from "../context/viewCache"
 import { api } from "../services/api"
 import type {
   Carrier,
@@ -488,6 +489,9 @@ export default function OverviewView() {
     probeFollowupTimersRef.current.forEach((id) => window.clearTimeout(id))
   }, [node?.id, probeEnabled])
 
+  const probeBinding = node && config.monitoring?.bindingIds?.[node.id]
+  const probeRevision = config.probePolicy.revision
+  const probesRunning = config.probePolicy.enabled
   const probeIds = [node?.host ? node.id : "", ...monitoredIds]
     .filter((id) => Boolean(id) && isProbeNode(config.probePolicy, id))
   const probeIdsKey = JSON.stringify(probeIds)
@@ -497,17 +501,21 @@ export default function OverviewView() {
 
   useEffect(() => {
     if (!windowVisible || mode === "probe" || mode === "mesh") return
-    const timer = window.setTimeout(() => {
-      if (mode === "fleet") void refreshFleetProbes(automatic)
-      else if (probeEnabled && node?.host && !frameStore.get(node.id).pill) {
-        void frameStore.fleet([node.id], "cacheOnly")
-      }
-    }, uiConfig.monitoring.switchDebounceMs)
-    const interval = automatic && mode === "fleet" ? window.setInterval(() => {
-      void refreshFleetProbes(true)
-    }, uiConfig.monitoring.probeSyncMs) : undefined
+    if (mode === "detail" && (!probeEnabled || !node?.host || frame.awaitingFirstSample)) return
+    const autoSync = automatic && probesRunning
+    const refresh = (entering: boolean) => {
+      if (mode === "fleet") return void refreshFleetProbes(autoSync)
+      if (!node) return
+      const entry = frameStore.get(node.id)
+      const latest = latestProbeSummary(entry.pill, entry.cached?.probeSummary, node.id, probeBinding, probeRevision)
+      if (entering && autoSync && latest && !latest.stale && isFreshAt(latest.asOfMs, uiConfig.monitoring.probeSyncMs)) return
+      void frameStore.fleet([node.id], autoSync ? "sync" : "cacheOnly")
+    }
+    const timer = window.setTimeout(() => refresh(true), uiConfig.monitoring.switchDebounceMs)
+    const interval = autoSync ? window.setInterval(() => refresh(false), uiConfig.monitoring.probeSyncMs) : undefined
     return () => { window.clearTimeout(timer); window.clearInterval(interval) }
-  }, [refreshFleetProbes, automatic, mode, windowVisible, frameStore, node?.id, node?.host, probeEnabled])
+  }, [refreshFleetProbes, automatic, mode, windowVisible, frameStore, node?.id, node?.host, probeEnabled,
+    probesRunning, probeBinding, probeRevision, frame.awaitingFirstSample])
 
   const syncStitchedHistory = useCallback((id: string, win: WindowId, request: "cacheOnly" | "sync") =>
     frameStore.history(id, win, "telemetry", request, plotWidthRef.current), [frameStore])
@@ -610,8 +618,11 @@ export default function OverviewView() {
     [constants.telemetryWindows],
   )
 
-  const nodePill = probeEnabled ? frame.pill ?? frame.cached?.probeSummary ?? null : null
-  const nodeCaps = nodePill?.caps ?? frame.cached?.agentCaps ?? null
+  const latestPill = useProbeSummary(frame, node?.id ?? "", probeBinding, probeRevision)
+  const nodePill = probeEnabled ? latestPill : undefined
+  const cachedCaps = frame.cached?.agentCaps
+  const nodeCaps = nodePill?.caps ?? (cachedCaps && cachedCaps.nodeId === node?.id &&
+    (!probeBinding || cachedCaps.bindingId === probeBinding) && cachedCaps.desiredRevision === probeRevision ? cachedCaps : null)
   const nodeNeedsV3 = probeEnabled && Boolean(node?.host) && nodeCaps != null && nodeCaps.status !== "ready"
 
   const liveMetrics = useMemo(() => (data ? metrics(data) : null), [data])
@@ -808,6 +819,7 @@ export default function OverviewView() {
         )}
       </div>
 
+      <RelayHealthPanel />
       {mode === "mesh" ? <WireGuardPanel /> : mode === "fleet" ? (
         <FleetOverview
           onOpenDeploy={openDeployModal}

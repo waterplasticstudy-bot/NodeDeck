@@ -77,7 +77,6 @@
   border-radius: var(--control-radius);
   background: var(--chart-tooltip-bg);
   box-shadow: var(--float-shadow);
-  backdrop-filter: blur(var(--capsule-blur)) saturate(var(--glass-saturate));
   z-index: 4;
 }
 .chart-tooltip time { display: block; margin-bottom: 5px; font-size: var(--fs-caption); color: var(--muted); }
@@ -357,7 +356,7 @@
 .fleet-live:is(:hover, :focus-visible) .fleet-peak { visibility: visible; transition-delay: var(--spark-hover); }
 .fleet-storage .glass-pill { font-size: 11px; }
 .waiting-chart { display: grid; place-items: center; height: var(--chart-height); position: relative; }
-.waiting-chart::before {
+.waiting-chart::after {
   content: ""; position: absolute; inset: 24px 16px 28px 36px;
   border-left: 1px solid var(--line); border-bottom: 1px solid var(--line);
   background: repeating-linear-gradient(to bottom, var(--chart-grid) 0 1px, transparent 1px 25%);

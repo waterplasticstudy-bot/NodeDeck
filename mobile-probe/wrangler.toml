@@ -1,0 +1,23 @@
+name = "nodedeck-mobile-probe"
+main = "src/worker.js"
+compatibility_date = "2026-12-23"
+workers_dev = false
+preview_urls = false
+
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nodedeck-mobile-probe"
+database_id = "REPLACE_AFTER_CREATION"
+migrations_dir = "migrations"
+
+[vars]
+STALE_AFTER_SECONDS = "300"
+RETENTION_DAYS = "7"
+
+# Set these with wrangler secret put, never in this file:
+# VIEWER_TOKEN

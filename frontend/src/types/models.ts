@@ -77,6 +77,7 @@ export interface AssetDetails {
   memoryMB?: number;
   diskGB?: number;
   ipv4?: string;
+  ipv6?: string;
   os?: string;
   connection?: string;
   billingLabel?: string;
@@ -233,6 +234,20 @@ export interface AppConfig {
   [key: string]: unknown;
 }
 
+export interface RelayGroup {
+  landingId: string
+  frontIds: string[]
+}
+
+export type RelayStatus =
+  | "ok" | "listening" | "serviceDown" | "listenerMissing" | "routeMismatch"
+  | "dnsMismatch" | "exitMismatch" | "probeFailed" | "domainFailed"
+  | "unverified" | "unreachable" | "timeout"
+export interface RelayHealth {
+  status: RelayStatus
+  checkedAt: number
+}
+
 export interface ManagedNode {
   assetDetails?: AssetDetails | null;
   id: string;
@@ -337,6 +352,7 @@ export interface ExportNodeCtx {
   wsPath: string;
   wsHost: string;
   clientIp: string;
+  publicIpv6?: string;
   dialerProxy: string;
   directLanding: boolean;
 }

@@ -142,8 +142,10 @@ pub struct EvaluatedNode {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NodePool {
     pub nodes: Vec<EvaluatedNode>,
+    pub relay_groups: Vec<nodedeck_core::service::relay_health::RelayGroup>,
     pub cost: CostSummary,
 }
 

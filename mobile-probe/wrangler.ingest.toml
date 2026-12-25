@@ -1,0 +1,16 @@
+name = "nodedeck-mobile-ingest"
+main = "src/ingest.js"
+compatibility_date = "2026-12-23"
+workers_dev = false
+preview_urls = false
+
+[[d1_databases]]
+binding = "DB"
+database_name = "nodedeck-mobile-probe"
+database_id = "REPLACE_AFTER_CREATION"
+migrations_dir = "migrations"
+
+[vars]
+RETENTION_DAYS = "7"
+
+# Configure separate ENTRY_A_INGEST_TOKEN, ENTRY_B_INGEST_TOKEN and EXIT_INGEST_TOKEN secrets.

@@ -12,7 +12,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
@@ -288,24 +288,67 @@ fn build_tls_inbound(
     Ok(result)
 }
 
-fn sanitize_singbox_json(val: &mut Value) {
-    match val {
-        Value::Object(map) => {
-            for (k, v) in map.iter_mut() {
-                if matches!(k.as_str(), "private_key" | "password" | "secret") && v.is_string() {
-                    *v = Value::String("***已脱敏隐藏***".to_string());
-                } else {
-                    sanitize_singbox_json(v);
-                }
+/// 与 Python 适配器保持同一份展示契约。未知扩展、嵌套对象和凭据均不进入预览。
+fn preview_fields(source: &Value, keys: &[&str]) -> Value {
+    let mut fields = serde_json::Map::new();
+    for &key in keys {
+        let Some(value) = source.get(key) else {
+            continue;
+        };
+        let valid = match key {
+            "ip_is_private" => value.is_boolean(),
+            "listen_port" => value.is_u64(),
+            "port" => value.is_u64() || value.as_array().is_some_and(|a| a.iter().all(Value::is_u64)),
+            "auth_user" | "domain_suffix" | "network" | "protocol" => {
+                value.is_string() || value.as_array().is_some_and(|a| a.iter().all(Value::is_string))
             }
+            _ => value.is_string(),
+        };
+        if valid {
+            fields.insert(key.to_string(), value.clone());
         }
-        Value::Array(arr) => {
-            for item in arr.iter_mut() {
-                sanitize_singbox_json(item);
-            }
-        }
-        _ => {}
     }
+    Value::Object(fields)
+}
+
+fn config_preview(config: &Value) -> Value {
+    let project_list = |source: &Value, keys: &[&str]| {
+        Value::Array(
+            source.as_array().into_iter().flatten()
+                .filter(|item| item.is_object())
+                .map(|item| preview_fields(item, keys))
+                .collect(),
+        )
+    };
+    let mut route = preview_fields(&config["route"], &["final"]);
+    route["rules"] = project_list(
+        &config["route"]["rules"],
+        &[
+            "action", "outbound", "protocol", "network", "port", "domain_suffix",
+            "ip_is_private", "strategy", "auth_user",
+        ],
+    );
+    json!({
+        "inbounds": project_list(&config["inbounds"], &["type", "tag", "listen_port"]),
+        "outbounds": project_list(&config["outbounds"], &["type", "tag"]),
+        "route": route,
+        "dns": preview_fields(&config["dns"], &["final", "strategy"]),
+        "log": preview_fields(&config["log"], &["level"]),
+    })
+}
+
+pub(super) fn parse_singbox_config(raw: &str) -> Result<Value, SshError> {
+    let config: Value = serde_json::from_str(raw).map_err(|error| {
+        SshError::new(
+            "JSON_ERR",
+            format!("解析 sing-box 配置失败（第 {} 行，第 {} 列）", error.line(), error.column()),
+            None,
+        )
+    })?;
+    if !config.is_object() {
+        return Err(SshError::new("JSON_ERR", "sing-box 配置根节点异常", None));
+    }
+    Ok(config)
 }
 
 pub(crate) fn extract_users_detail(raw_inb: &Value) -> Vec<Value> {
@@ -442,14 +485,14 @@ fn build_inbounds_view(parsed: &Value) -> Vec<Value> {
 
 fn assemble_config_response(
     node: &NatNodeConfig,
-    parsed: Value,
-    raw: String,
+    parsed: &Value,
     backups: Vec<String>,
     version: &str,
     config_path: &str,
     installed: bool,
 ) -> Value {
-    let inbounds_view = build_inbounds_view(&parsed);
+    // 分享与编辑仅使用结构化入站字段，预览不含用户或密钥。
+    let inbounds_view = build_inbounds_view(parsed);
     let clash_addr = parsed
         .get("experimental")
         .and_then(|e| e.get("clash_api"))
@@ -458,9 +501,8 @@ fn assemble_config_response(
         .unwrap_or("")
         .to_string();
 
-    let mut sanitized = parsed;
-    sanitize_singbox_json(&mut sanitized);
-    let pretty = serde_json::to_string_pretty(&sanitized).unwrap_or(raw);
+    let preview = config_preview(parsed);
+    let pretty = serde_json::to_string_pretty(&preview).unwrap_or_default();
 
     json!({
         "ok": true,
@@ -470,9 +512,10 @@ fn assemble_config_response(
         "host": node.public_ip,
         "publicKey": node.reality_public_key,
         "inbounds": inbounds_view,
-        "rules": sanitized.get("route").and_then(|r| r.get("rules")).cloned().unwrap_or_else(|| json!([])),
-        "dns": sanitized.get("dns").cloned().unwrap_or_else(|| json!({})),
-        "log": sanitized.get("log").cloned().unwrap_or_else(|| json!({})),
+        "outbounds": preview["outbounds"],
+        "rules": preview["route"]["rules"],
+        "dns": preview["dns"],
+        "log": preview["log"],
         "backups": backups,
         "clashApiEnabled": !clash_addr.is_empty(),
         "clashApiAddr": clash_addr,
@@ -502,8 +545,7 @@ fn parse_config_bundle(node: &NatNodeConfig, bundle: &str) -> Result<Value, SshE
         .map(|(a, b)| (a.trim(), b))
         .unwrap_or((config_bundle.trim(), ""));
 
-    let parsed: Value = serde_json::from_str(raw_cfg)
-        .map_err(|e| SshError::new("JSON_ERR", format!("解析 NAT sing-box 配置失败: {e}"), None))?;
+    let parsed = parse_singbox_config(raw_cfg)?;
 
     let backups: Vec<String> = raw_baks
         .lines()
@@ -514,8 +556,7 @@ fn parse_config_bundle(node: &NatNodeConfig, bundle: &str) -> Result<Value, SshE
 
     Ok(assemble_config_response(
         node,
-        parsed,
-        raw_cfg.to_string(),
+        &parsed,
         backups,
         version,
         config_path,
@@ -576,74 +617,6 @@ fn gen_hex_password() -> String {
     Uuid::new_v4().simple().to_string()[..24].to_string()
 }
 
-/// 安全同步 auth_user 审计规则（彻底移除 .expect()，兼容 route/rules 缺失或为 null 的畸形配置）
-pub(crate) fn sync_alpine_auth_rules(sc: &mut Value) -> Result<(), SshError> {
-    let clash_enabled = sc
-        .get("experimental")
-        .and_then(|e| e.get("clash_api"))
-        .and_then(|c| c.get("external_controller"))
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty());
-
-    let mut user_names: BTreeSet<String> = BTreeSet::new();
-    if let Some(inbs) = sc.get("inbounds").and_then(Value::as_array) {
-        for inb in inbs {
-            if let Some(users) = inb.get("users").and_then(Value::as_array) {
-                for u in users {
-                    if let Some(n) = u
-                        .get("name")
-                        .or_else(|| u.get("username"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                    {
-                        user_names.insert(n.to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    let root = sc
-        .as_object_mut()
-        .ok_or_else(|| SshError::new("JSON_ERR", "sing-box 配置根节点不是有效 JSON 对象", None))?;
-    if !root.get("route").is_some_and(Value::is_object) {
-        root.insert(
-            "route".to_string(),
-            json!({ "rules": [], "final": "direct" }),
-        );
-    }
-    let route = root
-        .get_mut("route")
-        .and_then(Value::as_object_mut)
-        .ok_or_else(|| SshError::new("JSON_ERR", "sing-box route 字段异常", None))?;
-    if !route.get("rules").is_some_and(Value::is_array) {
-        route.insert("rules".to_string(), json!([]));
-    }
-    let rules = route
-        .get_mut("rules")
-        .and_then(Value::as_array_mut)
-        .ok_or_else(|| SshError::new("JSON_ERR", "sing-box route.rules 字段异常", None))?;
-
-    rules.retain(|r| {
-        let Some(obj) = r.as_object() else {
-            return true;
-        };
-        !(obj.len() == 2
-            && obj.get("outbound").and_then(Value::as_str) == Some("direct")
-            && obj
-                .get("auth_user")
-                .and_then(Value::as_array)
-                .is_some_and(|a| a.len() == 1))
-    });
-
-    if clash_enabled {
-        for uname in user_names {
-            rules.push(json!({ "auth_user": [uname], "outbound": "direct" }));
-        }
-    }
-    Ok(())
-}
-
 /// 读写分两次 SSH 完成，提交时在远端锁内校验快照，避免覆盖其他客户端刚提交的配置。
 pub(crate) async fn read_for_update(
     node: &NatNodeConfig,
@@ -654,8 +627,7 @@ pub(crate) async fn read_for_update(
     let (digest, raw) = snapshot
         .split_once('\n')
         .ok_or_else(|| validation_error("缺少远端配置摘要"))?;
-    let config = serde_json::from_str(raw)
-        .map_err(|e| SshError::new("JSON_ERR", format!("解析 sing-box 配置失败: {e}"), None))?;
+    let config = parse_singbox_config(raw)?;
     Ok((config, digest.to_owned()))
 }
 
@@ -676,6 +648,9 @@ fn transaction_script(
     ports: &[(u16, &str)],
 ) -> Result<String, SshError> {
     validate_cert_path(config_path)?;
+    if !sc.is_object() {
+        return Err(validation_error("sing-box 配置根节点异常"));
+    }
     if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(validation_error("远端配置摘要无效"));
     }
@@ -706,38 +681,53 @@ restart_service() {
 }
 cleanup() {
   status=$?
-  trap - EXIT HUP INT TERM
+  trap - EXIT
+  trap '' HUP INT TERM
   set +e
+  restored=1
   if [ "$COMMITTED" = 0 ]; then
-    if [ -s "$TX/ufw.added" ] && protect_ssh; then
-      while IFS= read -r rule; do
-        if ! printf '%s\n' "$SSH_PORTS" | grep -qx "${rule%/*}"; then
-          ufw delete allow "$rule" >/dev/null
-        fi
-      done < "$TX/ufw.added"
+    status=1
+    if [ -s "$TX/ufw.added" ]; then
+      if protect_ssh; then
+        while IFS= read -r rule; do
+          if ! printf '%s\n' "$SSH_PORTS" | grep -qx "${rule%/*}"; then
+            ufw delete allow "$rule" >/dev/null || restored=0
+          fi
+        done < "$TX/ufw.added"
+      else restored=0; fi
     fi
-    if [ "$CONFIG_REPLACED" = 1 ]; then cp -p "$BAK" "$TX/config.restore" && mv -f "$TX/config.restore" "$SB_CFG"; fi
+    if [ "$CONFIG_REPLACED" = 1 ]; then
+      cp -p "$BAK" "$TX/config.restore" && mv -f "$TX/config.restore" "$SB_CFG" || restored=0
+    fi
     idx=1
     while [ "$idx" -le "$CERT_COUNT" ]; do
-      cert_path=$(cat "$TX/cert.$idx.path")
+      cert_path=$(cat "$TX/cert.$idx.path") || { restored=0; break; }
       if [ -f "$TX/cert.$idx.old" ]; then
-        restore_cert=$(mktemp "${cert_path}.restore.XXXXXX")
-        cp -p "$TX/cert.$idx.old" "$restore_cert" && mv -f "$restore_cert" "$cert_path"
-      else rm -f "$cert_path"; fi
+        restore_cert=$(mktemp "${cert_path}.restore.XXXXXX") &&
+          cp -p "$TX/cert.$idx.old" "$restore_cert" && mv -f "$restore_cert" "$cert_path" || restored=0
+      else rm -f "$cert_path" || restored=0; fi
       idx=$((idx + 1))
     done
-    if [ "$CONFIG_REPLACED" = 1 ]; then restart_service >/dev/null 2>&1 || true; fi
+    if [ "$CONFIG_REPLACED" = 1 ]; then restart_service >/dev/null 2>&1 || restored=0; fi
   fi
-  rm -rf "$TX"
+  if [ "$restored" = 1 ]; then
+    rm -rf "$TX"
+  else
+    printf '自动回滚未完全成功，请检查服务和备份，已保留恢复目录 %s\n' "$TX" >&2
+  fi
   if [ -n "${CERT_TMP:-}" ]; then rm -f "$CERT_TMP"; fi
   rmdir "$LOCK"
   exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-current=$(sha256sum "$SB_CFG")
-[ "${current%% *}" = "$BASELINE" ] || { echo '配置刚被其他会话修改，请刷新后重试' >&2; exit 1; }
+check_baseline() {
+  current=$(sha256sum "$SB_CFG")
+  [ "${current%% *}" = "$BASELINE" ] || { echo '配置刚被其他会话修改，请刷新后重试' >&2; exit 1; }
+}
+check_baseline
 BAK="$SB_CFG.bak.$(date +%Y%m%d_%H%M%S)_$$"
+[ ! -e "$BAK" ] && [ ! -L "$BAK" ] || { echo '备份文件已存在，请重试' >&2; exit 1; }
 cp -p "$SB_CFG" "$BAK"
 SB_BIN=$(command -v sing-box || true)
 if [ -z "$SB_BIN" ] && [ -x /usr/local/bin/sing-box ]; then SB_BIN=/usr/local/bin/sing-box; fi
@@ -803,9 +793,9 @@ allow_service() {
     script.push_str(&format!("base64 -d > \"$TX/config.new\" <<'NODEDECK_CONFIG'\n{encoded}\nNODEDECK_CONFIG\nchmod 600 \"$TX/config.new\"\n"));
     script.push_str(
         r#"
-if [ -f "$SB_DIR/relay.json" ]; then
-  "$SB_BIN" check -c "$TX/config.new" -c "$SB_DIR/relay.json"
-else "$SB_BIN" check -c "$TX/config.new"; fi
+set -- check -c "$TX/config.new"
+if [ -f "$SB_DIR/relay.json" ]; then set -- "$@" -c "$SB_DIR/relay.json"; fi
+"$SB_BIN" "$@" >/dev/null 2>&1 || { echo 'sing-box 配置校验失败，未替换现有配置' >&2; exit 1; }
 "#,
     );
     if !ports.is_empty() {
@@ -828,9 +818,10 @@ else "$SB_BIN" check -c "$TX/config.new"; fi
     script.push_str(
         r#"
 chown "$OWNER" "$TX/config.new"
-mv -f "$TX/config.new" "$SB_CFG"
+check_baseline
 CONFIG_REPLACED=1
-restart_service || { echo '服务重载失败，正在回滚配置与证书' >&2; exit 1; }
+mv -f "$TX/config.new" "$SB_CFG" || { CONFIG_REPLACED=0; exit 1; }
+restart_service >/dev/null 2>&1 || { echo '服务重载失败，正在回滚配置与证书' >&2; exit 1; }
 COMMITTED=1
 count=0
 for backup in $(ls -1r "$SB_CFG".bak.* 2>/dev/null); do
@@ -1131,6 +1122,47 @@ pub async fn mutate_alpine_inbound(
     let _guard = lock.lock().await;
 
     let (mut sc, digest) = read_for_update(node, fallback_key_path).await?;
+    let (msg, derived_pub_key) =
+        edit_inbounds(&mut sc, node, fallback_key_path, req).await?;
+    let ports: Vec<(u16, &str)> =
+        if matches!(req.op.as_str(), "add" | "edit") && req.skip_ufw != Some(true) {
+            sc["inbounds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|inb| inb["tag"].as_str() == req.tag.as_deref().or(req.orig_tag.as_deref()))
+                .filter_map(|inb| {
+                    Some((
+                        u16::try_from(inb["listen_port"].as_u64()?).ok()?,
+                        inb["type"].as_str()?,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let apply_out =
+        apply_alpine_transaction(node, fallback_key_path, &sc, &digest, Some(req), &ports).await?;
+
+    Ok((
+        json!({
+            "ok": true,
+            "message": msg,
+            "backup": apply_out,
+            "realityPublicKey": derived_pub_key,
+            "publicKey": derived_pub_key
+        }),
+        derived_pub_key,
+    ))
+}
+
+/// 成员与入站变更只编辑 inbounds。已有 auth_user 规则无法区分来源，须原样保留。
+async fn edit_inbounds(
+    sc: &mut Value,
+    node: &NatNodeConfig,
+    fallback_key_path: &str,
+    req: &InboundMutateInput,
+) -> Result<(String, Option<String>), SshError> {
 
     let tag_re =
         INBOUND_TAG_RE.get_or_init(|| Regex::new(INBOUND_TAG_PATTERN).expect("valid tag regex"));
@@ -1610,42 +1642,106 @@ pub async fn mutate_alpine_inbound(
         _ => return Err(SshError::new("VALIDATION_ERROR", "未知的节点操作", None)),
     }
 
-    sync_alpine_auth_rules(&mut sc)?;
-    let ports: Vec<(u16, &str)> =
-        if matches!(req.op.as_str(), "add" | "edit") && req.skip_ufw != Some(true) {
-            sc["inbounds"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|inb| inb["tag"].as_str() == req.tag.as_deref().or(req.orig_tag.as_deref()))
-                .filter_map(|inb| {
-                    Some((
-                        u16::try_from(inb["listen_port"].as_u64()?).ok()?,
-                        inb["type"].as_str()?,
-                    ))
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-    let apply_out =
-        apply_alpine_transaction(node, fallback_key_path, &sc, &digest, Some(req), &ports).await?;
-
-    Ok((
-        json!({
-            "ok": true,
-            "message": msg,
-            "backup": apply_out,
-            "realityPublicKey": derived_pub_key,
-            "publicKey": derived_pub_key
-        }),
-        derived_pub_key,
-    ))
+    Ok((msg, derived_pub_key))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn inbound_and_member_changes_never_rewrite_routing() {
+        let node = NatNodeConfig::default();
+        let custom = json!({
+            "final": "egress",
+            "rules": [
+                {"auth_user":["manual"], "outbound":"direct"},
+                {"auth_user":["member"], "outbound":"egress", "future_option":true},
+                {"type":"logical", "rules":[{"future_condition":{"value":7}}]}
+            ],
+            "future_default": {"mode": 3}
+        });
+        for route in [None, Some(Value::Null), Some(custom), Some(json!({"rules":"future"}))] {
+            let mut sc = json!({
+                "inbounds":[{"type":"socks", "tag":"entry", "listen_port":8443,
+                             "users":[{"username":"member", "password":"fixture"}]}],
+                "outbounds":[{"tag":"egress", "type":"socks", "future_field":[1,2]}],
+                "experimental":{"clash_api":{"external_controller":"127.0.0.1:9090"}}
+            });
+            if let Some(route) = &route {
+                sc["route"] = route.clone();
+            }
+            let original = sc.clone();
+            for edit in [
+                json!({"op":"upsert_user","tag":"entry","username":"new"}),
+                json!({"op":"upsert_user","tag":"entry","origName":"new","username":"renamed"}),
+                json!({"op":"delete_user","tag":"entry","username":"renamed"}),
+                json!({"op":"add","tag":"other","proto":"socks","port":9443}),
+                json!({"op":"edit","origTag":"other","tag":"updated","port":10443}),
+                json!({"op":"delete","tag":"updated"}),
+            ] {
+                let req = serde_json::from_value(edit).unwrap();
+                edit_inbounds(&mut sc, &node, "", &req).await.unwrap();
+                assert_eq!(sc.get("route"), route.as_ref());
+                assert_eq!(sc["outbounds"], original["outbounds"]);
+            }
+            assert_eq!(sc, original);
+        }
+    }
+
+    #[test]
+    fn config_preview_only_shows_typed_fields_and_keeps_inbound_exports_separate() {
+        let config = json!({
+            "inbounds":[{
+                "type":"vless", "tag":"entry", "listen_port":8443,
+                "users":[{"name":"member","uuid":"fixture-inbound-uuid"}],
+                "tls":{"reality":{"short_id":["fixture-sid"],"private_key":"hidden-private"}}
+            }],
+            "outbounds":[
+                {"type":"vless","tag":"egress","server":"hidden-server","uuid":"hidden-uuid",
+                 "password":"hidden-password","headers":{"Authorization":"hidden-bearer"},
+                 "tls":{"key":["hidden-pem"]}, "future_token":"hidden-token"},
+                {"type":"wireguard","tag":{"unexpected":"hidden-object"},"peers":[{"pre_shared_key":"hidden-psk"}]}
+            ],
+            "route":{"final":"egress","rules":[
+                {"auth_user":["member"],"outbound":"egress","future_option":"hidden-rule"},
+                {"action":"reject","network":"udp","port":[443],"ip_is_private":true},
+                {"protocol":["tcp",{"key":"hidden-nested"}],"port":["hidden-port"]}
+            ]},
+            "dns":{"final":"resolver","strategy":"prefer_ipv4","servers":[{"address":"https://example.com/hidden-url"}]},
+            "log":{"level":"warn","output":"hidden-path"},
+            "experimental":{"clash_api":{"external_controller":"127.0.0.1:9090","secret":"hidden-secret"}},
+            "future_extension":{"api_key":"hidden-extension"}
+        });
+        let bundle = format!("{config}\n===NODEDECK_BACKUPS===\n\n===NODEDECK_META===\nversion\n/etc/sing-box/config.json\ntrue\n");
+        let response = parse_config_bundle(&NatNodeConfig::default(), &bundle).unwrap();
+        let raw = response["rawJson"].as_str().unwrap();
+        let preview: Value = serde_json::from_str(raw).unwrap();
+        assert!(!response.to_string().contains("hidden-"));
+        assert!(!raw.contains("fixture-"));
+        assert_eq!(response["inbounds"][0]["usersDetail"][0]["uuid"], "fixture-inbound-uuid");
+        assert_eq!(response["inbounds"][0]["shortId"], "fixture-sid");
+        assert_eq!(preview["inbounds"], json!([{"tag":"entry","type":"vless","listen_port":8443}]));
+        assert_eq!(preview["route"]["final"], "egress");
+        assert_eq!(preview["route"]["rules"], response["rules"]);
+        assert_eq!(response["rules"][0], json!({"auth_user":["member"],"outbound":"egress"}));
+        assert_eq!(response["rules"][1], config["route"]["rules"][1]);
+        assert_eq!(response["rules"][2], json!({}));
+        assert_eq!(preview["outbounds"], response["outbounds"]);
+        assert_eq!(response["outbounds"], json!([{"type":"vless","tag":"egress"},{"type":"wireguard"}]));
+        assert_eq!(response["dns"], json!({"strategy":"prefer_ipv4","final":"resolver"}));
+        assert_eq!(response["log"], json!({"level":"warn"}));
+    }
+
+    #[test]
+    fn malformed_config_is_rejected_without_echoing_input() {
+        for raw in [r#"{"password":"hidden-value""#, r#"["hidden-value"]"#, "null"] {
+            let bundle = format!("{raw}\n===NODEDECK_BACKUPS===\n\n===NODEDECK_META===\nversion\n/etc/sing-box/config.json\ntrue\n");
+            let error = parse_config_bundle(&NatNodeConfig::default(), &bundle).unwrap_err();
+            assert_eq!(error.code, "JSON_ERR");
+            assert!(!format!("{error:?}").contains("hidden-value"));
+        }
+    }
 
     #[test]
     fn extract_users_detail_composes_ss2022_eih_and_keeps_legacy() {
@@ -1793,6 +1889,119 @@ mod tests {
         assert!(!script.contains(req.key_pem.as_deref().unwrap()));
     }
 
+    fn posix_shell() -> std::path::PathBuf {
+        #[cfg(target_os = "windows")]
+        let shell = {
+            let output = std::process::Command::new("git")
+                .arg("--exec-path")
+                .output()
+                .unwrap();
+            let exec_path =
+                std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
+            exec_path.ancestors().nth(3).unwrap().join("usr/bin/sh.exe")
+        };
+        #[cfg(not(target_os = "windows"))]
+        let shell = std::path::PathBuf::from("sh");
+        shell
+    }
+
+    #[test]
+    fn posix_configuration_check_hides_both_output_streams() {
+        let agent = include_str!("../../assets/remote_agent_alpine.sh");
+        let check = agent.split_once("check_sb_cfg() {").unwrap().1.split_once("\n}").unwrap().0;
+        let script = format!(
+            r#"set -eu
+PATH=/usr/bin:$PATH
+SB_CFG=/fixture/config.json
+find_sb_bin() {{ echo check_fixture; }}
+check_fixture() {{
+  echo hidden-output
+  echo hidden-error >&2
+  return 1
+}}
+check_sb_cfg() {{{check}
+}}
+check_sb_cfg "$SB_CFG"
+"#
+        );
+        let result = std::process::Command::new(posix_shell()).arg("-c").arg(script).output().unwrap();
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert_eq!(String::from_utf8_lossy(&result.stderr).trim(), "ERROR: sing-box 配置校验失败");
+    }
+
+    #[test]
+    fn posix_transaction_rechecks_snapshot_and_reports_rollback_failures() {
+        let original = r#"{"state":"original"}"#;
+        let digest = nodedeck_domain::probe_policy::sha256_hex(original.as_bytes());
+        let candidate = json!({"state":"candidate"});
+        let script = transaction_script("/fixture/config.json", &candidate, &digest, None, &[])
+            .unwrap()
+            .replace("SB_CFG='/fixture/config.json'", "SB_CFG=\"$PWD/config.json\"\n[ -f \"$SB_CFG\" ] || exit 91")
+            .replace("SB_BIN=$(command -v sing-box || true)", "SB_BIN=check_fixture");
+        // 只在独立临时目录中执行生成的事务脚本，核心校验和服务管理均为本地替身。
+        let fixture = r#"set -eu
+PATH=/usr/bin:$PATH
+id() { echo 0; }
+chown() { :; }
+check_fixture() {
+  echo hidden-validation-output
+  echo hidden-validation-error >&2
+  [ "$#" = 5 ] && [ "$1" = check ] && [ "$2" = -c ] && [ "$4" = -c ] &&
+    grep -q candidate "$3" && [ "$5" = "$PWD/relay.json" ] || return 1
+  case "$MODE" in
+    invalid) return 1 ;;
+    concurrent) printf '{"state":"concurrent"}' > "$SB_CFG" ;;
+  esac
+}
+systemctl() {
+  echo hidden-service-output
+  echo hidden-service-error >&2
+  [ "$1" = reload-or-restart ] || return 0
+  echo reload >> reloads
+  if [ "$MODE" = broken ]; then return 1; fi
+  if [ "$MODE" = rollback ]; then grep -q original "$SB_CFG"; fi
+}
+"#;
+        let shell = posix_shell();
+        for (mode, expected, reloads, message) in [
+            ("success", "candidate", 1, ""),
+            ("invalid", "original", 0, "配置校验失败"),
+            ("concurrent", "concurrent", 0, "配置刚被其他会话修改"),
+            ("rollback", "original", 2, "正在回滚配置"),
+            ("broken", "original", 2, "自动回滚未完全成功"),
+        ] {
+            let dir = std::env::temp_dir().join(format!("nodedeck-transaction-{}", Uuid::new_v4()));
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("config.json"), original).unwrap();
+            std::fs::write(dir.join("relay.json"), "{}").unwrap();
+            let output = std::process::Command::new(&shell)
+                .current_dir(&dir)
+                .env("MODE", mode)
+                .arg("-c")
+                .arg(format!("{fixture}\n{script}"))
+                .output()
+                .unwrap();
+            let actual = std::fs::read_to_string(dir.join("config.json")).unwrap();
+            let restarts = std::fs::read_to_string(dir.join("reloads")).unwrap_or_default();
+            let lock = dir.join("config.json.nodedeck-lock").exists();
+            let recovery = std::fs::read_dir(&dir).unwrap().flatten()
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(".nodedeck."));
+            assert_eq!(dir.canonicalize().unwrap().parent(), Some(std::env::temp_dir().canonicalize().unwrap().as_path()));
+            std::fs::remove_dir_all(&dir).unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.success(), mode == "success", "{mode}: {stderr}");
+            assert_eq!(serde_json::from_str::<Value>(&actual).unwrap()["state"], expected, "{mode}: {stderr}");
+            assert_eq!(restarts.lines().count(), reloads, "{mode}: {stderr}");
+            assert!(stderr.contains(message), "{mode}: {stderr}");
+            assert!(!stdout.contains("hidden-") && !stderr.contains("hidden-"));
+            assert_eq!(stdout.starts_with("BACKUP=config.json.bak."), mode == "success");
+            assert!(!lock);
+            assert_eq!(recovery, mode == "broken");
+        }
+    }
+
     #[test]
     fn actual_posix_ufw_guard_blocks_without_ssh_ports() {
         let script = transaction_script(
@@ -1811,18 +2020,7 @@ mod tests {
             .next()
             .unwrap();
         let test_script = format!("set -eu\nPATH=/usr/bin:$PATH\nSSH_CONNECTION=''\nsshd() {{ return 1; }}\nss() {{ return 1; }}\nufw() {{ echo UNEXPECTED_UFW >&2; exit 99; }}\n{guard}\nprotect_ssh\n");
-        #[cfg(target_os = "windows")]
-        let shell = {
-            let output = std::process::Command::new("git")
-                .arg("--exec-path")
-                .output()
-                .unwrap();
-            let exec_path =
-                std::path::PathBuf::from(String::from_utf8(output.stdout).unwrap().trim());
-            exec_path.ancestors().nth(3).unwrap().join("usr/bin/sh.exe")
-        };
-        #[cfg(not(target_os = "windows"))]
-        let shell = std::path::PathBuf::from("sh");
+        let shell = posix_shell();
         let output = std::process::Command::new(&shell)
             .arg("-c")
             .arg(test_script)

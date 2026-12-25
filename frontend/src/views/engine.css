@@ -1,7 +1,7 @@
 .engine-view { min-width: 0; }
 .engine-hero { display: flex; align-items: center; justify-content: space-between; gap: var(--gap); }
 .engine-identity { display: flex; align-items: center; gap: var(--gap); min-width: 0; }
-.engine-orb { display: grid; place-items: center; flex-shrink: 0; width: 62px; height: 62px; color: var(--accent); border-radius: var(--radius); background: var(--accent-soft); box-shadow: inset 0 1px 0 var(--lip); }
+.engine-orb { display: grid; place-items: center; flex-shrink: 0; width: 62px; height: 62px; color: var(--accent); border-radius: var(--radius); background: var(--accent-soft); box-shadow: var(--inset-shadow); }
 .engine-title { min-width: 0; gap: 7px; }
 .engine-title h2 { font-size: 26px; }
 .engine-title p, .engine-protection p, .engine-service p, .engine-rule p { margin: 0; }
