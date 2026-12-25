@@ -19,7 +19,10 @@ use crate::config_store::{
 use crate::dns_check::{self, DnsVerifyReport};
 use crate::mihomo::MihomoClient;
 use crate::probe_service::{DeployProgressCallback, ProbeService};
-use crate::provision::{self, InstallReport, InstallSingboxRequest, PreflightReport};
+use crate::provision::{
+    self, InstallReport, InstallSingboxRequest, PreflightReport, ServerTuningApplyRequest,
+    ServerTuningApplyResult, ServerTuningInspection,
+};
 use crate::ssh_client::{
     launch_ssh_key_wizard, probe_ssh_target_quick_fill, PersistentSshClient, SshTarget,
 };
@@ -40,9 +43,10 @@ use nodedeck_domain::constants::{
     DEFAULT_VPS_SINGBOX_CONFIG, HOP_PROBE_SAMPLE_COUNT, HOP_PROBE_TIMEOUT_MS,
     INBOUND_APPLY_TIMEOUT_MS, MAIN_VPS_NODE_ID, MEMBER_NAME_PATTERN,
     MEMBER_SHARING_MAX_TRUSTED_CIDRS, NODE_SCAN_CONCURRENCY, REMOTE_HISTORY_ALLOWED_HOURS,
-    REMOTE_HISTORY_ALLOWED_RETENTION_DAYS, SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS,
-    MONITOR_CONCURRENCY, ORPHAN_RECHECK_SECS, TELEMETRY_LOCAL_MAX_SAMPLES,
-    TELEMETRY_MAX_RATE_DELTA_SEC, TELEMETRY_MIN_RATE_DELTA_SEC,
+    REMOTE_HISTORY_ALLOWED_RETENTION_DAYS, SERVER_TUNING_ROLES, SERVER_TUNING_RPC_TIMEOUT_MS,
+    SSH_DEFAULT_CALL_TIMEOUT_MS, SSH_MUTATE_CALL_TIMEOUT_MS, MONITOR_CONCURRENCY,
+    ORPHAN_RECHECK_SECS, TELEMETRY_LOCAL_MAX_SAMPLES, TELEMETRY_MAX_RATE_DELTA_SEC,
+    TELEMETRY_MIN_RATE_DELTA_SEC,
 };
 use nodedeck_domain::model::{
     AppConfig, Carrier, CoreError, CycleTrafficSyncInput, CycleTrafficSyncResult, ExportPresetConfig,
@@ -77,6 +81,41 @@ fn ensure_antichina_supported(cfg: &AppConfig, node_id: &str) -> Result<(), Core
         return Err(antichina_unsupported_error());
     }
     Ok(())
+}
+
+fn server_tuning_unsupported_error() -> CoreError {
+    CoreError::new(
+        "UNSUPPORTED_OPERATION",
+        "仅支持独立 systemd Python VPS 节点应用服务端性能基线；纯网关、只监测及 Alpine 节点保持零侵入",
+        None,
+    )
+}
+
+pub(crate) fn resolve_server_tuning_role(
+    cfg: &AppConfig,
+    node_id: &str,
+    override_role: Option<&str>,
+) -> Result<String, CoreError> {
+    let pool = nodedeck_domain::node_pool::normalize_node_pool(cfg);
+    let node = pool
+        .iter()
+        .find(|n| n.id == node_id)
+        .ok_or_else(|| CoreError::validation("未找到目标节点"))?;
+    if node.node_role != "vps" || nodedeck_domain::node_pool::is_monitor_only(node) {
+        return Err(server_tuning_unsupported_error());
+    }
+    if let Some(raw) = override_role.map(str::trim).filter(|s| !s.is_empty()) {
+        let lower = raw.to_ascii_lowercase();
+        if !SERVER_TUNING_ROLES.contains(&lower.as_str()) {
+            return Err(CoreError::validation("不支持的服务端基线角色类型"));
+        }
+        return Ok(lower);
+    }
+    Ok(match node.topology_role.as_str() {
+        "front" => "front".into(),
+        "landing" => "landing".into(),
+        _ => "standalone".into(),
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -991,6 +1030,62 @@ impl NodeDeckCore {
         }
     }
 
+    pub async fn inspect_server_tuning_node(
+        &self,
+        node_id: &str,
+        role: Option<String>,
+    ) -> Result<ServerTuningInspection, CoreError> {
+        let cfg = load_config_async().await;
+        let resolved_role = resolve_server_tuning_role(&cfg, node_id, role.as_deref())?;
+        let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
+        let value = match self
+            .ssh
+            .call_target(
+                &target,
+                "server_tuning_inspect",
+                json!({ "role": resolved_role }),
+                SERVER_TUNING_RPC_TIMEOUT_MS,
+            )
+            .await
+        {
+            Ok((value, _)) => value,
+            Err(error) if error.code == "NO_PYTHON3" => return Err(server_tuning_unsupported_error()),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_value(value)
+            .map_err(|e| CoreError::validation(format!("服务端基线体检响应无效：{e}")))
+    }
+
+    pub async fn apply_server_tuning_node(
+        &self,
+        node_id: &str,
+        req: ServerTuningApplyRequest,
+    ) -> Result<ServerTuningApplyResult, CoreError> {
+        let cfg = load_config_async().await;
+        let resolved_role = resolve_server_tuning_role(&cfg, node_id, req.role.as_deref())?;
+        let (target, ..) = Self::resolve_vps_target(&cfg, node_id)?;
+        let value = match self
+            .ssh
+            .call_target(
+                &target,
+                "server_tuning_apply",
+                json!({
+                    "role": resolved_role,
+                    "enableIpv6PrivacyToken": req.enable_ipv6_privacy_token,
+                    "disableLinkLocalIpv6": req.disable_link_local_ipv6,
+                }),
+                SERVER_TUNING_RPC_TIMEOUT_MS,
+            )
+            .await
+        {
+            Ok((value, _)) => value,
+            Err(error) if error.code == "NO_PYTHON3" => return Err(server_tuning_unsupported_error()),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_value(value)
+            .map_err(|e| CoreError::validation(format!("服务端基线应用响应无效：{e}")))
+    }
+
     pub async fn run_service_action(&self, node_id: &str, action: &str) -> Result<Value, CoreError> {
         let cfg = load_config_async().await;
         if node_id != MAIN_VPS_NODE_ID && cfg.nat_nodes.iter().any(|n| n.id == node_id && n.node_role != "vps") {
@@ -1774,6 +1869,49 @@ mod node_scan_tests {
         assert!(ensure_antichina_supported(&cfg, MAIN_VPS_NODE_ID).is_ok());
         cfg.nat_nodes[0].node_role = "vps".into();
         assert!(ensure_antichina_supported(&cfg, "nat-demo").is_ok());
+    }
+
+    #[test]
+    fn server_tuning_role_guard_blocks_nat_and_monitor_only_nodes() {
+        let mut cfg = AppConfig {
+            host: "192.0.2.1".into(),
+            topology_role: "front".into(),
+            ..Default::default()
+        };
+        assert_eq!(resolve_server_tuning_role(&cfg, MAIN_VPS_NODE_ID, None).unwrap(), "front");
+        assert_eq!(
+            resolve_server_tuning_role(&cfg, MAIN_VPS_NODE_ID, Some("landing")).unwrap(),
+            "landing"
+        );
+        assert!(resolve_server_tuning_role(&cfg, MAIN_VPS_NODE_ID, Some("invalid")).is_err());
+
+        let mut nat = NatNodeConfig {
+            id: "nat-1".into(),
+            node_role: "nat".into(),
+            topology_role: "landing".into(),
+            ..Default::default()
+        };
+        let mut monitor = NatNodeConfig {
+            id: "wg-only".into(),
+            node_role: "vps".into(),
+            topology_role: "front".into(),
+            ..Default::default()
+        };
+        monitor.engine_profile.engine_hint = "monitor_only".into();
+        cfg.nat_nodes.push(nat.clone());
+        cfg.nat_nodes.push(monitor);
+        assert_eq!(
+            resolve_server_tuning_role(&cfg, "nat-1", None).unwrap_err().code,
+            "UNSUPPORTED_OPERATION"
+        );
+        assert_eq!(
+            resolve_server_tuning_role(&cfg, "wg-only", None).unwrap_err().code,
+            "UNSUPPORTED_OPERATION"
+        );
+        nat.id = "exit-vps".into();
+        nat.node_role = "vps".into();
+        cfg.nat_nodes.push(nat);
+        assert_eq!(resolve_server_tuning_role(&cfg, "exit-vps", None).unwrap(), "landing");
     }
 
     #[test]

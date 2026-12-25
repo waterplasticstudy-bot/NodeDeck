@@ -7,7 +7,10 @@ use crate::{
 use nodedeck_core::{
     alpine::InboundMutateInput,
     dns_check::DnsVerifyReport,
-    provision::{InstallReport, InstallSingboxRequest, PreflightReport},
+    provision::{
+        InstallReport, InstallSingboxRequest, PreflightReport, ServerTuningApplyRequest,
+        ServerTuningApplyResult, ServerTuningInspection,
+    },
     service::{
         relay_health::{relay_groups, RelayHealth},
         LocalLinkLatency, NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult,
@@ -552,6 +555,24 @@ async fn toggle_antichina(
     enable: bool,
 ) -> IpcResult<Protection> {
     decode(dispatch!(state, toggle_antichina(&node_id, enable))?)
+}
+
+#[tauri::command]
+async fn inspect_server_tuning(
+    state: Desktop<'_>,
+    node_id: String,
+    role: Option<String>,
+) -> IpcResult<ServerTuningInspection> {
+    dispatch!(state, inspect_server_tuning_node(&node_id, role))
+}
+
+#[tauri::command]
+async fn apply_server_tuning(
+    state: Desktop<'_>,
+    node_id: String,
+    request: ServerTuningApplyRequest,
+) -> IpcResult<ServerTuningApplyResult> {
+    dispatch!(state, apply_server_tuning_node(&node_id, request))
 }
 
 #[tauri::command]
@@ -1160,6 +1181,8 @@ pub fn handler<R: Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + 
         mutate_inbound,
         service_action,
         toggle_antichina,
+        inspect_server_tuning,
+        apply_server_tuning,
         scan_all_nodes_users,
         mutate_user,
         configure_audit,

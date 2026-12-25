@@ -1,13 +1,15 @@
 use super::*;
 use crate::constants::{
-    EXPORT_DIRECT_PAIR_INTERVAL_SEC, EXPORT_DIRECT_PAIR_TIMEOUT_MS,
+    DOMAIN_NAME_PATTERN, EXPORT_DIRECT_PAIR_INTERVAL_SEC, EXPORT_DIRECT_PAIR_TIMEOUT_MS,
     EXPORT_DIRECT_PAIR_TOLERANCE_MS, EXPORT_DUAL_STACK_CN_IM_DOMAINS, EXPORT_DUAL_STACK_DNS_HIJACK,
     EXPORT_DUAL_STACK_ENTRIES, EXPORT_DUAL_STACK_EXTRA_STUN_DOMAINS,
     EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS, EXPORT_DUAL_STACK_PRIVATE_CIDRS4,
     EXPORT_DUAL_STACK_PRIVATE_CIDRS6, EXPORT_DUAL_STACK_TUN_INET6_ADDRESS,
-    EXPORT_DUAL_STACK_TUN_MARKER, EXPORT_FAKE_IP_RANGE6, GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
+    EXPORT_DUAL_STACK_TUN_MARKER, EXPORT_FAKE_IP_RANGE6, GROUP_DUAL_STACK_MEDIA,
+    GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
 };
 use crate::probe_policy::is_globally_routable_ip;
+use std::sync::OnceLock;
 
 /// 将单节点上下文构建为标准 Mihomo Proxy 对象（唯一真源）
 pub fn build_proxy_object(ctx: &ExportNodeCtx, display_name: &str, dialer: Option<&str>) -> Value {
@@ -1054,11 +1056,40 @@ pub fn build_all_platform_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> 
     out
 }
 
+pub(super) enum DualStackAddr {
+    Ip(IpAddr),
+    DdnsDomain(String),
+}
+
+/// 校验双栈实验第三入口可选 DDNS 域名：须符合合法公网域名格式，拒绝本地保留后缀与裸 IP。
+pub(super) fn parse_dual_stack_ddns_domain(raw: &str) -> Option<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let trimmed = raw.trim().trim_end_matches('.');
+    if trimmed.is_empty()
+        || trimmed.len() > 253
+        || trimmed.parse::<IpAddr>().is_ok()
+        || !RE
+            .get_or_init(|| Regex::new(DOMAIN_NAME_PATTERN).expect("domain regex"))
+            .is_match(trimmed)
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let tld = lower.rsplit('.').next().unwrap_or_default();
+    if matches!(
+        tld,
+        "local" | "localhost" | "lan" | "arpa" | "internal" | "invalid"
+    ) {
+        return None;
+    }
+    Some(lower)
+}
+
 /// 只接受一对直连 IPv4，防止把前置或额外选中的节点当作第三条出口。
 pub(super) fn dual_stack_entries<'a>(
     ctxs: &'a [ExportNodeCtx],
     opts: &ExportOptions,
-) -> Result<Vec<(&'a ExportNodeCtx, IpAddr)>, &'static str> {
+) -> Result<Vec<(&'a ExportNodeCtx, DualStackAddr)>, &'static str> {
     let [main, backup] = ctxs else {
         return Err("双栈 TUN 实验需要且仅需要主、备两个 IPv4 入口");
     };
@@ -1086,12 +1117,18 @@ pub(super) fn dual_stack_entries<'a>(
     {
         return Err("请为主、备入口选择两台不同的公网 IPv4 主机");
     }
-    let mut entries = vec![(main, IpAddr::V4(a)), (backup, IpAddr::V4(b))];
-    if let Ok(address) = main.public_ipv6.trim().parse::<std::net::Ipv6Addr>() {
+    let mut entries = vec![
+        (main, DualStackAddr::Ip(IpAddr::V4(a))),
+        (backup, DualStackAddr::Ip(IpAddr::V4(b))),
+    ];
+    let raw_v6 = main.public_ipv6.trim();
+    if let Ok(address) = raw_v6.parse::<std::net::Ipv6Addr>() {
         let ip = IpAddr::V6(address);
         if is_globally_routable_ip(ip, synthetic) {
-            entries.push((main, ip));
+            entries.push((main, DualStackAddr::Ip(ip)));
         }
+    } else if let Some(domain) = parse_dual_stack_ddns_domain(raw_v6) {
+        entries.push((main, DualStackAddr::DdnsDomain(domain)));
     }
     Ok(entries)
 }
@@ -1101,11 +1138,21 @@ pub(super) fn dual_stack_stun_rule(port: &str) -> String {
     format!("AND,((NETWORK,UDP),(DST-PORT,{port}),(NOT,((OR,((RULE-SET,cn_domain),(RULE-SET,cn_ip,no-resolve),(RULE-SET,apple_cn_domain),(RULE-SET,microsoft_cn_domain)))))),REJECT")
 }
 
-fn dual_stack_tun_rules(entry_ips: &[IpAddr], opts: &ExportOptions) -> Vec<String> {
+fn dual_stack_tun_rules(
+    entry_addrs: &[DualStackAddr],
+    opts: &ExportOptions,
+) -> Vec<String> {
     let mut rules = Vec::new();
-    for ip in entry_ips {
-        let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
-        rules.push(format!("{kind},{},DIRECT,no-resolve", host_cidr(ip)));
+    for addr in entry_addrs {
+        match addr {
+            DualStackAddr::Ip(ip) => {
+                let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
+                rules.push(format!("{kind},{},DIRECT,no-resolve", host_cidr(ip)));
+            }
+            DualStackAddr::DdnsDomain(domain) => {
+                rules.push(format!("DOMAIN,{domain},DIRECT"));
+            }
+        }
     }
     for cidr in EXPORT_DUAL_STACK_PRIVATE_CIDRS4 {
         rules.push(format!("IP-CIDR,{cidr},DIRECT,no-resolve"));
@@ -1140,6 +1187,11 @@ fn dual_stack_tun_rules(entry_ips: &[IpAddr], opts: &ExportOptions) -> Vec<Strin
     rules.push(format!(
         "DOMAIN-SUFFIX,{EXPORT_GOOGLE_CN_DOMAIN},{GROUP_LANDING}"
     ));
+    if opts.route_media_to_backup {
+        suffix_rules(&mut rules, EXPORT_MEDIA_DOMAINS, GROUP_DUAL_STACK_MEDIA);
+        rules.push(format!("RULE-SET,youtube_domain,{GROUP_DUAL_STACK_MEDIA}"));
+        rules.push(format!("RULE-SET,netflix_domain,{GROUP_DUAL_STACK_MEDIA}"));
+    }
     rules.push(format!("RULE-SET,github_domain,{GROUP_LANDING}"));
     rules.push(format!("RULE-SET,proxy_domain,{GROUP_LANDING}"));
     rules.push("RULE-SET,apple_cn_domain,DIRECT".into());
@@ -1155,7 +1207,9 @@ fn build_dual_stack_tun_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
         return String::new();
     };
     let names = &EXPORT_DUAL_STACK_ENTRIES[..entries.len()];
+    let mut entry_addrs = Vec::with_capacity(entries.len());
     let mut entry_ips = Vec::with_capacity(entries.len());
+    let mut entry_domains = Vec::new();
     let mut out = String::with_capacity(16_384);
     let _ = writeln!(
         out,
@@ -1166,14 +1220,24 @@ fn build_dual_stack_tun_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
         let _ = writeln!(out, "    - {}", json_str(address));
     }
     let _ = writeln!(out, "  inet6-address:\n    - \"{EXPORT_DUAL_STACK_TUN_INET6_ADDRESS}\"\n\nprofile:\n  store-selected: true\n  store-fake-ip: true\n\nproxies:");
-    for ((ctx, ip), name) in entries.into_iter().zip(names) {
+    for ((ctx, addr), name) in entries.into_iter().zip(names) {
         let mut proxy = build_proxy_object(ctx, name, None);
         // 固定实际拨号地址，VMess WS 的 SNI 和 Host 仍来自原入站。
-        proxy["server"] = json!(ip.to_string());
-        if ip.is_ipv6() {
-            proxy["ip-version"] = json!("ipv6-prefer");
+        match &addr {
+            DualStackAddr::Ip(ip) => {
+                proxy["server"] = json!(ip.to_string());
+                if ip.is_ipv6() {
+                    proxy["ip-version"] = json!("ipv6-prefer");
+                }
+                entry_ips.push(*ip);
+            }
+            DualStackAddr::DdnsDomain(domain) => {
+                proxy["server"] = json!(domain);
+                proxy["ip-version"] = json!("ipv6-prefer");
+                entry_domains.push(domain.clone());
+            }
         }
-        entry_ips.push(ip);
+        entry_addrs.push(addr);
         out.push_str(&render_proxy_yaml_block(&proxy));
         out.push_str("\n\n");
     }
@@ -1220,24 +1284,45 @@ fn build_dual_stack_tun_yaml(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> St
         &[GROUP_SELF_FALLBACK, GROUP_SELF_FAST],
         false,
     );
+    if opts.route_media_to_backup {
+        append_select(
+            &mut out,
+            GROUP_DUAL_STACK_MEDIA,
+            &[
+                EXPORT_DUAL_STACK_ENTRIES[1],
+                GROUP_LANDING,
+                GROUP_SELF_FALLBACK,
+                GROUP_SELF_FAST,
+            ],
+            false,
+        );
+    }
 
-    let rules = dual_stack_tun_rules(&entry_ips, opts);
+    let rules = dual_stack_tun_rules(&entry_addrs, opts);
     let referenced: HashSet<_> = rules
         .iter()
         .flat_map(|rule| rule_provider_keys(rule))
         .collect();
-    let mut providers = rule_providers(opts, Layout::Minimal);
+    let mut providers = rule_providers(
+        opts,
+        if opts.route_media_to_backup {
+            Layout::Standalone
+        } else {
+            Layout::Minimal
+        },
+    );
     providers.retain(|key, _| referenced.contains(key));
     append_yaml_providers(&mut out, providers);
     for rule in rules {
         let _ = writeln!(out, "  - {}", json_str(&rule));
     }
     out.push('\n');
-    let domestic: Vec<_> = EXPORT_DUAL_STACK_CN_IM_DOMAINS
+    let mut domestic: Vec<_> = EXPORT_DUAL_STACK_CN_IM_DOMAINS
         .iter()
         .chain(EXPORT_CN_STUN_DOMAINS)
         .map(|domain| domain.to_string())
         .collect();
+    domestic.extend(entry_domains);
     out.push_str(&render_dns_and_sniffer_yaml(
         opts,
         &entry_ips,

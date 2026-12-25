@@ -5,6 +5,7 @@ import {
   Check,
   FileClock,
   FileCode2,
+  Gauge,
   Plus,
   QrCode,
   RefreshCw,
@@ -25,8 +26,9 @@ import {
 } from "../components/glass"
 import { protocolKey, withInbounds } from "../hooks/useProtocolScan"
 import { api } from "../services/api"
-import { usesReality } from "../utils/format"
-import type { NodeUsersResult, ServiceAction, SingboxInbound } from "../types/ipc"
+import { uiConfig } from "../config/uiConfig"
+import { errorMessage, usesReality } from "../utils/format"
+import type { NodeUsersResult, ServerTuningInspection, ServiceAction, SingboxInbound } from "../types/ipc"
 import "./engine.css"
 
 const serviceLabels: Record<ServiceAction, string> = {
@@ -51,6 +53,77 @@ export default function SingboxView() {
     { enabled: !!nodeId, paused: !!busy, localOnly: true, cacheKey: "singbox:" + bindingKey },
   )
   const [backupsOpen, setBackupsOpen] = useState(false)
+  const [tuning, setTuning] = useState<ServerTuningInspection | null>(null)
+  const [tuningError, setTuningError] = useState("")
+  const [enableV6Token, setEnableV6Token] = useState(false)
+  const [disableLlV6, setDisableLlV6] = useState(false)
+  const [lastBackupPath, setLastBackupPath] = useState("")
+  const tuningCopy = uiConfig.serverTuning
+  const isTuningEligible = node?.nodeRole === "vps" && node?.engineProfile?.engineHint !== "monitor_only"
+  const effectiveTuningRole =
+    node?.topologyRole === "front" || node?.topologyRole === "landing" ? node.topologyRole : "standalone"
+  useEffect(() => {
+    setTuning(null)
+    setTuningError("")
+    setEnableV6Token(false)
+    setDisableLlV6(false)
+    setLastBackupPath("")
+  }, [bindingKey])
+
+  async function inspectBaseline() {
+    if (!nodeId || !isTuningEligible) return
+    setTuningError("")
+    try {
+      await run("tuning-inspect", async () => {
+        const result = await api.inspectServerTuning({ nodeId, role: effectiveTuningRole })
+        setTuning(result)
+        if (result.latestBackupDir) setLastBackupPath(result.latestBackupDir)
+        return result
+      })
+    } catch (reason) {
+      setTuningError(errorMessage(reason))
+    }
+  }
+
+  async function applyBaseline() {
+    if (!nodeId || !isTuningEligible || !tuning?.supported) return
+    const extras: string[] = []
+    if (enableV6Token && tuning.canApplyIpv6PrivacyToken) extras.push("IPv6 隐私令牌")
+    if (disableLlV6 && tuning.canDisableLinkLocalIpv6) extras.push("关闭纯 V4 链路本地 IPv6")
+    const extraText = extras.length ? `（含可选：${extras.join("、")}）` : ""
+    const roleLabel = tuningCopy.roles[effectiveTuningRole] ?? effectiveTuningRole
+    if (
+      !(await confirm({
+        title: tuningCopy.confirmTitle,
+        message: tuningCopy.confirmBody(roleLabel, extraText),
+        confirmLabel: tuningCopy.confirmLabel,
+      }))
+    )
+      return
+    setTuningError("")
+    try {
+      await run(
+        "tuning-apply",
+        async () => {
+          const result = await api.applyServerTuning({
+            nodeId,
+            request: {
+              role: effectiveTuningRole,
+              enableIpv6PrivacyToken: enableV6Token && tuning.canApplyIpv6PrivacyToken,
+              disableLinkLocalIpv6: disableLlV6 && tuning.canDisableLinkLocalIpv6,
+            },
+          })
+          setTuning(result.inspection)
+          setLastBackupPath(result.restoreScript || result.backupDir)
+          await reload()
+          return result
+        },
+        tuningCopy.appliedToast,
+      )
+    } catch (reason) {
+      setTuningError(errorMessage(reason))
+    }
+  }
   const config = data?.config
   const inventory = protocolKey(nodes)
   useEffect(() => {
@@ -230,6 +303,98 @@ export default function SingboxView() {
           </div>
         </GlassCard>
       </div>
+
+      <GlassCard className="engine-baseline stack">
+        <div className="row between engine-baseline-head">
+          <div className="stack engine-baseline-title">
+            <span className="row">
+              <Gauge size={20} />
+              <strong>{tuningCopy.title}</strong>
+              <GlassPill tone="accent">{tuningCopy.roles[effectiveTuningRole] ?? effectiveTuningRole}</GlassPill>
+              {tuning?.supported && (
+                <GlassPill tone={tuning.items.every((item) => item.status === "ok" || item.status === "na") ? "good" : "warn"}>
+                  {tuning.iface} · {tuning.memTotalMib} MiB ({tuning.memTier})
+                </GlassPill>
+              )}
+            </span>
+            <p className="muted">{tuningCopy.subtitle}</p>
+          </div>
+          <div className="row engine-actions">
+            <GlassButton
+              disabled={!isTuningEligible || !!busy}
+              loading={busy === "tuning-inspect"}
+              onClick={() => void inspectBaseline()}
+            >
+              <RefreshCw size={15} />
+              {tuning ? tuningCopy.recheck : tuningCopy.inspect}
+            </GlassButton>
+            <GlassButton
+              variant="primary"
+              disabled={!isTuningEligible || !tuning?.supported || !!busy}
+              loading={busy === "tuning-apply"}
+              onClick={() => void applyBaseline()}
+            >
+              <ShieldCheck size={15} />
+              {tuningCopy.apply}
+            </GlassButton>
+          </div>
+        </div>
+        {tuningError && <GlassNoticeBanner message={tuningError} onRetry={() => void inspectBaseline()} />}
+        {!isTuningEligible ? (
+          <p className="muted">{tuningCopy.unsupportedHint}</p>
+        ) : tuning && !tuning.supported ? (
+          <GlassNoticeBanner tone="warn" message={tuning.unsupportedReason || tuningCopy.unsupportedHint} />
+        ) : tuning ? (
+          <>
+            <div className="engine-baseline-grid">
+              {tuning.items.map((item) => {
+                const tone = item.status === "ok" ? "good" : item.status === "na" ? "neutral" : "warn"
+                return (
+                  <div key={item.id} className="engine-baseline-item">
+                    <div className="row between">
+                      <strong>{item.label}</strong>
+                      <GlassPill tone={tone}>{tuningCopy.status[item.status] ?? item.status}</GlassPill>
+                    </div>
+                    <p className="muted">{item.detail}</p>
+                  </div>
+                )
+              })}
+            </div>
+            {(tuning.canApplyIpv6PrivacyToken || tuning.canDisableLinkLocalIpv6) && (
+              <div className="row engine-baseline-opts">
+                {tuning.canApplyIpv6PrivacyToken && (
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={enableV6Token}
+                      onChange={(event) => setEnableV6Token(event.target.checked)}
+                    />
+                    {tuningCopy.optIpv6Token}
+                  </label>
+                )}
+                {tuning.canDisableLinkLocalIpv6 && (
+                  <label className="check-row">
+                    <input
+                      type="checkbox"
+                      checked={disableLlV6}
+                      onChange={(event) => setDisableLlV6(event.target.checked)}
+                    />
+                    {tuningCopy.optDisableLinkLocal}
+                  </label>
+                )}
+              </div>
+            )}
+            {lastBackupPath && (
+              <p className="muted engine-backup-name">
+                {tuningCopy.backupPrefix}
+                <code>{lastBackupPath}</code>
+              </p>
+            )}
+          </>
+        ) : (
+          <p className="muted">{tuningCopy.idleHint}</p>
+        )}
+      </GlassCard>
 
       <section className="stack">
         <div className="row between">

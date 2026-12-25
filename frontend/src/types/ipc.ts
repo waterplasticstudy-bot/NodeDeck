@@ -170,6 +170,8 @@ export interface IpcCommands {
   mutate_inbound: Command<{ nodeId: string; request: M.InboundMutateInput }, M.OperationResult>
   service_action: Command<{ nodeId: string; action: ServiceAction }, M.OperationResult>
   toggle_antichina: Command<{ nodeId: string; enable: boolean }, M.OperationResult & { antichina: boolean }>
+  inspect_server_tuning: Command<{ nodeId: string; role?: string | null }, M.ServerTuningInspection>
+  apply_server_tuning: Command<{ nodeId: string; request: M.ServerTuningApplyRequest }, M.ServerTuningApplyResult>
   scan_all_nodes_users: Command<void, M.NodeUsersResult[]>
   mutate_user: Command<{ nodeId: string; op: MemberAction; name: string; uuid?: string | null; flow?: string | null; newName?: string | null }, M.OperationResult>
   configure_audit: Command<{ nodeId: string; enable: boolean }, M.OperationResult>

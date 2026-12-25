@@ -61,7 +61,7 @@ pub struct ExportNodeCtx {
     pub ws_path: String,
     pub ws_host: String,
     pub client_ip: String,
-    /// 主入口资产配置的公网 IPv6。仅独立双栈 TUN 实验布局读取。
+    /// 主入口资产配置的公网 IPv6 或 DDNS AAAA 域名。仅独立双栈 TUN 实验布局读取。
     pub public_ipv6: String,
     pub dialer_proxy: String,
     pub direct_landing: bool,
@@ -91,6 +91,8 @@ pub struct ExportOptions {
     pub custom_reject_domains: String,
     pub app_routes: Vec<AppRouteRuleConfig>,
     pub device_preset: String,
+    /// 双栈 TUN 实验模式下可选开启：将主流影音与大流量站点默认分流至备入口（Entry-B-v4）。
+    pub route_media_to_backup: bool,
 }
 
 impl Default for ExportOptions {
@@ -117,6 +119,7 @@ impl Default for ExportOptions {
             custom_reject_domains: String::new(),
             app_routes: Vec::new(),
             device_preset: "universal".into(),
+            route_media_to_backup: false,
         }
     }
 }
@@ -271,7 +274,7 @@ pub fn validate_export_draft(ctxs: &[ExportNodeCtx], opts: &ExportOptions) -> Ex
             Ok(entries) => {
                 node_count = entries.len();
                 if node_count == 2 {
-                    warnings.push("主入口缺少有效公网 IPv6，已退回双入口 IPv4".into());
+                    warnings.push("主入口缺少有效公网 IPv6 或 DDNS 域名，已退回双入口 IPv4".into());
                 }
             }
             Err(message) => errors.push(message.into()),

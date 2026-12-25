@@ -4,7 +4,10 @@ use nodedeck_core::alpine::InboundMutateInput;
 use nodedeck_core::config_store::{clear_primary_binding, promote_primary_binding};
 use nodedeck_core::dns_check::{DnsVerifyReport, PortResult};
 use nodedeck_core::probe_service::{embedded_v3_py_b64_and_sha256, embedded_v3_sh_b64_and_sha256};
-use nodedeck_core::provision::{InstallReport, InstallSingboxRequest, PreflightReport};
+use nodedeck_core::provision::{
+    InstallReport, InstallSingboxRequest, PreflightReport, ServerTuningApplyRequest,
+    ServerTuningApplyResult, ServerTuningInspection, ServerTuningItem,
+};
 use nodedeck_core::service::{
     LocalLinkLatency, NodeHistoryResult, NodeOverviewScanResult, NodeUsersScanResult,
     PruneRemoteResult,
@@ -74,6 +77,7 @@ struct DemoNode {
     metrics_cleared: bool,
     probes_cleared: bool,
     cache_cleared: bool,
+    tuning_applied: bool,
 }
 
 impl DemoNode {
@@ -95,6 +99,7 @@ impl DemoNode {
             metrics_cleared: false,
             probes_cleared: false,
             cache_cleared: false,
+            tuning_applied: false,
         }
     }
 }

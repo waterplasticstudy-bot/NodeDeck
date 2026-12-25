@@ -2,8 +2,11 @@
 
 use nodedeck_domain::constants::{
     PROVISION_INSTALL_TIMEOUT_MS, PROVISION_PREFLIGHT_TIMEOUT_MS, RELEASE_CONNECT_TIMEOUT_SECS,
-    RELEASE_DOWNLOAD_TIMEOUT_SECS, SINGBOX_APT_KEY_URL, SINGBOX_APT_URI, SINGBOX_BLOCK_REMOVED_VER,
-    SINGBOX_MIN_VER_ANYTLS, SINGBOX_RELEASE_API, SINGBOX_RELEASE_DOWNLOAD,
+    RELEASE_DOWNLOAD_TIMEOUT_SECS, SERVER_TUNING_DNS_CACHE_CAPACITY,
+    SERVER_TUNING_DOH_FALLBACK_HOST, SERVER_TUNING_DOH_PATH, SERVER_TUNING_DOH_PRIMARY_HOST,
+    SERVER_TUNING_GOGC, SERVER_TUNING_NICE, SERVER_TUNING_SMALL_MEM_MIB, SERVER_TUNING_SSRF_CIDRS,
+    SINGBOX_APT_KEY_URL, SINGBOX_APT_URI, SINGBOX_BLOCK_REMOVED_VER, SINGBOX_MIN_VER_ANYTLS,
+    SINGBOX_RELEASE_API, SINGBOX_RELEASE_DOWNLOAD,
 };
 use crate::ssh_client::{exec_ssh_script, validate_ssh_target, SshError, SshTarget};
 use serde::{Deserialize, Serialize};
@@ -44,6 +47,56 @@ pub struct InstallReport {
     pub version: String,
     pub message: String,
     pub config_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerTuningItem {
+    pub id: String,
+    pub label: String,
+    pub status: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerTuningInspection {
+    pub supported: bool,
+    pub unsupported_reason: String,
+    pub role: String,
+    pub iface: String,
+    pub mem_total_mib: u64,
+    pub mem_tier: String,
+    pub singbox_version: String,
+    pub has_global_ipv6: bool,
+    pub ipv6_mac_leak: bool,
+    pub networkd_version: u32,
+    pub can_apply_ipv6_privacy_token: bool,
+    pub can_disable_link_local_ipv6: bool,
+    pub items: Vec<ServerTuningItem>,
+    pub latest_backup_dir: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerTuningApplyRequest {
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub enable_ipv6_privacy_token: bool,
+    #[serde(default)]
+    pub disable_link_local_ipv6: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerTuningApplyResult {
+    pub ok: bool,
+    pub backup_dir: String,
+    pub restore_script: String,
+    pub applied: Vec<String>,
+    pub notes: Vec<String>,
+    pub inspection: ServerTuningInspection,
 }
 
 const PREFLIGHT_SCRIPT: &str = r#"set -eu
@@ -351,8 +404,15 @@ chmod 755 /var/lib/sing-box
 relay="$(dirname "$cfg")/relay.json"
 if [ "$cfg_had_old" -eq 0 ]; then
   modern=$(printf '%s\n' "$number" | awk -F. -v removed="$block_removed" 'BEGIN {split(removed,m,".")} {print ($1 > m[1] || ($1 == m[1] && $2 >= m[2])) ? 1 : 0}')
+  has_optimistic=$(printf '%s\n' "$number" | awk -F. '{print ($1 > 1 || ($1 == 1 && $2 >= 14)) ? 1 : 0}')
   if [ "$modern" -eq 1 ]; then
-    printf '%s\n' '{"log":{"level":"info"},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[{"ip_is_private":true,"port":19090,"action":"reject"}],"final":"direct"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:19090"}}}' > "$work/config.new"
+    if [ "$has_optimistic" -eq 1 ]; then
+      printf '{"log":{"level":"info"},"dns":{"servers":[{"tag":"doh-primary","type":"https","server":"%s","server_port":443,"path":"%s","tls":{"enabled":true,"server_name":"dns.google"}},{"tag":"doh-fallback","type":"https","server":"%s","server_port":443,"path":"%s","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}],"rules":[{"action":"evaluate","server":"doh-primary"},{"match_response":true,"response_rcode":"NOERROR","action":"respond"},{"match_response":true,"response_rcode":"NXDOMAIN","action":"respond"}],"final":"doh-fallback","strategy":"prefer_ipv4","independent_cache":true,"optimistic":true,"cache_capacity":%s},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default_domain_resolver":{"server":"doh-primary","strategy":"prefer_ipv4"},"rules":[{"ip_is_private":true,"action":"reject"},{"ip_cidr":%s,"action":"reject"}],"final":"direct"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:19090"}}}\n' \
+        "$doh_primary" "$doh_path" "$doh_fallback" "$doh_path" "$dns_cache_cap" "$ssrf_cidrs_json" > "$work/config.new"
+    else
+      printf '{"log":{"level":"info"},"dns":{"servers":[{"tag":"doh-primary","type":"https","server":"%s","server_port":443,"path":"%s","tls":{"enabled":true,"server_name":"dns.google"}},{"tag":"doh-fallback","type":"https","server":"%s","server_port":443,"path":"%s","tls":{"enabled":true,"server_name":"cloudflare-dns.com"}}],"final":"doh-primary","strategy":"prefer_ipv4","independent_cache":true,"cache_capacity":%s},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"default_domain_resolver":{"server":"doh-primary","strategy":"prefer_ipv4"},"rules":[{"ip_is_private":true,"action":"reject"},{"ip_cidr":%s,"action":"reject"}],"final":"direct"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:19090"}}}\n' \
+        "$doh_primary" "$doh_path" "$doh_fallback" "$doh_path" "$dns_cache_cap" "$ssrf_cidrs_json" > "$work/config.new"
+    fi
   else
     printf '%s\n' '{"log":{"level":"info"},"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],"route":{"final":"direct"},"experimental":{"clash_api":{"external_controller":"127.0.0.1:19090"}}}' > "$work/config.new"
   fi
@@ -369,7 +429,11 @@ if [ "$install_binary" -eq 1 ]; then changed=1; mv -f "$staged_binary" "$sb"; fi
 if [ "$cfg_had_old" -eq 0 ]; then cfg_created=1; mv -f "$staged_config" "$cfg"; fi
 if [ "$existing_service" -eq 0 ] && [ "$init" = systemd ]; then
   service_changed=1
-  printf '[Unit]\nDescription=sing-box service\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=simple\nExecStart=%s run -c %s\nRestart=on-failure\nLimitNOFILE=1048576\n[Install]\nWantedBy=multi-user.target\n' "$sb" "$cfg" > "$work/service.new"
+  mem_mib=$(awk '/^MemTotal:/ {printf "%d", $2/1024; exit}' /proc/meminfo 2>/dev/null || echo 1024)
+  if [ "$mem_mib" -le "$small_mem_mib" ]; then mem_high=192M; mem_max=288M
+  elif [ "$mem_mib" -le 2048 ]; then mem_high=384M; mem_max=512M
+  else mem_high=768M; mem_max=1024M; fi
+  printf '[Unit]\nDescription=sing-box service\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=simple\nEnvironment="GOGC=%s"\nNice=%s\nMemoryHigh=%s\nMemoryMax=%s\nExecStart=%s run -c %s\nRestart=on-failure\nLimitNOFILE=1048576\n[Install]\nWantedBy=multi-user.target\n' "$sb_gogc" "$sb_nice" "$mem_high" "$mem_max" "$sb" "$cfg" > "$work/service.new"
   staged_service=$(mktemp /etc/systemd/system/.nodedeck-service.XXXXXX)
   cp "$work/service.new" "$staged_service"
   chmod 644 "$staged_service"
@@ -426,10 +490,16 @@ fn build_install_script(
         return Err(validation("安装缺少已校验的官方发布信息"));
     }
     let method = if apt { "apt" } else { "release" };
+    let ssrf_cidrs_json =
+        serde_json::to_string(SERVER_TUNING_SSRF_CIDRS).expect("serialize ssrf cidrs");
     let mut script = format!(
         "init='{}'\ncfg='{}'\nsb='{}'\nmethod='{method}'\ninstall_binary={}\n\
          apt_key='{SINGBOX_APT_KEY_URL}'\napt_uri='{SINGBOX_APT_URI}'\n\
          minimum='{SINGBOX_MIN_VER_ANYTLS}'\nblock_removed='{SINGBOX_BLOCK_REMOVED_VER}'\n\
+         doh_primary='{SERVER_TUNING_DOH_PRIMARY_HOST}'\ndoh_fallback='{SERVER_TUNING_DOH_FALLBACK_HOST}'\n\
+         doh_path='{SERVER_TUNING_DOH_PATH}'\ndns_cache_cap={SERVER_TUNING_DNS_CACHE_CAPACITY}\n\
+         ssrf_cidrs_json='{ssrf_cidrs_json}'\nsb_gogc={SERVER_TUNING_GOGC}\n\
+         sb_nice={SERVER_TUNING_NICE}\nsmall_mem_mib={SERVER_TUNING_SMALL_MEM_MIB}\n\
          connect_timeout={RELEASE_CONNECT_TIMEOUT_SECS}\ndownload_timeout={RELEASE_DOWNLOAD_TIMEOUT_SECS}\n",
         report.init, report.config_path, report.singbox_path, u8::from(install_binary),
     );
@@ -552,6 +622,14 @@ mod tests {
         assert!(script.contains("trap rollback EXIT"));
         assert!(script.contains("if [ \"$existing_service\" -eq 0 ]"));
         assert!(script.contains("127.0.0.1:19090"));
+        assert!(script.contains("doh-primary"));
+        assert!(script.contains("doh-fallback"));
+        assert!(script.contains("response_rcode"));
+        assert!(script.contains("100.64.0.0/10"));
+        assert!(script.contains("::ffff:0:0/96"));
+        assert!(script.contains("Environment=\"GOGC=%s\""));
+        assert!(script.contains("MemoryHigh=%s"));
+        assert!(script.contains("MemoryMax=%s"));
         assert!(script.contains("official_apt download sing-box"));
         assert!(script.contains("dpkg-deb --extract"));
         assert!(!script.contains("policy-rc"));

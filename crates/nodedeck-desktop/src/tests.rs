@@ -559,6 +559,20 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         "install_singbox_official",
         json!({"nodeId":MAIN_VPS_NODE_ID,"request":{"upgrade":true}}),
     );
+    let inspected = call("inspect_server_tuning", json!({"nodeId":MAIN_VPS_NODE_ID}));
+    assert_eq!(inspected["supported"], true);
+    assert_eq!(inspected["items"].as_array().unwrap().len(), 6);
+    let applied = call(
+        "apply_server_tuning",
+        json!({"nodeId":MAIN_VPS_NODE_ID,"request":{"role":"front","disableLinkLocalIpv6":true}}),
+    );
+    assert_eq!(applied["ok"], true);
+    assert!(applied["restoreScript"].as_str().unwrap().ends_with("RESTORE.sh"));
+    assert!(applied["inspection"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|item| item["status"] == "ok"));
     call("start_remote_panel", node.clone());
     call(
         "poll_remote_panel",
@@ -589,7 +603,7 @@ fn every_typescript_command_roundtrips_through_demo_ipc() {
         .filter_map(|line| line.trim().split_once(": Command<").map(|(name, _)| name))
         .collect();
     assert_eq!(seen, declared);
-    assert_eq!(seen.len(), 90);
+    assert_eq!(seen.len(), 92);
     for name in seen {
         assert!(api.contains(&format!("bind(\"{name}\")")));
     }

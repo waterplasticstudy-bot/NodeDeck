@@ -255,14 +255,15 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
       | "includeAllManagedIps"
       | "excludeHighMult"
       | "preferApac"
-      | "allowGroupAirportSelect",
+      | "allowGroupAirportSelect"
+      | "routeMediaToBackup",
     label: string,
   ) {
     return (
       <label className="check-row">
         <input
           type="checkbox"
-          checked={options[key]}
+          checked={!!options[key]}
           onChange={(event) => update({ [key]: event.target.checked })}
         />
         {label}
@@ -452,6 +453,7 @@ function ExportWorkspace({ sources }: { sources: ManagedNode[] }) {
           </div>
           <div className="toolbar export-switches">
             {toggle("includeCnFallbackDirect", "国内兜底直连")}
+            {experiment && toggle("routeMediaToBackup", text.dualStackMediaBackup)}
             {!experiment && format !== "bettbox_js" && toggle("includeOpsChannel", "运维通道")}
             {!experiment && (options.includeOpsChannel || format === "bettbox_js") &&
               toggle("includeAllManagedIps", "包含全部托管 IP")}

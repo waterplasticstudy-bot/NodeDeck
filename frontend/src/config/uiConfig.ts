@@ -66,15 +66,16 @@ export const uiConfig = {
       batch: "批量多成员导出", filenameTemplate: "文件名模板", generateSave: "生成并保存", saved: "已保存", planSaved: "方案已保存", planDeleted: "方案已删除",
       invalidFilename: "文件名支持中文、括号与空格，请避开路径、控制字符及 Windows 保留名称，以 ",
       invalidTemplate: "文件名模板生成了无效名称", duplicateNames: "批量文件名重复", templateHelp: "使用 {member} 和 {device}，扩展名自动补全",
-        dualStackGuide: "按主、备顺序选择两个直连 IPv4 入站。主入口已核实的公网 IPv6 自动排第三。预览已隐藏凭据，复制和保存会生成完整配置。",
+        dualStackGuide: "按主、备顺序选择两个直连 IPv4 入站。主入口已核实的公网 IPv6 或 DDNS 域名自动排第三。预览已隐藏凭据，复制和保存会生成完整配置。",
         dualStackDirect: "实验模式需要两个直连入口，请移除前置和链式接入。",
+        dualStackMediaBackup: "影音与大流量走备入口",
     },
     chainFrontMarker: "__front__", // 与领域层 EXPORT_CHAIN_FRONT_MARKER 同步
     batchFilename: "{member}-{device}",
     baseName: "NodeDeck", // 自动生成文件名时的前缀，扩展名随形态变化
   },
   assets: {
-    publicIpv6Label: "已核实公网 IPv6（双栈实验选填，裸地址）",
+    publicIpv6Label: "已核实公网 IPv6 或 DDNS 域名（双栈实验选填）",
     profileIdMaxLength: 36, // 与本机隔离浏览器档案标识上限一致，防止保存后无法启动
     cycle: {
       defaultTzOffsetMin: 480, // 默认东八区（UTC+8），与常见国内/美西商家北京时间账单日一致
@@ -172,6 +173,25 @@ export const uiConfig = {
     moveNext: "后移", // 多列卡片网格后移按钮文案
   },
   // 流量与审计页快捷引导文案（未开启本地审计或未装账本守护时在成员页直接提示）
+  serverTuning: {
+    title: "服务端性能与双栈基线",
+    subtitle: "只读体检内核 TCP、网卡队列、服务限额与 sing-box 双栈 / DNS / SSRF 基线，应用前自动备份并生成一键回滚脚本。",
+    inspect: "检测基线",
+    recheck: "重新检测",
+    apply: "应用基线调优",
+    confirmTitle: "应用服务端性能与双栈基线",
+    confirmLabel: "备份并应用",
+    confirmBody: (roleLabel: string, extra: string) =>
+      `将按「${roleLabel}」角色写入受管 sysctl、网卡队列服务、sing-box 性能 Drop-in、journald 限额并校验重载 sing-box 配置${extra}。所有原始文件将先备份并生成一键回滚脚本 RESTORE.sh。`,
+    optIpv6Token: "启用非 MAC IPv6 隐私令牌（systemd-networkd ≥ 252）",
+    optDisableLinkLocal: "关闭纯 IPv4 网卡链路本地 IPv6（消除 fe80:: 刷屏）",
+    unsupportedHint: "仅独立 systemd Python VPS 支持服务端基线调优；纯网关、只监测及 Alpine 节点保持零侵入。",
+    idleHint: "点击「检测基线」只读核查当前节点 6 项基线状态，不修改任何远端文件。",
+    appliedToast: "服务端基线调优已生效",
+    backupPrefix: "最近回滚备份：",
+    roles: { front: "入口中转", landing: "家宽落地", standalone: "独立双栈" } as Record<string, string>,
+    status: { ok: "已达标", drifted: "存在漂移", missing: "未配置", na: "不适用" } as Record<string, string>,
+  },
   audit: {
     auditDisabledHint: "当前节点尚未开启本地连接审计（仅监听 127.0.0.1，公网零暴露），开启后可实时查看吞吐、在线成员与连接明细。",
     enableAuditAction: "开启连接审计",

@@ -28,6 +28,14 @@
 .engine-rule-dot { width: 7px; height: 7px; border-radius: var(--pill-radius); background: var(--accent); flex-shrink: 0; margin-top: 6px; }
 .engine-rule-dot.danger { background: var(--danger); }
 .engine-backup-name { overflow-wrap: anywhere; min-width: 0; font-size: var(--fs-sm); }
+.engine-baseline { gap: var(--gap); }
+.engine-baseline-head { align-items: flex-start; gap: var(--gap); flex-wrap: wrap; }
+.engine-baseline-title { min-width: 0; gap: 6px; flex: 1 1 320px; }
+.engine-baseline-title p, .engine-baseline-item p { margin: 0; font-size: var(--fs-sm); line-height: 1.5; }
+.engine-baseline-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; }
+.engine-baseline-item { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--control-radius); min-width: 0; }
+.engine-baseline-item p { overflow-wrap: anywhere; }
+.engine-baseline-opts { flex-wrap: wrap; gap: 14px; }
 :root[data-layout="compact"] .engine-hero { align-items: flex-start; flex-direction: column; }
 :root[data-layout="mobile"] .engine-hero { flex-direction: column; align-items: flex-start; }
 :root[data-layout="mobile"] .engine-controls { grid-template-columns: minmax(0, 1fr); }

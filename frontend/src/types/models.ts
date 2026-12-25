@@ -379,6 +379,7 @@ export interface ExportOptions {
   customRejectDomains: string;
   appRoutes: AppRouteRuleConfig[];
   devicePreset: string;
+  routeMediaToBackup?: boolean;
 }
 
 export interface ExportValidation {
@@ -1778,4 +1779,43 @@ export interface FleetPacketLossReport {
   rows: NodePacketLossRow[]
   bestNodeId: string | null
   diagnostics: string[]
+}
+
+export interface ServerTuningItem {
+  id: string
+  label: string
+  status: "ok" | "drifted" | "missing" | "na" | string
+  detail: string
+}
+
+export interface ServerTuningInspection {
+  supported: boolean
+  unsupportedReason: string
+  role: "front" | "landing" | "standalone" | string
+  iface: string
+  memTotalMib: number
+  memTier: string
+  singboxVersion: string
+  hasGlobalIpv6: boolean
+  ipv6MacLeak: boolean
+  networkdVersion: number
+  canApplyIpv6PrivacyToken: boolean
+  canDisableLinkLocalIpv6: boolean
+  items: ServerTuningItem[]
+  latestBackupDir: string
+}
+
+export interface ServerTuningApplyRequest {
+  role?: string | null
+  enableIpv6PrivacyToken?: boolean
+  disableLinkLocalIpv6?: boolean
+}
+
+export interface ServerTuningApplyResult {
+  ok: boolean
+  backupDir: string
+  restoreScript: string
+  applied: string[]
+  notes: string[]
+  inspection: ServerTuningInspection
 }

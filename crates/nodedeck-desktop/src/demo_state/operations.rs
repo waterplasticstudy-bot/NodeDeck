@@ -707,6 +707,154 @@ impl DemoState {
             },
         })
     }
+
+    pub fn inspect_server_tuning_node(
+        &self,
+        node_id: &str,
+        role: Option<String>,
+    ) -> Result<ServerTuningInspection, CoreError> {
+        let pool = normalize_node_pool(&self.config);
+        let managed = pool
+            .iter()
+            .find(|n| n.id == node_id)
+            .ok_or_else(|| CoreError::validation("未找到目标节点"))?;
+        if managed.node_role != "vps" || nodedeck_domain::node_pool::is_monitor_only(managed) {
+            return Err(CoreError::new(
+                "UNSUPPORTED_OPERATION",
+                "演示节点为非 systemd VPS 或只监测模式，暂不支持服务端基线调优",
+                None,
+            ));
+        }
+        let resolved_role = role
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| matches!(*s, "front" | "landing" | "standalone"))
+            .map(str::to_string)
+            .unwrap_or_else(|| match managed.topology_role.as_str() {
+                "front" => "front".into(),
+                "landing" => "landing".into(),
+                _ => "standalone".into(),
+            });
+        let applied = self
+            .nodes
+            .get(node_id)
+            .is_some_and(|node| node.tuning_applied);
+        let st = |ok_if_applied: bool| {
+            if applied && ok_if_applied {
+                "ok".to_string()
+            } else {
+                "drifted".to_string()
+            }
+        };
+        Ok(ServerTuningInspection {
+            supported: true,
+            unsupported_reason: String::new(),
+            role: resolved_role.clone(),
+            iface: "eth0".into(),
+            mem_total_mib: 1024,
+            mem_tier: "small".into(),
+            singbox_version: format!("sing-box version {DEMO_VERSION}"),
+            has_global_ipv6: resolved_role != "front",
+            ipv6_mac_leak: !applied && resolved_role != "front",
+            networkd_version: 257,
+            can_apply_ipv6_privacy_token: resolved_role != "front",
+            can_disable_link_local_ipv6: resolved_role == "front",
+            items: vec![
+                ServerTuningItem {
+                    id: "sysctl".into(),
+                    label: "内核网络参数".into(),
+                    status: st(true),
+                    detail: if applied {
+                        "metrics_save=1 mss_floor=1280 reorder=10 budget=8000".into()
+                    } else {
+                        "metrics_save=0 mss_floor=48 reorder=3 budget=2000".into()
+                    },
+                },
+                ServerTuningItem {
+                    id: "nic_queue".into(),
+                    label: "网卡队列与初始窗口".into(),
+                    status: st(true),
+                    detail: if applied {
+                        "eth0: fq 已启用 / initcwnd 已生效".into()
+                    } else {
+                        "eth0: fq 已启用 / 默认窗口".into()
+                    },
+                },
+                ServerTuningItem {
+                    id: "service_perf".into(),
+                    label: "sing-box 性能与内存限额".into(),
+                    status: st(true),
+                    detail: "目标 GOGC=200 / Nice=-5 / 内存档 small (192M/288M)".into(),
+                },
+                ServerTuningItem {
+                    id: "journald".into(),
+                    label: "系统日志体积限额".into(),
+                    status: st(true),
+                    detail: if applied {
+                        "已配置 SystemMaxUse 限额".into()
+                    } else {
+                        "未配置 journald 体积上限".into()
+                    },
+                },
+                ServerTuningItem {
+                    id: "singbox_baseline".into(),
+                    label: "sing-box 双栈 / DNS / SSRF / TFO".into(),
+                    status: st(true),
+                    detail: if applied {
+                        "prefer_ipv4 双栈、加密 DNS、SSRF 拦截与入站 TFO 均已达标".into()
+                    } else {
+                        "存在未对齐项（SSRF 拦截 / 入站 TFO）".into()
+                    },
+                },
+                ServerTuningItem {
+                    id: "ipv6_privacy".into(),
+                    label: "IPv6 隐私与链路卫生".into(),
+                    status: st(true),
+                    detail: if applied {
+                        "公网 IPv6 无虚拟 MAC 泄露特征".into()
+                    } else {
+                        "检测到 SLAAC EUI-64 虚拟 MAC 特征（ff:fe）".into()
+                    },
+                },
+            ],
+            latest_backup_dir: if applied {
+                "/var/lib/nodedeck/tuning-backups/demo-20261225".into()
+            } else {
+                String::new()
+            },
+        })
+    }
+
+    pub fn apply_server_tuning_node(
+        &mut self,
+        node_id: &str,
+        req: ServerTuningApplyRequest,
+    ) -> Result<ServerTuningApplyResult, CoreError> {
+        let _ = self.inspect_server_tuning_node(node_id, req.role.clone())?;
+        self.node_mut(node_id)?.tuning_applied = true;
+        let inspection = self.inspect_server_tuning_node(node_id, req.role)?;
+        let mut applied = vec![
+            "sysctl".into(),
+            "nic_queue".into(),
+            "service_perf".into(),
+            "journald".into(),
+            "singbox_baseline".into(),
+        ];
+        if req.enable_ipv6_privacy_token {
+            applied.push("ipv6_privacy_token".into());
+        }
+        if req.disable_link_local_ipv6 {
+            applied.push("disable_link_local_v6".into());
+        }
+        Ok(ServerTuningApplyResult {
+            ok: true,
+            backup_dir: "/var/lib/nodedeck/tuning-backups/demo-20261225".into(),
+            restore_script: "/var/lib/nodedeck/tuning-backups/demo-20261225/RESTORE.sh".into(),
+            applied,
+            notes: Vec::new(),
+            inspection,
+        })
+    }
 }
 
 fn validate_name(name: &str) -> Result<(), CoreError> {

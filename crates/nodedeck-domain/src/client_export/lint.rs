@@ -2,7 +2,8 @@ use super::*;
 use crate::constants::{
     EXPORT_DUAL_STACK_CN_IM_DOMAINS, EXPORT_DUAL_STACK_DNS_HIJACK, EXPORT_DUAL_STACK_ENTRIES,
     EXPORT_DUAL_STACK_OVERSEAS_STUN_PORTS, EXPORT_DUAL_STACK_TUN_INET6_ADDRESS,
-    EXPORT_DUAL_STACK_TUN_MARKER, EXPORT_FAKE_IP_RANGE6, GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
+    EXPORT_DUAL_STACK_TUN_MARKER, EXPORT_FAKE_IP_RANGE6, GROUP_DUAL_STACK_MEDIA,
+    GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
 };
 
 /// 仅解析本生成器的顶层 YAML 段，避免节点名称、注释或 DNS 文本冒充规则。
@@ -520,19 +521,41 @@ fn lint_dual_stack_tun(
         errors.push("双栈入口和两组成员必须依次为主 IPv4、备 IPv4、可选主 IPv6".into());
     }
     for (index, proxy) in proxies.iter().enumerate() {
-        let Some(ip) = proxy
-            .server
-            .as_deref()
-            .and_then(|server| server.parse::<IpAddr>().ok())
-        else {
-            errors.push("双栈入口 server 必须为裸 IP 地址".into());
+        let Some(server) = proxy.server.as_deref() else {
+            errors.push("双栈入口缺少 server 地址".into());
             continue;
         };
-        let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
-        let expected = format!("{kind},{},DIRECT,no-resolve", host_cidr(&ip));
-        if ip.is_ipv6() != (index == 2) || rules.get(index) != Some(&expected) {
-            errors.push("入口 IPv4 /32、IPv6 /128 必须在规则首部直连".into());
+        if let Ok(ip) = server.parse::<IpAddr>() {
+            let kind = if ip.is_ipv4() { "IP-CIDR" } else { "IP-CIDR6" };
+            let expected = format!("{kind},{},DIRECT,no-resolve", host_cidr(&ip));
+            if ip.is_ipv6() != (index == 2) || rules.get(index) != Some(&expected) {
+                errors.push("入口 IPv4 /32、IPv6 /128 必须在规则首部直连".into());
+            }
+        } else if index == 2 {
+            if let Some(domain) = parse_dual_stack_ddns_domain(server) {
+                let expected = format!("DOMAIN,{domain},DIRECT");
+                if rules.get(index) != Some(&expected)
+                    || !content.contains(&format!("- \"+.{domain}\""))
+                {
+                    errors.push("双栈第三入口 DDNS 域名必须在规则首部直连并豁免 Fake-IP".into());
+                }
+            } else {
+                errors.push("双栈第三入口 server 必须为裸 IPv6 地址或合法 DDNS 域名".into());
+            }
+        } else {
+            errors.push("双栈主备 IPv4 入口 server 必须为裸 IPv4 地址".into());
         }
+    }
+    if rules
+        .iter()
+        .any(|rule| rule.ends_with(&format!(",{GROUP_DUAL_STACK_MEDIA}")))
+        && !groups.iter().any(|group| {
+            group.name == GROUP_DUAL_STACK_MEDIA
+                && group.proxies.first().map(String::as_str) == Some(EXPORT_DUAL_STACK_ENTRIES[1])
+                && group.proxies.iter().any(|member| member == GROUP_LANDING)
+        })
+    {
+        errors.push("双栈影音分流组必须默认指向备入口并包含落地出口回退".into());
     }
     let position = |wanted: &str| rules.iter().position(|rule| rule == wanted);
     let cn_domain = position("RULE-SET,cn_domain,DIRECT");

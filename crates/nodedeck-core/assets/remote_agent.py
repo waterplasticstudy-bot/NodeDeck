@@ -169,6 +169,28 @@ CYCLE_APPLY_WAIT_SEC = 2.0
 CYCLE_WRAP32_FLOOR = (1 << 32) - (1 << 29)
 CYCLE_WRAP32_CEIL = 1 << 29
 
+# 服务端性能与双栈安全基线常量（与 Rust constants.rs 严格对齐）
+SERVER_TUNING_SSRF_CIDRS = ("100.64.0.0/10", "::ffff:0:0/96")
+SERVER_TUNING_DOH_PRIMARY_HOST = "8.8.8.8"
+SERVER_TUNING_DOH_FALLBACK_HOST = "1.1.1.1"
+SERVER_TUNING_DOH_PATH = "/dns-query"
+SERVER_TUNING_DNS_CACHE_CAPACITY = 8192
+SERVER_TUNING_GOGC = 200
+SERVER_TUNING_NICE = -5
+SERVER_TUNING_TCP_BASE_MSS = 1280
+SERVER_TUNING_TCP_MTU_PROBE_FLOOR = 1280
+SERVER_TUNING_TCP_REORDERING = 10
+SERVER_TUNING_NETDEV_BUDGET_USECS = 8000
+SERVER_TUNING_NETDEV_BUDGET = 600
+SERVER_TUNING_SMALL_MEM_MIB = 1024
+SERVER_TUNING_SYSCTL_PATH = "/etc/sysctl.d/99-nodedeck-tuning.conf"
+SERVER_TUNING_NIC_SERVICE_PATH = "/etc/systemd/system/nodedeck-nic-tuning.service"
+SERVER_TUNING_SINGBOX_DROPIN_PATH = "/etc/systemd/system/sing-box.service.d/99-nodedeck-perf.conf"
+SERVER_TUNING_JOURNALD_DROPIN_PATH = "/etc/systemd/journald.conf.d/99-nodedeck.conf"
+SERVER_TUNING_DISABLE_V6_SYSCTL_PATH = "/etc/sysctl.d/99-nodedeck-no-linklocal-v6.conf"
+SERVER_TUNING_BACKUP_ROOT = "/var/lib/nodedeck/tuning-backups"
+SERVER_TUNING_ROLES = ("front", "landing", "standalone")
+
 STATE = {
     "cpu_last_pct": None,
     "cpu_last_ts": None,
@@ -2335,7 +2357,14 @@ def _certificate_transaction(args, rollback_failures):
         raise
 
 
-def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
+def _find_local_dns_tag(sc):
+    for srv in (sc.get("dns") or {}).get("servers", []):
+        if isinstance(srv, dict) and srv.get("tag") == "local-dns" and not srv.get("detour"):
+            return "local-dns"
+    return None
+
+
+def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None, local_dns_tag=None):
     if proto in TLS_INBOUND_PROTOS:
         result = json.loads(json.dumps(existing)) if existing and existing.get("type") == proto else {}
         tls_existing = existing if existing and existing.get("type") == proto else None
@@ -2403,6 +2432,8 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
         handshake_cfg = json.loads(json.dumps(ref_handshake)) if ref_handshake else {}
         handshake_cfg["server"] = sni
         handshake_cfg.setdefault("server_port", 443)
+        if local_dns_tag and not handshake_cfg.get("domain_resolver"):
+            handshake_cfg["domain_resolver"] = local_dns_tag
         reality_cfg = json.loads(json.dumps(ref_reality)) if ref_reality else {}
         reality_cfg["enabled"] = True
         reality_cfg["handshake"] = handshake_cfg
@@ -2427,6 +2458,8 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
                 "tls": tls_cfg,
             }
         )
+        if existing is None or "tcp_fast_open" not in inb_base:
+            inb_base.setdefault("tcp_fast_open", True)
         return inb_base
     if proto == "shadowsocks":
         method = (
@@ -2454,6 +2487,10 @@ def _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=None):
             "method": method,
             "password": raw_pwd,
         }
+        if existing and existing.get("type") == "shadowsocks" and "tcp_fast_open" in existing:
+            res["tcp_fast_open"] = bool(existing["tcp_fast_open"])
+        else:
+            res["tcp_fast_open"] = True
         if (
             klen is not None
             and existing
@@ -2502,6 +2539,7 @@ def handle_sb_inbound_mutate(args):
     extra = {}
     base_vless = next((i for i in inbs if i.get("type") == "vless" and
                        (i.get("tls") or {}).get("reality", {}).get("private_key")), None)
+    local_dns_tag = _find_local_dns_tag(sc)
 
     if op == "add":
         proto = args.get("proto") or "vless"
@@ -2514,7 +2552,7 @@ def handle_sb_inbound_mutate(args):
         if any(i.get("tag") == tag for i in inbs):
             raise ValueError(f"节点标识 {tag} 已存在")
 
-        new_inb = _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=base_vless)
+        new_inb = _build_vps_inbound(proto, tag, port, args, existing=None, base_vless=base_vless, local_dns_tag=local_dns_tag)
         inbs.append(new_inb)
         ufw_port_add = port
         ufw_proto_add = proto
@@ -2543,7 +2581,7 @@ def handle_sb_inbound_mutate(args):
         old_port = cur.get("listen_port")
         args_edit = dict(args)
         args_edit["replaceFirstUser"] = True
-        inbs[idx] = _build_vps_inbound(proto, tag, port, args_edit, existing=cur, base_vless=base_vless)
+        inbs[idx] = _build_vps_inbound(proto, tag, port, args_edit, existing=cur, base_vless=base_vless, local_dns_tag=local_dns_tag)
         if old_port != port or cur.get("type") != proto or args.get("certMode") == "acme_native":
             ufw_port_add = port
             ufw_proto_add = proto
@@ -4796,6 +4834,782 @@ def handle_deploy_v3(params):
     }
 
 
+def _parse_singbox_version_tuple(raw):
+    text = str(raw or "")
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text)
+    if not match:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _read_total_memory_mib(meminfo_path="/proc/meminfo"):
+    try:
+        with open(meminfo_path, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    kb = int(line.split()[1])
+                    return max(1, kb // 1024)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 1024
+
+
+def _tuning_memory_profile(mem_mib, role):
+    is_front = role == "front"
+    if mem_mib <= SERVER_TUNING_SMALL_MEM_MIB:
+        return {
+            "tier": "small",
+            "tcpMemPages": "20480 28672 40960",
+            "tcpRmem": "4096 262144 12582912",
+            "tcpWmem": "4096 131072 12582912",
+            "conntrackMax": 65536,
+            "conntrackBuckets": 16384,
+            "memoryHigh": "192M",
+            "memoryMax": "288M",
+            "initcwnd": 32 if is_front else 24,
+            "initrwnd": 32,
+        }
+    if mem_mib <= 2048:
+        return {
+            "tier": "medium",
+            "tcpMemPages": "24576 32768 49152",
+            "tcpRmem": "4096 262144 16777216",
+            "tcpWmem": "4096 131072 16777216",
+            "conntrackMax": 131072,
+            "conntrackBuckets": 32768,
+            "memoryHigh": "384M",
+            "memoryMax": "512M",
+            "initcwnd": 32 if is_front else 24,
+            "initrwnd": 32,
+        }
+    return {
+        "tier": "large",
+        "tcpMemPages": "32768 49152 65536",
+        "tcpRmem": "4096 262144 16777216",
+        "tcpWmem": "4096 262144 16777216",
+        "conntrackMax": 262144,
+        "conntrackBuckets": 65536,
+        "memoryHigh": "768M",
+        "memoryMax": "1024M",
+        "initcwnd": 32,
+        "initrwnd": 32,
+    }
+
+
+def _render_sysctl_conf(profile, role):
+    lines = [
+        "# Managed by NodeDeck server tuning baseline",
+        f"# role={role} memTier={profile['tier']}",
+        "net.core.default_qdisc = fq",
+        "net.ipv4.tcp_congestion_control = bbr",
+        f"net.core.netdev_budget_usecs = {SERVER_TUNING_NETDEV_BUDGET_USECS}",
+        f"net.core.netdev_budget = {SERVER_TUNING_NETDEV_BUDGET}",
+        "net.ipv4.tcp_no_metrics_save = 1",
+        "net.ipv4.tcp_mtu_probing = 1",
+        f"net.ipv4.tcp_base_mss = {SERVER_TUNING_TCP_BASE_MSS}",
+        f"net.ipv4.tcp_mtu_probe_floor = {SERVER_TUNING_TCP_MTU_PROBE_FLOOR}",
+        f"net.ipv4.tcp_reordering = {SERVER_TUNING_TCP_REORDERING}",
+        f"net.ipv4.tcp_mem = {profile['tcpMemPages']}",
+        f"net.ipv4.tcp_rmem = {profile['tcpRmem']}",
+        f"net.ipv4.tcp_wmem = {profile['tcpWmem']}",
+        "net.ipv4.tcp_fastopen = 3",
+    ]
+    if os.path.exists("/proc/sys/net/netfilter/nf_conntrack_max"):
+        lines.append(f"net.netfilter.nf_conntrack_max = {profile['conntrackMax']}")
+    if os.path.exists("/proc/sys/net/netfilter/nf_conntrack_buckets"):
+        lines.append(f"net.netfilter.nf_conntrack_buckets = {profile['conntrackBuckets']}")
+    return "\n".join(lines) + "\n"
+
+
+def _render_nic_tuning_service(iface, profile):
+    if not PROBE_INTERFACE_PATTERN.fullmatch(iface):
+        raise ValueError("物理网卡名称无效")
+    cwnd = int(profile["initcwnd"])
+    rwnd = int(profile["initrwnd"])
+    cmd = (
+        f"IFACE={shlex.quote(iface)}; "
+        "if tc qdisc show dev \"$IFACE\" 2>/dev/null | grep -q '^qdisc mq '; then "
+        "  for h in $(tc qdisc show dev \"$IFACE\" | awk '/parent [0-9a-f]+:/ {print $5}'); do "
+        "    tc qdisc replace dev \"$IFACE\" parent \"$h\" fq limit 20000 flow_limit 1500 buckets 2048 2>/dev/null || true; "
+        "  done; "
+        "else "
+        "  tc qdisc replace dev \"$IFACE\" root fq limit 20000 flow_limit 1500 buckets 2048 2>/dev/null || true; "
+        "fi; "
+        f"R4=$(ip -4 route show default dev \"$IFACE\" | head -n 1 | sed -E 's/ initcwnd [0-9]+//g; s/ initrwnd [0-9]+//g'); "
+        f"[ -n \"$R4\" ] && ip -4 route change $R4 initcwnd {cwnd} initrwnd {rwnd} 2>/dev/null || true; "
+        f"R6=$(ip -6 route show default dev \"$IFACE\" | head -n 1 | sed -E 's/ initcwnd [0-9]+//g; s/ initrwnd [0-9]+//g'); "
+        f"[ -n \"$R6\" ] && ip -6 route change $R6 initcwnd {cwnd} initrwnd {rwnd} 2>/dev/null || true"
+    )
+    return (
+        "[Unit]\n"
+        "Description=NodeDeck NIC Queue and Initial Window Tuning\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        "RemainAfterExit=yes\n"
+        f"ExecStart=/bin/sh -c {shlex.quote(cmd)}\n\n"
+        "[Install]\n"
+        "WantedBy=multi-user.target\n"
+    )
+
+
+def _render_singbox_dropin(profile):
+    return (
+        "# Managed by NodeDeck server tuning baseline\n"
+        "[Service]\n"
+        f'Environment="GOGC={SERVER_TUNING_GOGC}"\n'
+        f"Nice={SERVER_TUNING_NICE}\n"
+        f"MemoryHigh={profile['memoryHigh']}\n"
+        f"MemoryMax={profile['memoryMax']}\n"
+    )
+
+
+def _render_journald_dropin():
+    return (
+        "# Managed by NodeDeck server tuning baseline\n"
+        "[Journal]\n"
+        "SystemMaxUse=64M\n"
+        "RuntimeMaxUse=32M\n"
+        "MaxRetentionSec=7day\n"
+    )
+
+
+def _doh_server_def(tag, host, sni, bind_interface=None, detour=None):
+    srv = {
+        "tag": tag,
+        "type": "https",
+        "server": host,
+        "server_port": 443,
+        "path": SERVER_TUNING_DOH_PATH,
+        "tls": {"enabled": True, "server_name": sni},
+    }
+    if bind_interface:
+        srv["bind_interface"] = bind_interface
+    if detour:
+        srv["detour"] = detour
+    return srv
+
+
+def _find_unique_ss2022_relay_tag(sc):
+    final_tag = (sc.get("route") or {}).get("final")
+    if not final_tag:
+        return None
+    matches = [
+        item for item in sc.get("outbounds", [])
+        if isinstance(item, dict)
+        and item.get("tag") == final_tag
+        and item.get("type") == "shadowsocks"
+        and str(item.get("method", "")).startswith("2022-")
+        and not item.get("detour")
+        and not item.get("plugin")
+    ]
+    return final_tag if len(matches) == 1 else None
+
+
+def _patch_singbox_for_role(sc, role, iface, sb_ver_tuple):
+    patched = json.loads(json.dumps(sc))
+    notes = []
+    has_114 = bool(sb_ver_tuple and sb_ver_tuple >= (1, 14, 0))
+    dns = patched.setdefault("dns", {})
+    servers = dns.setdefault("servers", [])
+    route = patched.setdefault("route", {})
+    rules = route.setdefault("rules", [])
+    inbounds = patched.setdefault("inbounds", [])
+
+    def upsert_dns(defn):
+        tag = defn["tag"]
+        for i, item in enumerate(servers):
+            if isinstance(item, dict) and item.get("tag") == tag:
+                servers[i] = defn
+                return
+        servers.append(defn)
+
+    if role == "front":
+        relay_tag = _find_unique_ss2022_relay_tag(patched)
+        if relay_tag:
+            cur_default = route.get("default_domain_resolver")
+            cur_tag = cur_default.get("server") if isinstance(cur_default, dict) else cur_default
+            existing_relay_dns = next(
+                (s for s in servers if isinstance(s, dict) and s.get("tag") == cur_tag and s.get("detour") == relay_tag),
+                None,
+            )
+            relay_dns_tag = existing_relay_dns["tag"] if existing_relay_dns else "relay-dns"
+            if not existing_relay_dns:
+                upsert_dns(_doh_server_def(relay_dns_tag, SERVER_TUNING_DOH_PRIMARY_HOST, "dns.google", detour=relay_tag))
+            route["default_domain_resolver"] = relay_dns_tag
+            upsert_dns(_doh_server_def("local-dns", SERVER_TUNING_DOH_FALLBACK_HOST, "cloudflare-dns.com", bind_interface=iface))
+            upsert_dns(_doh_server_def("local-dns-backup", SERVER_TUNING_DOH_PRIMARY_HOST, "dns.google", bind_interface=iface))
+            dns["independent_cache"] = True
+            dns["cache_capacity"] = max(int(dns.get("cache_capacity") or 0), 2048)
+            if has_114:
+                dns["optimistic"] = True
+            for inb in inbounds:
+                if not isinstance(inb, dict):
+                    continue
+                if inb.get("type") == "vless":
+                    inb["tcp_fast_open"] = True
+                    reality = (inb.get("tls") or {}).get("reality")
+                    if isinstance(reality, dict) and reality.get("enabled"):
+                        hs = reality.setdefault("handshake", {})
+                        hs["domain_resolver"] = "local-dns"
+                elif inb.get("type") == "shadowsocks":
+                    inb["tcp_fast_open"] = True
+        else:
+            notes.append("未检测到唯一 SS-2022 中转出站，已保留原 DNS 拓扑并仅启用入站 TFO")
+            for inb in inbounds:
+                if isinstance(inb, dict) and inb.get("type") in ("vless", "shadowsocks"):
+                    inb["tcp_fast_open"] = True
+    else:
+        upsert_dns(_doh_server_def("doh-primary", SERVER_TUNING_DOH_PRIMARY_HOST, "dns.google"))
+        upsert_dns(_doh_server_def("doh-fallback", SERVER_TUNING_DOH_FALLBACK_HOST, "cloudflare-dns.com"))
+        dns["strategy"] = "prefer_ipv4"
+        dns["independent_cache"] = True
+        dns["cache_capacity"] = max(int(dns.get("cache_capacity") or 0), SERVER_TUNING_DNS_CACHE_CAPACITY)
+        if has_114:
+            dns["optimistic"] = True
+            dns["rules"] = [
+                {"action": "evaluate", "server": "doh-primary"},
+                {"match_response": True, "response_rcode": "NOERROR", "action": "respond"},
+                {"match_response": True, "response_rcode": "NXDOMAIN", "action": "respond"},
+            ]
+            dns["final"] = "doh-fallback"
+        else:
+            dns.pop("optimistic", None)
+            dns["final"] = "doh-primary"
+        route["default_domain_resolver"] = {"server": "doh-primary", "strategy": "prefer_ipv4"}
+        # 移除旧 ::/0 阻断规则以启用真双栈落地，同时补强私网与 CGNAT/IPv4-mapped SSRF 拦截
+        filtered = []
+        has_private_reject = False
+        existing_ssrf = set()
+        for rule in rules:
+            if not isinstance(rule, dict):
+                filtered.append(rule)
+                continue
+            if rule.get("action") == "reject" and rule.get("ip_cidr") in ("::/0", ["::/0"]):
+                continue
+            if rule.get("action") == "reject" and rule.get("ip_is_private") is True and "port" not in rule:
+                has_private_reject = True
+            if rule.get("action") == "reject" and isinstance(rule.get("ip_cidr"), list):
+                existing_ssrf.update(str(c) for c in rule["ip_cidr"])
+            elif rule.get("action") == "reject" and isinstance(rule.get("ip_cidr"), str):
+                existing_ssrf.add(rule["ip_cidr"])
+            filtered.append(rule)
+        missing_ssrf = [c for c in SERVER_TUNING_SSRF_CIDRS if c not in existing_ssrf]
+        prefix = []
+        if not has_private_reject:
+            prefix.append({"ip_is_private": True, "action": "reject"})
+        if missing_ssrf:
+            prefix.append({"ip_cidr": missing_ssrf, "action": "reject"})
+        route["rules"] = prefix + filtered
+        for inb in inbounds:
+            if isinstance(inb, dict) and inb.get("type") in ("vless", "shadowsocks"):
+                inb["tcp_fast_open"] = True
+
+    return patched, notes
+
+
+def _detect_global_ipv6(iface):
+    out, _, rc = run_cmd(["ip", "-6", "-o", "addr", "show", "dev", iface, "scope", "global"], timeout=3)
+    if rc != 0 or not out:
+        return [], False
+    addrs = []
+    mac_leak = False
+    for line in out.splitlines():
+        parts = line.split()
+        if "inet6" in parts:
+            idx = parts.index("inet6")
+            if idx + 1 < len(parts):
+                raw = parts[idx + 1].split("/", 1)[0]
+                try:
+                    ip = ipaddress.IPv6Address(raw)
+                    if ip.is_global:
+                        addrs.append(str(ip))
+                        packed = ip.packed
+                        if packed[11] == 0xFF and packed[12] == 0xFE:
+                            mac_leak = True
+                except ValueError:
+                    pass
+    return addrs, mac_leak
+
+
+def _detect_networkd_version():
+    if not shutil.which("networkctl"):
+        return 0
+    out, _, rc = run_cmd(["networkctl", "--version"], timeout=3)
+    if rc != 0 or not out:
+        return 0
+    match = re.search(r"systemd\s+(\d+)", out)
+    return int(match.group(1)) if match else 0
+
+
+def _read_sysctl_value(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _latest_tuning_backup():
+    try:
+        entries = sorted(
+            d for d in os.listdir(SERVER_TUNING_BACKUP_ROOT)
+            if os.path.isdir(os.path.join(SERVER_TUNING_BACKUP_ROOT, d))
+        )
+        return os.path.join(SERVER_TUNING_BACKUP_ROOT, entries[-1]) if entries else ""
+    except OSError:
+        return ""
+
+
+def _has_systemd():
+    return os.path.isdir("/run/systemd/system") and bool(shutil.which("systemctl"))
+
+
+def _is_root():
+    return (not hasattr(os, "geteuid")) or os.geteuid() == 0
+
+
+def _inspect_server_tuning(role):
+    if role not in SERVER_TUNING_ROLES:
+        raise ValueError("不支持的节点角色类型")
+    has_systemd = _has_systemd()
+    iface = get_iface()
+    mem_mib = _read_total_memory_mib()
+    profile = _tuning_memory_profile(mem_mib, role)
+    sb_ver = get_sb_ver()
+    if not has_systemd:
+        return {
+            "supported": False,
+            "unsupportedReason": "仅支持 systemd Linux 节点，非 systemd / Alpine 节点保持零侵入",
+            "role": role,
+            "iface": iface,
+            "memTotalMib": mem_mib,
+            "memTier": profile["tier"],
+            "singboxVersion": sb_ver,
+            "hasGlobalIpv6": False,
+            "ipv6MacLeak": False,
+            "networkdVersion": 0,
+            "canApplyIpv6PrivacyToken": False,
+            "canDisableLinkLocalIpv6": False,
+            "items": [],
+            "latestBackupDir": _latest_tuning_backup(),
+        }
+    if not iface:
+        return {
+            "supported": False,
+            "unsupportedReason": "未能识别默认物理公网网卡",
+            "role": role,
+            "iface": "",
+            "memTotalMib": mem_mib,
+            "memTier": profile["tier"],
+            "singboxVersion": sb_ver,
+            "hasGlobalIpv6": False,
+            "ipv6MacLeak": False,
+            "networkdVersion": 0,
+            "canApplyIpv6PrivacyToken": False,
+            "canDisableLinkLocalIpv6": False,
+            "items": [],
+            "latestBackupDir": _latest_tuning_backup(),
+        }
+
+    items = []
+    # 1. sysctl
+    no_metrics = _read_sysctl_value("/proc/sys/net/ipv4/tcp_no_metrics_save")
+    base_mss = _read_sysctl_value("/proc/sys/net/ipv4/tcp_base_mss")
+    floor_mss = _read_sysctl_value("/proc/sys/net/ipv4/tcp_mtu_probe_floor")
+    reordering = _read_sysctl_value("/proc/sys/net/ipv4/tcp_reordering")
+    budget = _read_sysctl_value("/proc/sys/net/core/netdev_budget_usecs")
+    sysctl_ok = (
+        no_metrics == "1"
+        and base_mss.isdigit() and int(base_mss) >= SERVER_TUNING_TCP_BASE_MSS
+        and floor_mss.isdigit() and int(floor_mss) >= SERVER_TUNING_TCP_MTU_PROBE_FLOOR
+        and reordering.isdigit() and int(reordering) >= SERVER_TUNING_TCP_REORDERING
+        and budget.isdigit() and int(budget) >= SERVER_TUNING_NETDEV_BUDGET_USECS
+    )
+    items.append({
+        "id": "sysctl",
+        "label": "内核网络参数",
+        "status": "ok" if sysctl_ok else ("drifted" if os.path.isfile(SERVER_TUNING_SYSCTL_PATH) else "missing"),
+        "detail": f"metrics_save={no_metrics or '?'} mss_floor={floor_mss or '?'} reorder={reordering or '?'} budget={budget or '?'}",
+    })
+
+    # 2. NIC queue & initcwnd
+    qdisc_out, _, _ = run_cmd(["tc", "qdisc", "show", "dev", iface], timeout=3)
+    route_out, _, _ = run_cmd(["ip", "-4", "route", "show", "default", "dev", iface], timeout=3)
+    has_fq = "fq" in qdisc_out
+    has_cwnd = "initcwnd" in route_out
+    items.append({
+        "id": "nic_queue",
+        "label": "网卡队列与初始窗口",
+        "status": "ok" if (has_fq and has_cwnd) else ("drifted" if (has_fq or has_cwnd) else "missing"),
+        "detail": f"{iface}: {'fq 已启用' if has_fq else '未用 fq'} / {'initcwnd 已生效' if has_cwnd else '默认窗口'}",
+    })
+
+    # 3. sing-box service perf drop-in
+    sb_env, _, _ = run_cmd(["systemctl", "show", "sing-box", "-p", "Environment", "-p", "Nice"], timeout=3)
+    perf_ok = f"GOGC={SERVER_TUNING_GOGC}" in sb_env and f"Nice={SERVER_TUNING_NICE}" in sb_env
+    items.append({
+        "id": "service_perf",
+        "label": "sing-box 性能与内存限额",
+        "status": "ok" if perf_ok else ("drifted" if os.path.isfile(SERVER_TUNING_SINGBOX_DROPIN_PATH) else "missing"),
+        "detail": f"目标 GOGC={SERVER_TUNING_GOGC} / Nice={SERVER_TUNING_NICE} / 内存档 {profile['tier']} ({profile['memoryHigh']}/{profile['memoryMax']})",
+    })
+
+    # 4. journald cap
+    j_capped = os.path.isfile(SERVER_TUNING_JOURNALD_DROPIN_PATH)
+    if not j_capped:
+        for jpath in glob.glob("/etc/systemd/journald.conf.d/*.conf") + ["/etc/systemd/journald.conf"]:
+            try:
+                with open(jpath, "r", encoding="utf-8") as jf:
+                    if re.search(r"^\s*SystemMaxUse\s*=", jf.read(), re.M):
+                        j_capped = True
+                        break
+            except OSError:
+                pass
+    items.append({
+        "id": "journald",
+        "label": "系统日志体积限额",
+        "status": "ok" if j_capped else "missing",
+        "detail": "已配置 SystemMaxUse 限额" if j_capped else "未配置 journald 体积上限",
+    })
+
+    # 5. sing-box baseline (DNS / dual-stack / SSRF / TFO)
+    sb_status = "missing"
+    sb_detail = "未读取到 sing-box 主配置"
+    if os.path.isfile(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, "r", encoding="utf-8") as sf:
+                sc = json.load(sf)
+            inbs = [i for i in sc.get("inbounds", []) if isinstance(i, dict) and i.get("type") in ("vless", "shadowsocks")]
+            tfo_ok = all(bool(i.get("tcp_fast_open")) for i in inbs) if inbs else True
+            dns_servers = [s for s in (sc.get("dns") or {}).get("servers", []) if isinstance(s, dict)]
+            if role == "front":
+                relay_tag = _find_unique_ss2022_relay_tag(sc)
+                cur_def = (sc.get("route") or {}).get("default_domain_resolver")
+                cur_tag = cur_def.get("server") if isinstance(cur_def, dict) else cur_def
+                def_ok = (not relay_tag) or any(s.get("tag") == cur_tag and s.get("detour") == relay_tag for s in dns_servers)
+                local_tags = {s.get("tag") for s in dns_servers if not s.get("detour") and s.get("type") in ("tls", "https", "quic", "h3")}
+                reality_inbs = [i for i in inbs if i.get("type") == "vless" and (i.get("tls") or {}).get("reality", {}).get("enabled")]
+                reality_ok = all((i.get("tls", {}).get("reality", {}).get("handshake") or {}).get("domain_resolver") in local_tags for i in reality_inbs)
+                if def_ok and reality_ok and tfo_ok:
+                    sb_status = "ok"
+                    sb_detail = "中转默认解析、Reality 本地加密 DNS 与入站 TFO 均已达标"
+                else:
+                    sb_status = "drifted"
+                    sb_detail = "存在未对齐项（" + " / ".join(
+                        part for ok, part in ((def_ok, "默认解析"), (reality_ok, "Reality 本地解析"), (tfo_ok, "入站 TFO")) if not ok
+                    ) + "）"
+            else:
+                has_enc_dns = any(s.get("type") in ("tls", "https", "quic", "h3") for s in dns_servers)
+                cur_def = (sc.get("route") or {}).get("default_domain_resolver")
+                strat = (sc.get("dns") or {}).get("strategy") or (cur_def.get("strategy") if isinstance(cur_def, dict) else "")
+                pref_v4 = strat == "prefer_ipv4"
+                rules = (sc.get("route") or {}).get("rules", [])
+                no_v6_block = not any(isinstance(r, dict) and r.get("action") == "reject" and r.get("ip_cidr") in ("::/0", ["::/0"]) for r in rules)
+                ssrf_cidrs = set()
+                has_priv = False
+                for r in rules:
+                    if isinstance(r, dict) and r.get("action") == "reject":
+                        if r.get("ip_is_private") is True and "port" not in r:
+                            has_priv = True
+                        if isinstance(r.get("ip_cidr"), list):
+                            ssrf_cidrs.update(str(c) for c in r["ip_cidr"])
+                        elif isinstance(r.get("ip_cidr"), str):
+                            ssrf_cidrs.add(r["ip_cidr"])
+                ssrf_ok = has_priv and all(c in ssrf_cidrs for c in SERVER_TUNING_SSRF_CIDRS)
+                if has_enc_dns and pref_v4 and no_v6_block and ssrf_ok and tfo_ok:
+                    sb_status = "ok"
+                    sb_detail = "prefer_ipv4 双栈、加密 DNS、SSRF 拦截与入站 TFO 均已达标"
+                else:
+                    sb_status = "drifted"
+                    sb_detail = "存在未对齐项（" + " / ".join(
+                        part for ok, part in (
+                            (has_enc_dns, "加密 DNS"),
+                            (pref_v4, "prefer_ipv4 双栈"),
+                            (no_v6_block, "残留 ::/0 阻断"),
+                            (ssrf_ok, "SSRF 拦截"),
+                            (tfo_ok, "入站 TFO"),
+                        ) if not ok
+                    ) + "）"
+        except (OSError, ValueError):
+            sb_status = "missing"
+            sb_detail = "sing-box 配置文件无法解析"
+    items.append({
+        "id": "singbox_baseline",
+        "label": "sing-box 双栈 / DNS / SSRF / TFO",
+        "status": sb_status,
+        "detail": sb_detail,
+    })
+
+    # 6. IPv6 privacy / link-local hygiene
+    v6_addrs, v6_mac_leak = _detect_global_ipv6(iface)
+    has_v6 = bool(v6_addrs)
+    netd_ver = _detect_networkd_version()
+    disable_v6_val = _read_sysctl_value(f"/proc/sys/net/ipv6/conf/{iface}/disable_ipv6")
+    if has_v6:
+        v6_status = "drifted" if v6_mac_leak else "ok"
+        v6_detail = "检测到 SLAAC EUI-64 虚拟 MAC 特征（ff:fe）" if v6_mac_leak else "公网 IPv6 无虚拟 MAC 泄露特征"
+    elif role == "front":
+        v6_status = "ok" if disable_v6_val == "1" else "drifted"
+        v6_detail = "纯 IPv4 网卡已关闭链路本地 IPv6（无 fe80:: 刷屏）" if disable_v6_val == "1" else "纯 IPv4 网卡仍残留 fe80:: 链路本地地址"
+    else:
+        v6_status = "na"
+        v6_detail = "当前网卡未分配全局公网 IPv6"
+    items.append({
+        "id": "ipv6_privacy",
+        "label": "IPv6 隐私与链路卫生",
+        "status": v6_status,
+        "detail": v6_detail,
+    })
+
+    return {
+        "supported": True,
+        "unsupportedReason": "",
+        "role": role,
+        "iface": iface,
+        "memTotalMib": mem_mib,
+        "memTier": profile["tier"],
+        "singboxVersion": sb_ver,
+        "hasGlobalIpv6": has_v6,
+        "ipv6MacLeak": v6_mac_leak,
+        "networkdVersion": netd_ver,
+        "canApplyIpv6PrivacyToken": has_v6 and netd_ver >= 252,
+        "canDisableLinkLocalIpv6": (not has_v6) and role == "front",
+        "items": items,
+        "latestBackupDir": _latest_tuning_backup(),
+    }
+
+
+def handle_server_tuning_inspect(params):
+    role = str((params or {}).get("role") or "standalone").strip().lower()
+    if role not in SERVER_TUNING_ROLES:
+        role = "standalone"
+    return _inspect_server_tuning(role)
+
+
+def _atomic_write_text(path, content, mode=0o644):
+    if os.path.islink(path):
+        raise ValueError(f"拒绝写入符号链接: {path}")
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o755, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".nodedeck-tune-", dir=parent or "/tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+
+
+def _find_networkd_unit_path(iface):
+    out, _, rc = run_cmd(["networkctl", "status", iface], timeout=3)
+    if rc != 0 or not out:
+        return None
+    for line in out.splitlines():
+        if "Network File:" in line:
+            path = line.split("Network File:", 1)[1].strip()
+            if path.startswith("/") and os.path.isfile(path) and not os.path.islink(path):
+                return path
+    return None
+
+
+def _random_non_eui64_ipv6_token():
+    while True:
+        raw = bytearray(os.urandom(8))
+        raw[0] &= 0xFC  # 清零 U/L 与多播位，避免伪造 IEEE 厂商 MAC 特征
+        if raw[3] == 0xFF and raw[4] == 0xFE:
+            continue
+        if all(b == 0 for b in raw):
+            continue
+        groups = [f"{raw[i]:02x}{raw[i+1]:02x}" for i in range(0, 8, 2)]
+        return "static:::" + ":".join(groups)
+
+
+@_serialized_config
+def handle_server_tuning_apply(params):
+    params = params or {}
+    role = str(params.get("role") or "standalone").strip().lower()
+    if role not in SERVER_TUNING_ROLES:
+        raise ValueError("不支持的节点角色类型")
+    enable_v6_token = bool(params.get("enableIpv6PrivacyToken", False))
+    disable_ll_v6 = bool(params.get("disableLinkLocalIpv6", False))
+
+    if not _is_root():
+        raise RuntimeError("应用服务端基线需要 root SSH 权限")
+    if not _has_systemd():
+        raise RuntimeError("仅支持 systemd Linux 节点")
+    iface = get_iface()
+    if not iface or not PROBE_INTERFACE_PATTERN.fullmatch(iface):
+        raise RuntimeError("未能识别有效的物理公网网卡")
+    if not os.path.isfile(CONFIG_PATH):
+        raise RuntimeError("未找到 sing-box 主配置文件，请先完成引擎安装")
+
+    v6_addrs, _ = _detect_global_ipv6(iface)
+    if disable_ll_v6 and v6_addrs:
+        raise ValueError("检测到公网 IPv6 地址，禁止对双栈网卡禁用 IPv6")
+
+    networkd_dropin_path = None
+    networkd_dropin_content = None
+    if enable_v6_token:
+        netd_ver = _detect_networkd_version()
+        if not v6_addrs or netd_ver < 252:
+            raise ValueError("启用 IPv6 隐私令牌需要存在公网 IPv6 且 systemd-networkd >= 252")
+        unit_file = _find_networkd_unit_path(iface)
+        if not unit_file:
+            raise RuntimeError("未定位到当前网卡的 systemd-networkd 配置文件")
+        networkd_dropin_path = f"{unit_file}.d/99-nodedeck-ipv6-privacy.conf"
+        existing_token = None
+        for candidate in glob.glob(f"{unit_file}.d/*.conf") + [unit_file]:
+            try:
+                with open(candidate, "r", encoding="utf-8") as cf:
+                    m = re.search(r"^\s*Token\s*=\s*(static:::[0-9a-fA-F:]+)\s*$", cf.read(), re.M)
+                    if m:
+                        existing_token = m.group(1)
+                        break
+            except OSError:
+                pass
+        token = existing_token or _random_non_eui64_ipv6_token()
+        networkd_dropin_content = (
+            "# Managed by NodeDeck server tuning baseline\n"
+            "[IPv6AcceptRA]\n"
+            f"Token={token}\n"
+            "UseDNS=no\n"
+        )
+
+    mem_mib = _read_total_memory_mib()
+    profile = _tuning_memory_profile(mem_mib, role)
+    sb_ver_tuple = _parse_singbox_version_tuple(get_sb_ver())
+    with open(CONFIG_PATH, "r", encoding="utf-8") as sf:
+        orig_sc = json.load(sf)
+    patched_sc, notes = _patch_singbox_for_role(orig_sc, role, iface, sb_ver_tuple)
+
+    # 先在临时文件通过 sing-box check，未通过绝不写盘任何系统调优文件
+    fd, sb_tmp = tempfile.mkstemp(prefix=".config-tune-", dir=SINGBOX_DIR)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as tf:
+            json.dump(patched_sc, tf, indent=2, ensure_ascii=False)
+            tf.write("\n")
+            tf.flush()
+            os.fsync(tf.fileno())
+        os.chmod(sb_tmp, 0o600)
+        _check_singbox_config(sb_tmp, timeout=30)
+    except Exception:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sb_tmp)
+        raise
+
+    ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    backup_dir = os.path.join(SERVER_TUNING_BACKUP_ROOT, ts)
+    os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+    targets = [
+        CONFIG_PATH,
+        SERVER_TUNING_SYSCTL_PATH,
+        SERVER_TUNING_NIC_SERVICE_PATH,
+        SERVER_TUNING_SINGBOX_DROPIN_PATH,
+        SERVER_TUNING_JOURNALD_DROPIN_PATH,
+    ]
+    if disable_ll_v6:
+        targets.append(SERVER_TUNING_DISABLE_V6_SYSCTL_PATH)
+    if networkd_dropin_path:
+        targets.append(networkd_dropin_path)
+
+    snapshots = []
+    restore_lines = ["#!/bin/sh", "set -eu"]
+    for idx, target in enumerate(targets):
+        if os.path.exists(target):
+            snap = os.path.join(backup_dir, f"file_{idx}.bak")
+            shutil.copy2(target, snap)
+            snapshots.append((target, snap))
+            restore_lines.append(f"cp -p {shlex.quote(snap)} {shlex.quote(target)}")
+        else:
+            snapshots.append((target, None))
+            restore_lines.append(f"rm -f {shlex.quote(target)}")
+    restore_lines.extend([
+        "sysctl --system >/dev/null 2>&1 || true",
+        "systemctl daemon-reload >/dev/null 2>&1 || true",
+        "systemctl restart systemd-journald >/dev/null 2>&1 || true",
+        "systemctl restart sing-box >/dev/null 2>&1 || true",
+    ])
+    restore_script = os.path.join(backup_dir, "RESTORE.sh")
+    _atomic_write_text(restore_script, "\n".join(restore_lines) + "\n", mode=0o700)
+
+    applied = []
+    try:
+        _atomic_write_text(SERVER_TUNING_SYSCTL_PATH, _render_sysctl_conf(profile, role), mode=0o644)
+        applied.append("sysctl")
+        if disable_ll_v6:
+            _atomic_write_text(
+                SERVER_TUNING_DISABLE_V6_SYSCTL_PATH,
+                f"# Managed by NodeDeck server tuning baseline\nnet.ipv6.conf.{iface}.disable_ipv6 = 1\n",
+                mode=0o644,
+            )
+            applied.append("disable_link_local_v6")
+        _, err, rc = run_cmd(["sysctl", "--system"], timeout=15)
+        if rc != 0:
+            raise RuntimeError(f"sysctl 应用失败（退出码 {rc}）")
+        run_cmd(["ip", "tcp_metrics", "flush"], timeout=5)
+
+        _atomic_write_text(SERVER_TUNING_NIC_SERVICE_PATH, _render_nic_tuning_service(iface, profile), mode=0o644)
+        _atomic_write_text(SERVER_TUNING_SINGBOX_DROPIN_PATH, _render_singbox_dropin(profile), mode=0o644)
+        _atomic_write_text(SERVER_TUNING_JOURNALD_DROPIN_PATH, _render_journald_dropin(), mode=0o644)
+        applied.extend(["nic_queue", "service_perf", "journald"])
+
+        if networkd_dropin_path and networkd_dropin_content:
+            _atomic_write_text(networkd_dropin_path, networkd_dropin_content, mode=0o644)
+            applied.append("ipv6_privacy_token")
+
+        owner = os.stat(CONFIG_PATH)
+        if hasattr(os, "chown"):
+            os.chown(sb_tmp, owner.st_uid, owner.st_gid)
+        os.replace(sb_tmp, CONFIG_PATH)
+        sb_tmp = None
+        applied.append("singbox_baseline")
+
+        _, _, rc = run_cmd(["systemctl", "daemon-reload"], timeout=15)
+        if rc != 0:
+            raise RuntimeError(f"systemctl daemon-reload 失败（退出码 {rc}）")
+        run_cmd(["systemctl", "enable", "--now", "nodedeck-nic-tuning.service"], timeout=15)
+        run_cmd(["systemctl", "restart", "systemd-journald"], timeout=15)
+        if networkd_dropin_path:
+            run_cmd(["networkctl", "reload"], timeout=10)
+            run_cmd(["networkctl", "reconfigure", iface], timeout=10)
+        _restart_singbox()
+    except Exception as exc:
+        if sb_tmp:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(sb_tmp)
+        rb_failures = []
+        for target, snap in reversed(snapshots):
+            with _rollback_step(rb_failures, os.path.basename(target)):
+                if snap is None:
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(target)
+                else:
+                    shutil.copy2(snap, target)
+        with _rollback_step(rb_failures, "回滚重载"):
+            run_cmd(["sysctl", "--system"], timeout=15)
+            run_cmd(["systemctl", "daemon-reload"], timeout=15)
+            _restart_singbox()
+        if rb_failures:
+            raise RuntimeError(f"{exc}。回滚失败：{'、'.join(rb_failures)}。备份位于 {backup_dir}") from exc
+        raise RuntimeError(f"{exc}（已自动回滚，备份位于 {backup_dir}）") from exc
+
+    return {
+        "ok": True,
+        "backupDir": backup_dir,
+        "restoreScript": restore_script,
+        "applied": applied,
+        "notes": notes,
+        "inspection": _inspect_server_tuning(role),
+    }
+
+
 HANDLERS = {
     "ping": lambda _: {"pong": True},
     "overview": handle_overview,
@@ -4823,6 +5637,8 @@ HANDLERS = {
     "cycle_traffic_apply": handle_cycle_traffic_apply,
     "probe_once": handle_probe_once,
     "deploy_v3": handle_deploy_v3,
+    "server_tuning_inspect": handle_server_tuning_inspect,
+    "server_tuning_apply": handle_server_tuning_apply,
 }
 
 import concurrent.futures

@@ -21,11 +21,14 @@ test("old presets retain defaults and explicit false flags", () => {
   assert.equal(restored.devicePreset, "universal")
 })
 
-const defaults = { format: "standalone_yaml", devicePreset: "universal", standaloneLayout: "minimal", landingAccessMode: "direct", defaultOutboundMode: "landing", mrsMirrorId: "testingcf", includeOpsChannel: true, includeCnFallbackDirect: true }
+const defaults = { format: "standalone_yaml", devicePreset: "universal", standaloneLayout: "minimal", landingAccessMode: "direct", defaultOutboundMode: "landing", mrsMirrorId: "testingcf", includeOpsChannel: true, includeCnFallbackDirect: true, routeMediaToBackup: false }
 test("dual-stack TUN is opt-in, retains its preset and gets a separate filename", () => {
-  const experiment = { ...defaults, standaloneLayout: "dual_stack_tun" }
+  const experiment = { ...defaults, standaloneLayout: "dual_stack_tun", routeMediaToBackup: true }
   const saved = presetFromDraft("lab", "lab", "lab.yaml", experiment, {})
-  assert.equal(isDualStackTun(optionsFromPreset(saved, defaults)), true)
+  const restored = optionsFromPreset(saved, defaults)
+  assert.equal(isDualStackTun(restored), true)
+  assert.equal(restored.routeMediaToBackup, true)
+  assert.equal(optionsFromPreset({ format: "standalone_yaml" }, defaults).routeMediaToBackup, false)
   assert.equal(isDualStackTun(defaults), false)
   assert.equal(isDualStackTun({ ...experiment, format: "bettbox_js" }), false)
   const filename = changeExportFilename("电脑.yaml", defaults, experiment, "NodeDeck")

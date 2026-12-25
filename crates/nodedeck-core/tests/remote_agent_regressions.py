@@ -1740,5 +1740,140 @@ class PacketLossRegressions(unittest.TestCase):
         self.run.assert_not_called()
 
 
+class ServerTuningBaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.ctx = sandbox(self.root)
+
+    def test_new_vless_and_ss2022_inbounds_default_tfo_and_local_dns(self):
+        self.ctx["run_cmd"] = lambda cmd, timeout=8: ("PrivateKey: priv_demo\nPublicKey: pub_demo\n", "", 0)
+        vless = self.ctx["_build_vps_inbound"](
+            "vless", "vless-in", 443, {"sni": "example.com"}, existing=None, local_dns_tag="local-dns"
+        )
+        self.assertTrue(vless["tcp_fast_open"])
+        self.assertEqual(vless["tls"]["reality"]["handshake"]["domain_resolver"], "local-dns")
+
+        ss = self.ctx["_build_vps_inbound"]("shadowsocks", "ss-in", 9444, {}, existing=None)
+        self.assertTrue(ss["tcp_fast_open"])
+
+    def test_memory_profiles_scale_conservatively_for_small_hosts(self):
+        small = self.ctx["_tuning_memory_profile"](702, "front")
+        medium = self.ctx["_tuning_memory_profile"](1536, "landing")
+        large = self.ctx["_tuning_memory_profile"](4096, "standalone")
+        self.assertEqual((small["tier"], small["memoryHigh"], small["memoryMax"], small["initcwnd"]), ("small", "192M", "288M", 32))
+        self.assertEqual((medium["tier"], medium["memoryHigh"], medium["initcwnd"]), ("medium", "384M", 24))
+        self.assertEqual((large["tier"], large["memoryMax"]), ("large", "1024M"))
+
+    def test_front_patch_passes_relay_health_check_route_with_local_reality_dns(self):
+        import importlib.util
+        relay_path = SOURCE.parent / "relay_health.py"
+        spec = importlib.util.spec_from_file_location("relay_health_check", relay_path)
+        relay_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(relay_mod)
+
+        orig = {
+            "inbounds": [
+                {
+                    "type": "vless",
+                    "tag": "vless-in",
+                    "listen_port": 443,
+                    "tls": {"enabled": True, "reality": {"enabled": True, "handshake": {"server": "example.com", "server_port": 443}}},
+                }
+            ],
+            "outbounds": [
+                {"type": "shadowsocks", "tag": "ss-exit", "method": "2022-blake3-aes-128-gcm", "server": "198.51.100.10", "server_port": 9444}
+            ],
+            "route": {"final": "ss-exit", "rules": [{"action": "sniff"}, {"auth_user": ["alice"], "outbound": "ss-exit"}]},
+        }
+        patched, notes = self.ctx["_patch_singbox_for_role"](orig, "front", "eth0", (1, 14, 10))
+        self.assertEqual(notes, [])
+        self.assertTrue(patched["inbounds"][0]["tcp_fast_open"])
+        self.assertEqual(patched["inbounds"][0]["tls"]["reality"]["handshake"]["domain_resolver"], "local-dns")
+        self.assertTrue(patched["dns"]["optimistic"])
+        self.assertEqual(relay_mod.check_route(patched, "198.51.100.10", 9444), "ok")
+
+    def test_landing_patch_supports_114_failover_and_113_compat_and_strips_v6_reject(self):
+        orig = {
+            "inbounds": [{"type": "shadowsocks", "tag": "ss-in", "listen_port": 9444, "method": "2022-blake3-aes-128-gcm"}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct", "rules": [{"ip_cidr": ["::/0"], "action": "reject"}]},
+        }
+        p114, _ = self.ctx["_patch_singbox_for_role"](orig, "landing", "eth0", (1, 14, 10))
+        self.assertTrue(p114["dns"]["optimistic"])
+        self.assertEqual(p114["dns"]["final"], "doh-fallback")
+        self.assertEqual(p114["dns"]["strategy"], "prefer_ipv4")
+        self.assertTrue(p114["inbounds"][0]["tcp_fast_open"])
+        self.assertFalse(any(r.get("ip_cidr") in ("::/0", ["::/0"]) for r in p114["route"]["rules"]))
+        self.assertTrue(any(r.get("ip_is_private") is True and r.get("action") == "reject" for r in p114["route"]["rules"]))
+        self.assertTrue(any(r.get("ip_cidr") == ["100.64.0.0/10", "::ffff:0:0/96"] for r in p114["route"]["rules"]))
+
+        p113, _ = self.ctx["_patch_singbox_for_role"](orig, "landing", "eth0", (1, 13, 5))
+        self.assertNotIn("optimistic", p113["dns"])
+        self.assertEqual(p113["dns"]["final"], "doh-primary")
+
+    def test_apply_creates_backup_guards_dual_stack_and_rolls_back_on_failure(self):
+        cfg_path = self.root / "config.json"
+        orig_cfg = {
+            "inbounds": [{"type": "shadowsocks", "tag": "ss-in", "listen_port": 9444, "method": "2022-blake3-aes-128-gcm"}],
+            "outbounds": [{"type": "direct", "tag": "direct"}],
+            "route": {"final": "direct", "rules": []},
+        }
+        cfg_path.write_text(json.dumps(orig_cfg), encoding="utf-8")
+        sysctl_path = self.root / "99-nodedeck-tuning.conf"
+        nic_path = self.root / "nodedeck-nic-tuning.service"
+        dropin_path = self.root / "99-nodedeck-perf.conf"
+        journald_path = self.root / "99-nodedeck-journald.conf"
+        backup_root = self.root / "tuning-backups"
+        self.ctx.update({
+            "SINGBOX_DIR": str(self.root),
+            "CONFIG_PATH": str(cfg_path),
+            "SERVER_TUNING_SYSCTL_PATH": str(sysctl_path),
+            "SERVER_TUNING_NIC_SERVICE_PATH": str(nic_path),
+            "SERVER_TUNING_SINGBOX_DROPIN_PATH": str(dropin_path),
+            "SERVER_TUNING_JOURNALD_DROPIN_PATH": str(journald_path),
+            "SERVER_TUNING_BACKUP_ROOT": str(backup_root),
+            "_has_systemd": lambda: True,
+            "_is_root": lambda: True,
+            "get_iface": lambda: "eth0",
+            "get_sb_ver": lambda: "sing-box version 1.14.10",
+            "_read_total_memory_mib": lambda: 702,
+            "_check_singbox_config": lambda path, timeout: None,
+            "_detect_global_ipv6": lambda iface: (["2001:db8::1"], False),
+            "_detect_networkd_version": lambda: 257,
+            "run_cmd": lambda cmd, timeout=8: ("", "", 0),
+            "_restart_singbox": lambda: None,
+        })
+        # Guard: refuse disabling IPv6 on a dual-stack interface with global IPv6
+        with self.assertRaisesRegex(ValueError, "禁止对双栈网卡禁用 IPv6"):
+            self.ctx["handle_server_tuning_apply"]({"role": "front", "disableLinkLocalIpv6": True})
+        self.assertFalse(sysctl_path.exists())
+
+        # Happy path: writes all managed files and executable RESTORE.sh
+        result = self.ctx["handle_server_tuning_apply"]({"role": "landing"})
+        self.assertTrue(result["ok"])
+        self.assertTrue(Path(result["restoreScript"]).is_file())
+        self.assertTrue(sysctl_path.is_file() and "tcp_reordering = 10" in sysctl_path.read_text(encoding="utf-8"))
+        self.assertTrue(nic_path.is_file() and "initcwnd 24" in nic_path.read_text(encoding="utf-8"))
+        self.assertTrue(dropin_path.is_file() and "MemoryMax=288M" in dropin_path.read_text(encoding="utf-8"))
+        self.assertTrue(journald_path.is_file() and "SystemMaxUse=64M" in journald_path.read_text(encoding="utf-8"))
+        updated_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(updated_cfg["dns"]["strategy"], "prefer_ipv4")
+
+        # Failure rollback: restore original config & remove newly created files
+        cfg_path.write_text(json.dumps(orig_cfg), encoding="utf-8")
+        for p in (sysctl_path, nic_path, dropin_path, journald_path):
+            p.unlink()
+        def fail_restart():
+            raise RuntimeError("simulated restart failure")
+        self.ctx["_restart_singbox"] = fail_restart
+        with self.assertRaisesRegex(RuntimeError, "simulated restart failure"):
+            self.ctx["handle_server_tuning_apply"]({"role": "landing"})
+        self.assertEqual(json.loads(cfg_path.read_text(encoding="utf-8")), orig_cfg)
+        self.assertFalse(sysctl_path.exists())
+        self.assertFalse(dropin_path.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

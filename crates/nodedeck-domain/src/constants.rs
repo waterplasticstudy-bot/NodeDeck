@@ -815,6 +815,40 @@ pub const EXPORT_MOBILE_DIRECT_DOMAINS: &[&str] = &["captive.apple.com", "connec
 /// Standalone automatic selection and ordered failover group names.
 pub const GROUP_SELF_FAST: &str = "⚡ 自动测速";
 pub const GROUP_SELF_FALLBACK: &str = "🔄 故障转移";
+/// 双栈实验模式可选影音与大流量分流组，默认指向备入口（Entry-B-v4）。
+pub const GROUP_DUAL_STACK_MEDIA: &str = "🎬 影音与大流量";
+
+/// 服务端性能与双栈安全基线常量（新机安装、远端体检/应用与单测共享唯一真源）。
+/// SSRF 补强拦截网段：覆盖 CGNAT (RFC 6598) 与 IPv4-mapped IPv6，配合 sing-box ip_is_private 使用。
+pub const SERVER_TUNING_SSRF_CIDRS: &[&str] = &["100.64.0.0/10", "::ffff:0:0/96"];
+/// 落地机与新机默认主备加密 DoH 上游（HTTP/2 多路复用降低突发并发回落，零明文 UDP/53 泄漏）。
+pub const SERVER_TUNING_DOH_PRIMARY_HOST: &str = "8.8.8.8";
+pub const SERVER_TUNING_DOH_FALLBACK_HOST: &str = "1.1.1.1";
+pub const SERVER_TUNING_DOH_PATH: &str = "/dns-query";
+/// sing-box DNS 乐观缓存容量（条），提升重复域名命中速度并减少上游突发并发。
+pub const SERVER_TUNING_DNS_CACHE_CAPACITY: u32 = 8192;
+/// sing-box 进程 Go GC 百分比与调度优先级，降低高吞吐转发时的 GC 停顿与抖动。
+pub const SERVER_TUNING_GOGC: u32 = 200;
+pub const SERVER_TUNING_NICE: i8 = -5;
+/// TCP 黑洞/乱序与软中断预算基线：杜绝 MSS 崩塌、吸收跨商 ECMP 乱序并提升单核收包吞吐。
+pub const SERVER_TUNING_TCP_BASE_MSS: u32 = 1280;
+pub const SERVER_TUNING_TCP_MTU_PROBE_FLOOR: u32 = 1280;
+pub const SERVER_TUNING_TCP_REORDERING: u32 = 10;
+pub const SERVER_TUNING_NETDEV_BUDGET_USECS: u32 = 8000;
+pub const SERVER_TUNING_NETDEV_BUDGET: u32 = 600;
+/// 宿主机小内存分档阈值（MiB）：<= 1024 MiB 启用保守 tcp_mem 与服务内存软硬限防 OOM。
+pub const SERVER_TUNING_SMALL_MEM_MIB: u64 = 1024;
+/// 远端基线受管文件路径与备份根目录（Drop-in 隔离，回滚不污染系统原始单元）。
+pub const SERVER_TUNING_SYSCTL_PATH: &str = "/etc/sysctl.d/99-nodedeck-tuning.conf";
+pub const SERVER_TUNING_NIC_SERVICE_PATH: &str = "/etc/systemd/system/nodedeck-nic-tuning.service";
+pub const SERVER_TUNING_SINGBOX_DROPIN_PATH: &str =
+    "/etc/systemd/system/sing-box.service.d/99-nodedeck-perf.conf";
+pub const SERVER_TUNING_JOURNALD_DROPIN_PATH: &str = "/etc/systemd/journald.conf.d/99-nodedeck.conf";
+pub const SERVER_TUNING_BACKUP_ROOT: &str = "/var/lib/nodedeck/tuning-backups";
+/// 服务端基线体检与应用 RPC 超时（毫秒），含备份、sysctl 与 sing-box check/重载开销。
+pub const SERVER_TUNING_RPC_TIMEOUT_MS: u64 = 45_000;
+/// 服务端基线支持的角色白名单（不写死任何具体商家或节点名）。
+pub const SERVER_TUNING_ROLES: &[&str] = &["front", "landing", "standalone"];
 
 /// Minimum outgoing TCP sample count before computing host retransmission alerts.
 pub const PROBE_RETRANS_MIN_OUT_SEGS: u64 = 50;

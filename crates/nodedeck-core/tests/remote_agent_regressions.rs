@@ -57,3 +57,37 @@ fn python_and_rust_use_the_same_anti_location_domains() {
         nodedeck_domain::constants::EXPORT_ANTI_LOCATION_DOMAINS
     );
 }
+
+#[test]
+fn python_and_rust_use_the_same_server_tuning_constants() {
+    use nodedeck_domain::constants::*;
+    let python = include_str!("../assets/remote_agent.py");
+    for expected in [
+        format!(
+            "SERVER_TUNING_SSRF_CIDRS = (\"{}\", \"{}\")",
+            SERVER_TUNING_SSRF_CIDRS[0], SERVER_TUNING_SSRF_CIDRS[1]
+        ),
+        format!("SERVER_TUNING_DOH_PRIMARY_HOST = \"{SERVER_TUNING_DOH_PRIMARY_HOST}\""),
+        format!("SERVER_TUNING_DOH_FALLBACK_HOST = \"{SERVER_TUNING_DOH_FALLBACK_HOST}\""),
+        format!("SERVER_TUNING_DOH_PATH = \"{SERVER_TUNING_DOH_PATH}\""),
+        format!("SERVER_TUNING_DNS_CACHE_CAPACITY = {SERVER_TUNING_DNS_CACHE_CAPACITY}"),
+        format!("SERVER_TUNING_GOGC = {SERVER_TUNING_GOGC}"),
+        format!("SERVER_TUNING_NICE = {SERVER_TUNING_NICE}"),
+        format!("SERVER_TUNING_TCP_BASE_MSS = {SERVER_TUNING_TCP_BASE_MSS}"),
+        format!("SERVER_TUNING_TCP_MTU_PROBE_FLOOR = {SERVER_TUNING_TCP_MTU_PROBE_FLOOR}"),
+        format!("SERVER_TUNING_TCP_REORDERING = {SERVER_TUNING_TCP_REORDERING}"),
+        format!("SERVER_TUNING_NETDEV_BUDGET_USECS = {SERVER_TUNING_NETDEV_BUDGET_USECS}"),
+        format!("SERVER_TUNING_NETDEV_BUDGET = {SERVER_TUNING_NETDEV_BUDGET}"),
+        format!("SERVER_TUNING_SMALL_MEM_MIB = {SERVER_TUNING_SMALL_MEM_MIB}"),
+        format!("SERVER_TUNING_SYSCTL_PATH = \"{SERVER_TUNING_SYSCTL_PATH}\""),
+        format!("SERVER_TUNING_NIC_SERVICE_PATH = \"{SERVER_TUNING_NIC_SERVICE_PATH}\""),
+        format!("SERVER_TUNING_SINGBOX_DROPIN_PATH = \"{SERVER_TUNING_SINGBOX_DROPIN_PATH}\""),
+        format!("SERVER_TUNING_JOURNALD_DROPIN_PATH = \"{SERVER_TUNING_JOURNALD_DROPIN_PATH}\""),
+        format!("SERVER_TUNING_BACKUP_ROOT = \"{SERVER_TUNING_BACKUP_ROOT}\""),
+    ] {
+        assert!(
+            python.contains(&expected),
+            "remote_agent.py missing aligned constant: {expected}"
+        );
+    }
+}

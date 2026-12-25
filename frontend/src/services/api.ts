@@ -80,6 +80,8 @@ export function createApi(transport: Transport) {
     mutateInbound: bind("mutate_inbound"),
     serviceAction: bind("service_action"),
     toggleAntichina: bind("toggle_antichina"),
+    inspectServerTuning: bind("inspect_server_tuning"),
+    applyServerTuning: bind("apply_server_tuning"),
     scanAllNodesUsers: bind("scan_all_nodes_users"),
     mutateUser: bind("mutate_user"),
     configureAudit: bind("configure_audit"),

@@ -1,6 +1,7 @@
 use nodedeck_domain::client_export::*;
 use nodedeck_domain::constants::{
-    EXPORT_DUAL_STACK_TUN_LAYOUT, GROUP_LANDING, GROUP_SELF_FALLBACK, GROUP_SELF_FAST,
+    EXPORT_DUAL_STACK_TUN_LAYOUT, GROUP_DUAL_STACK_MEDIA, GROUP_LANDING, GROUP_SELF_FALLBACK,
+    GROUP_SELF_FAST,
 };
 
 fn node(name: &str, host: &str) -> ExportNodeCtx {
@@ -733,4 +734,89 @@ fn batch_rejects_both_case_collisions_and_saves_remaining_valid_items() {
         .iter()
         .all(|row| row.error.is_some() && row.path.is_none()));
     assert!(results[3].error.is_none());
+}
+
+#[test]
+fn dual_stack_tun_accepts_ddns_aaaa_domain_and_rejects_local_tlds() {
+    let mut nodes = dual_stack_nodes(false);
+    nodes[0].public_ipv6 = "v6-entry.example.com".into();
+    let preview = build_export_preview(&nodes, &experiment()).unwrap();
+    assert!(preview.validation.ok && preview.validation.warnings.is_empty());
+    assert_eq!(preview.validation.node_count, 3);
+    assert!(preview.lint.as_ref().unwrap().ok);
+    let yaml = &preview.content;
+    assert!(yaml.contains("server: \"v6-entry.example.com\""));
+    assert!(yaml.contains("    ip-version: \"ipv6-prefer\""));
+    assert!(yaml.contains("  - \"DOMAIN,v6-entry.example.com,DIRECT\""));
+    assert!(yaml.contains("    - \"+.v6-entry.example.com\""));
+
+    for bad in ["entry.local", "entry.lan", "entry.localhost", "[2001:db8::1]"] {
+        let mut rejected = dual_stack_nodes(false);
+        rejected[0].public_ipv6 = bad.into();
+        let fallback = build_export_preview(&rejected, &experiment()).unwrap();
+        assert_eq!(fallback.validation.node_count, 2, "accepted invalid {bad}");
+        assert!(!fallback.content.contains("Entry-A-v6"));
+    }
+}
+
+#[test]
+fn dual_stack_tun_optional_media_to_backup_routes_video_to_entry_b() {
+    let nodes = dual_stack_nodes(true);
+    let mut opts = experiment();
+    opts.route_media_to_backup = true;
+    let preview = build_export_preview(&nodes, &opts).unwrap();
+    assert!(preview.validation.ok && preview.lint.as_ref().unwrap().ok);
+    let yaml = &preview.content;
+    let media_group = proxy_group(yaml, GROUP_DUAL_STACK_MEDIA);
+    assert!(media_group.contains(&format!(
+        "    proxies:\n      - \"Entry-B-v4\"\n      - \"{GROUP_LANDING}\""
+    )));
+    for rule in [
+        format!("DOMAIN-SUFFIX,googlevideo.com,{GROUP_DUAL_STACK_MEDIA}"),
+        format!("DOMAIN-SUFFIX,youtube.com,{GROUP_DUAL_STACK_MEDIA}"),
+        format!("RULE-SET,youtube_domain,{GROUP_DUAL_STACK_MEDIA}"),
+        format!("RULE-SET,netflix_domain,{GROUP_DUAL_STACK_MEDIA}"),
+    ] {
+        assert!(yaml.contains(&rule), "missing {rule}");
+    }
+    let providers = yaml
+        .split_once("\nrule-providers:\n")
+        .unwrap()
+        .1
+        .split_once("\nrules:\n")
+        .unwrap()
+        .0;
+    assert!(providers.contains("  youtube_domain:\n"));
+    assert!(providers.contains("  netflix_domain:\n"));
+    assert!(!providers.contains("  openai_domain:\n"));
+
+    // Verify Mihomo v1.19.35 parses the media-split YAML cleanly when installed locally.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/health-mihomo");
+    let binary = root.join("mihomo-windows-amd64-compatible.exe");
+    if binary.is_file() {
+        let dir = root.join("dual-stack-tun");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("synthetic-media.yaml");
+        let full = render_export_item(&ExportBatchItem {
+            filename: "synthetic-media.yaml".into(),
+            nodes,
+            options: opts,
+        })
+        .unwrap();
+        std::fs::write(&file, &full).unwrap();
+        let out = std::process::Command::new(&binary)
+            .arg("-t")
+            .arg("-d")
+            .arg(&dir)
+            .arg("-f")
+            .arg(&file)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_file(&file);
+        assert!(
+            out.status.success(),
+            "Mihomo rejected media-split dual-stack YAML: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
 }
